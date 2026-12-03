@@ -1,0 +1,2 @@
+- An owner checks its spec after its claim, and plans a trim, from the tail it already holds, which saves a round trip. A Felix before 0.8.0-preview.4 stores a refused conditional write on a Raft shard as a blank, so asking for the tail took an offset and refused the owner's next append.
+- The nightly scale run builds on the Felix client from the commit behind the `nightly` tag, which the `:nightly` brokers accept.

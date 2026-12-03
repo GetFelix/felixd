@@ -309,7 +309,10 @@ impl Felix {
     ///
     /// Felix has no call for this that a node's own grants allow, so this asks
     /// for a conditional write at an offset no stream reaches. The refusal
-    /// carries the tail and nothing is written.
+    /// carries the tail. A Felix before 0.8.0-preview.4 stores a refused
+    /// conditional write on a Raft shard as a blank, so there this probe
+    /// takes an offset and refuses the owner's next append. An owner that
+    /// knows its tail passes it instead.
     pub async fn tail(&self, stream: &str) -> Result<u64> {
         let probe = until_ready(|| self.publish_if(stream, vec![vec![0]], u64::MAX)).await?;
         match probe {
