@@ -171,8 +171,9 @@ async fn written_under_below(felix: &Felix, id: &str, end: u64) -> Result<Option
 }
 
 /// The spec record [`written_under`] reads, from the records below `end`.
-/// An owner passes its own tail rather than asking for one: on a Raft shard
-/// the [`Felix::tail`] probe takes an offset, which refuses its next append.
+/// An owner passes its own tail, which saves the [`Felix::tail`] round trip.
+/// On a Felix before 0.8.0-preview.4 that probe also took an offset on a Raft
+/// shard and refused the owner's next append.
 pub(crate) async fn written_record_below(
     felix: &Felix,
     stream: &str,
