@@ -5,8 +5,8 @@ marked as such. It is written for the clowder profile of
 [NineLives](https://github.com/GetFelix/ninelives): one cluster spanning
 data-center hypervisors, cloud VMs and edge sites, which runs VMs, containers,
 virtual networks and block storage from the log. "Clowder" names that
-configuration, not a product. An open-source Kubernetes operator from Red Hat
-already uses the name.
+configuration only; an open-source Kubernetes operator from Red Hat already
+uses the name.
 
 ## Why a second kind of workload
 
@@ -15,13 +15,13 @@ over its inputs, so a second node can replay it, and the fence on `publish_if`
 keeps its output exactly once ([Exactly-once output](design.md#exactly-once-output),
 [Resume](design.md#resume)).
 
-Starting a VM, attaching a volume or programming a network port is not like
-that. Running it twice does not give the same result as running it once, and
+Starting a VM, attaching a volume or programming a network port can't be
+replayed: running it twice gives a different result from running it once, and
 a replay cannot undo it. Effects ([Effects](design.md#effects)) cover a
-deterministic workload that *asks* for something to happen. They do not
-cover the thing that does it: a process on a host that owns a QEMU instance,
-a containerd task, an OVN port or a Ceph image, and has to keep it in the
-state the log asks for.
+deterministic workload that *asks* for something to happen. Nothing covers
+the process that carries it out: one on a host that owns a QEMU instance, a
+containerd task, an OVN port or a Ceph image, and keeps it in the state the
+log asks for.
 
 A **driver workload** is that process. Controllers that decide what should
 exist (the scheduler, IPAM, policy) stay deterministic Wasm workloads.
@@ -47,8 +47,8 @@ flowchart LR
 | Failover | Replay from a snapshot | Reconcile: compare desired with observed, act on the difference |
 | `felixd check` | Replays and compares | Checks the action log: every action has an outcome or is marked unknown, and no action carries a token below one already used for that resource |
 
-**At-least-once with idempotency keys.** Every action a driver takes has a
-key derived from the log, never from a clock or a random number:
+Actions run at least once, so each needs an idempotency key. Every action a
+driver takes has a key derived from the log, never from a clock or a random number:
 
 ```
 action key = (resource id, desired version, step)
@@ -64,8 +64,8 @@ resource's properties. A driver that retries after a crash finds its own key
 already there and treats the step as done.
 
 A target that cannot keep a key, or cannot answer "did this happen?", gets the
-`unknown` outcome effects already define. The controller decides what
-`unknown` means. The driver never guesses.
+`unknown` outcome effects already define, and the controller decides what
+`unknown` means.
 
 ## Fencing
 
@@ -77,15 +77,16 @@ write from the old holder is corruption. So every claim carries a **fencing
 token**, and each target refuses a token lower than the highest it has seen
 for that resource.
 
-**Where the token comes from (proposal).** The lease's cache version at the
-claim. It is a log offset on the lease shard, unique and growing, so a later
+### Where the token comes from (proposal)
+
+The proposal is the lease's cache version at the claim. It is a log offset on the lease shard, unique and growing, so a later
 claim always has a larger one. felixd's own epoch is the alternative: it is
 already a counter per workload, written to `epochs` and the output stream
 ([Leases](design.md#leases-and-failure-detection)). The version needs no extra
 write; the epoch survives the lease cache being recreated. *Open question:
 which, or the pair.*
 
-**Who checks it.**
+### Who checks it
 
 | Target | How the token is enforced |
 |---|---|
@@ -131,11 +132,11 @@ resource type.*
 
 A driver is level-triggered. It does not replay history; it compares:
 
-- **Desired** state: the controllers' cache, one entry per resource, with its
+- Desired state: the controllers' cache, one entry per resource, with its
   version.
-- **Observed** state: what the driver finds when it probes the host (libvirt,
+- Observed state: what the driver finds when it probes the host (libvirt,
   containerd, OVN, Ceph or LINSTOR).
-- **The action log:** a stream per host, `drv.<host>.actions`, where the
+- The action log: a stream per host, `drv.<host>.actions`, where the
   driver appends an intent before each mutating step and an outcome after it.
 
 On start or after a lease change, the driver:
@@ -156,11 +157,11 @@ On start or after a lease change, the driver:
 
 A driver writes two things:
 
-- **An observed entry** per resource in the `observed` cache: status, the
+- An observed entry per resource in the `observed` cache: status, the
   desired version it last acted on (like Kubernetes' `observedGeneration`),
   the token it holds and the host. No host clock goes in it; when something
   was seen is the log's order. Controllers read this as the current picture.
-- **An event** on `obs.<host>` for each change, so controllers that need a
+- An event on `obs.<host>` for each change, so controllers that need a
   recorded, replayable view fold the stream instead of reading the cache.
   This is the same choice the scheduler makes with `sys.facts`
   ([The scheduler's facts](design.md#the-schedulers-facts)).
@@ -179,8 +180,8 @@ would need these:
   again under the same name.
 - **A write guarded by another key's version.** An observed-state write should
   apply only while the writer's lease is still at the version it holds. Lease
-  tokens come close, but a token stays valid until it expires. *Not filed
-  yet.*
+  tokens come close, but a token stays valid until it expires
+  ([GetFelix/felix#3611](https://github.com/GetFelix/felix/issues/3611)).
 - **Leases that tolerate a WAN.** Edge hosts reach the lease shard over a
   link that drops for minutes. A lease that times out on every hiccup would
   move VMs for nothing. This is the edge-site question, a Felix design of
