@@ -3089,6 +3089,12 @@ issue and a rough shape.
   new module shadow-replays live inputs for a stated window before the switch
   record is written. Rollback writes the old module at a later offset from a
   state it can restore; it never replays over outputs already written.
+- **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).
+  Processes that own VMs, containers, network ports and volumes on one host,
+  whose actions cannot be replayed. They keep the lease, add a fencing token
+  that storage and the network check, act at least once with idempotency keys
+  taken from log offsets, and reconcile desired state from caches against what
+  they observe.
 - **Scheduler replay as a simulator, and a measured envelope** (#103).
   `felixd replay --module` on the scheduler tests a placement policy over
   recorded node facts, and CI measures how far workloads, nodes, streams and
