@@ -183,8 +183,8 @@ would need these:
   yet.*
 - **Leases that tolerate a WAN.** Edge hosts reach the lease shard over a
   link that drops for minutes. A lease that times out on every hiccup would
-  move VMs for nothing. This is the edge-site question, which needs a Felix
-  design of its own. *Not filed yet.*
+  move VMs for nothing. This is the edge-site question, a Felix design of
+  its own ([GetFelix/felix#3610](https://github.com/GetFelix/felix/issues/3610)).
 
 ## Open questions
 
