@@ -309,7 +309,10 @@ impl Felix {
     ///
     /// Felix has no call for this that a node's own grants allow, so this asks
     /// for a conditional write at an offset no stream reaches. The refusal
-    /// carries the tail and nothing is written.
+    /// carries the tail. On a Raft shard the refused write still takes an
+    /// offset, a blank that readers skip, so the next conditional write at
+    /// the tail an owner had is refused once. An owner that knows its tail
+    /// passes it instead of asking.
     pub async fn tail(&self, stream: &str) -> Result<u64> {
         let probe = until_ready(|| self.publish_if(stream, vec![vec![0]], u64::MAX)).await?;
         match probe {

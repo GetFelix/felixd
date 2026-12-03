@@ -512,7 +512,7 @@ async fn run(
     }
     // The agent looked before the lease claim. Again now: an owner of an
     // older spec may have claimed since, and none can once this claim is on.
-    specs::refuse_stale_or_foreign(felix, id, spec).await?;
+    specs::refuse_stale_or_foreign(felix, id, spec, Some(log.tail())).await?;
     // After the claim, so that a node that crashes before recording the
     // verdict leaves its claim for the next one to count. On every attempt,
     // so a retry after a failed read still looks.
@@ -1304,7 +1304,7 @@ impl Steps<'_> {
         // read once and copied from trim to trim after that.
         if planned.first_spec.is_none() {
             planned.first_spec =
-                specs::written_record(self.felix, self.spec.output.as_str()).await?;
+                specs::written_record_below(self.felix, &self.spec.output, self.log.tail()).await?;
         }
         // Read from the stream, not carried from this owner's claim: a
         // needs-operator record from a node without the lease can land after

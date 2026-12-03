@@ -102,8 +102,29 @@ jobs:
             df -Pm / | sed -n 2p | awk '{print "disk_mb: " $2 " total, " $4 " free"}'
             docker --version
           } | tee results/runner.txt
+      # The :nightly brokers refuse a client older than Felix main's baseline,
+      # so build on the client from the commit behind the `nightly` tag, as
+      # felix-nightly.yml does. The lockfile no longer matches, so no --locked.
+      - name: Point Cargo at Felix main
+        if: ${{ inputs.felix_image_tag == 'nightly' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref=$(gh api repos/GetFelix/felix/git/ref/tags/nightly --jq '[.object.type, .object.sha] | @tsv')
+          kind=${ref%%$'\t'*}
+          sha=${ref##*$'\t'}
+          if [ "$kind" = tag ]; then
+            sha=$(gh api "repos/GetFelix/felix/git/tags/$sha" --jq .object.sha)
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::'$sha' is not a commit"; exit 1; }
+          echo "Felix commit: $sha" | tee -a results/runner.txt
+          sed -i -E "s|^felix-client = .*|felix-client = { git = \"https://github.com/GetFelix/felix\", rev = \"$sha\" }|" Cargo.toml
+          grep -q "rev = \"$sha\"" Cargo.toml || { echo "::error::Cargo.toml has no felix-client line to rewrite"; exit 1; }
+          cargo update -p felix-client -p felix-wire -p felix-transport
+          echo "LOCKED=" >> "$GITHUB_ENV"
       - name: Build the test
-        run: cargo test -p felixd --test scale --locked --no-run
+        run: cargo test -p felixd --test scale ${LOCKED---locked} --no-run
       - name: Measure
         run: |
           export FELIX_VERSION=${FELIX_IMAGE_TAG:-$(sed -n 's/^version=//p' .felix-version)}
@@ -141,7 +162,7 @@ jobs:
               FELIXD_SCALE_LEASE_TTL_SECS=$ttl FELIXD_SCALE_TIMEOUT_SECS=$BUILD_SECS \
               FELIXD_SCALE_FAILOVER_SECS=$FAILOVER_SECS FELIXD_SCALE_CP_DOWN=$CP_DOWN FELIXD_CLUSTER=$PWD/$cluster \
               timeout -k 30 $((BUILD_SECS + FAILOVER_SECS * 6 + 600 + extra)) \
-              cargo test -p felixd --test scale --locked -- --nocapture \
+              cargo test -p felixd --test scale ${LOCKED---locked} -- --nocapture \
               > results/test-$n-ttl$ttl.log 2>&1; then
               ok=1
             else

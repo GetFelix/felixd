@@ -1,0 +1,2 @@
+- An owner checks its spec after its claim, and plans a trim, from the tail it already holds instead of probing for one. On a Raft shard each probe is a refused conditional write that takes an offset, so it refused the owner's next append once.
+- The nightly scale run builds on the Felix client from the commit behind the `nightly` tag, which the `:nightly` brokers accept.

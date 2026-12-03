@@ -980,7 +980,7 @@ async fn own(
         // take an epoch on each of them. The runner looks again after its
         // claim is on the stream. A node with a problem to record looks too:
         // a stale one must not record over a later spec.
-        match specs::refuse_stale_or_foreign(&node.felix, &id, &spec).await {
+        match specs::refuse_stale_or_foreign(&node.felix, &id, &spec, None).await {
             Ok(()) => {}
             Err(error) => {
                 if let Some(problem) = error.downcast_ref::<NeedsOperator>() {

@@ -157,19 +157,31 @@ const LOOK_RECORDS: u64 = 16;
 /// survives names a spec with the same module and input, so the answer is
 /// the first of those.
 pub(crate) async fn written_under(felix: &Felix, id: &str) -> Result<Option<WorkloadSpec>> {
-    match written_record(felix, &names::output_stream(id)).await? {
+    let stream = names::output_stream(id);
+    let tail = felix.tail(&stream).await?;
+    written_under_below(felix, id, tail).await
+}
+
+/// [`written_under`], reading the output stream below `end`.
+async fn written_under_below(felix: &Felix, id: &str, end: u64) -> Result<Option<WorkloadSpec>> {
+    match written_record_below(felix, &names::output_stream(id), end).await? {
         Some(spec) => Ok(Some(read(felix, id, spec).await?)),
         None => Ok(None),
     }
 }
 
-/// The spec record [`written_under`] reads.
-pub(crate) async fn written_record(felix: &Felix, stream: &str) -> Result<Option<u64>> {
-    let tail = felix.tail(stream).await?;
-    written_record_in(stream, tail, |from, end| page_of(felix, stream, from, end)).await
+/// The spec record [`written_under`] reads, from the records below `end`.
+/// An owner passes its own tail rather than asking for one: on a Raft shard
+/// the [`Felix::tail`] probe takes an offset, which refuses its next append.
+pub(crate) async fn written_record_below(
+    felix: &Felix,
+    stream: &str,
+    end: u64,
+) -> Result<Option<u64>> {
+    written_record_in(stream, end, |from, end| page_of(felix, stream, from, end)).await
 }
 
-/// [`written_record`] over `read`, which returns the page of records
+/// [`written_record_below`] over `read`, which returns the page of records
 /// starting at `from` and below `end`, as [`Felix::read_page`] does.
 async fn written_record_in<F, Fut>(stream: &str, tail: u64, mut read: F) -> Result<Option<u64>>
 where
@@ -287,12 +299,21 @@ fn unreadable_park(record: &[u8]) -> bool {
 /// stream, when the last claim is its own and its floor still says whether a
 /// later spec was claimed before it. Both are [`NeedsOperator`]; a stale node
 /// is restarted by its watch when it catches up.
+///
+/// `owned_tail` is the owner's tail once its claim is on, and `None` before
+/// the lease claim, when the stream's tail is asked for.
 pub(crate) async fn refuse_stale_or_foreign(
     felix: &Felix,
     id: &str,
     spec: &WorkloadSpec,
+    owned_tail: Option<u64>,
 ) -> Result<()> {
-    if let Some(written) = written_under(felix, id).await?
+    let stream = names::output_stream(id);
+    let tail = match owned_tail {
+        Some(tail) => tail,
+        None => felix.tail(&stream).await?,
+    };
+    if let Some(written) = written_under_below(felix, id, tail).await?
         && let Some(conflict) = written.conflicts_with_history(spec)
     {
         return Err(NeedsOperator::new(
@@ -304,8 +325,6 @@ pub(crate) async fn refuse_stale_or_foreign(
         .into());
     }
     let ours = spec.record.context("the spec names no spec record")?;
-    let stream = names::output_stream(id);
-    let tail = felix.tail(&stream).await?;
     // The claim would take this record for poison and fail the spec, which
     // never ran. A node of the build that wrote it takes the workload instead.
     if let Some(last) = felix.last_record(&stream, tail).await?
