@@ -1,0 +1,201 @@
+# Driver workloads (proposal)
+
+**Status: proposal.** Nothing here is built or decided. Open questions are
+marked as such. It is written for the clowder profile of
+[NineLives](https://github.com/GetFelix/ninelives): one cluster spanning
+data-center hypervisors, cloud VMs and edge sites, which runs VMs, containers,
+virtual networks and block storage from the log. "Clowder" names that
+configuration, not a product. An open-source Kubernetes operator from Red Hat
+already uses the name.
+
+## Why a second kind of workload
+
+Everything felixd promises rests on determinism. A workload's state is a fold
+over its inputs, so a second node can replay it, and the fence on `publish_if`
+keeps its output exactly once ([Exactly-once output](design.md#exactly-once-output),
+[Resume](design.md#resume)).
+
+Starting a VM, attaching a volume or programming a network port is not like
+that. Running it twice does not give the same result as running it once, and
+a replay cannot undo it. Effects ([Effects](design.md#effects)) cover a
+deterministic workload that *asks* for something to happen. They do not
+cover the thing that does it: a process on a host that owns a QEMU instance,
+a containerd task, an OVN port or a Ceph image, and has to keep it in the
+state the log asks for.
+
+A **driver workload** is that process. Controllers that decide what should
+exist (the scheduler, IPAM, policy) stay deterministic Wasm workloads.
+Drivers carry out their decisions on one host and report back.
+
+```mermaid
+flowchart LR
+    ctl["controllers (Wasm): scheduler, IPAM"] -->|desired state| desired[("cache: desired")]
+    desired --> drv["driver on host h"]
+    drv -->|actions, keyed| world["QEMU/KVM, containerd, OVN, Ceph/LINSTOR"]
+    world -->|probe| drv
+    drv -->|observed state| observed[("cache + stream: observed")]
+    observed --> ctl
+```
+
+## What a driver keeps and what it drops
+
+| Guarantee | Wasm workload | Driver workload |
+|---|---|---|
+| One owner at a time | Lease and epoch fence | Lease and a fencing token (below), checked by the target, not only by Felix |
+| Output exactly once | Yes, by fence plus determinism | No. Actions are at least once, made safe by idempotency keys |
+| Replay to any past state | Yes | No. The log records what was asked for, what was done and what was seen, so history can be read but not recomputed |
+| Failover | Replay from a snapshot | Reconcile: compare desired with observed, act on the difference |
+| `felixd check` | Replays and compares | Checks the action log: every action has an outcome or is marked unknown, and no action carries a token below one already used for that resource |
+
+**At-least-once with idempotency keys.** Every action a driver takes has a
+key derived from the log, never from a clock or a random number:
+
+```
+action key = (resource id, desired version, step)
+```
+
+The desired version is the Felix cache version of the desired-state entry the
+driver acted on, which is the log offset of the put that wrote it. Felix
+guarantees that version only grows and is never reused within a shard
+([Felix protocol](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#cacheputif)).
+The key goes wherever the target can keep it: the libvirt domain's UUID and
+metadata, an OVN row's `external_ids`, a Ceph image's metadata, a LINSTOR
+resource's properties. A driver that retries after a crash finds its own key
+already there and treats the step as done.
+
+A target that cannot keep a key, or cannot answer "did this happen?", gets the
+`unknown` outcome effects already define. The controller decides what
+`unknown` means. The driver never guesses.
+
+## Fencing
+
+A lease says who *should* act. On its own it cannot stop a host that was
+frozen, partitioned or slow from acting after another host took over, because
+lease expiry rests on the clock of the broker that leads the lease shard
+([Leases](design.md#leases-and-failure-detection)). For a VM's disk, a late
+write from the old holder is corruption. So every claim carries a **fencing
+token**, and each target refuses a token lower than the highest it has seen
+for that resource.
+
+**Where the token comes from (proposal).** The lease's cache version at the
+claim. It is a log offset on the lease shard, unique and growing, so a later
+claim always has a larger one. felixd's own epoch is the alternative: it is
+already a counter per workload, written to `epochs` and the output stream
+([Leases](design.md#leases-and-failure-detection)). The version needs no extra
+write; the epoch survives the lease cache being recreated. *Open question:
+which, or the pair.*
+
+**Who checks it.**
+
+| Target | How the token is enforced |
+|---|---|
+| Ceph RBD | The driver takes the image's exclusive lock with its token in the lock cookie. A new holder with a higher token breaks the lock and blocklists the old client (`ceph osd blocklist`), so the old host's writes fail at the OSDs. |
+| LINSTOR / DRBD | The token is stored as a resource property, and only the node holding the highest token is made primary. DRBD's quorum settings refuse writes on a node that has lost quorum. *Open question: whether that is enough without a forced secondary on the old node.* |
+| OVN | A logical port's binding (`requested-chassis`) is written with the token in `external_ids`, through a writer that refuses a lower token, so traffic follows the newest holder. |
+| Felix itself | The driver's observed-state writes use a lease token, so a node that lost the lease soon cannot write ([Felix auth: lease tokens](https://github.com/GetFelix/felix/blob/main/docs/auth.md#lease-tokens)). |
+
+Each target keeps the highest token per resource, and a driver includes its
+token in every mutating call. A target that cannot check a token is listed
+per driver, with what goes wrong without it.
+
+## Losing the lease on a host
+
+A Wasm workload stops at once when its lease is refused, and pauses when it
+cannot reach Felix ([Leases](design.md#leases-and-failure-detection)). A VM
+cannot be treated like that. Its users do not care that the host lost touch
+with a broker.
+
+The proposed rule: **silence never kills a running VM.**
+
+1. **Lease in doubt** (renewals failing, Felix unreachable). The driver stops
+   taking new work and stops all control actions: no new VMs, no attaches, no
+   port changes. Running VMs and containers keep running, and their disks keep
+   working.
+2. **Lease lost** (a renewal refused, or a record from a higher token seen).
+   The same, plus the driver stops using its token for anything. It does not
+   stop or kill the VM.
+3. **Fenced.** When a new holder claims the resource, it fences storage and
+   network first, with its higher token, and only then starts the VM. The old
+   copy's writes now fail at the storage layer and its port is no longer
+   bound. Only at that point is it safe for the old host to stop it, and it
+   does so when it next hears from Felix and sees the newer token.
+
+Whether a new holder may claim at all is a placement question. For a VM on
+shared storage, the scheduler may require more than a lapsed lease before it
+moves the VM: a host fact saying the old host is down, or an out-of-band
+power-off through the hypervisor or a BMC, as Pacemaker's STONITH does.
+*Open question: what counts as enough evidence, and whether it differs per
+resource type.*
+
+## Reconciling
+
+A driver is level-triggered. It does not replay history; it compares:
+
+- **Desired** state: the controllers' cache, one entry per resource, with its
+  version.
+- **Observed** state: what the driver finds when it probes the host (libvirt,
+  containerd, OVN, Ceph or LINSTOR).
+- **The action log:** a stream per host, `drv.<host>.actions`, where the
+  driver appends an intent before each mutating step and an outcome after it.
+
+On start or after a lease change, the driver:
+
+1. Reads its action log from the offset in its last checkpoint and finds
+   intents with no outcome. For each, it probes the target by its action key,
+   and appends the outcome it finds, or `unknown`.
+2. Reads the desired entries for the resources it holds, and subscribes to
+   changes with a cache watch. A watch resumed from too far back is answered
+   with current values, which is what a level-triggered loop wants anyway.
+3. Compares each desired entry with what it observes and acts on the
+   difference, one keyed step at a time.
+4. Checkpoints the action log offset it has processed, with the same
+   `publish_if` fence felixd uses for snapshots, so a stale driver cannot move
+   it back.
+
+## Reporting observed state
+
+A driver writes two things:
+
+- **An observed entry** per resource in the `observed` cache: status, the
+  desired version it last acted on (like Kubernetes' `observedGeneration`),
+  the token it holds and the host. No host clock goes in it; when something
+  was seen is the log's order. Controllers read this as the current picture.
+- **An event** on `obs.<host>` for each change, so controllers that need a
+  recorded, replayable view fold the stream instead of reading the cache.
+  This is the same choice the scheduler makes with `sys.facts`
+  ([The scheduler's facts](design.md#the-schedulers-facts)).
+
+Because controllers fold observed events as inputs, their decisions stay
+replayable even though the drivers are not.
+
+## Felix gaps
+
+felixd files anything Felix does not do with the `felix-gap` label
+([Risks](design.md#risks-and-what-this-surfaces-in-felix)). Driver workloads
+would need these:
+
+- **Stream and cache incarnations** (#133, open). A fencing token taken from a
+  cache version must not repeat if the lease cache is deleted and created
+  again under the same name.
+- **A write guarded by another key's version.** An observed-state write should
+  apply only while the writer's lease is still at the version it holds. Lease
+  tokens come close, but a token stays valid until it expires. *Not filed
+  yet.*
+- **Leases that tolerate a WAN.** Edge hosts reach the lease shard over a
+  link that drops for minutes. A lease that times out on every hiccup would
+  move VMs for nothing. This is the edge-site question, which needs a Felix
+  design of its own. *Not filed yet.*
+
+## Open questions
+
+- Is a driver a felixd workload kind with its own spec, or a separate process
+  felixd supervises like a native program
+  ([Native programs](design.md#native-programs-and-the-bootstrap-boundary))?
+- One driver per host per resource type, or one per resource? One lease per VM
+  is simple to reason about but means thousands of leases on a large host.
+- Which fencing token: the lease version, the epoch, or both?
+- What evidence a scheduler needs before moving a VM off a silent host.
+- How a driver adopts resources it did not create, on a hypervisor that
+  already runs VMs.
+- How long the action log is kept, and what `felixd check` reports once its
+  head is trimmed.
