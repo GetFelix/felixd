@@ -38,7 +38,7 @@ FELIX_BROKERS=127.0.0.1:5000 \
 FELIXD_RESTRICTED_TOKEN_FILE=/tmp/felix/restricted-node.jwt \
 FELIXD_GRANTS_DIR=/tmp/felix \
 FELIXD_SECRETS_ADMISSION_TOKEN_FILE=/tmp/felix/admission-client.jwt \
-  cargo test --workspace --test '*' -- --test-threads=1
+  cargo test --workspace --no-fail-fast --test '*' -- --test-threads=1
 docker compose -f "$single" down -v
 echo "::endgroup::"
 
@@ -49,7 +49,7 @@ tests/felix/credentials.sh /tmp/felix cluster
 FELIX_BROKERS=127.0.0.1:5100,127.0.0.1:5200,127.0.0.1:5300 \
 FELIX_OPERATOR_TOKEN_FILE=/tmp/felix/operator.jwt \
 FELIXD_CLUSTER="$PWD/$cluster" \
-  cargo test -p felixd --test cluster --test fence --test batches --test answers \
+  cargo test -p felixd --no-fail-fast --test cluster --test fence --test batches --test answers \
     --test pipeline --test merge --test drain --test admission -- --test-threads=1
 docker compose -f "$cluster" down -v
 echo "::endgroup::"
