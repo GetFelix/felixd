@@ -86,7 +86,7 @@ and a fourth is proposed:
    Checkpoint-and-restart, with their I/O recorded.
 4. **Driver** (proposal): carries out VMs, ports and volumes on one host, so it
    can't be replayed either, and it must not stop on silence. See
-   [the native tier](#native-programs-and-the-bootstrap-boundary).
+   [the rule for losing Felix](#native-programs-and-the-bootstrap-boundary).
 
 A session might look like this. The shell is a later step and the names are
 placeholders:
@@ -3026,7 +3026,7 @@ release binaries are built reproducibly and signed (#23).
   fencing token at the storage layer, not the host's clock, keeps a second
   copy from writing.
 
-For the first two, the node will report itself itself as `degraded`
+For the first two, the node will report itself as `degraded`
 locally, a node state apart from the workload state `felixd ps` shows
 (not built yet, [#99](https://github.com/GetFelix/felixd/issues/99)),
 marks nothing failed, and claims again when Felix is back. Recovery is resume
