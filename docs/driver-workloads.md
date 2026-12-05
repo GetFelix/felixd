@@ -51,17 +51,31 @@ Actions run at least once, so each needs an idempotency key. Every action a
 driver takes has a key derived from the log, never from a clock or a random number:
 
 ```
-action key = (resource id, desired version, step)
+action key = (resource id, desired version, step, intent offset)
 ```
 
 The desired version is the Felix cache version of the desired-state entry the
-driver acted on, which is the log offset of the put that wrote it. Felix
-guarantees that version only grows and is never reused within a shard
-([Felix protocol](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#cacheputif)).
+driver acted on, which is the log offset of the put that wrote it. A committed
+offset is the same after a leader change, and the version only grows within a
+shard ([Felix protocol](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#cacheputif)).
+The driver only uses versions it read from committed state. The version alone
+is not unique per action: a VM that crashes is restarted at the same desired
+version, and a key from the first start would make the driver think the second
+was done. So the key ends with the offset of the intent record the driver
+appended for this attempt in its action log (below), written with `publish_if`
+so it cannot be duplicated. A retry after a crash reuses the open intent's key;
+a new attempt, such as a restart after drift, gets a new intent and a new key.
+A replay of the desired entry at the same version leads to the same intents,
+not new ones, because the driver reads its action log first.
+
 The key goes wherever the target can keep it: the libvirt domain's UUID and
 metadata, an OVN row's `external_ids`, a Ceph image's metadata, a LINSTOR
 resource's properties. A driver that retries after a crash finds its own key
-already there and treats the step as done.
+already there and treats the step as done. If the cache is deleted and created
+again under the same name, versions can repeat; the key needs the incarnation
+from felixd#133 until that exists. A key made on one host means nothing to
+another host's action log, so a move between hosts is protected by the fencing
+token, not by keys.
 
 A target that cannot keep a key, or cannot answer "did this happen?", gets the
 `unknown` outcome effects already define, and the controller decides what
@@ -79,12 +93,18 @@ for that resource.
 
 ### Where the token comes from (proposal)
 
-The proposal is the lease's cache version at the claim. It is a log offset on the lease shard, unique and growing, so a later
+The proposal is the lease's cache version at the claim, taken once and kept
+for the whole hold (a renewal moves the version, the token does not). It is a log offset on the lease shard, unique and growing, so a later
 claim always has a larger one. felixd's own epoch is the alternative: it is
 already a counter per workload, written to `epochs` and the output stream
 ([Leases](design.md#leases-and-failure-detection)). The version needs no extra
 write; the epoch survives the lease cache being recreated. *Open question:
 which, or the pair.*
+
+The token must be per resource. A token is only comparable with tokens from
+the same counter, so a lease per host cannot fence a VM that moves to another
+host: the two hosts' tokens come from different leases. Fencing a VM needs a
+lease, or an epoch counter, for that VM (see the lease-per-VM question below).
 
 ### Who checks it
 
@@ -96,8 +116,15 @@ which, or the pair.*
 | Felix itself | The driver's observed-state writes use a lease token, so a node that lost the lease soon cannot write ([Felix auth: lease tokens](https://github.com/GetFelix/felix/blob/main/docs/auth.md#lease-tokens)). |
 
 Each target keeps the highest token per resource, and a driver includes its
-token in every mutating call. A target that cannot check a token is listed
-per driver, with what goes wrong without it.
+token in every mutating call. The check and the update of the highest token
+must be one atomic step at the target; a read followed by a write lets two
+holders pass. A new holder starts the VM only after every target on the VM
+has confirmed the fence. If one cannot be reached, it does not start. A
+target that cannot check a token, or cannot do it atomically, is listed per
+driver with what goes wrong without it, and a resource on such a target is not
+moved on a lapsed lease alone (see the evidence question below).
+Whether OVN's southbound database can make the check atomic (OVSDB has a
+`wait` operation, but no token compare) is open.
 
 ## Losing the lease on a host
 
@@ -118,8 +145,22 @@ The proposed rule: **silence never kills a running VM.**
 3. **Fenced.** When a new holder claims the resource, it fences storage and
    network first, with its higher token, and only then starts the VM. The old
    copy's writes now fail at the storage layer and its port is no longer
-   bound. Only at that point is it safe for the old host to stop it, and it
-   does so when it next hears from Felix and sees the newer token.
+   bound. Two copies may briefly both be running, but only the new one can
+   write. The old host learns it was fenced in either of two ways: it reads
+   the lease or epoch once Felix is reachable and sees a higher token, or a
+   storage call fails with a blocklist or token error, which needs no Felix.
+   Either way it then drains: stops the VM, unmaps the volumes, removes the
+   port, appends the outcome to its action log and reports `fenced` in the
+   observed entry. Until it hears, the guest sees failed disk writes and may
+   hang or crash. That is the price of never killing on silence.
+
+An action already sent to a target when the lease went into doubt can still
+land. The token check at the target is what stops it, not the host's own
+state.
+
+Network identity is a separate hole. Two copies on the same layer 2 network
+can both answer until the port binding moves. Whether that is acceptable per
+resource type is open.
 
 Whether a new holder may claim at all is a placement question. For a VM on
 shared storage, the scheduler may require more than a lapsed lease before it
@@ -148,10 +189,29 @@ On start or after a lease change, the driver:
    changes with a cache watch. A watch resumed from too far back is answered
    with current values, which is what a level-triggered loop wants anyway.
 3. Compares each desired entry with what it observes and acts on the
-   difference, one keyed step at a time.
+   difference, one keyed step at a time. It never acts on a desired version
+   lower than the one in its observed entry for that resource, so a cache
+   that is behind cannot move it backwards.
 4. Checkpoints the action log offset it has processed, with the same
    `publish_if` fence felixd uses for snapshots, so a stale driver cannot move
    it back.
+
+### When the cache is behind
+
+Felix does not yet define how fresh a cache read is after a leader change
+([Leases](design.md#leases-and-failure-detection)), so the desired entry a
+driver reads can be older than the latest put. Acting on it is safe for steps
+that a later version would simply overwrite, such as a resize: the loop
+converges when the cache catches up. It is not safe for steps that can't be
+taken back: deleting a disk, detaching a volume, destroying a VM. Before one,
+the driver renews its lease conditionally at the version it holds, which
+proves it still owns the resource but not that the desired entry is current.
+Proving that needs an intent write that applies only while the desired entry is
+still at the version the driver read, which is the guarded write in
+GetFelix/felix#3611 if it can name any key. Until then, destructive steps
+are open: the likely rule is to wait for a second read of the same version
+after a short delay, which narrows the window and does not close it. The
+version floor also fails if the cache is recreated (felixd#133).
 
 ## Reporting observed state
 
@@ -177,15 +237,19 @@ would need these:
 
 - **Stream and cache incarnations** (#133, open). A fencing token taken from a
   cache version must not repeat if the lease cache is deleted and created
-  again under the same name.
+  again under the same name. It would give the token and the action key an
+  incarnation to carry; it does not fence anything itself.
 - **A write guarded by another key's version.** An observed-state write should
-  apply only while the writer's lease is still at the version it holds. Lease
-  tokens come close, but a token stays valid until it expires
+  apply only while the writer's lease is still at the version it holds, and
+  an intent write only while the desired entry is unchanged. Lease
+  tokens come close, but a token stays valid until it expires. Whether the
+  issue's design covers a guard on a second key is open
   ([GetFelix/felix#3611](https://github.com/GetFelix/felix/issues/3611)).
 - **Leases that tolerate a WAN.** Edge hosts reach the lease shard over a
   link that drops for minutes. A lease that times out on every hiccup would
   move VMs for nothing. This is the edge-site question, a Felix design of
-  its own ([GetFelix/felix#3610](https://github.com/GetFelix/felix/issues/3610)).
+  its own. It would cut needless moves. It would not make a move safe: that is
+  fencing's job ([GetFelix/felix#3610](https://github.com/GetFelix/felix/issues/3610)).
 
 ## Open questions
 
@@ -195,6 +259,8 @@ would need these:
 - One driver per host per resource type, or one per resource? One lease per VM
   is simple to reason about but means thousands of leases on a large host.
 - Which fencing token: the lease version, the epoch, or both?
+- Where the per-resource counter lives if leases are per host.
+- Destructive steps on a possibly stale desired entry (above).
 - What evidence a scheduler needs before moving a VM off a silent host.
 - How a driver adopts resources it did not create, on a hypervisor that
   already runs VMs.
