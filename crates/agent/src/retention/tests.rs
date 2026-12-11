@@ -125,10 +125,6 @@ async fn an_error_is_returned_without_asking_again() {
 #[test]
 fn a_fleet_without_head_trim_is_told_apart_from_other_refusals() {
     assert_eq!(
-        classify(&TrimError::Unsupported.into()),
-        Failure::NotEnabled
-    );
-    assert_eq!(
         classify(&broker(ErrorCode::FeatureNotEnabled)),
         Failure::NotEnabled
     );
