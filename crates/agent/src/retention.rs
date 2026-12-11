@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use felix_client::{BrokerError, ConditionalTrim, ErrorCode, TrimError};
+use felix_client::{BrokerError, ConditionalTrim, ErrorCode};
 
 use crate::felix::Felix;
 
@@ -222,9 +222,6 @@ enum Failure {
 }
 
 fn classify(error: &anyhow::Error) -> Failure {
-    if error.downcast_ref::<TrimError>().is_some() {
-        return Failure::NotEnabled;
-    }
     match error.downcast_ref::<BrokerError>().map(|e| &e.code) {
         Some(ErrorCode::FeatureNotEnabled) => Failure::NotEnabled,
         Some(ErrorCode::Forbidden) => Failure::NoGrant,

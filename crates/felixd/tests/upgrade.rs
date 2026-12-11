@@ -69,6 +69,8 @@ struct Recorded {
     offsets: Vec<u64>,
     /// The module that ran.
     module: Vec<u8>,
+    /// The offset of its first input.
+    first: u64,
 }
 
 /// The counter, built with `features`, run on an agent over [`INPUTS`] inputs
@@ -79,6 +81,7 @@ async fn recorded_counter(t: &TestFelix, features: &[&str]) -> Recorded {
         replication_factor: replication_factor(),
     };
     ensure_stream(&t.settings, INPUT, kind).await.unwrap();
+    let first = t.first_offset(INPUT).await;
     let module = felixd_testkit::workload_with("counter", features);
     assert!(
         t.run(ID, &module, INPUT, &["--snapshot-every", "5"])
@@ -87,14 +90,28 @@ async fn recorded_counter(t: &TestFelix, features: &[&str]) -> Recorded {
     let mut agent = t.start_agent();
     t.publish_all(INPUT, (1..=INPUTS).map(count)).await;
     assert_uninterrupted(t, &module, INPUTS).await;
-    let last = INPUTS - 1;
+    let last = first + INPUTS - 1;
     let offsets = eventually("the last snapshot", Duration::from_secs(60), || async {
         let offsets = snapshot_offsets(t).await;
         offsets.contains(&last).then_some(offsets)
     })
     .await;
     agent.kill();
-    Recorded { offsets, module }
+    Recorded {
+        offsets,
+        module,
+        first,
+    }
+}
+
+/// What `felixd replay --diff --from` says when the ten inputs from the
+/// twentieth on match.
+fn matched_from_20(first: u64) -> String {
+    format!(
+        "inputs from {} below {}: 10 outputs match",
+        first + 20,
+        first + INPUTS
+    )
 }
 
 async fn snapshot_offsets(t: &TestFelix) -> Vec<u64> {
@@ -114,16 +131,20 @@ fn nearest(offsets: &[u64], from: u64) -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upgrade_that_behaves_the_same_matches_from_the_snapshot() {
     let Some(t) = test_felix().await else { return };
-    let Recorded { offsets, module } = recorded_counter(&t, &[]).await;
+    let Recorded {
+        offsets,
+        module,
+        first,
+    } = recorded_counter(&t, &[]).await;
     let upgrade = felixd_testkit::workload_with("counter", &["layout-v2"]);
     let hash = put_module(&t, upgrade.clone()).await;
 
-    let from = 20;
-    let at = nearest(&offsets, from);
-    assert!(at >= 14, "{offsets:?}");
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &hash]);
+    let at = nearest(&offsets, first + 20);
+    assert!(at >= first + 14, "{offsets:?}");
+    let from = (first + 20).to_string();
+    let ran = replay(&t, &["--diff", "--from", from.as_str(), "--module", &hash]);
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
     assert_eq!(
         ran.stderr,
         format!("started from the snapshot of input {at}")
@@ -132,18 +153,25 @@ async fn an_upgrade_that_behaves_the_same_matches_from_the_snapshot() {
     // The whole history gives the same answer, from the start.
     let ran = replay(
         &t,
-        &["--diff", "--from", "20", "--module", &hash, "--from-start"],
+        &[
+            "--diff",
+            "--from",
+            from.as_str(),
+            "--module",
+            &hash,
+            "--from-start",
+        ],
     );
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
     assert_eq!(ran.stderr, "started from the initial state, as asked");
 
     // The workload's own module, by hash or as a file, restores its snapshot
     // as it always has.
     let own = module::hash(&module);
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &own]);
+    let ran = replay(&t, &["--diff", "--from", from.as_str(), "--module", &own]);
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
     assert_eq!(
         ran.stderr,
         format!("started from the snapshot of input {at}")
@@ -153,15 +181,15 @@ async fn an_upgrade_that_behaves_the_same_matches_from_the_snapshot() {
     let path = std::env::temp_dir().join(format!("felixd-upgrade-{hash}.wasm"));
     std::fs::write(&path, &upgrade).unwrap();
     let file = path.to_str().unwrap();
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", file]);
+    let ran = replay(&t, &["--diff", "--from", from.as_str(), "--module", file]);
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
     assert_eq!(
         ran.stderr,
         format!("started from the snapshot of input {at}")
     );
     std::fs::remove_file(&path).unwrap();
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", file]);
+    let ran = replay(&t, &["--diff", "--from", from.as_str(), "--module", file]);
     assert!(!ran.ok);
     assert!(
         ran.stderr.contains("--module takes the sha256"),
@@ -172,20 +200,24 @@ async fn an_upgrade_that_behaves_the_same_matches_from_the_snapshot() {
     // From the first input there is no snapshot to start from.
     let ran = replay(&t, &["--diff", "--module", &hash]);
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 0 below 30: 30 outputs match");
+    assert_eq!(
+        ran.stdout,
+        format!("inputs from 0 below {}: 30 outputs match", first + INPUTS)
+    );
     assert_eq!(ran.stderr, "started from the initial state");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upgrade_that_changes_behaviour_is_reported_at_the_first_input_it_differs_on() {
     let Some(t) = test_felix().await else { return };
-    let offsets = recorded_counter(&t, &[]).await.offsets;
+    let Recorded { offsets, first, .. } = recorded_counter(&t, &[]).await;
     let hash = put_module(&t, felixd_testkit::workload_with("counter", &["changed"])).await;
 
     // The new counter counts by two once the total reaches ten, so the
-    // eleventh input, offset 10, is the first it answers differently.
-    let at = nearest(&offsets, 5);
-    let ran = replay(&t, &["--diff", "--from", "5", "--module", &hash]);
+    // eleventh input, ten past the first, is the first it answers differently.
+    let at = nearest(&offsets, first + 5);
+    let from = (first + 5).to_string();
+    let ran = replay(&t, &["--diff", "--from", from.as_str(), "--module", &hash]);
     assert!(!ran.ok, "{} {}", ran.stdout, ran.stderr);
     assert_eq!(
         ran.stderr,
@@ -193,7 +225,10 @@ async fn an_upgrade_that_changes_behaviour_is_reported_at_the_first_input_it_dif
     );
     let divergence = ran.stdout.lines().next().unwrap();
     assert!(
-        divergence.starts_with("first divergence at input 10 output 0: recorded by node "),
+        divergence.starts_with(&format!(
+            "first divergence at input {} output 0: recorded by node ",
+            first + 10
+        )),
         "{divergence}"
     );
     let digests = format!(
@@ -206,13 +241,38 @@ async fn an_upgrade_that_changes_behaviour_is_reported_at_the_first_input_it_dif
     // Not looking at it, the same upgrade is fine.
     let ran = replay(
         &t,
-        &["--diff", "--from", "5", "--to", "9", "--module", &hash],
+        &[
+            "--diff",
+            "--from",
+            from.as_str(),
+            "--to",
+            (first + 9).to_string().as_str(),
+            "--module",
+            &hash,
+        ],
     );
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 5 below 10: 5 outputs match");
+    assert_eq!(
+        ran.stdout,
+        format!(
+            "inputs from {} below {}: 5 outputs match",
+            first + 5,
+            first + 10
+        )
+    );
 
     // Every input from there on differs, and --all lists them all.
-    let ran = replay(&t, &["--diff", "--all", "--from", "5", "--module", &hash]);
+    let ran = replay(
+        &t,
+        &[
+            "--diff",
+            "--all",
+            "--from",
+            from.as_str(),
+            "--module",
+            &hash,
+        ],
+    );
     assert!(!ran.ok);
     assert_eq!(
         ran.stdout.lines().count() as u64,
@@ -225,14 +285,15 @@ async fn an_upgrade_that_changes_behaviour_is_reported_at_the_first_input_it_dif
             .lines()
             .nth(1)
             .unwrap()
-            .starts_with("divergence at input 11 ")
+            .starts_with(&format!("divergence at input {} ", first + 11))
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_module_that_declares_no_layout_it_can_read_starts_from_the_beginning() {
     let Some(t) = test_felix().await else { return };
-    recorded_counter(&t, &[]).await;
+    let first = recorded_counter(&t, &[]).await.first;
+    let from = (first + 20).to_string();
     let faulty = put_module(&t, felixd_testkit::workload("faulty")).await;
     let foreign = put_module(
         &t,
@@ -242,18 +303,24 @@ async fn a_module_that_declares_no_layout_it_can_read_starts_from_the_beginning(
 
     // The faulty fixture echoes its input, which is what the counter output,
     // and declares nothing.
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &faulty]);
+    let ran = replay(
+        &t,
+        &["--diff", "--from", from.as_str(), "--module", &faulty],
+    );
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
     assert_eq!(
         ran.stderr,
         "started from the initial state, since the new module declares no snapshot layout"
     );
 
     // The counter built to write a layout of its own, and to read none.
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &foreign]);
+    let ran = replay(
+        &t,
+        &["--diff", "--from", from.as_str(), "--module", &foreign],
+    );
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
     assert_eq!(
         ran.stderr,
         "started from the initial state, since the snapshots have the layout \"counter\", \
@@ -264,15 +331,16 @@ async fn a_module_that_declares_no_layout_it_can_read_starts_from_the_beginning(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_the_new_module_declared_it_reads_but_cannot_is_not_a_divergence() {
     let Some(t) = test_felix().await else { return };
-    let offsets = recorded_counter(&t, &[]).await.offsets;
+    let Recorded { offsets, first, .. } = recorded_counter(&t, &[]).await;
     let hash = put_module(
         &t,
         felixd_testkit::workload_with("counter", &["unreadable"]),
     )
     .await;
 
-    let at = nearest(&offsets, 20);
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &hash]);
+    let at = nearest(&offsets, first + 20);
+    let from = (first + 20).to_string();
+    let ran = replay(&t, &["--diff", "--from", from.as_str(), "--module", &hash]);
     assert!(!ran.ok, "{} {}", ran.stdout, ran.stderr);
     assert!(ran.stdout.is_empty(), "{}", ran.stdout);
     assert!(
@@ -286,47 +354,66 @@ async fn a_snapshot_the_new_module_declared_it_reads_but_cannot_is_not_a_diverge
     // Starting from the beginning does not read the snapshot.
     let ran = replay(
         &t,
-        &["--diff", "--from", "20", "--module", &hash, "--from-start"],
+        &[
+            "--diff",
+            "--from",
+            from.as_str(),
+            "--module",
+            &hash,
+            "--from-start",
+        ],
     );
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_to_an_offset_continues_the_new_module_from_the_snapshot() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let first = t.first_offset(INPUT).await;
     t.publish_all(INPUT, (0..10).map(count)).await;
     // States no uninterrupted run has, so the state shows which was restored.
-    let at = |input_offset, n: u64| {
+    let at = |i: u64, n: u64| {
         let header = SnapshotHeader {
-            input_offset,
-            output_tail: input_offset + 1,
+            input_offset: first + i,
+            output_tail: first + i + 1,
         };
         snapshot::encode(header, 1, &count(n))
     };
     t.publish_all(SNAPSHOTS, [at(2, 100), at(6, 200)]).await;
+    let to = (first + 8).to_string();
     let upgrade = put_module(&t, felixd_testkit::workload_with("counter", &["layout-v2"])).await;
     let undeclared = put_module(&t, felixd_testkit::workload("faulty")).await;
 
-    let ran = replay(&t, &["--to", "8", "--module", &upgrade]);
+    let ran = replay(&t, &["--to", to.as_str(), "--module", &upgrade]);
     assert!(ran.ok, "{}", ran.stderr);
     assert_eq!(ran.stdout, state(202));
     assert_eq!(
         ran.stderr,
-        "started from the snapshot of input 6\nran 2 more of the inputs below 9"
+        format!(
+            "started from the snapshot of input {}\nran 2 more of the inputs below {}",
+            first + 6,
+            first + 9
+        )
     );
 
-    let ran = replay(&t, &["--to", "8", "--module", &upgrade, "--from-start"]);
+    let ran = replay(
+        &t,
+        &["--to", to.as_str(), "--module", &upgrade, "--from-start"],
+    );
     assert!(ran.ok, "{}", ran.stderr);
     assert_eq!(ran.stdout, state(9));
     assert_eq!(
         ran.stderr,
-        "started from the initial state, as asked\nran 9 more of the inputs below 9"
+        format!(
+            "started from the initial state, as asked\nran 9 more of the inputs below {}",
+            first + 9
+        )
     );
 
     // The faulty fixture keeps no counter, and starts from the beginning.
-    let ran = replay(&t, &["--to", "8", "--module", &undeclared]);
+    let ran = replay(&t, &["--to", to.as_str(), "--module", &undeclared]);
     assert!(ran.ok, "{}", ran.stderr);
     assert_eq!(ran.stdout, r#"{"chunks":[]}"#);
     assert!(
@@ -341,13 +428,17 @@ async fn a_replay_to_an_offset_continues_the_new_module_from_the_snapshot() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_module_that_declares_no_layout_has_no_snapshot_to_start_from() {
     let Some(t) = test_felix().await else { return };
-    recorded_counter(&t, &["undeclared"]).await;
+    let first = recorded_counter(&t, &["undeclared"]).await.first;
+    let from = (first + 20).to_string();
     // Behaves as the recorded module did, and declares a layout.
     let upgrade = put_module(&t, felixd_testkit::workload("counter")).await;
 
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &upgrade]);
+    let ran = replay(
+        &t,
+        &["--diff", "--from", from.as_str(), "--module", &upgrade],
+    );
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
-    assert_eq!(ran.stdout, "inputs from 20 below 30: 10 outputs match");
+    assert_eq!(ran.stdout, matched_from_20(first));
     assert_eq!(
         ran.stderr,
         "started from the initial state, since the module the workload runs declares no snapshot \
@@ -358,7 +449,8 @@ async fn a_recorded_module_that_declares_no_layout_has_no_snapshot_to_start_from
 #[tokio::test(flavor = "multi_thread")]
 async fn a_section_that_does_not_parse_is_an_error_only_where_it_is_read() {
     let Some(t) = test_felix().await else { return };
-    let Recorded { module, .. } = recorded_counter(&t, &[]).await;
+    let Recorded { module, first, .. } = recorded_counter(&t, &[]).await;
+    let from = (first + 20).to_string();
     let broken = put_module(
         &t,
         felixd_testkit::workload_with("counter", &["malformed-layout"]),
@@ -366,7 +458,10 @@ async fn a_section_that_does_not_parse_is_an_error_only_where_it_is_read() {
     .await;
 
     // It is read to decide whether to restore a snapshot, and says how to go on.
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &broken]);
+    let ran = replay(
+        &t,
+        &["--diff", "--from", from.as_str(), "--module", &broken],
+    );
     assert!(!ran.ok, "{} {}", ran.stdout, ran.stderr);
     assert!(ran.stdout.is_empty(), "{}", ran.stdout);
     assert!(
@@ -378,13 +473,16 @@ async fn a_section_that_does_not_parse_is_an_error_only_where_it_is_read() {
     assert!(ran.stderr.contains("--from-start"), "{}", ran.stderr);
 
     // It is not read when no snapshot is in play.
-    for args in [&["--diff", "--from", "20", "--from-start"][..], &["--diff"]] {
+    for args in [
+        &["--diff", "--from", from.as_str(), "--from-start"][..],
+        &["--diff"],
+    ] {
         let ran = replay(&t, &[args, &["--module", &broken]].concat());
         assert!(ran.ok, "{args:?}: {} {}", ran.stdout, ran.stderr);
         assert!(ran.stdout.ends_with("outputs match"), "{}", ran.stdout);
     }
     let own = module::hash(&module);
-    let ran = replay(&t, &["--diff", "--from", "20", "--module", &own]);
+    let ran = replay(&t, &["--diff", "--from", from.as_str(), "--module", &own]);
     assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
 }
 

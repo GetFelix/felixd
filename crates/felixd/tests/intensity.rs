@@ -25,13 +25,14 @@ async fn a_claim_past_the_limit_is_recorded_and_a_new_spec_runs() {
     let Some(t) = test_felix().await else { return };
     let args = ["--max-takeovers", "1", "--takeover-window-ms", "600000"];
     t.submit("counter", &args).await;
+    let at = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     let spec = t.spec().await;
     let record = spec.record.unwrap();
     let claims = (1..=2)
         .map(|epoch| output::encode_claim_under(epoch, record, record, "gone"))
         .collect();
-    t.publish_if(OUTPUT, claims, 0).await;
+    t.publish_if(OUTPUT, claims, at).await;
     let _agent = t.start_agent();
 
     assert_eq!(
@@ -53,12 +54,13 @@ async fn a_claim_within_the_limit_runs() {
     let Some(t) = test_felix().await else { return };
     let args = ["--max-takeovers", "2", "--takeover-window-ms", "600000"];
     t.submit("counter", &args).await;
+    let at = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     let record = t.spec().await.record.unwrap();
     let claims = (1..=2)
         .map(|epoch| output::encode_claim_under(epoch, record, record, "gone"))
         .collect();
-    t.publish_if(OUTPUT, claims, 0).await;
+    t.publish_if(OUTPUT, claims, at).await;
     let _agent = t.start_agent();
 
     eventually("the outputs", Duration::from_secs(60), || async {

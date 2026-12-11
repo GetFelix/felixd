@@ -13,6 +13,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The Felix images every test stack runs. The 0.8 client refuses a 0.7
+  # broker at the handshake, so this must be the build Cargo.toml pins.
+  FELIX_VERSION: nightly-20261210
 
 jobs:
   lint:

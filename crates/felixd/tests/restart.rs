@@ -47,8 +47,10 @@ async fn kill_and_restart(
     } else {
         (OUTPUT, 20)
     };
+    // Counted in records, not by the tail: on Felix 0.8 a new stream's first
+    // record may land past offset 0.
     eventually("progress", Duration::from_secs(60), || async {
-        (t.felix.tail(stream).await.unwrap() >= records).then_some(())
+        (t.read_all(stream).await.len() >= records).then_some(())
     })
     .await;
     agent.kill();
@@ -59,9 +61,8 @@ async fn kill_and_restart(
     assert_uninterrupted(&t, &module, INPUTS).await;
     agent.kill();
     if snapshot_every >= INPUTS {
-        assert_eq!(
-            t.felix.tail(SNAPSHOTS).await.unwrap(),
-            0,
+        assert!(
+            t.read_all(SNAPSHOTS).await.is_empty(),
             "a snapshot was written"
         );
     }
@@ -173,7 +174,10 @@ async fn a_snapshot_is_not_taken_while_replaying() {
     )
     .await;
     first.kill();
-    assert_eq!(t.felix.tail(SNAPSHOTS).await.unwrap(), 0);
+    assert!(
+        t.read_all(SNAPSHOTS).await.is_empty(),
+        "a snapshot was written"
+    );
 
     // The second replays all 100 inputs and dies after its first snapshot.
     let mut second = t.start_agent_with_faults("crash-after-snapshot=1");

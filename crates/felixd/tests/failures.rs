@@ -52,11 +52,15 @@ async fn an_unreadable_snapshot_fails_the_workload() {
 async fn a_replayed_output_that_differs_from_the_stream_fails_the_workload() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let i0 = t.first_offset(INPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     // The counter's first two outputs are 1 and 2.
     t.publish_all(
         OUTPUT,
-        [output_record(0, &count(9)), output_record(1, &count(2))],
+        [
+            output_record(i0, &count(9)),
+            output_record(i0 + 1, &count(2)),
+        ],
     )
     .await;
     let _agent = t.start_agent();
@@ -68,14 +72,16 @@ async fn a_replayed_output_that_differs_from_the_stream_fails_the_workload() {
 async fn a_different_record_at_the_tail_fails_the_workload() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let i0 = t.first_offset(INPUT).await;
     t.publish_all(INPUT, (0..5).map(count)).await;
     let _agent = t.start_agent();
     eventually("the first outputs", Duration::from_secs(30), || async {
         (t.outputs(OUTPUT).await.len() >= 5).then_some(())
     })
     .await;
-    // Something else writes where input 5's output goes.
-    t.publish_all(OUTPUT, [output_record(5, b"bogus")]).await;
+    // Something else writes where the sixth input's output goes.
+    t.publish_all(OUTPUT, [output_record(i0 + 5, b"bogus")])
+        .await;
     t.publish_all(INPUT, [count(5)]).await;
     let failure = t.failure().await;
     assert!(
@@ -239,6 +245,7 @@ async fn a_node_frozen_after_confirming_a_failure_does_not_fail_a_later_owners_w
 async fn a_failure_record_fails_the_workload_on_the_next_claim() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let at = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     let version = t.spec_version().await;
     t.publish_if(
@@ -249,7 +256,7 @@ async fn a_failure_record_fails_the_workload_on_the_next_claim() {
             ErrorClass::Poison,
             "a trap",
         )],
-        0,
+        at,
     )
     .await;
     let _agent = t.start_agent();
@@ -264,6 +271,7 @@ async fn a_failure_record_fails_the_workload_on_the_next_claim() {
 async fn a_resubmitted_workload_runs_past_an_earlier_failure_record() {
     let Some(t) = test_felix().await else { return };
     let module = t.submit("counter", &[]).await;
+    let at = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     let version = t.spec_version().await;
     t.publish_if(
@@ -274,7 +282,7 @@ async fn a_resubmitted_workload_runs_past_an_earlier_failure_record() {
             ErrorClass::Poison,
             "a trap",
         )],
-        0,
+        at,
     )
     .await;
     t.submit("counter", &[]).await;
