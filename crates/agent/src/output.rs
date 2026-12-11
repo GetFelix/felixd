@@ -515,10 +515,14 @@ impl<'a> OutputLog<'a> {
         self.tail
     }
 
-    /// Notes that Felix's own trim record landed at `at`. It takes an offset,
-    /// so the next append goes after it rather than being refused for it.
+    /// Notes that Felix's own trim record landed at `at`. On Felix 0.8 a trim
+    /// past a shard's offset-rule marker takes no offset, so the next record
+    /// lands at `at` too; one before the marker still takes `at`. The answer
+    /// does not say which, so the tail stays at `at`: when the trim took the
+    /// offset, the next append is refused with the tail past it, and the
+    /// reconcile finds no record there and moves on.
     pub(crate) fn trim_landed(&mut self, at: u64) {
-        self.tail = self.tail.max(at + 1);
+        self.tail = self.tail.max(at);
     }
 
     /// Appends `batch` at the tail.

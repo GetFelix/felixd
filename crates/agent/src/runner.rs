@@ -1369,8 +1369,12 @@ impl Steps<'_> {
                         Kind::Owned,
                     )
                     .await;
+                    // On Felix 0.8 a trim past the shard's offset-rule
+                    // marker takes no offset, so the next snapshot lands at
+                    // `at`. One before the marker takes `at`; the next write
+                    // is then refused past it, finds no record and moves on.
                     if let Deletion::Done { landed: Some(at) } = deletion {
-                        self.snap_tail = at + 1;
+                        self.snap_tail = self.snap_tail.max(at);
                     }
                     deletion
                 }
