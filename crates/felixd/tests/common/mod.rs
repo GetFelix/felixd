@@ -217,6 +217,21 @@ impl TestFelix {
         }
     }
 
+    /// Where the next record of `stream`, which must hold none yet, lands. On
+    /// Felix 0.8 a new stream's first record is often not at offset 0: its
+    /// Raft leader's first entries use up offsets that hold no record. Tests
+    /// that write records by hand count from here.
+    pub(crate) async fn first_offset(&self, stream: &str) -> u64 {
+        let tail = self.felix.tail(stream).await.unwrap();
+        let held = self.read_all(stream).await;
+        assert!(
+            held.is_empty(),
+            "{stream} already holds {} records",
+            held.len()
+        );
+        tail
+    }
+
     /// Appends `records` at offset `at`, which must be the tail. A stream
     /// just created may not be served yet; `tail` waits for that, as the
     /// agent does.

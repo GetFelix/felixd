@@ -28,9 +28,10 @@ fn needs_operator(epoch: u64, spec: u64) -> Vec<u8> {
 async fn a_recorded_workload_is_skipped_before_the_claim_until_the_spec_changes() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let first = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     let spec = t.spec().await;
-    t.publish_if(OUTPUT, vec![needs_operator(0, spec.record.unwrap())], 0)
+    t.publish_if(OUTPUT, vec![needs_operator(0, spec.record.unwrap())], first)
         .await;
     let _agent = t.start_agent();
     tokio::time::sleep(LEASE_TTL * 3).await;
@@ -59,6 +60,7 @@ async fn a_recorded_workload_is_skipped_before_the_claim_until_the_spec_changes(
 async fn an_owner_finds_the_record_past_the_tail_and_stops() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let first = t.first_offset(OUTPUT).await;
     let record = t.spec().await.record.unwrap();
     let frozen = t.start_node_with_ttl("frozen", "freeze-before-claim=1", Duration::from_secs(30));
     eventually("the freeze", Duration::from_secs(60), || async {
@@ -66,7 +68,7 @@ async fn an_owner_finds_the_record_past_the_tail_and_stops() {
     })
     .await;
     let (lease, _) = t.lease(ID).await.expect("the frozen node's lease");
-    t.publish_if(OUTPUT, vec![needs_operator(lease.epoch - 1, record)], 0)
+    t.publish_if(OUTPUT, vec![needs_operator(lease.epoch - 1, record)], first)
         .await;
     frozen.resume();
     t.publish_all(INPUT, (0..3).map(count)).await;
@@ -115,8 +117,9 @@ async fn last_epoch(t: &TestFelix) -> (u64, u64) {
 async fn a_record_before_the_first_claim_does_not_hide_the_history() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let first = t.first_offset(OUTPUT).await;
     let spec = t.spec().await;
-    t.publish_if(OUTPUT, vec![needs_operator(0, spec.record.unwrap())], 0)
+    t.publish_if(OUTPUT, vec![needs_operator(0, spec.record.unwrap())], first)
         .await;
     t.put_spec(&spec).await;
     let _agent = t.start_agent();
@@ -185,13 +188,14 @@ async fn a_stale_node_with_a_problem_does_not_record_it() {
     t.submit_as("other", "counter", &[]).await;
     let older = t.spec_of("other").await.record;
     t.submit("counter", &[]).await;
+    let first = t.first_offset(OUTPUT).await;
     let mut spec = t.spec().await;
     let newer = spec.record.unwrap();
     assert!(older < Some(newer));
     t.publish_if(
         OUTPUT,
         vec![output::encode_claim_under(0, newer, newer, "newer")],
-        0,
+        first,
     )
     .await;
     spec.record = older;
@@ -241,9 +245,10 @@ async fn a_holder_renews_before_it_records_that_a_workload_needs_an_operator() {
 async fn a_failure_found_while_recording_fails_the_spec() {
     let Some(t) = test_felix().await else { return };
     unrecorded_spec(&t).await;
+    let first = t.first_offset(OUTPUT).await;
     let version = t.spec_version().await;
     let failure = output::encode_failure(0, version, ErrorClass::Poison, "from the test");
-    t.publish_if(OUTPUT, vec![failure], 0).await;
+    t.publish_if(OUTPUT, vec![failure], first).await;
     let _agent = t.start_agent();
     let found = t.failure().await;
     assert!(found.contains("from the test"), "{found}");
@@ -264,10 +269,11 @@ async fn an_input_that_ends_below_what_was_stepped_needs_an_operator() {
         replication_factor: common::replication_factor(),
     };
     ensure_stream(&t.settings, up, kind).await.unwrap();
+    let up_first = t.first_offset(up).await;
     let records: Vec<Vec<u8>> = (0..4)
         .map(|i| output::encode(header(i), 1, &count(i)))
         .collect();
-    t.publish_if(up, records, 0).await;
+    t.publish_if(up, records, up_first).await;
     let module = felixd_testkit::workload("counter");
     assert!(t.run(ID, &module, up, &[]).success());
     let mut agent = t.start_agent();
@@ -277,8 +283,10 @@ async fn an_input_that_ends_below_what_was_stepped_needs_an_operator() {
     .await;
     agent.kill();
 
+    // Input `up_first + 100` is far past `up`'s tail, `up_first + 4`.
     let (epoch, tail) = last_epoch(&t).await;
-    t.publish_if(OUTPUT, vec![output::encode(header(100), epoch, b"")], tail)
+    let past = header(up_first + 100);
+    t.publish_if(OUTPUT, vec![output::encode(past, epoch, b"")], tail)
         .await;
     let _agent = t.start_agent();
     assert_eq!(
@@ -320,11 +328,12 @@ async fn a_subscription_below_the_position_is_passed_over_while_the_input_reache
 async fn a_record_with_an_unknown_reason_still_parks_the_workload() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let first = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     let spec = t.spec().await;
     let mut record = needs_operator(0, spec.record.unwrap());
     record[18..20].copy_from_slice(&u16::MAX.to_be_bytes());
-    t.publish_if(OUTPUT, vec![record], 0).await;
+    t.publish_if(OUTPUT, vec![record], first).await;
     let _agent = t.start_agent();
     tokio::time::sleep(LEASE_TTL * 3).await;
     assert!(t.outputs(OUTPUT).await.is_empty(), "it ran");
@@ -344,10 +353,11 @@ async fn a_record_with_an_unknown_reason_still_parks_the_workload() {
 async fn a_record_with_an_unknown_reason_does_not_stop_a_new_spec() {
     let Some(t) = test_felix().await else { return };
     let module = t.submit("counter", &[]).await;
+    let first = t.first_offset(OUTPUT).await;
     let parked = t.spec().await.record.unwrap();
     let mut record = needs_operator(0, parked);
     record[18..20].copy_from_slice(&u16::MAX.to_be_bytes());
-    t.publish_if(OUTPUT, vec![record], 0).await;
+    t.publish_if(OUTPUT, vec![record], first).await;
 
     assert!(t.run(ID, &module, INPUT, &[]).success());
     assert!(t.spec().await.record.unwrap() > parked);

@@ -18,8 +18,9 @@ fn count(i: u64) -> Vec<u8> {
 }
 
 /// The counter's total after each input: one per input, and two per input
-/// once the `changed` build has the total at ten. Upgrading at input 20 from
-/// the plain build gives 1 to 20, then 22, 24 and on.
+/// once the `changed` build has the total at ten. `upgrade_at` counts inputs,
+/// not offsets: upgrading at the 21st input from the plain build gives 1 to
+/// 20, then 22, 24 and on.
 fn totals(inputs: u64, upgrade_at: u64) -> Vec<u64> {
     let mut total = 0;
     (0..inputs)
@@ -53,13 +54,18 @@ async fn written(t: &common::TestFelix, outputs: usize) -> Vec<u64> {
 async fn a_module_takes_over_at_the_input_the_spec_names() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &["--snapshot-every", "5"]).await;
+    // The spec names input offsets, and Felix 0.8 may start a new stream
+    // past 0, so the 21st input is at `i0 + 20`.
+    let i0 = t.first_offset(INPUT).await;
+    let offset = |i: u64| (i0 + i).to_string();
     let mut agent = t.start_agent();
     t.publish_all(INPUT, (0..15).map(count)).await;
     assert_eq!(written(&t, 15).await, totals(15, 20));
 
-    // Input 14 has run, so the new module cannot take over there.
+    // The 15th input has run, so the new module cannot take over at the
+    // 11th.
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
-    let behind = t.run(ID, &changed, INPUT, &["--upgrade-at", "10"]);
+    let behind = t.run(ID, &changed, INPUT, &["--upgrade-at", &offset(10)]);
     assert!(!behind.success());
 
     // `felixd run` writes the whole spec, so the cadence is given again.
@@ -68,13 +74,13 @@ async fn a_module_takes_over_at_the_input_the_spec_names() {
             ID,
             &changed,
             INPUT,
-            &["--upgrade-at", "20", "--snapshot-every", "5"]
+            &["--upgrade-at", &offset(20), "--snapshot-every", "5"]
         )
         .success()
     );
     t.publish_all(INPUT, (15..30).map(count)).await;
     assert_eq!(written(&t, 30).await, totals(30, 20));
-    snapshot_from(&t, 20).await;
+    snapshot_from(&t, i0 + 20).await;
 
     // A node that takes over resumes from a snapshot of the old module and
     // reaches the upgrade on its own.
@@ -97,9 +103,9 @@ async fn a_module_takes_over_at_the_input_the_spec_names() {
         assert!(out.status.success());
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
-    assert_eq!(replayed("19"), r#"{"count":20}"#);
+    assert_eq!(replayed(&offset(19)), r#"{"count":20}"#);
     assert_eq!(
-        replayed("39"),
+        replayed(&offset(39)),
         format!(r#"{{"count":{}}}"#, totals(40, 20)[39])
     );
 }
@@ -118,20 +124,32 @@ async fn snapshots_taken(t: &common::TestFelix) -> Vec<u64> {
 async fn an_owner_on_the_old_spec_snapshots_nothing_once_an_upgrade_is_on_the_way() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &["--snapshot-every", "5"]).await;
+    // The spec names input offsets, and Felix 0.8 may start a new stream
+    // past 0, so the 21st input is at `i0 + 20`.
+    let i0 = t.first_offset(INPUT).await;
+    let offset = |i: u64| (i0 + i).to_string();
     let _agent = t.start_agent();
     t.publish_all(INPUT, (0..15).map(count)).await;
     assert_eq!(written(&t, 15).await, totals(15, u64::MAX));
 
     // The submit writes its upgrade record and stops before the spec, as
     // when the old owner has not yet seen the spec: it keeps running the
-    // old module past input 20, and must not snapshot there.
+    // old module past the 21st input, and must not snapshot there.
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
     let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("changed.wasm");
     std::fs::write(&path, &changed).unwrap();
     let stopped = t
-        .felixd(&["run", "--id", ID, "--input", INPUT, "--upgrade-at", "20"])
+        .felixd(&[
+            "run",
+            "--id",
+            ID,
+            "--input",
+            INPUT,
+            "--upgrade-at",
+            &offset(20),
+        ])
         .args([
             "--replication-factor",
             &common::replication_factor().to_string(),
@@ -147,7 +165,7 @@ async fn an_owner_on_the_old_spec_snapshots_nothing_once_an_upgrade_is_on_the_wa
     let late: Vec<u64> = snapshots_taken(&t)
         .await
         .into_iter()
-        .filter(|&at| at >= 20)
+        .filter(|&at| at >= i0 + 20)
         .collect();
     assert!(
         late.is_empty(),
@@ -161,16 +179,16 @@ async fn an_owner_on_the_old_spec_snapshots_nothing_once_an_upgrade_is_on_the_wa
             ID,
             &changed,
             INPUT,
-            &["--upgrade-at", "40", "--snapshot-every", "5"]
+            &["--upgrade-at", &offset(40), "--snapshot-every", "5"]
         )
         .success()
     );
     t.publish_all(INPUT, (30..50).map(count)).await;
     assert_eq!(written(&t, 50).await, totals(50, 40));
-    snapshot_from(&t, 40).await;
+    snapshot_from(&t, i0 + 40).await;
 }
 
-/// Waits for a snapshot of input `at` or later.
+/// Waits for a snapshot of input offset `at` or later.
 async fn snapshot_from(t: &common::TestFelix, at: u64) {
     eventually(
         "a snapshot after the upgrade",

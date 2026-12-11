@@ -119,7 +119,8 @@ async fn an_owner_refuses_after_its_claim_when_an_older_spec_claimed_first() {
     .await;
     let (lease, _) = t.lease(ID).await.expect("the frozen node's lease");
     let claim = output::encode_claim_under(lease.epoch - 1, older.record.unwrap(), 0, "older");
-    t.publish_if(OUTPUT, vec![claim], 0).await;
+    let first = t.first_offset(OUTPUT).await;
+    t.publish_if(OUTPUT, vec![claim], first).await;
     frozen.resume();
     t.publish_all(INPUT, (0..3).map(count)).await;
     eventually("the frozen node's claim", Duration::from_secs(30), || async {
@@ -151,10 +152,11 @@ async fn an_agent_refuses_a_spec_older_than_one_already_claimed() {
     let older = t.spec().await;
     t.put_spec(&older).await;
     let newer = t.spec().await.record.unwrap();
+    let first = t.first_offset(OUTPUT).await;
     t.publish_if(
         OUTPUT,
         vec![output::encode_claim_under(1, newer, newer, "newer")],
-        0,
+        first,
     )
     .await;
     t.put_cache_spec(&older).await;
@@ -238,7 +240,8 @@ async fn a_refused_claim_carries_the_floor_so_the_next_stale_node_refuses() {
     .await;
     let (lease, _) = t.lease(ID).await.expect("the frozen node's lease");
     let claim = output::encode_claim_under(lease.epoch - 1, newer, newer, "newer");
-    t.publish_if(OUTPUT, vec![claim], 0).await;
+    let o0 = t.first_offset(OUTPUT).await;
+    t.publish_if(OUTPUT, vec![claim], o0).await;
     first.resume();
     let floor = eventually(
         "the stale node's claim",

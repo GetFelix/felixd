@@ -84,20 +84,21 @@ async fn failures(t: &common::TestFelix) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// The stream holds a wrong output for input 0, as when the module that
-/// wrote it behaved otherwise. The node replays input 0 from the initial
-/// state, since no snapshot exists, finds its output differing from the
-/// record, and appends a divergence record before the failure record. The
-/// failure stays poison, `felixd ps` shows the divergence, and
+/// The stream holds a wrong output for the first input, as when the module
+/// that wrote it behaved otherwise. The node replays that input from the
+/// initial state, since no snapshot exists, finds its output differing from
+/// the record, and appends a divergence record before the failure record.
+/// The failure stays poison, `felixd ps` shows the divergence, and
 /// `felixd replay --diff` names the record.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let i0 = t.first_offset(INPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     // The counter's first two outputs are 1 and 2.
-    let held = output_record(0, 0, &count(9));
-    t.publish_all(OUTPUT, [held.clone(), output_record(1, 0, &count(2))])
+    let held = output_record(i0, 0, &count(9));
+    t.publish_all(OUTPUT, [held.clone(), output_record(i0 + 1, 0, &count(2))])
         .await;
     let record = t.spec().await.record.expect("a spec record");
     let agent = t.start_agent();
@@ -111,13 +112,13 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
     let found = divergences(&t).await;
     assert_eq!(found.len(), 1, "{found:?}");
     let d = &found[0];
-    assert_eq!((d.spec, d.header, d.snapshot), (record, header(0), None));
+    assert_eq!((d.spec, d.header, d.snapshot), (record, header(i0), None));
     assert_eq!(d.node, agent.node_id);
     assert_eq!(d.abi.0, "0.2.0");
     assert_eq!(d.abi.1, "50.0.0");
     assert_eq!(d.abi.2, env!("CARGO_PKG_VERSION"));
     assert_eq!(d.expected, compared_digest(&held));
-    assert_eq!(d.actual, compared_digest(&output_record(0, 0, &count(1))));
+    assert_eq!(d.actual, compared_digest(&output_record(i0, 0, &count(1))));
     assert_ne!(d.expected, d.actual);
     assert!(d.detail.contains("replayed output differs"), "{}", d.detail);
 
@@ -132,7 +133,7 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
         .divergence
         .as_ref()
         .expect("ps shows the divergence");
-    assert_eq!((shown.input_offset, shown.index), (0, 0));
+    assert_eq!((shown.input_offset, shown.index), (i0, 0));
     assert_eq!(shown.node, agent.node_id);
     assert_eq!(shown.snapshot, None);
     assert_eq!(shown.epoch, d.epoch);
@@ -140,7 +141,7 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
     let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
     assert!(
         printed.contains(&format!(
-            "{ID}: diverged at input 0 output 0 on {} at epoch {}",
+            "{ID}: diverged at input {i0} output 0 on {} at epoch {}",
             agent.node_id, d.epoch
         )),
         "{printed}"
@@ -154,7 +155,7 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
     let (ok, diff) = t.replay(&["--id", ID, "--diff"]);
     assert!(!ok, "the diff passed: {diff}");
     assert!(
-        diff.starts_with("first divergence at input 0 output 0: "),
+        diff.starts_with(&format!("first divergence at input {i0} output 0: ")),
         "{diff}"
     );
     assert!(
@@ -178,13 +179,15 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
 async fn a_foreign_record_at_the_tail_is_recorded_as_a_divergence() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let i0 = t.first_offset(INPUT).await;
     t.publish_all(INPUT, (0..5).map(count)).await;
     let _agent = t.start_agent();
     eventually("the first outputs", Duration::from_secs(30), || async {
         (t.outputs(OUTPUT).await.len() >= 5).then_some(())
     })
     .await;
-    let bogus = output_record(5, 0, b"bogus");
+    // The sixth input's output goes next.
+    let bogus = output_record(i0 + 5, 0, b"bogus");
     t.publish_all(OUTPUT, [bogus.clone()]).await;
     t.publish_all(INPUT, [count(5)]).await;
     let failure = t.failure().await;
@@ -194,11 +197,11 @@ async fn a_foreign_record_at_the_tail_is_recorded_as_a_divergence() {
     );
     let found = divergences(&t).await;
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].header, header(5));
+    assert_eq!(found[0].header, header(i0 + 5));
     assert_eq!(found[0].expected, compared_digest(&bogus));
     assert_eq!(
         found[0].actual,
-        compared_digest(&output_record(5, 0, &count(6)))
+        compared_digest(&output_record(i0 + 5, 0, &count(6)))
     );
     assert_eq!(failures(&t).await.len(), 1);
 }
@@ -230,12 +233,13 @@ async fn freeze_holder(t: &common::TestFelix, node_id: &str, faults: &str) -> (A
 async fn a_deposed_node_writes_no_divergence_record() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &[]).await;
+    let i0 = t.first_offset(INPUT).await;
     t.publish_all(INPUT, (0..3).map(count)).await;
     t.publish_all(
         OUTPUT,
         [
-            output_record(0, 0, &count(9)),
-            output_record(1, 0, &count(2)),
+            output_record(i0, 0, &count(9)),
+            output_record(i0 + 1, 0, &count(2)),
         ],
     )
     .await;

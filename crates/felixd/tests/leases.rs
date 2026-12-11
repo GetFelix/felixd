@@ -24,10 +24,11 @@ fn count(i: u64) -> Vec<u8> {
     i.to_be_bytes().to_vec()
 }
 
-/// What the counter writes for input `i`, stamped with `epoch`.
-fn counted(i: u64, epoch: u64) -> Vec<u8> {
+/// What the counter writes for its `i`th input, which is at `i0 + i`,
+/// stamped with `epoch`. Felix 0.8 may start a new stream past 0.
+fn counted(i0: u64, i: u64, epoch: u64) -> Vec<u8> {
     let header = OutputHeader {
-        input_offset: i,
+        input_offset: i0 + i,
         index: 0,
     };
     output::encode(header, epoch, &count(i + 1))
@@ -148,6 +149,8 @@ async fn a_holder_frozen_past_its_lease_writes_nothing_after_the_new_owner() {
 async fn a_holder_stops_at_the_first_record_of_a_later_epoch() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &["--snapshot-every", "10"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let o0 = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..40).map(count)).await;
     let mut holder =
         t.start_node_with_ttl("holder", "freeze-before-append=20", Duration::from_secs(30));
@@ -160,8 +163,10 @@ async fn a_holder_stops_at_the_first_record_of_a_later_epoch() {
         .cache_delete_if(names::LEASES, ID, version)
         .await
         .unwrap();
-    // What a later owner would write for input 19, after the holder's claim.
-    t.publish_if(OUTPUT, vec![counted(19, 1 << 40)], 20).await;
+    // What a later owner would write for the 20th input, after the holder's
+    // claim and its 19 outputs.
+    t.publish_if(OUTPUT, vec![counted(i0, 19, 1 << 40)], o0 + 20)
+        .await;
 
     holder.resume();
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -183,6 +188,8 @@ async fn a_holder_stops_at_the_first_record_of_a_later_epoch() {
 async fn a_later_epoch_under_a_live_lease_fails_the_workload() {
     let Some(t) = test_felix().await else { return };
     t.submit("counter", &["--snapshot-every", "10"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let o0 = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..40).map(count)).await;
     let holder =
         t.start_node_with_ttl("holder", "freeze-before-append=20", Duration::from_secs(30));
@@ -190,7 +197,8 @@ async fn a_later_epoch_under_a_live_lease_fails_the_workload() {
         holder.stopped().then_some(())
     })
     .await;
-    t.publish_if(OUTPUT, vec![counted(19, 1 << 40)], 20).await;
+    t.publish_if(OUTPUT, vec![counted(i0, 19, 1 << 40)], o0 + 20)
+        .await;
     holder.resume();
     let failure = t.failure().await;
     assert!(failure.contains("epochs went backwards"), "{failure}");
@@ -205,8 +213,10 @@ async fn a_later_epoch_under_a_live_lease_fails_the_workload() {
 async fn a_claim_takes_an_epoch_above_the_output_streams() {
     let Some(t) = test_felix().await else { return };
     let module = t.submit("counter", &["--snapshot-every", "10"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let o0 = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..10).map(count)).await;
-    t.publish_if(OUTPUT, (0..5).map(|i| counted(i, 500)).collect(), 0)
+    t.publish_if(OUTPUT, (0..5).map(|i| counted(i0, i, 500)).collect(), o0)
         .await;
     let _agent = t.start_agent();
     assert_uninterrupted(&t, &module, 10).await;
@@ -221,6 +231,8 @@ async fn a_claim_takes_an_epoch_above_the_output_streams() {
 async fn a_stale_write_that_lands_first_is_skipped() {
     let Some(t) = test_felix().await else { return };
     let module = t.submit("counter", &["--snapshot-every", "10"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let o0 = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..10).map(count)).await;
     let owner = t.start_node_with_ttl("owner", "freeze-before-claim=1", Duration::from_secs(30));
     eventually("the freeze", Duration::from_secs(60), || async {
@@ -228,10 +240,8 @@ async fn a_stale_write_that_lands_first_is_skipped() {
     })
     .await;
     let (lease, _) = t.lease(ID).await.expect("the owner's lease");
-    t.felix
-        .publish_if(OUTPUT, vec![counted(0, lease.epoch - 1)], 0)
-        .await
-        .unwrap();
+    t.publish_if(OUTPUT, vec![counted(i0, 0, lease.epoch - 1)], o0)
+        .await;
     owner.resume();
     assert_uninterrupted(&t, &module, 10).await;
     let mut want = vec![lease.epoch; 10];
@@ -245,6 +255,8 @@ async fn a_stale_write_that_lands_first_is_skipped() {
 async fn a_stale_writer_that_got_further_makes_the_new_owner_resume() {
     let Some(t) = test_felix().await else { return };
     let module = t.submit("counter", &["--snapshot-every", "10"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let o0 = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..10).map(count)).await;
     let owner = t.start_node_with_ttl("owner", "freeze-before-claim=1", Duration::from_secs(30));
     eventually("the freeze", Duration::from_secs(60), || async {
@@ -253,10 +265,8 @@ async fn a_stale_writer_that_got_further_makes_the_new_owner_resume() {
     .await;
     let (lease, _) = t.lease(ID).await.expect("the owner's lease");
     let stale = lease.epoch - 1;
-    t.felix
-        .publish_if(OUTPUT, (0..5).map(|i| counted(i, stale)).collect(), 0)
-        .await
-        .unwrap();
+    t.publish_if(OUTPUT, (0..5).map(|i| counted(i0, i, stale)).collect(), o0)
+        .await;
     owner.resume();
     assert_uninterrupted(&t, &module, 10).await;
     assert_eq!(epochs(&t).await, [[stale; 5], [lease.epoch; 5]].concat());
@@ -320,6 +330,7 @@ async fn a_new_watch_stops_only_workloads_deleted_while_it_was_closed() {
 async fn a_holder_frozen_before_a_snapshot_write_writes_no_snapshot_after_the_new_owner() {
     let Some(t) = test_felix().await else { return };
     let module = t.submit("counter", &["--snapshot-every", "10"]).await;
+    let s0 = t.first_offset(SNAPSHOTS).await;
     t.publish_all(INPUT, (0..30).map(count)).await;
     let frozen = t.start_node_with_ttl(
         "holder",
@@ -331,7 +342,7 @@ async fn a_holder_frozen_before_a_snapshot_write_writes_no_snapshot_after_the_ne
     })
     .await;
     let (stale, version) = t.lease(ID).await.expect("the frozen node's lease");
-    assert_eq!(t.felix.tail(SNAPSHOTS).await.unwrap(), 0);
+    assert_eq!(t.felix.tail(SNAPSHOTS).await.unwrap(), s0);
     t.felix
         .cache_delete_if(names::LEASES, ID, version)
         .await
@@ -341,7 +352,7 @@ async fn a_holder_frozen_before_a_snapshot_write_writes_no_snapshot_after_the_ne
     eventually(
         "the new owner's snapshots",
         Duration::from_secs(60),
-        || async { (t.felix.tail(SNAPSHOTS).await.unwrap() >= 3).then_some(()) },
+        || async { (t.felix.tail(SNAPSHOTS).await.unwrap() >= s0 + 3).then_some(()) },
     )
     .await;
     frozen.resume();
@@ -366,6 +377,8 @@ async fn a_holder_frozen_before_a_snapshot_write_writes_no_snapshot_after_the_ne
 async fn a_claim_takes_an_epoch_above_the_last_snapshot() {
     let Some(t) = test_felix().await else { return };
     let module = t.submit("counter", &["--snapshot-every", "1000"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let o0 = t.first_offset(OUTPUT).await;
     t.publish_all(INPUT, (0..10).map(count)).await;
     let mut workload = Runtime::new()
         .unwrap()
@@ -373,10 +386,12 @@ async fn a_claim_takes_an_epoch_above_the_last_snapshot() {
         .unwrap();
     common::step_all(&mut workload, (0..5).map(count));
     let state = workload.snapshot().unwrap();
-    t.publish_all(OUTPUT, (0..5).map(|i| counted(i, 1))).await;
+    t.publish_all(OUTPUT, (0..5).map(|i| counted(i0, i, 1)))
+        .await;
+    // The state after the fifth input, whose output is the fifth record.
     let header = SnapshotHeader {
-        input_offset: 4,
-        output_tail: 5,
+        input_offset: i0 + 4,
+        output_tail: o0 + 5,
     };
     t.publish_all(SNAPSHOTS, [snapshot::encode(header, 7, &state[0])])
         .await;
