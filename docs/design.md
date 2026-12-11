@@ -76,13 +76,17 @@ history.
 | Logs, `ps`, debugging | The log already is the history. Debugging is replay. |
 | Upgrades | Run the new module over recorded inputs, compare, then switch at an offset (`felixd run --upgrade-at`) |
 
-Programs come in three kinds, matching steps 1, 4 and 5 of the path:
+Programs come in three kinds today, matching steps 1, 4 and 5 of the path,
+and a fourth is proposed:
 
 1. **Deterministic** (pure Wasm): full replay, migration and time travel.
 2. **Effectful:** replayable, because every effect is recorded, at the cost of
    a round trip through the log per effect.
 3. **Native** (existing binaries, databases, GPUs): not replayable.
    Checkpoint-and-restart, with their I/O recorded.
+4. **Driver** (proposal): carries out VMs, ports and volumes on one host, so it
+   can't be replayed either, and it must not stop on silence. See
+   [the rule for losing Felix](#native-programs-and-the-bootstrap-boundary).
 
 A session might look like this. The shell is a later step and the names are
 placeholders:
@@ -3007,9 +3011,22 @@ workload that is not submitted through admission ([Submitting
 work](#submitting-work)). They are installed and upgraded with the image. felixd
 release binaries are built reproducibly and signed (#23).
 
-When a node can't reach Felix, it stops stepping every workload, native ones
-included, once two thirds of the lease TTL have passed (as in
-[Leases](#leases-and-failure-detection)). It will report the node itself as `degraded`
+**When a node can't reach Felix**, each class has one rule:
+
+- **Deterministic Wasm and effectful Wasm** (built): the agent pauses the
+  workload once two thirds of the lease TTL have passed since its last
+  renewal, and stops it when a renewal is refused
+  ([Leases](#leases-and-failure-detection)).
+- **Native** (not built): the same rule as Wasm. The supervisor stops stepping
+  the program at two thirds of the TTL.
+- **Driver** (proposal, [driver-workloads.md](driver-workloads.md#losing-the-lease-on-a-host)):
+  a different rule. The host keeps its VMs and containers running, takes no
+  new work, and fences storage writes. It never kills on silence alone,
+  because the thing it runs holds a user's disk and connections, and the
+  fencing token at the storage layer, not the host's clock, keeps a second
+  copy from writing.
+
+For the first two, the node will report itself as `degraded`
 locally, a node state apart from the workload state `felixd ps` shows
 (not built yet, [#99](https://github.com/GetFelix/felixd/issues/99)),
 marks nothing failed, and claims again when Felix is back. Recovery is resume
@@ -3089,6 +3106,12 @@ issue and a rough shape.
   new module shadow-replays live inputs for a stated window before the switch
   record is written. Rollback writes the old module at a later offset from a
   state it can restore; it never replays over outputs already written.
+- **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).
+  Processes that own VMs, containers, network ports and volumes on one host,
+  whose actions cannot be replayed. They keep the lease, add a fencing token
+  that storage and the network check, act at least once with idempotency keys
+  taken from log offsets, and reconcile desired state from caches against what
+  they observe.
 - **Scheduler replay as a simulator, and a measured envelope** (#103).
   `felixd replay --module` on the scheduler tests a placement policy over
   recorded node facts, and CI measures how far workloads, nodes, streams and
