@@ -667,7 +667,7 @@ dependencies = [
 [[package]]
 name = "felix-client"
 version = "0.8.0-preview.3"
-source = "git+https://github.com/GetFelix/felix?rev=b87267891f043ff72744f29d816cf1f285689a84#b87267891f043ff72744f29d816cf1f285689a84"
+source = "git+https://github.com/GetFelix/felix?rev=82b71c58d63693751a2dd4f74b8c6e7c4608fb60#82b71c58d63693751a2dd4f74b8c6e7c4608fb60"
 dependencies = [
  "ahash",
  "anyhow",
@@ -692,7 +692,7 @@ dependencies = [
 [[package]]
 name = "felix-transport"
 version = "0.8.0-preview.3"
-source = "git+https://github.com/GetFelix/felix?rev=b87267891f043ff72744f29d816cf1f285689a84#b87267891f043ff72744f29d816cf1f285689a84"
+source = "git+https://github.com/GetFelix/felix?rev=82b71c58d63693751a2dd4f74b8c6e7c4608fb60#82b71c58d63693751a2dd4f74b8c6e7c4608fb60"
 dependencies = [
  "anyhow",
  "libc",
@@ -707,7 +707,7 @@ dependencies = [
 [[package]]
 name = "felix-wire"
 version = "0.8.0-preview.3"
-source = "git+https://github.com/GetFelix/felix?rev=b87267891f043ff72744f29d816cf1f285689a84#b87267891f043ff72744f29d816cf1f285689a84"
+source = "git+https://github.com/GetFelix/felix?rev=82b71c58d63693751a2dd4f74b8c6e7c4608fb60#82b71c58d63693751a2dd4f74b8c6e7c4608fb60"
 dependencies = [
  "base64",
  "bytes",
