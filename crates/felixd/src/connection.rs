@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Args;
 use felix_client::Seed;
+use felixd_agent::refresh::Refresher;
 use felixd_agent::settings::{Settings, TokenSource};
 use felixd_agent::tls::{ClientCert, ControlPlaneTls};
 
@@ -93,6 +94,27 @@ impl Connection {
                 .map(TokenSource::from_file)
                 .transpose()?,
         })
+    }
+}
+
+impl Connection {
+    /// Keeps `--token-file` current from the refresh token in `refresh_file`,
+    /// through the control plane and its TLS settings.
+    pub(crate) fn refresher(&self, refresh_file: PathBuf) -> Result<Refresher> {
+        let tls = ControlPlaneTls::new(
+            self.controlplane_ca_file.as_deref(),
+            client_cert(
+                &self.controlplane_client_cert_file,
+                &self.controlplane_client_key_file,
+            )?,
+        )?;
+        Ok(Refresher::new(
+            &self.controlplane_url,
+            &self.tenant,
+            tls,
+            &self.token_file,
+            refresh_file,
+        ))
     }
 }
 

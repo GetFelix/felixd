@@ -15,7 +15,7 @@ else
   for f in client.jwt admission-client.jwt controlplane.jwt restricted-node.jwt broker-cert.pem \
     felixd-node-refresh.jwt felixd-node-cp-refresh.jwt \
     felixd-admission-refresh.jwt felixd-admission-cp-refresh.jwt \
-    felixd-submitter-refresh.jwt felixd-submitter-cp-refresh.jwt; do
+    felixd-submitter-refresh.jwt felixd-submitter-cp-refresh.jwt felixd-refresher-refresh.jwt; do
     $compose -f "$here/compose.yaml" exec -T felix-broker cat "/var/lib/felix/$f" > "$dir/$f"
   done
 fi

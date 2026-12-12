@@ -299,8 +299,16 @@ pub(crate) struct Metrics {
     snapshots_written: AtomicU64,
     snapshots_skipped: AtomicU64,
     snapshot_seconds: Histogram,
+    /// When the node token expires, in seconds since the epoch, or
+    /// [`NO_EXPIRY`] when unknown.
+    token_expires_at: AtomicI64,
+    /// Node token refreshes: ok, failed.
+    token_refreshes: [AtomicU64; 2],
     workloads: Mutex<BTreeMap<String, Arc<WorkloadMetrics>>>,
 }
+
+/// No node token expiry known: felixd does not refresh it, or it does not say.
+pub(crate) const NO_EXPIRY: i64 = i64::MIN;
 
 /// Turns metrics on for this process, for the node `node`. Does nothing if
 /// they are on already.
@@ -319,6 +327,8 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         snapshots_written: AtomicU64::new(0),
         snapshots_skipped: AtomicU64::new(0),
         snapshot_seconds: Histogram::new(SNAPSHOT_BUCKETS),
+        token_expires_at: AtomicI64::new(NO_EXPIRY),
+        token_refreshes: Default::default(),
         workloads: Mutex::new(BTreeMap::new()),
     })
 }
@@ -374,6 +384,21 @@ pub(crate) fn failed() {
 pub(crate) fn draining(draining: bool) {
     if let Some(m) = get() {
         m.draining.store(draining, Ordering::Relaxed);
+    }
+}
+
+/// When the node token expires, in seconds since the epoch, if known.
+pub(crate) fn token_expires_at(at: Option<i64>) {
+    if let Some(m) = get() {
+        m.token_expires_at
+            .store(at.unwrap_or(NO_EXPIRY), Ordering::Relaxed);
+    }
+}
+
+/// A node token refresh, done or failed.
+pub(crate) fn token_refreshed(ok: bool) {
+    if let Some(m) = get() {
+        m.token_refreshes[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
     }
 }
 
