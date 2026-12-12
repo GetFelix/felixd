@@ -386,5 +386,25 @@ impl PlacementRecord {
     }
 }
 
+/// Where `wl.<id>.placed` may be trimmed to once `.out` keeps no claim from
+/// an epoch below `kept_epoch`: the offset of the first of `records` (offset
+/// and record, in offset order) that is not a placement record of an older
+/// epoch, or `end` when every one is. Everything from there on stays, so a
+/// record a retried append left after a newer one waits for a later trim.
+/// A record this build cannot decode stays too, with all after it: a newer
+/// build may need it, and `felixd check` reports it.
+pub fn placed_floor<'a>(
+    records: impl IntoIterator<Item = (u64, &'a [u8])>,
+    kept_epoch: u64,
+    end: u64,
+) -> u64 {
+    records
+        .into_iter()
+        .find(|&(_, record)| {
+            !PlacementRecord::decode(record).is_ok_and(|placed| placed.epoch < kept_epoch)
+        })
+        .map_or(end, |(offset, _)| offset)
+}
+
 #[cfg(test)]
 mod tests;

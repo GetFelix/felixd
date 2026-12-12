@@ -1339,7 +1339,7 @@ but a compromised node could write garbage. Per-lease tokens close that
 
 `keep_snapshots` (`felixd run --keep-snapshots K`) keeps a workload's last K
 snapshots and deletes the history its resume no longer reads: from `.snap` and
-the merge log, from the workload's own `.out`, and from its inputs. A stream
+the merge log, from the workload's own `.out` and `.placed`, and from its inputs. A stream
 that other workloads read is deleted only as far as all of them allow, see
 [Streams other workloads read](#streams-other-workloads-read). Without
 `keep_snapshots` nothing is deleted and a workload's streams grow for as long as
@@ -1527,6 +1527,7 @@ every workload that reads them needs, and no further.
 | `.snap` and the merge log | the workload's holder | its own floor |
 | an input | the holder of any workload that reads it | the lowest floor of its readers |
 | `.out` of a workload with `keep_snapshots` | that workload's holder | the lower of its own need and its readers' lowest floor |
+| `.placed` of a workload whose `.out` is cut | that workload's holder | its first record from the epoch of the first record `.out` keeps |
 | `sys.facts` | the scheduler's holder | the scheduler's floor, it is the only reader |
 | `sys.specs`, `sys.intake`, `wl.admission.out`, `wl.scheduler.out` | nothing | |
 
@@ -1586,6 +1587,23 @@ workloads that read it. Two rules guard it:
 
 Felix's trim lands as a record at the `.out` tail, so the holder moves its
 expected tail past it and the next output is not refused for it.
+
+**`.placed`.** Once a trim of `.out` lands, the holder trims `wl.<id>.placed`
+(#237). `.out`'s epochs never go down, so every claim from an epoch below the
+first record `.out` keeps is gone, and the placement records of those epochs
+name nothing. The holder reads `.placed` from where it last trimmed it, a page
+at a time, and trims below its first record that is not from such an epoch:
+that epoch's own record stays even when its claim was cut, and so does every
+record after it. A retried append that landed an older epoch's record after a
+newer one waits behind it for a later trim, and a record this build cannot
+decode, perhaps a newer build's, stays with everything after it. The holder's
+own record is never below the floor, so `ps` and `felixd check` read what they
+did, and `check` already passes over a record at or below the oldest epoch
+`.out` keeps. A system workload's `.out` is never cut, so its `.placed` keeps
+everything too. Group records are on `wl.scheduler.out`, not `.placed`, so this
+trim never touches one a running member needs. Only the holder writes `.placed`
+when it is current, so a refused tail is not chased; what does not land waits for
+the next trim of `.out`. A workload admitted before `.placed` existed has none.
 
 **Readers felixd does not know.** Another program that subscribes to an input or
 to a workload's `.out`, and a `felixd replay` or `felixd check` that asks for an
@@ -2168,10 +2186,10 @@ Part built (#100). Built: the placement record on `wl.<id>.placed`, its
 check in `felixd check` and the PLACED column of `ps`, ticks from
 `sys.facts`, and groups: the `group` field of a spec, the scheduler's `group`
 record, the agents' barrier with `--group-bound-ms`, the reason `group-bound`,
-and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`.
+and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, and the `.placed` head trim.
 Not built yet: the node-reported fact fields (`assignments`, `held_at`) and
 the node lag they bound, `ps` showing an assignment offset that was trimmed as
-`trimmed`, the `.placed` head trim, the `workloads` writer change, and the
+`trimmed`, the `workloads` writer change, and the
 TLA model. These rules fix what the scheduler and the agents
 may assume about each other before rebalancing, groups and moving a running
 workload are built on them. One thing does not change: the lease and the
@@ -2391,8 +2409,9 @@ A placement record names one authority, so no claim was placed by two.
 name the epoch of a claim on `.out`, and one that does not is reported. A
 claim with no placement record (an older holder, or a crash between the two
 appends) is `unknown` in `ps`, not an error, since placement never decides
-output. `.placed` is trimmed with the head trim of `.out`, to the oldest
-claim kept.
+output. `.placed` is trimmed with the head trim of `.out`, below the first
+record from the epoch of the oldest record `.out` keeps
+([Streams other workloads read](#streams-other-workloads-read)).
 
 Handing over. The scheduler's authority is its lease: a new scheduler holder
 takes the next epoch, resumes, and its first output lands only after its
