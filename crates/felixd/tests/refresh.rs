@@ -89,7 +89,10 @@ async fn an_agent_with_only_a_refresh_token_refreshes_and_runs() {
         .as_secs() as i64;
     let left = claims["exp"].as_i64().expect("exp") - now;
     assert!(
-        (60..=3600).contains(&left),
+        // The test stack mints tokens for a day
+        // (FELIX_EXCHANGE_TOKEN_TTL_SECONDS in compose.yaml), not Felix's
+        // default 900 s.
+        (60..=86_400).contains(&left),
         "the node token has {left}s left"
     );
     assert!(
