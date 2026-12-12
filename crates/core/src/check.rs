@@ -447,7 +447,10 @@ impl MergeStart {
 /// once, in its input's order, with its own append time; each record's next
 /// offsets must follow from the entries before it; and each epoch's entries
 /// must follow that epoch's claim. `complete` says every record of every
-/// input should be merged already.
+/// input should be merged already. A log starts every input at 0 but
+/// `sys.facts`, which its first claim may start later, where its oldest
+/// record was when the log began (#274); `inputs` may hold its records from
+/// there on.
 pub fn check_merge(
     records: &[(u64, &[u8])],
     inputs: &[InputRecords<'_>],
@@ -475,7 +478,9 @@ pub fn check_merge_from(
     };
     let mut last_epoch = start.map(|s| s.epoch);
     let mut claimed = last_epoch;
+    let mut first = start.is_none();
     for &(offset, record) in records {
+        let opens = std::mem::take(&mut first);
         let decoded = match merge::decode(record) {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -499,6 +504,12 @@ pub fn check_merge_from(
         last_epoch = Some(last_epoch.map_or(epoch, |e| e.max(epoch)));
         let Some(entry) = decoded.entry() else {
             claimed = Some(epoch);
+            if opens && let Some(facts) = facts_start(decoded.next(), inputs) {
+                next = facts;
+                for ((_, on_input), (at, from)) in inputs.iter().zip(merged.iter_mut().zip(&next)) {
+                    *at = on_input.partition_point(|&(o, _)| o < *from);
+                }
+            }
             if decoded.next() != next {
                 findings.push(Finding::MergeCursor { offset });
                 if decoded.next().len() == next.len() {
@@ -564,6 +575,17 @@ pub fn check_merge_from(
         }
     }
     findings
+}
+
+/// The cursor a log's first claim names, if it starts every input at 0 but
+/// `sys.facts`, which may start anywhere.
+fn facts_start(named: &[u64], inputs: &[InputRecords<'_>]) -> Option<Vec<u64>> {
+    let fits = named.len() == inputs.len()
+        && named
+            .iter()
+            .zip(inputs)
+            .all(|(&from, (name, _))| from == 0 || *name == names::FACTS);
+    fits.then(|| named.to_vec())
 }
 
 impl fmt::Display for Finding {

@@ -3,8 +3,9 @@
 //! on after its own node dies, nothing waits on an assignee that cannot take
 //! the work or on a scheduler with no holder, an assignee that does nothing
 //! is passed over after the bound, a replay assigns the same way, each claim
-//! records who placed it on `wl.<id>.placed`, and with `keep_snapshots` its
-//! holder deletes the node facts it no longer reads.
+//! records who placed it on `wl.<id>.placed`, with `keep_snapshots` its
+//! holder deletes the node facts it no longer reads, and without a scheduler
+//! nodes delete old facts and a later scheduler starts after them.
 //!
 //! Needs a Felix broker; see `common`.
 
@@ -709,6 +710,109 @@ async fn sys_facts_is_trimmed_below_the_schedulers_floor_and_failover_carries_on
     let (ok, state) = t.replay(&["--id", names::SCHEDULER, "--to", &last.to_string()]);
     assert!(ok, "felixd replay: {state}");
     assert!(state.contains("f-2"), "{state}");
+}
+
+/// A scheduler started for the first time after the head of `sys.facts`
+/// was deleted, as by an earlier scheduler's trim or by nodes with no
+/// scheduler, starts at the oldest fact Felix holds instead of being left
+/// to an operator, places work, and `felixd check` agrees (#274).
+#[tokio::test]
+async fn a_first_scheduler_starts_at_the_oldest_fact_left() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    ensure_stream(&t.settings, names::FACTS, kind)
+        .await
+        .unwrap();
+    for node in ["gone-1", "gone-2", "gone-3"] {
+        fake_fact(&t, node).await;
+    }
+    let tail = t.felix.read_tail(names::FACTS).await.unwrap();
+    t.felix
+        .trim_before(names::FACTS, tail, tail)
+        .await
+        .expect("trim the head of sys.facts");
+    let oldest = t.felix.oldest_held(names::FACTS).await.unwrap();
+    assert!(
+        oldest >= tail,
+        "sys.facts still holds {oldest}, below {tail}"
+    );
+
+    let bound = Duration::from_secs(300);
+    let ids = ["s9-a", "s9-b"];
+    let mut agents: Vec<Agent> = ids.iter().map(|&n| start(&t, n, bound)).collect();
+    scheduler_on(&t, &ids).await;
+    assert!(run_counter(&t, "f-1").await.success());
+    held_by_assignee(&t, "f-1").await;
+
+    let out = t.read_all(&names::output_stream(names::SCHEDULER)).await;
+    let parked = out.iter().any(|(_, r)| {
+        matches!(
+            output::decode(r).unwrap(),
+            output::Record::NeedsOperator { .. }
+        )
+    });
+    assert!(!parked, "the scheduler was left to an operator");
+    let merge = t.read_all(&names::merge_stream(names::SCHEDULER)).await;
+    let opened = felixd_core::merge::decode(&merge[0].1).unwrap();
+    assert_eq!(opened.next()[0], 0, "sys.specs starts at 0");
+    assert!(
+        opened.next()[1] >= tail,
+        "sys.facts starts at {}, below its oldest record",
+        opened.next()[1]
+    );
+
+    for agent in &mut agents {
+        agent.kill();
+    }
+    let (ok, report) = t.check(&["--id", names::SCHEDULER]);
+    assert!(ok, "felixd check found problems:\n{report}");
+}
+
+/// With no scheduler, nodes holding a group member keep appending facts, and
+/// delete those older than twice the window a new scheduler reads (here 10 s
+/// in place of a day). A scheduler submitted later starts inside the window,
+/// past everything deleted, places work, and `felixd check` agrees (#274).
+#[tokio::test]
+async fn without_a_scheduler_nodes_delete_old_facts_and_a_later_one_starts_after_them() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let faults = "facts-since-ms=10000";
+    let bound = Duration::from_secs(300);
+    let ids = ["s10-a", "s10-b"];
+    let mut agents: Vec<Agent> = ids
+        .iter()
+        .map(|&n| start_with(&t, n, bound, faults, &[]))
+        .collect();
+    // A member whose partner never comes, so the nodes wait to claim it and
+    // append facts with no scheduler.
+    run_in_group(&t, "lonely", "pair=lonely,missing").await;
+    let deleted = eventually("old facts deleted", Duration::from_secs(120), || async {
+        let oldest = t.felix.oldest_held(names::FACTS).await.ok()?;
+        (oldest > 0).then_some(oldest)
+    })
+    .await;
+
+    scheduler_on(&t, &ids).await;
+    let merge = t.read_all(&names::merge_stream(names::SCHEDULER)).await;
+    let opened = felixd_core::merge::decode(&merge[0].1).unwrap();
+    assert!(
+        opened.next()[1] >= deleted,
+        "sys.facts starts at {}, below {deleted}, which was deleted",
+        opened.next()[1]
+    );
+    assert!(run_counter(&t, "f-1").await.success());
+    held_by_assignee(&t, "f-1").await;
+
+    for agent in &mut agents {
+        agent.kill();
+    }
+    let (ok, report) = t.check(&["--id", names::SCHEDULER]);
+    assert!(ok, "felixd check found problems:\n{report}");
 }
 
 /// Submits the counter as `id` in the group `spec` (`name=a,b`).

@@ -412,14 +412,22 @@ async fn check_merge(
         }
         None => None,
     };
+    // From the start of the log, `sys.facts` is read from where its first
+    // claim started it, which may be past a deleted head (#274).
+    let opened = match after {
+        Some(_) => None,
+        None => log.first().and_then(|r| check::MergeStart::of(&r.payload)),
+    };
     let mut offsets = Vec::with_capacity(inputs.len());
     for (i, input) in inputs.iter().enumerate() {
         let tail = felix.read_tail(input).await?;
-        let from = start
-            .as_ref()
-            .and_then(|s| s.next.get(i))
-            .copied()
-            .unwrap_or(0);
+        let from = match (&start, &opened) {
+            (Some(start), _) => start.next.get(i).copied().unwrap_or(0),
+            (None, Some(opened)) if input == names::FACTS => {
+                opened.next.get(i).copied().unwrap_or(0)
+            }
+            _ => 0,
+        };
         let records = felix.read_range(input, from.min(tail), tail).await?;
         let found = records.iter().map(|r| (r.offset, r.timestamp_micros));
         offsets.push((input.as_str(), found.collect()));

@@ -19,6 +19,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::felix::{Felix, Trimmed};
+use crate::merge::{facts_since, micros_ago};
+use crate::retention::{self, Deletion, Kind};
 
 /// How often a node reads new assignments, and looks whether its facts
 /// changed.
@@ -528,6 +530,7 @@ pub(crate) async fn write_facts(
 ) {
     let mut scheduler = assignments.scheduler_changes();
     let mut failing = false;
+    let mut trimmed: Option<Instant> = None;
     loop {
         tokio::select! {
             r = scheduler.wait_for(|runs| *runs) => if r.is_err() { return },
@@ -550,6 +553,13 @@ pub(crate) async fn write_facts(
                         landed();
                         failing = false;
                         last = Some((now, Instant::now()));
+                        let due = trimmed.is_none_or(|at| at.elapsed() >= trim_facts_every());
+                        if !*scheduler.borrow() && due {
+                            trimmed = Some(Instant::now());
+                            // Bounded, so a slow trim delays the next fact
+                            // by no more than a slow append would.
+                            let _ = tokio::time::timeout(WITHIN, trim_facts(felix)).await;
+                        }
                     }
                     Ok(Err(error)) if !std::mem::replace(&mut failing, true) => {
                         tracing::warn!(error = %format!("{error:#}"), "could not append this node's facts to {}", names::FACTS);
@@ -564,6 +574,44 @@ pub(crate) async fn write_facts(
             }
         }
     }
+}
+
+/// Deletes the facts on `sys.facts` older than twice [`facts_since`] while no
+/// scheduler has ever been submitted (#274). With a scheduler its holder
+/// trims the stream below what it no longer reads, and a stopped one needs
+/// every fact since its last snapshot to resume, so nodes leave it alone.
+/// A scheduler submitted after the check starts at its facts of the last
+/// [`facts_since`] ([`crate::merge`]), later than anything deleted here,
+/// because the floor is found before the check. Any failure leaves the
+/// facts for the next try.
+pub(crate) async fn trim_facts(felix: &Felix) -> Option<Deletion> {
+    if crate::faults::skip_deletion() || !retention::may_delete_facts() {
+        return None;
+    }
+    let before = micros_ago(facts_since().saturating_mul(2));
+    let floor = felix.offset_for_time(names::FACTS, before).await.ok()??;
+    match felix.cache_get(names::WORKLOADS, names::SCHEDULER).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return None,
+        Err(error) => {
+            tracing::debug!(%error, "could not read whether a scheduler exists");
+            return None;
+        }
+    }
+    if felix.oldest_held(names::FACTS).await.ok()? >= floor {
+        return None;
+    }
+    let tail = felix.read_tail(names::FACTS).await.ok()?;
+    let deletion = retention::trim_stream(felix, names::FACTS, floor, tail, Kind::Facts).await;
+    if let Deletion::Done { .. } = deletion {
+        tracing::info!(before = floor, "deleted node facts no scheduler reads");
+    }
+    Some(deletion)
+}
+
+/// How often a node with no scheduler looks for old facts to delete.
+fn trim_facts_every() -> Duration {
+    facts_since() / 24
 }
 
 /// Whether a node appends facts: while a scheduler is wanted, or while it

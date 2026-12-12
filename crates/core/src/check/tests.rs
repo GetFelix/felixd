@@ -1362,3 +1362,41 @@ fn a_placement_record_from_a_newer_build_is_clean() {
     );
     assert_eq!(findings, vec![]);
 }
+
+/// The scheduler's inputs, `sys.facts` holding its records from 4 on, as
+/// after its head was deleted, and `sys.specs` all of its own.
+fn facts_from_four() -> Vec<InputRecords<'static>> {
+    let at = |offsets: &[u64]| offsets.iter().map(|&o| (o, 0)).collect();
+    vec![(names::SPECS, at(&[0, 1])), (names::FACTS, at(&[4, 5, 6]))]
+}
+
+/// A log whose first claim starts `sys.facts` past a deleted head checks
+/// clean from there; any other input started past 0 is still a finding, as
+/// is a later claim that moves `sys.facts` on (#274).
+#[test]
+fn a_log_may_start_sys_facts_at_its_oldest_record_and_nothing_else() {
+    let log = |start: [u64; 2], entries: &[(u16, u64)]| {
+        let mut next = start.to_vec();
+        let mut log = vec![merge::encode_claim(1, &next, "a")];
+        for &(input, offset) in entries {
+            log.push(merge::encode_entry(1, entry(input, offset), &mut next));
+        }
+        log
+    };
+    let entries = [(0, 0), (1, 4), (1, 5), (0, 1), (1, 6)];
+    let started = log([0, 4], &entries);
+    assert_eq!(check_merge(&at(&started), &facts_from_four(), true), []);
+
+    let specs_late = log([1, 4], &[(0, 1), (1, 4), (1, 5), (1, 6)]);
+    assert!(
+        check_merge(&at(&specs_late), &facts_from_four(), false)
+            .contains(&Finding::MergeCursor { offset: 0 })
+    );
+
+    let mut moved = log([0, 4], &[(0, 0), (1, 4)]);
+    moved.push(merge::encode_claim(2, &[1, 6], "b"));
+    assert!(
+        check_merge(&at(&moved), &facts_from_four(), false)
+            .contains(&Finding::MergeCursor { offset: 3 })
+    );
+}

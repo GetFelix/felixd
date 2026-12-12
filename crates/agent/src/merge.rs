@@ -2,10 +2,12 @@
 //! before anything else, then every append a `publish_if` at the tail.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use felix_client::ConditionalWrite;
 use felixd_core::merge::{self, Entry, Reconciled};
+use felixd_core::names;
 
 use crate::faults;
 use crate::felix::Felix;
@@ -13,6 +15,52 @@ use crate::input::merge_unreadable;
 use crate::lease::Fence;
 use crate::metrics::WorkloadMetrics;
 use crate::runner::{LostLease, Superseded, poison};
+
+/// Where a new merge log starts reading `input`. Every input starts at 0, so
+/// a workload added after its input was trimmed is left to an operator
+/// rather than started in the middle. `sys.facts` is the exception: it holds
+/// observations, each node's latest standing for all of its earlier ones,
+/// and only the scheduler reads it ([`felixd_core::spec::validate_inputs`]).
+/// A scheduler started for the first time reads it from the first fact of
+/// the last [`FACTS_SINCE`], or from the oldest Felix holds if that is later
+/// (#274). Nodes delete facts only twice that old while no scheduler exists
+/// ([`crate::assignments::trim_facts`]), so they never delete what a
+/// scheduler that just started reads. The claim records where it started,
+/// and replay follows the log's entries, so a replay reads what the holder
+/// read.
+async fn start_of(felix: &Felix, input: &str) -> Result<u64> {
+    if input != names::FACTS {
+        return Ok(0);
+    }
+    let oldest = felix.oldest_held(input).await?;
+    let since = micros_ago(facts_since());
+    let recent = match felix.offset_for_time(input, since).await? {
+        Some(offset) => offset,
+        None => felix.read_tail(input).await?,
+    };
+    Ok(oldest.max(recent))
+}
+
+/// How far back a new scheduler reads `sys.facts`. A live node appends a
+/// fact every few lease TTLs, and one silent for [`SILENT_INTERVALS`] of its
+/// interval is no longer placed on, so a day holds every fact a scheduler
+/// starting now acts on for any interval up to eight hours.
+///
+/// [`SILENT_INTERVALS`]: felixd_core::schedule::SILENT_INTERVALS
+pub(crate) const FACTS_SINCE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// [`FACTS_SINCE`], or what the `facts-since-ms` fault gives in its place.
+pub(crate) fn facts_since() -> Duration {
+    faults::facts_since_ms().map_or(FACTS_SINCE, Duration::from_millis)
+}
+
+/// The time `ago` before now, in microseconds since the Unix epoch.
+pub(crate) fn micros_ago(ago: Duration) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    now.saturating_sub(ago).as_micros() as u64
+}
 
 /// Consecutive failed attempts at one write before giving up.
 const MAX_ATTEMPTS: u32 = 5;
@@ -40,11 +88,15 @@ impl<'a> MergeLog<'a> {
     /// holder steps them like its own. Once this claim is on, an earlier
     /// holder's append is refused. A claim of this holder's already last,
     /// from an earlier run under the same lease, is not written again.
+    ///
+    /// The first claim on an empty log starts every input at 0, except
+    /// `sys.facts`, which starts at the oldest record Felix still holds
+    /// ([`start_of`]).
     pub(crate) async fn claim(
         felix: &'a Felix,
         stream: &'a str,
         fence: &'a Fence,
-        inputs: usize,
+        inputs: &[String],
     ) -> Result<MergeLog<'a>> {
         let mut failures = 0;
         loop {
@@ -60,7 +112,12 @@ impl<'a> MergeLog<'a> {
                 ),
                 None => None,
             };
-            let next = merge::cursor(decoded.as_ref(), inputs).map_err(poison)?;
+            let mut next = merge::cursor(decoded.as_ref(), inputs.len()).map_err(poison)?;
+            if decoded.is_none() {
+                for (at, input) in inputs.iter().enumerate() {
+                    next[at] = start_of(felix, input).await?;
+                }
+            }
             let mut log = MergeLog {
                 felix,
                 stream,

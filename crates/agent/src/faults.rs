@@ -103,6 +103,10 @@
 //!   claim's read of the drain mark and the claim itself.
 //! - `no-facts=1`: never append this node's facts to `sys.facts`, so the
 //!   scheduler never hears of it.
+//! - `facts-since-ms=MS`: a scheduler started for the first time reads
+//!   `sys.facts` from its facts of the last MS milliseconds rather than the
+//!   last day, and a node with no scheduler deletes facts older than twice
+//!   that, looking every MS/24 milliseconds.
 //! - `facts-switch=1`: while the workloads cache holds the key `stop-facts`
 //!   with this node's id as its value, this node's facts never reach
 //!   `sys.facts` and the append fails, as when a node is cut off from that
@@ -482,6 +486,10 @@ pub(crate) async fn after_drain_read() {
 }
 
 static FACTS_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn facts_since_ms() -> Option<u64> {
+    fault("facts-since-ms")
+}
 
 pub(crate) fn no_facts() -> bool {
     fault("no-facts") == Some(1)
