@@ -71,6 +71,7 @@ felixd_intensity_expectations=(
   "FelixdIntensityZero pass"
   "FelixdIntensityNoFence violates NoStaleFailure"
   "FelixdIntensityBeforeClaim violates NoRunPastLimit"
+  "FelixdIntensityDegradedProgress violates NoRunPastLimit"
 )
 
 felixd_specs_expectations=(
