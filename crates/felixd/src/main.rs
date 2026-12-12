@@ -678,6 +678,11 @@ async fn main() -> Result<()> {
                 && current.module == hash
                 && current.inputs == [names::INTAKE]
                 && current.state == WorkloadState::Running
+                // A failed admission keeps its `running` spec; the failure is
+                // on its output stream, and submitting again restarts it.
+                && felixd_agent::ps::recorded_failure(&felix, names::ADMISSION, &current)
+                    .await?
+                    .is_none()
             {
                 println!("admission already runs module {hash}");
                 return Ok(());

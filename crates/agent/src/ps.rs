@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
+use felixd_core::class::Failure;
 use felixd_core::lease::Lease;
 use felixd_core::node::{self, Drain, NodeInfo};
 use felixd_core::placement::{Authority, PlacementRecord};
@@ -257,10 +258,20 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
     let marks = drain::draining(&felix).await?;
     let draining: BTreeSet<String> = marks.iter().map(|(n, _)| n.clone()).collect();
     let specs = felix.entries(names::WORKLOADS).await?;
-    let scheduled = specs.iter().any(|(id, value)| {
-        id == names::SCHEDULER
-            && WorkloadSpec::decode(value).is_ok_and(|s| s.state == WorkloadState::Running)
-    });
+    let scheduler = specs
+        .iter()
+        .find(|(id, _)| id == names::SCHEDULER)
+        .and_then(|(_, value)| WorkloadSpec::decode(value).ok())
+        .filter(|spec| spec.state == WorkloadState::Running);
+    // A scheduler that failed leaves its spec `running`: the failure is on
+    // its output stream. If that cannot be read, its assignments still show.
+    let scheduled = match &scheduler {
+        Some(spec) => !matches!(
+            recorded_failure(&felix, names::SCHEDULER, spec).await,
+            Ok(Some(_))
+        ),
+        None => false,
+    };
     let followed = if scheduled {
         assignments::read(&felix).await?
     } else {
@@ -402,6 +413,51 @@ fn node_entry<'a>(nodes: &'a mut BTreeMap<String, Node>, id: &str) -> &'a mut No
     })
 }
 
+/// Why workload `id` failed, if the last record on its output stream is a
+/// failure under the cache version of `spec` or a later one. The failure
+/// stays there, and only there, until the spec changes: no node writes
+/// `failed` into `workloads`. `None` too when the stream does not exist or
+/// the cache no longer holds `spec`.
+pub async fn recorded_failure(
+    felix: &Felix,
+    id: &str,
+    spec: &WorkloadSpec,
+) -> Result<Option<Failure>> {
+    let Some(tail) = felix.read_tail_if_exists(&spec.output).await? else {
+        return Ok(None);
+    };
+    let Some(last) = felix.last_record(&spec.output, tail).await? else {
+        return Ok(None);
+    };
+    failure_in(felix, id, spec, &last.payload).await
+}
+
+/// As [`recorded_failure`], for `last`, the last record already read.
+pub(crate) async fn failure_in(
+    felix: &Felix,
+    id: &str,
+    spec: &WorkloadSpec,
+    last: &[u8],
+) -> Result<Option<Failure>> {
+    if status::failure_version(last).is_none() {
+        return Ok(None);
+    }
+    let Some(version) = spec_version(felix, id, spec).await? else {
+        return Ok(None);
+    };
+    Ok(status::failed(last, version))
+}
+
+/// The `workloads` cache version of workload `id`, if the cache still holds
+/// `spec` there.
+async fn spec_version(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<u64>> {
+    let Some(found) = felix.cache_get_versioned(names::WORKLOADS, id).await? else {
+        return Ok(None);
+    };
+    let same = WorkloadSpec::decode(&found.value).is_ok_and(|current| current == *spec);
+    Ok(same.then_some(found.version))
+}
+
 /// The placement record of the claim at `epoch`. It is near the tail: one
 /// record per claim, and a claim after it would have a later epoch.
 async fn placement(felix: &Felix, id: &str, epoch: u64) -> Result<PlacedBy> {
@@ -436,10 +492,18 @@ async fn read_streams(felix: &Felix, spec: &WorkloadSpec, workload: &mut Workloa
         .as_deref()
         .and_then(|r| output::decode(r).ok())
         .map(|r| r.epoch());
+    // The spec's version only matters when the last record is a failure.
+    let spec_version = match last.as_deref() {
+        Some(last) if status::failure_version(last).is_some() => {
+            spec_version(felix, &workload.id, spec).await?
+        }
+        _ => None,
+    };
     workload.state = Some(status::state(Found {
         spec,
         lease: workload.holder.as_ref(),
         last_record: last.as_deref(),
+        spec_version,
     }));
     if let (Some(record), Some(last)) = (spec.record, last.as_deref())
         && status::may_follow_divergence(last)

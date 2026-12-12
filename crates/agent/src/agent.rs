@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use bytes::Bytes;
-use felix_client::{CacheChange, CacheCondition, CacheWatchItem, ClusterCacheWatch};
+use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
 use felixd_core::lease::{LeaseTiming, MIN_TTL};
 use felixd_core::node::NodeInfo;
@@ -49,6 +49,10 @@ use crate::specs;
 use crate::stuck::{self, Progress};
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How often a node that left a failed workload alone looks whether its
+/// spec was written again. A changed spec restarts the task anyway; this
+/// catches a rewrite of the same value, which only the cache version shows.
+const FAILED_LOOK_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a workload may keep failing on a transient error, with no
 /// progress in between, before its holder lets it go.
@@ -997,11 +1001,18 @@ async fn own(
         else {
             return;
         };
-        match recorded_needs_operator(&node.felix, &spec).await {
-            Ok(Some(reason)) => {
+        match recorded_end(&node.felix, &id, &spec).await {
+            Ok(Some(OnStream::NeedsOperator(reason))) => {
                 tracing::error!(workload = %id, %reason, "the output stream records that the workload needs an operator, not running it");
                 let _ = stop.wait_for(|stop| *stop).await;
                 return;
+            }
+            Ok(Some(OnStream::Failed(failure))) => {
+                tracing::error!(workload = %id, reason = %failure.detail, "the output stream records that the workload failed, not running it");
+                if !while_failed(&node.felix, &id, &spec, &mut stop).await {
+                    return;
+                }
+                continue;
             }
             Ok(None) => {}
             Err(error) => {
@@ -1094,6 +1105,7 @@ async fn own(
         let output_tail = std::sync::Mutex::new(None);
         let floor = written_epoch(&node.felix, &id, &spec.output, &output_tail);
         let claimed = lease::claim(&node.felix, &node.node_id, &id, node.timing, floor).await;
+        let mut failed = false;
         // A lease it won is in the cache, and named in its facts, before the
         // node can say it is draining.
         let named = matches!(claimed, Ok(Some(_))).then(|| Holds::start(&node.standing, &id));
@@ -1136,10 +1148,15 @@ async fn own(
                         lease::release(&node.felix, &held).await;
                         return;
                     }
+                    // The failure is on the output stream, which is all
+                    // that keeps it: the spec stays `running` (#238). So the
+                    // task waits below rather than ending, until the spec
+                    // changes or goes.
                     Ended::Failed => {
                         metrics::failed();
                         lease::release(&node.felix, &held).await;
-                        return;
+                        tracing::info!(workload = %id, "failed, not running it until its spec changes");
+                        failed = true;
                     }
                     Ended::NeedsOperator(problem) => {
                         lease::release(&node.felix, &held).await;
@@ -1179,6 +1196,13 @@ async fn own(
             }
         }
         drop(slot);
+        // Without its slot, so the wait takes none of this node's room.
+        if failed {
+            if !while_failed(&node.felix, &id, &spec, &mut stop).await {
+                return;
+            }
+            continue;
+        }
         // Gives the watch time to deliver the lease that refused us.
         tokio::select! {
             () = tokio::time::sleep(RETRY_DELAY.min(node.timing.renew_after())) => {}
@@ -1269,16 +1293,56 @@ fn recordable(spec: &WorkloadSpec, problem: &NeedsOperator) -> bool {
         && problem.reason != OperatorReason::SpecUnadmitted
 }
 
-/// Why, if the last record on the output stream says that the spec record
-/// this spec comes from needs an operator. Only a spec change, which is a new
-/// spec record, or removing the workload clears it.
-async fn recorded_needs_operator(felix: &Felix, spec: &WorkloadSpec) -> Result<Option<String>> {
+/// What the last record on the output stream ends for this spec, which no
+/// node runs again until the spec changes.
+enum OnStream {
+    /// Why the spec record this spec comes from needs an operator.
+    NeedsOperator(String),
+    /// Why the workload failed under this spec's cache version.
+    Failed(Failure),
+}
+
+/// Whether the last record on the output stream says that the spec record
+/// this spec comes from needs an operator, or that the workload failed under
+/// this spec. Only a spec change, which is a new spec record and a new cache
+/// version, or removing the workload clears either.
+async fn recorded_end(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<OnStream>> {
     let Some(record) = spec.record else {
         return Ok(None);
     };
     let tail = felix.tail(&spec.output).await?;
-    let last = felix.last_record(&spec.output, tail).await?;
-    Ok(last.and_then(|last| status::parked(&last.payload, record).map(|p| p.reason)))
+    let Some(last) = felix.last_record(&spec.output, tail).await? else {
+        return Ok(None);
+    };
+    if let Some(parked) = status::parked(&last.payload, record) {
+        return Ok(Some(OnStream::NeedsOperator(parked.reason)));
+    }
+    let failed = crate::ps::failure_in(felix, id, spec, &last.payload).await?;
+    Ok(failed.map(OnStream::Failed))
+}
+
+/// Waits while the output stream records that the workload failed under
+/// `spec`. Returns `false` to stop, `true` once the failure no longer holds:
+/// the spec was written again, with the same value, at a later version.
+async fn while_failed(
+    felix: &Felix,
+    id: &str,
+    spec: &WorkloadSpec,
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(FAILED_LOOK_EVERY) => {}
+            _ = stop.wait_for(|stop| *stop) => return false,
+        }
+        match recorded_end(felix, id, spec).await {
+            Ok(Some(OnStream::Failed(_))) => {}
+            Ok(_) => return true,
+            Err(error) => {
+                tracing::debug!(workload = %id, error = %format!("{error:#}"), "could not read the output stream");
+            }
+        }
+    }
 }
 
 /// Waits a moment before trying again. `false` means stop.
@@ -1795,16 +1859,9 @@ async fn run_held(
             Outcome::NeedsOperator { problem, .. } => {
                 return record_needs_operator(node, id, spec, &problem, &fence, &confirmer).await;
             }
-            Outcome::FailedOnStream {
-                spec_version,
-                failure,
-            } => {
+            Outcome::FailedOnStream { failure, .. } => {
                 tracing::error!(workload = %id, reason = %failure.detail, "the output stream records a failure");
-                return if write_failed(&node.felix, id, spec_version, &failure).await {
-                    Ended::Failed
-                } else {
-                    Ended::Lost
-                };
+                return Ended::Failed;
             }
             Outcome::Superseded(found) => {
                 // A later owner means this lease is gone. If a renewal at the
@@ -1963,16 +2020,9 @@ async fn record_needs_operator(
                 tracing::warn!(workload = %id, epoch, "a later owner has written, not recording");
                 return Ended::Lost;
             }
-            Ok(Recorded::Failed {
-                spec_version,
-                failure,
-            }) => {
+            Ok(Recorded::Failed { failure, .. }) => {
                 tracing::error!(workload = %id, reason = %failure.detail, "the output stream records a failure");
-                return if write_failed(&node.felix, id, spec_version, &failure).await {
-                    Ended::Failed
-                } else {
-                    Ended::Lost
-                };
+                return Ended::Failed;
             }
             Err(error) if error.is::<LostLease>() => return Ended::Lost,
             Err(error) => {
@@ -2046,16 +2096,9 @@ async fn record_degraded(
                 tracing::warn!(workload = %id, epoch, "a later owner has written, not recording that it is stuck");
                 return Ended::Lost;
             }
-            Ok(Recorded::Failed {
-                spec_version,
-                failure,
-            }) => {
+            Ok(Recorded::Failed { failure, .. }) => {
                 tracing::error!(workload = %id, reason = %failure.detail, "the output stream records a failure");
-                return if write_failed(&node.felix, id, spec_version, &failure).await {
-                    Ended::Failed
-                } else {
-                    Ended::Lost
-                };
+                return Ended::Failed;
             }
             // Parked by an operator record already, which the next claimer
             // finds. Nothing to add.
@@ -2137,18 +2180,9 @@ async fn record_divergence(
                 tracing::warn!(workload = %id, epoch, "a later owner has written, not recording the divergence");
                 return Some(Ended::Lost);
             }
-            Ok(Recorded::Failed {
-                spec_version,
-                failure,
-            }) => {
+            Ok(Recorded::Failed { failure, .. }) => {
                 tracing::error!(workload = %id, reason = %failure.detail, "the output stream records a failure");
-                return Some(
-                    if write_failed(&node.felix, id, spec_version, &failure).await {
-                        Ended::Failed
-                    } else {
-                        Ended::Lost
-                    },
-                );
+                return Some(Ended::Failed);
             }
             // Parked already, which the next claimer finds.
             Ok(Recorded::NeedsOperator | Recorded::Degraded) => return Some(Ended::Lost),
@@ -2164,7 +2198,9 @@ async fn record_divergence(
 }
 
 /// Records that the workload failed: a failure record on its output stream,
-/// then `failed` and the reason in its spec. Only a holder does this. Right
+/// which is where the failure stays. Nothing goes into the spec, which only
+/// admission writes (#238): `ps` reads the failure from the stream, and every
+/// owner of this spec finds it and stops. Only a holder does this. Right
 /// before the record it renews its lease through `confirmer`, and gives up if
 /// that is refused. The record is what fences the failure: it is appended
 /// with `publish_if` behind the holder's claim, so a node that was frozen
@@ -2207,10 +2243,7 @@ async fn mark_failed(
             anyhow::Ok(Ok(recorded))
         };
         match attempt.await {
-            Ok(Ok(Recorded::Failed {
-                spec_version,
-                failure,
-            })) => return write_failed(felix, id, spec_version, &failure).await,
+            Ok(Ok(Recorded::Failed { .. })) => return true,
             Ok(Ok(Recorded::NeedsOperator | Recorded::Degraded | Recorded::Diverged)) => {
                 return false;
             }
@@ -2226,72 +2259,6 @@ async fn mark_failed(
         }
     }
     false
-}
-
-/// Writes the failure the output stream records under `version` into the
-/// spec, with `cache_put_if` on that version so a later edit is not
-/// overwritten. It needs no lease, because the record has decided. Returns
-/// `false` if the spec was written again since, still running: the record
-/// is then not about the spec that runs now.
-/// What [`write_failed`] does with a spec read at `found` in `state`, for a
-/// failure recorded under `version`.
-#[derive(Debug, PartialEq, Eq)]
-enum SpecWrite {
-    /// Nothing to write. `true` if the workload is no longer running.
-    Done(bool),
-    /// The read is older than the record, so it is stale. Read again.
-    Stale,
-    Write,
-}
-
-fn spec_write(found: u64, state: WorkloadState, version: u64) -> SpecWrite {
-    if found < version {
-        SpecWrite::Stale
-    } else if state != WorkloadState::Running {
-        SpecWrite::Done(true)
-    } else if found > version {
-        SpecWrite::Done(false)
-    } else {
-        SpecWrite::Write
-    }
-}
-
-async fn write_failed(felix: &Felix, id: &str, version: u64, failure: &Failure) -> bool {
-    loop {
-        let attempt = async {
-            let Some(found) = felix.cache_get_versioned(names::WORKLOADS, id).await? else {
-                return Ok(Some(true));
-            };
-            let mut spec = WorkloadSpec::decode(&found.value)?;
-            match spec_write(found.version, spec.state, version) {
-                SpecWrite::Done(done) => return Ok(Some(done)),
-                SpecWrite::Stale => {
-                    anyhow::bail!("read spec version {} below {version}", found.version)
-                }
-                SpecWrite::Write => {}
-            }
-            spec.state = WorkloadState::Failed;
-            spec.failure = Some(failure.clone());
-            let put = felix
-                .cache_put_if(
-                    names::WORKLOADS,
-                    id,
-                    Bytes::from(spec.encode()),
-                    None,
-                    CacheCondition::Version(version),
-                )
-                .await?;
-            anyhow::Ok(put.applied.then_some(true))
-        };
-        match attempt.await {
-            Ok(Some(done)) => return done,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(workload = %id, %error, "could not write the failure, retrying");
-                tokio::time::sleep(RETRY_DELAY).await;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

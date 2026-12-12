@@ -376,7 +376,7 @@ async fn a_record_with_an_unknown_reason_does_not_stop_a_new_spec() {
             .is_none(),
         "a node claimed it"
     );
-    assert_eq!(t.spec().await.failure, None);
+    assert_eq!(t.recorded_failure().await, None);
 }
 
 fn header(input_offset: u64) -> output::OutputHeader {

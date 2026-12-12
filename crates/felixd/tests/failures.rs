@@ -8,6 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::{ID, INPUT, OUTPUT, SNAPSHOTS, assert_uninterrupted, eventually, test_felix};
+use felixd_agent::ps::ps;
 use felixd_core::class::ErrorClass;
 use felixd_core::output::{self, OutputHeader, Record};
 use felixd_core::spec::WorkloadState;
@@ -122,11 +123,9 @@ async fn the_lease_is_renewed_while_a_slow_failure_is_recorded() {
     eventually("a lease", Duration::from_secs(30), || t.lease(ID)).await;
     eventually("the failure", Duration::from_secs(30), || async {
         let lease = t.lease(ID).await;
-        let spec = t.spec().await;
         if lease.is_none() {
-            assert_eq!(
-                spec.state,
-                WorkloadState::Failed,
+            assert!(
+                t.recorded_failure().await.is_some(),
                 "the lease lapsed before the failure was recorded"
             );
             return Some(());
@@ -136,8 +135,8 @@ async fn the_lease_is_renewed_while_a_slow_failure_is_recorded() {
     .await;
 }
 
-/// The spec is edited while the holder is recording a failure. The failure
-/// is written onto the edited spec, not over it.
+/// The spec is edited while the holder is recording a failure. The edit
+/// stays, and the failure is recorded under the edited spec.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_is_recorded_onto_a_spec_edited_meanwhile() {
     let Some(t) = test_felix().await else { return };
@@ -178,13 +177,8 @@ async fn a_node_frozen_before_recording_a_failure_does_not_fail_a_later_owners_w
     .await;
     stale.resume();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let spec = t.spec().await;
-    assert_eq!(
-        spec.state,
-        WorkloadState::Running,
-        "the stale node failed it: {:?}",
-        spec.failure
-    );
+    assert_eq!(t.spec().await.state, WorkloadState::Running);
+    assert_eq!(t.recorded_failure().await, None, "the stale node failed it");
     assert_uninterrupted(&t, &module, 5).await;
 }
 
@@ -221,13 +215,8 @@ async fn a_node_frozen_after_confirming_a_failure_does_not_fail_a_later_owners_w
     .await;
     stale.resume();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let spec = t.spec().await;
-    assert_eq!(
-        spec.state,
-        WorkloadState::Running,
-        "the stale node failed it: {:?}",
-        spec.failure
-    );
+    assert_eq!(t.spec().await.state, WorkloadState::Running);
+    assert_eq!(t.recorded_failure().await, None, "the stale node failed it");
     assert_uninterrupted(&t, &module, 5).await;
     assert!(
         !t.read_all(OUTPUT)
@@ -238,9 +227,9 @@ async fn a_node_frozen_after_confirming_a_failure_does_not_fail_a_later_owners_w
     );
 }
 
-/// The output stream records a failure under the current spec, but the spec
-/// still says running, as after a node that crashed between the two writes.
-/// The next owner writes the failure into the spec instead of running.
+/// The output stream records a failure under the current spec, whose spec
+/// says running, as every failure now leaves it (#238). No node runs it or
+/// holds it, and `ps` shows it failed from the record.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_record_fails_the_workload_on_the_next_claim() {
     let Some(t) = test_felix().await else { return };
@@ -263,6 +252,16 @@ async fn a_failure_record_fails_the_workload_on_the_next_claim() {
     assert_eq!(t.failure().await, "a trap");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(t.outputs(OUTPUT).await, vec![]);
+    assert_eq!(t.spec().await.state, WorkloadState::Running);
+    assert!(
+        t.lease(ID).await.is_none(),
+        "a node holds the failed workload"
+    );
+    let report = ps(&t.settings, &[ID.to_owned()]).await.unwrap();
+    assert_eq!(
+        report.workloads[0].state.as_ref().map(ToString::to_string),
+        Some("failed (poison): a trap".to_owned())
+    );
 }
 
 /// A failure record from before the spec was written again belongs to an

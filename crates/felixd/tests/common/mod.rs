@@ -454,17 +454,35 @@ impl TestFelix {
         )
     }
 
-    /// Waits for the workload to be marked failed and returns why.
+    /// Waits for the workload's output stream to record that it failed under
+    /// its spec, and returns why. No node writes `failed` into the spec
+    /// (#238), so its spec stays `running`.
     pub(crate) async fn failure(&self) -> String {
         self.failure_of(ID).await
+    }
+
+    /// The failure the workload's output stream records under its current
+    /// spec, if any, without waiting.
+    pub(crate) async fn recorded_failure(&self) -> Option<felixd_core::class::Failure> {
+        let spec = self.spec_of(ID).await;
+        felixd_agent::ps::recorded_failure(&self.felix, ID, &spec)
+            .await
+            .unwrap()
     }
 
     /// As [`Self::failure`], for workload `id`.
     pub(crate) async fn failure_of(&self, id: &str) -> String {
         eventually("the workload to fail", Duration::from_secs(30), || async {
             let spec = self.spec_of(id).await;
-            (spec.state == WorkloadState::Failed)
-                .then(|| spec.failure.map(|f| f.detail).unwrap_or_default())
+            assert_ne!(
+                spec.state,
+                WorkloadState::Failed,
+                "a node wrote failed into the spec"
+            );
+            felixd_agent::ps::recorded_failure(&self.felix, id, &spec)
+                .await
+                .unwrap()
+                .map(|f| f.detail)
         })
         .await
     }

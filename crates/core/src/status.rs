@@ -19,6 +19,9 @@ pub struct Found<'a> {
     pub lease: Option<&'a Lease>,
     /// The last record on the output stream, of any kind.
     pub last_record: Option<&'a [u8]>,
+    /// The `workloads` cache version of `spec`, which a failure record names.
+    /// `None` when it was not read, which only `failed` in the spec shows.
+    pub spec_version: Option<u64>,
 }
 
 /// Where a workload is, in the order the checks below decide it.
@@ -26,7 +29,9 @@ pub struct Found<'a> {
 pub enum State {
     /// The spec says `stopped`.
     Stopped,
-    /// The spec says `failed`.
+    /// The last record on the output stream is a failure under the spec's
+    /// cache version or a later one. Nothing runs it until the spec changes.
+    /// A spec that says `failed`, which builds before #238 wrote, is one too.
     Failed(Failure),
     /// The last record on the output stream says that the spec record the
     /// spec comes from needs an operator. Nothing runs it until the spec
@@ -111,6 +116,11 @@ pub fn state(found: Found<'_>) -> State {
         }
         WorkloadState::Running => {}
     }
+    if let (Some(version), Some(last)) = (found.spec_version, found.last_record)
+        && let Some(failure) = failed(last, version)
+    {
+        return State::Failed(failure);
+    }
     if let (Some(record), Some(last)) = (found.spec.record, found.last_record)
         && let Some(parked) = parked(last, record)
     {
@@ -125,6 +135,34 @@ pub fn state(found: Found<'_>) -> State {
         Some(lease) if lease.epoch > 0 => State::Running,
         Some(_) => State::Claiming,
         None => State::Waiting,
+    }
+}
+
+/// Why the workload failed, if `last` is a failure record under cache
+/// version `spec_version` or a later one. A claim is never appended after a
+/// failure for its spec, so the failure stays last until the spec changes;
+/// one under an earlier version belongs to a spec written over since.
+pub fn failed(last: &[u8], spec_version: u64) -> Option<Failure> {
+    match output::decode(last) {
+        Ok(output::Record::Failure {
+            spec_version: found,
+            class,
+            reason,
+            ..
+        }) if found >= spec_version => Some(Failure {
+            class,
+            detail: String::from_utf8_lossy(reason).into_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// The cache version a failure record names, if `last` is one, so a reader
+/// reads the spec's version only when it may matter.
+pub fn failure_version(last: &[u8]) -> Option<u64> {
+    match output::decode(last) {
+        Ok(output::Record::Failure { spec_version, .. }) => Some(spec_version),
+        _ => None,
     }
 }
 

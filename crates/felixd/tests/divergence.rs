@@ -105,9 +105,9 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
 
     let failure = t.failure().await;
     assert!(failure.contains("replayed output differs"), "{failure}");
-    let spec = t.spec().await;
-    assert_eq!(spec.state, WorkloadState::Failed);
-    assert_eq!(spec.failure.expect("a reason").class, ErrorClass::Poison);
+    assert_eq!(t.spec().await.state, WorkloadState::Running);
+    let recorded = t.recorded_failure().await.expect("a recorded failure");
+    assert_eq!(recorded.class, ErrorClass::Poison);
 
     let found = divergences(&t).await;
     assert_eq!(found.len(), 1, "{found:?}");

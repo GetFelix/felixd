@@ -74,8 +74,8 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("cache.write", cache(names::LEASES)),
             ("cache.write", cache(names::EPOCHS)),
             ("cache.write", cache(names::NODES)),
-            // To mark a workload failed.
-            ("cache.write", cache(names::WORKLOADS)),
+            // Not `workloads`: a failure stays on the output stream, and only
+            // admission writes specs (#238). See [`retired_policies`].
         ],
         Role::Admission => vec![
             ("stream.subscribe", stream(namespace, &decisions)),
@@ -130,6 +130,21 @@ pub fn trim_policies(tenant: &str, namespace: &str) -> Vec<Policy> {
     .collect()
 }
 
+/// Rules `felixd init` wrote before and writes no longer: the node role's
+/// write on `workloads`, with which builds before #238 marked a workload
+/// failed. A namespace that holds it keeps it, since `init` takes nothing
+/// back and an older node still in the cluster needs it: without it, such a
+/// node that finds a failure retries the write for as long as it holds the
+/// lease. Once every node runs #238 or later, an operator removes it with the
+/// control plane's RBAC API.
+pub fn retired_policies(tenant: &str, namespace: &str) -> Vec<Policy> {
+    vec![Policy {
+        subject: Role::Node.subject(namespace),
+        object: format!("cache:{tenant}/{namespace}/{}", names::WORKLOADS),
+        action: "cache.write".to_owned(),
+    }]
+}
+
 /// One role assignment, as the control plane's grouping API has it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grouping {
@@ -149,7 +164,8 @@ fn is_felixd_subject(namespace: &str, subject: &str) -> bool {
 /// Checks what the control plane holds for `namespace` against
 /// [`policies`] and returns the rules still missing, plus [`trim_policies`]
 /// when `grant_trim`. Holding the trim rules is fine either way: `init`
-/// without the flag does not take them back. Any other rule under a felixd
+/// without the flag does not take them back. So is holding
+/// [`retired_policies`], which `init` no longer writes. Any other rule under a felixd
 /// role that is not in [`policies`] (a wider one, or another role) is an
 /// error, and so is any grouping that makes a felixd role inherit another
 /// role, or gives one principal two of the roles: the roles' separation
@@ -163,10 +179,12 @@ pub fn audit(
 ) -> Result<Vec<Policy>, String> {
     let mut wanted = policies(tenant, namespace);
     let trim = trim_policies(tenant, namespace);
+    let retired = retired_policies(tenant, namespace);
     for policy in held {
         if is_felixd_subject(namespace, &policy.subject)
             && !wanted.contains(policy)
             && !trim.contains(policy)
+            && !retired.contains(policy)
         {
             return Err(format!(
                 "{} holds {} on {}, which felixd does not grant it",

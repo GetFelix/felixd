@@ -337,7 +337,7 @@ stops no claim. `--replication-factor 1` is for a single development broker.
 | Resource | Kind | Key or name | Value | Written by |
 |---|---|---|---|---|
 | `sys.specs` | stream, 1 shard, `Quorum` | | spec records: workload id and spec. A record's offset is its version, so the stream is every workload's spec history | today `felixd run`; end state: admission ([Submitting work](#submitting-work)) |
-| `workloads` | cache | workload id | the latest spec record's spec and offset, and the state (`running`, `stopped`, `failed`): module hash, input stream, output stream, snapshot interval, fuel and memory limits | today `felixd run`, the owner on failure; end state: admission writes specs, the owner writes state |
+| `workloads` | cache | workload id | the latest spec record's spec and offset, and the state (`running` or `stopped`; `failed` only where a build before #238 wrote it): module hash, input stream, output stream, snapshot interval, fuel and memory limits | admission, and the operator for admission's own spec. A failure stays on the output stream (#238) |
 | `leases` | cache, TTL | workload id | owner node id, lease epoch (0 until the claim has taken one) | agents, with `cache_put_if` |
 | `epochs` | cache | workload id | the last lease epoch handed out | agents, with `cache_put_if` |
 | `nodes` | cache, TTL | node id | felixd version, `max_workloads`, workloads held | each agent |
@@ -634,16 +634,27 @@ from a later epoch. Everything below a later owner's claim is from earlier
 epochs, so the record lands only before any later owner has begun. A node
 frozen after the renewal, while another took over, therefore can't fail the
 workload the other node now runs: its append is refused and it finds the new
-owner's claim. The record names the spec version the workload failed under
-and the reason. `failed` in the spec follows from it, written with
-`cache_put_if` on that version, so a later edit is not overwritten. An owner
-that finds a failure record for its own spec version, while claiming or at
-its expected tail, writes `failed` into the spec instead of running, which
-covers a holder that crashed between the two writes. A failure record under
-an older spec version is from a run before `felixd run` wrote the spec
-again, and is passed over. The holder keeps renewing the lease until the
-failure is recorded, so a slow write doesn't let the lease lapse with the
-spec still `running`.
+owner's claim. The record names the spec version (the `workloads` cache
+version) the workload failed under and the reason, and it is the only place
+the failure is kept: no node writes the spec, which stays `running` (#238).
+No claim is ever appended after a failure for its spec, so the failure stays
+the last record until the spec is written again. An owner that finds a
+failure record for its own spec version or a later one, while claiming or at
+its expected tail, stops instead of running, and a node looks before it
+claims, so a failed workload costs no epoch on each node. Every node then
+leaves the workload alone until its spec changes or goes: the watch restarts
+the task under a new spec, and a node also looks every 30 s, to catch a
+rewrite of the same value at a later version. A failure record under an older
+spec version is from a run before the spec was written again, and is passed
+over. `felixd ps` reads the failure there. The holder keeps renewing the
+lease until the failure is recorded, so a slow write doesn't let the lease
+lapse before it lands.
+
+A node of a build before #238 still writes `failed` into the spec after the
+record, with the node role's old write on `workloads`. Every build reads that
+`failed` as before, so a cluster mid-upgrade agrees on which workloads failed.
+`felixd init` no longer grants that write, and does not take it back from a
+namespace that holds it ([Grants](#grants)).
 
 A workload that needs an operator is recorded the same way, with a
 needs-operator record instead of a failure, and the spec is left `running`
@@ -781,9 +792,12 @@ an undrain; nothing is moved back.
 machine with read grants sees the same thing and no node's own view goes into
 it. For each workload:
 
-- **State.** `stopped` and `failed`, with the class and reason, come from the
-  spec. The next two come from the last record on the output stream, and only
-  when it names the spec record the spec comes from. `needs-operator`, with the
+- **State.** `stopped` comes from the spec, and so does `failed` where a
+  build before #238 wrote it there. Otherwise `failed`, with the class and
+  reason, comes from the last record on the output stream when it is a
+  failure under the spec's cache version or a later one. The next two also
+  come from the last record, and only when it names the spec record the spec
+  comes from. `needs-operator`, with the
   reason and detail, when it is a needs-operator record. `degraded`, with the
   class, node and detail, when it is a degraded record: the holder gave up on
   the workload and no holder has written its claim record since. Otherwise `running` when a lease
@@ -1261,13 +1275,23 @@ reaches none of them.
 
 | Principal | May |
 |---|---|
-| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to every stream of the namespace (`wl.*.out`, `wl.*.snap`, `wl.*.merge`, `wl.*.placed`, and inputs too) and to `sys.facts`; write `leases`, `epochs`, `nodes`, and `workloads` to mark a workload failed. No control plane rights, and nothing else in `<namespace>.sys` |
+| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to every stream of the namespace (`wl.*.out`, `wl.*.snap`, `wl.*.merge`, `wl.*.placed`, and inputs too) and to `sys.facts`; write `leases`, `epochs` and `nodes`. No control plane rights, and nothing else in `<namespace>.sys` |
 | Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`. A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester but the shipped policy has no ownership rule, so any submitter can change or stop any workload that is not a system workload (`admission`, `scheduler`), whoever submitted it; a policy that lists requesters limits who may ask at all |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below). The one direct write left. Not written by `init` |
 | Operator (`felixd run` without admission, a system workload) | Read and write `workloads`, `sys.specs` and `modules`, and create streams and caches. Not written by `init` |
 | Viewer (`replay`, `check`, `ps`) | Read everything, including `sys.specs`, write nothing. Not written by `init`: `check` and `replay` still probe a stream's tail with a conditional publish |
 | Operator (`felixd drain`, `felixd undrain`) | Write `drains`; create it through the control plane. Not written by `init` |
+
+The node role's write on `workloads`, with which builds before #238 marked
+a workload failed, is not in the table either: `felixd init` no longer writes
+it, and a failure stays on the output stream. Running `init` on a namespace
+that holds it is not an error and does not take it back, because an older
+node still in the cluster needs it: without it, such a node that finds a
+failure retries the write for as long as it holds the lease. `init` prints a
+note while the rule is held. Once every node runs #238 or later, remove it with
+the control plane's RBAC API. Do not run a node of a build before #238 against
+a namespace that a later `init` set up.
 
 The node role's `stream.trim` is not in the table because `felixd init`
 leaves it out unless asked. (Admission's `stream.manage` includes trim, see
@@ -2190,8 +2214,9 @@ and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_L
 Built for the status records (#246): the fact fields `assignments` and
 `held_at`, and `assignments` in `nodes`. Not built yet: the node lag they
 bound in `ps`, `ps` showing an assignment offset that was trimmed as
-`trimmed`, the `workloads` writer change, and the
-TLA model. These rules fix what the scheduler and the agents
+`trimmed`, and the
+TLA model. Built for #238: only admission writes `workloads`, and a failure
+stays on the output stream. These rules fix what the scheduler and the agents
 may assume about each other before rebalancing, groups and moving a running
 workload are built on them. One thing does not change: the lease and the
 `publish_if` fence decide who owns a workload. Placement only decides who
@@ -2522,12 +2547,12 @@ Each system stream and cache has one kind of writer, and the grants say so
 | `wl.scheduler.out` | Node holding the `scheduler` lease | The epoch fence only; see below |
 | `leases`, `epochs`, `nodes` | Node | Grant |
 | `drains` | Operator | Grant |
-| `workloads` | Admission, nodes marking a workload failed, and `felixd init` for admission's own spec | Grant, for three kinds |
+| `workloads` | Admission, and `felixd init` for admission's own spec | Grant |
 
 Readers keep refusing a format they do not know, so a writer of another kind
 or build that gets past a grant still cannot be misread.
 
-Two rows do not meet the rule yet:
+One row does not meet the rule yet:
 
 - `wl.scheduler.out`. Its writer kind is the scheduler holder, but Felix
   grants allow only and name a stream or a whole namespace
@@ -2542,10 +2567,17 @@ Two rows do not meet the rule yet:
   behind any later scheduler claim, and before that agents would follow it.
   It can only steer who tries first, never make two owners, and every node is
   already trusted with the namespace's workloads.
-- `workloads`. Nodes write `state: failed` beside admission's specs. Proposed:
-  the failure stays where it is recorded, on `wl.<id>.out`, `ps` reads it
-  there, and only admission writes `workloads`, under a new format so an older
-  node that would still write `failed` is refused. That is a separate change.
+
+`workloads` met it with #238: the failure stays where it is recorded, on
+`wl.<id>.out`, `ps` reads it there, and only admission writes `workloads`.
+The proposal was to bump the cache format so an older node that would still
+write `failed` is refused. #238 does not: a node reading a format it does not
+know refuses the value, so a bump would stop every older node from running
+anything until the whole cluster was upgraded, and the specs already written
+would have to be written again. Instead every build still reads `failed`,
+which only an older node writes, and the grant is what keeps nodes out: `init`
+no longer gives it, and an operator removes it from a namespace that holds it
+once every node runs #238 or later.
 
 #### Failure cases
 

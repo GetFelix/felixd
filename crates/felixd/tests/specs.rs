@@ -77,7 +77,8 @@ async fn an_agent_refuses_a_spec_record_with_a_new_module_once_there_is_output()
     tokio::time::sleep(LEASE_TTL * 3).await;
     assert_eq!(t.outputs(OUTPUT).await.len(), 3, "the new module ran");
     let spec = t.spec().await;
-    assert_eq!(spec.state, WorkloadState::Running, "{:?}", spec.failure);
+    assert_eq!(spec.state, WorkloadState::Running);
+    assert_eq!(t.recorded_failure().await, None);
     assert_eq!(spec.module, module::hash(&window));
     // The agent refused before claiming, so no claim names the new spec.
     for (_, record) in t.read_all(OUTPUT).await {

@@ -62,7 +62,9 @@ pub struct WorkloadSpec {
     /// the same step.
     #[serde(default)]
     pub limits: Limits,
-    /// Why the workload failed. Set with [`WorkloadState::Failed`].
+    /// Why the workload failed. Set with [`WorkloadState::Failed`], which
+    /// only builds before #238 write: a failure now stays on the output
+    /// stream.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -133,6 +135,9 @@ fn default_snapshot_fuel() -> u64 {
 pub enum WorkloadState {
     Running,
     Stopped,
+    /// Written by nodes of builds before #238, which marked a failed
+    /// workload here. Still read so a cluster mid-upgrade agrees; no build
+    /// since writes it, and a failure is now read from the output stream.
     Failed,
 }
 
@@ -211,7 +216,8 @@ impl WorkloadSpec {
     }
 
     /// Whether the cache value `self` says what `record` does. The state may
-    /// have moved on to `failed`, which only the cache holds.
+    /// have moved on to `failed`, which only the cache holds, where a build
+    /// before #238 wrote it.
     pub fn matches_record(&self, record: &WorkloadSpec) -> bool {
         let mut cached = self.clone();
         if cached.state == WorkloadState::Failed {
