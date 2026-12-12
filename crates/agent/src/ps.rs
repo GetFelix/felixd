@@ -7,6 +7,7 @@ use anyhow::Result;
 use felixd_core::lease::Lease;
 use felixd_core::node::{self, Drain, NodeInfo};
 use felixd_core::placement::{Authority, PlacementRecord};
+use felixd_core::schedule::{HeldClaim, NodeFact};
 use felixd_core::spec::{Group, WorkloadSpec, WorkloadState};
 use felixd_core::status::{self, Found, State};
 use felixd_core::{merge, names, output};
@@ -25,6 +26,17 @@ const DIVERGENCE_LOOK: u64 = 8;
 /// the holder's placement record. A node writing records without claims
 /// could push it further back; `felixd check` reports those.
 const PLACED_LOOK: u64 = 8;
+/// How many records back from the tail of `sys.facts` `ps` looks for each
+/// node's latest fact. Every node appends one at least every
+/// `--facts-every-ms`, so this covers many nodes over many intervals; a node
+/// whose fact is further back shows as not yet reported.
+const FACTS_LOOK: u64 = 4096;
+/// How many `sys.facts` records `ps` reads in one step back.
+const FACTS_PAGE: u64 = 256;
+/// How long after an assignment lands a node's fact must be appended to
+/// count against it, in microseconds. A fact appended sooner may have been
+/// built before the node could read the assignment.
+pub const REPORT_AFTER_MICROS: u64 = 1_000_000;
 
 /// What `felixd ps` shows.
 #[derive(Debug)]
@@ -122,6 +134,13 @@ pub struct Workload {
     /// assignment it acted on. Read from the placement record, so it is what
     /// was recorded, not what the node believes now.
     pub held_at: Option<HeldAt>,
+    /// The `sys.specs` offset of the spec record in force, from the
+    /// `workloads` cache.
+    pub spec_record: Option<u64>,
+    /// The spec record the holder's claim names, as the holder's latest fact
+    /// reports it for the lease's epoch. `None` when no such fact was read,
+    /// as from a node of an older build.
+    pub claim_spec: Option<u64>,
     /// The output stream's next offset.
     pub outputs: u64,
     /// The epoch of the last record on the output stream.
@@ -137,6 +156,16 @@ pub struct Workload {
     pub steps: Option<Position>,
     /// Why some of the above could not be read.
     pub unread: Option<String>,
+}
+
+impl Workload {
+    /// The spec record the holder's claim names and the newer one in force,
+    /// when the holder runs a stale spec.
+    pub fn stale_spec(&self) -> Option<(u64, u64)> {
+        let claim = self.claim_spec?;
+        let in_force = self.spec_record?;
+        (claim < in_force).then_some((claim, in_force))
+    }
 }
 
 /// The claim a workload is held at.
@@ -238,9 +267,92 @@ pub struct Node {
     pub mark: Option<Drain>,
     /// How many live leases name it.
     pub leases: usize,
+    /// The newest assignment in force that names it, while a scheduler runs.
+    pub newest_assignment: Option<Landed>,
+    /// Its latest fact on `sys.facts`, if `ps` found one near the tail.
+    pub reported: Option<Reported>,
+}
+
+/// An assignment on `wl.scheduler.out` and when it landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landed {
+    pub offset: u64,
+    /// When it was appended, in microseconds since the Unix epoch.
+    pub landed_micros: u64,
+}
+
+/// What a node's latest fact says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reported {
+    /// When the fact was appended, in microseconds since the Unix epoch.
+    pub appended_micros: u64,
+    /// The next `wl.scheduler.out` offset the node had not read. `None` from
+    /// a build that does not report it.
+    pub assignments: Option<u64>,
+    /// The spec record and claim epoch of each workload it held.
+    pub held_at: BTreeMap<String, HeldClaim>,
+}
+
+/// Whether a node has read the newest assignment naming it, by its facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// No assignment in force names the node, or no scheduler runs.
+    Unassigned,
+    /// Its latest fact reports reading past the newest assignment naming it.
+    Current,
+    /// A fact it appended at least [`REPORT_AFTER_MICROS`] after that
+    /// assignment landed still reports `assignments` at or below it.
+    Lagging,
+    /// No fact appended that long after the assignment landed was found:
+    /// one comes within the node's facts interval or at its next claim or
+    /// release.
+    NotYetReported,
+    /// Its latest fact does not report `assignments`: a node of an older
+    /// build.
+    Unknown,
+}
+
+impl Reading {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reading::Unassigned => "-",
+            Reading::Current => "current",
+            Reading::Lagging => "lagging",
+            Reading::NotYetReported => "not-yet-reported",
+            Reading::Unknown => "unknown",
+        }
+    }
+}
+
+/// Where a node stands on `newest`, the newest assignment naming it, by its
+/// latest fact. An `assignments` past the offset settles it whenever the fact
+/// was appended; one at or below it counts only from a fact appended at
+/// least [`REPORT_AFTER_MICROS`] after the assignment landed.
+pub(crate) fn reading(newest: Option<Landed>, reported: Option<&Reported>) -> Reading {
+    let Some(newest) = newest else {
+        return Reading::Unassigned;
+    };
+    let Some(reported) = reported else {
+        return Reading::NotYetReported;
+    };
+    let Some(read_to) = reported.assignments else {
+        return Reading::Unknown;
+    };
+    if read_to > newest.offset {
+        Reading::Current
+    } else if reported.appended_micros < newest.landed_micros.saturating_add(REPORT_AFTER_MICROS) {
+        Reading::NotYetReported
+    } else {
+        Reading::Lagging
+    }
 }
 
 impl Node {
+    /// Whether the node has read the newest assignment naming it.
+    pub fn reading(&self) -> Reading {
+        reading(self.newest_assignment, self.reported.as_ref())
+    }
+
     /// Whether the node has said that it read its mark and has no claim
     /// under way. A node of an older build, or one that cannot read
     /// `drains`, never does.
@@ -297,6 +409,8 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
             held_at: None,
             holder,
             holder_draining,
+            spec_record: None,
+            claim_spec: None,
             outputs: 0,
             last_epoch: None,
             divergence: None,
@@ -306,6 +420,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
         };
         match WorkloadSpec::decode(&value) {
             Ok(spec) => {
+                workload.spec_record = spec.record;
                 if let Err(error) = read_streams(&felix, &spec, &mut workload).await {
                     workload.unread = Some(format!("{error:#}"));
                 }
@@ -344,6 +459,31 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
     }
     for lease in leases.values() {
         node_entry(&mut nodes, &lease.owner).leases += 1;
+    }
+    let wanted: BTreeSet<String> = nodes.keys().cloned().collect();
+    let mut facts = latest_facts(&felix, &wanted).await?;
+    if scheduled {
+        let mut landed = HashMap::new();
+        for (node, offset) in newest_assignments(&followed) {
+            let landed_micros = match landed.get(&offset) {
+                Some(&micros) => micros,
+                None => {
+                    let micros = landed_at(&felix, offset).await?;
+                    landed.insert(offset, micros);
+                    micros
+                }
+            };
+            node_entry(&mut nodes, &node).newest_assignment = Some(Landed {
+                offset,
+                landed_micros,
+            });
+        }
+    }
+    for workload in &mut workloads {
+        workload.claim_spec = claim_spec(workload.holder.as_ref(), &workload.id, &facts);
+    }
+    for node in nodes.values_mut() {
+        node.reported = facts.remove(&node.id);
     }
     let groups = group_reports(&declared, &leases, &followed);
     Ok(Report {
@@ -399,7 +539,105 @@ fn node_entry<'a>(nodes: &'a mut BTreeMap<String, Node>, id: &str) -> &'a mut No
         draining: false,
         mark: None,
         leases: 0,
+        newest_assignment: None,
+        reported: None,
     })
+}
+
+/// The `wl.scheduler.out` offset of the newest assignment in force naming
+/// each node, by node, from the table and the group placements.
+pub(crate) fn newest_assignments(followed: &assignments::Followed) -> BTreeMap<String, u64> {
+    let mut newest: BTreeMap<String, u64> = BTreeMap::new();
+    let placed = followed.table.values().map(|p| (&p.node, p.offset));
+    let grouped = followed
+        .groups
+        .values()
+        .flat_map(|g| g.members.values().map(move |node| (node, g.offset)));
+    for (node, offset) in placed.chain(grouped) {
+        let entry = newest.entry(node.clone()).or_insert(offset);
+        *entry = (*entry).max(offset);
+    }
+    newest
+}
+
+/// When the scheduler output at `offset` was appended. The stream is never
+/// trimmed, so the record is there.
+async fn landed_at(felix: &Felix, offset: u64) -> Result<u64> {
+    let stream = names::output_stream(names::SCHEDULER);
+    let records = felix.read_range(&stream, offset, offset + 1).await?;
+    let record = records
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no record at {stream}:{offset}"))?;
+    Ok(record.timestamp_micros)
+}
+
+/// The latest fact of each node in `wanted`, looking back up to
+/// [`FACTS_LOOK`] records from the tail of `sys.facts`.
+async fn latest_facts(
+    felix: &Felix,
+    wanted: &BTreeSet<String>,
+) -> Result<HashMap<String, Reported>> {
+    let mut found = HashMap::new();
+    let Some(tail) = felix.read_tail_if_exists(names::FACTS).await? else {
+        return Ok(found);
+    };
+    let floor = tail.saturating_sub(FACTS_LOOK);
+    let mut end = tail;
+    while end > floor && found.len() < wanted.len() {
+        let from = end.saturating_sub(FACTS_PAGE).max(floor);
+        let (records, ended) = felix.read_back(names::FACTS, from, end).await?;
+        fold_facts(
+            records
+                .iter()
+                .rev()
+                .map(|r| (r.timestamp_micros, &r.payload[..])),
+            wanted,
+            &mut found,
+        );
+        if ended {
+            break;
+        }
+        end = from;
+    }
+    Ok(found)
+}
+
+/// Adds the first fact of each node in `wanted` not yet in `found`, from
+/// `newest_first` records of `sys.facts` with their append times. Records
+/// that do not decode are skipped.
+pub(crate) fn fold_facts<'a>(
+    newest_first: impl Iterator<Item = (u64, &'a [u8])>,
+    wanted: &BTreeSet<String>,
+    found: &mut HashMap<String, Reported>,
+) {
+    for (appended_micros, payload) in newest_first {
+        let Ok(fact) = NodeFact::decode(payload) else {
+            continue;
+        };
+        if !wanted.contains(&fact.node) || found.contains_key(&fact.node) {
+            continue;
+        }
+        found.insert(
+            fact.node,
+            Reported {
+                appended_micros,
+                assignments: fact.assignments,
+                held_at: fact.held_at,
+            },
+        );
+    }
+}
+
+/// The spec record the claim of `holder` on workload `id` names, as the
+/// holder's latest fact reports it for the lease's epoch.
+pub(crate) fn claim_spec(
+    holder: Option<&Lease>,
+    id: &str,
+    facts: &HashMap<String, Reported>,
+) -> Option<u64> {
+    let lease = holder?;
+    let claim = facts.get(&lease.owner)?.held_at.get(id)?;
+    (claim.epoch == lease.epoch).then_some(claim.spec)
 }
 
 /// The placement record of the claim at `epoch`. It is near the tail: one
