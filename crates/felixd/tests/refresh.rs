@@ -67,6 +67,8 @@ async fn an_agent_with_only_a_refresh_token_refreshes_and_runs() {
     let first_refresh = read(&refresh_file);
     let module = t.submit("counter", &["--snapshot-every", "5"]).await;
 
+    let out = File::create(&log).unwrap();
+    let err = out.try_clone().unwrap();
     let ttl = LEASE_TTL.as_millis().to_string();
     let child = t
         .felixd(&["agent", "--node-id", "refresher", "--lease-ttl-ms", &ttl])
@@ -74,7 +76,9 @@ async fn an_agent_with_only_a_refresh_token_refreshes_and_runs() {
         .arg(&refresh_file)
         .env("FELIX_AUTH_TOKEN_FILE", &token_file)
         .env("RUST_LOG", "debug")
-        .stderr(File::create(&log).unwrap())
+        // felixd logs to stdout; stderr carries a panic.
+        .stdout(out)
+        .stderr(err)
         .spawn()
         .expect("start felixd agent");
     let mut agent = common::Agent::new(child, "refresher");
@@ -147,14 +151,17 @@ async fn an_agent_with_no_usable_token_exits() {
         .arg("--refresh-token-file")
         .arg(&refresh_file)
         .env("FELIX_AUTH_TOKEN_FILE", dir.join("node.jwt"))
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let logged = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("no usable node token"), "{stderr}");
     assert!(stderr.contains("403"), "{stderr}");
     assert!(!stderr.contains("not-a-refresh-token"), "{stderr}");
+    assert!(!logged.contains("not-a-refresh-token"), "{logged}");
     assert_eq!(read(&refresh_file), "not-a-refresh-token");
     assert!(!dir.join("node.jwt").exists());
 }
