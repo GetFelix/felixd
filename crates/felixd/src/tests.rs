@@ -185,3 +185,25 @@ fn only_the_agent_takes_a_refresh_token() {
     // A command that runs once never spends the chain the agent relies on.
     assert!(parse(&["ps"]).is_err());
 }
+
+/// `felixd run` leaves its settings unset when they are not given, so an
+/// upgrade can keep the spec's (#220). Its help still names the defaults a
+/// new workload gets; this keeps those numbers true.
+#[test]
+fn run_names_the_defaults_it_no_longer_fills_in() {
+    let mut cli = <Cli as clap::CommandFactory>::command();
+    let run = cli.find_subcommand_mut("run").expect("run");
+    let help = run.render_long_help().to_string();
+    let limits = felixd_runtime::Limits::default();
+    for default in [
+        felixd_core::spec::DEFAULT_SNAPSHOT_EVERY,
+        limits.fuel_per_call,
+        limits.max_memory_bytes,
+        limits.snapshot_fuel,
+    ] {
+        assert!(
+            help.contains(&format!("Default {default}")),
+            "help does not name the default {default}"
+        );
+    }
+}

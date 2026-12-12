@@ -53,7 +53,8 @@ async fn written(t: &common::TestFelix, outputs: usize) -> Vec<u64> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_module_takes_over_at_the_input_the_spec_names() {
     let Some(t) = test_felix().await else { return };
-    t.submit("counter", &["--snapshot-every", "5"]).await;
+    t.submit("counter", &["--snapshot-every", "5", "--fuel", "40000000"])
+        .await;
     // The spec names input offsets, and Felix 0.8 may start a new stream
     // past 0, so the 21st input is at `i0 + 20`.
     let i0 = t.first_offset(INPUT).await;
@@ -68,16 +69,15 @@ async fn a_module_takes_over_at_the_input_the_spec_names() {
     let behind = t.run(ID, &changed, INPUT, &["--upgrade-at", &offset(10)]);
     assert!(!behind.success());
 
-    // `felixd run` writes the whole spec, so the cadence is given again.
+    // An upgrade names only the module, and keeps the cadence and limits
+    // the workload was submitted with.
     assert!(
-        t.run(
-            ID,
-            &changed,
-            INPUT,
-            &["--upgrade-at", &offset(20), "--snapshot-every", "5"]
-        )
-        .success()
+        t.run(ID, &changed, INPUT, &["--upgrade-at", &offset(20)])
+            .success()
     );
+    let upgraded = t.spec().await;
+    assert_eq!(upgraded.snapshot_every, 5);
+    assert_eq!(upgraded.limits.fuel_per_call, 40_000_000);
     t.publish_all(INPUT, (15..30).map(count)).await;
     assert_eq!(written(&t, 30).await, totals(30, 20));
     snapshot_from(&t, i0 + 20).await;
@@ -173,16 +173,20 @@ async fn an_owner_on_the_old_spec_snapshots_nothing_once_an_upgrade_is_on_the_wa
     );
 
     // The spec that names an upgrade is written after the record, so its
-    // owner snapshots again.
+    // owner snapshots again. A setting the upgrade names replaces the
+    // spec's, and the rest are kept.
     assert!(
         t.run(
             ID,
             &changed,
             INPUT,
-            &["--upgrade-at", &offset(40), "--snapshot-every", "5"]
+            &["--upgrade-at", &offset(40), "--snapshot-fuel", "600000000"]
         )
         .success()
     );
+    let upgraded = t.spec().await;
+    assert_eq!(upgraded.snapshot_every, 5);
+    assert_eq!(upgraded.limits.snapshot_fuel, 600_000_000);
     t.publish_all(INPUT, (30..50).map(count)).await;
     assert_eq!(written(&t, 50).await, totals(50, 40));
     snapshot_from(&t, i0 + 40).await;

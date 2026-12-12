@@ -29,14 +29,8 @@ pub struct Submission {
     pub module: Vec<u8>,
     /// One stream, or several merged through a merge log.
     pub inputs: Vec<String>,
-    pub snapshot_every: u64,
-    pub snapshot_every_ms: Option<u64>,
-    pub keep_snapshots: Option<u32>,
-    /// How many takeovers in a row without progress the spec allows.
-    pub restart_intensity: Option<RestartIntensity>,
-    pub limits: Limits,
-    /// Workloads placed together with this one or not at all.
-    pub group: Option<Group>,
+    /// The spec's settings, as far as the submission names them.
+    pub named: Named,
     pub replication_factor: u32,
     /// Replace the workload's module with `module` from this input on, and
     /// keep running its earlier inputs under the old one.
@@ -49,14 +43,70 @@ impl Submission {
             id: id.to_owned(),
             module,
             inputs: vec![input.to_owned()],
-            snapshot_every: DEFAULT_SNAPSHOT_EVERY,
-            snapshot_every_ms: None,
-            keep_snapshots: None,
-            restart_intensity: None,
-            limits: Limits::default(),
-            group: None,
+            named: Named::default(),
             replication_factor: DEFAULT_REPLICATION_FACTOR,
             upgrade_at: None,
+        }
+    }
+}
+
+/// The spec settings a submission names. Each `None` was left out: a run
+/// that is not an upgrade takes the default for it, and an upgrade keeps
+/// what the spec it replaces has, so an operator who means to change only
+/// the module changes nothing else (#220). An upgrade cannot unset an
+/// optional setting; a run of the module the workload runs now, without
+/// `upgrade_at`, writes every setting from the command.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    pub snapshot_every: Option<u64>,
+    pub snapshot_every_ms: Option<u64>,
+    pub keep_snapshots: Option<u32>,
+    /// How many takeovers in a row without progress the spec allows.
+    pub restart_intensity: Option<RestartIntensity>,
+    pub fuel_per_call: Option<u64>,
+    pub max_memory_bytes: Option<u64>,
+    pub snapshot_fuel: Option<u64>,
+    /// Workloads placed together with this one or not at all.
+    pub group: Option<Group>,
+}
+
+/// The settings a spec gets from a submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub snapshot_every: u64,
+    pub snapshot_every_ms: Option<u64>,
+    pub keep_snapshots: Option<u32>,
+    pub restart_intensity: Option<RestartIntensity>,
+    pub limits: Limits,
+    pub group: Option<Group>,
+}
+
+impl Named {
+    /// The settings named here, and the rest from `kept`, the spec an
+    /// upgrade replaces, or the defaults when there is none.
+    pub fn over(&self, kept: Option<&WorkloadSpec>) -> Resolved {
+        let limits = kept.map_or_else(Limits::default, |k| k.limits);
+        Resolved {
+            snapshot_every: self
+                .snapshot_every
+                .or(kept.map(|k| k.snapshot_every))
+                .unwrap_or(DEFAULT_SNAPSHOT_EVERY),
+            snapshot_every_ms: self
+                .snapshot_every_ms
+                .or(kept.and_then(|k| k.snapshot_every_ms)),
+            keep_snapshots: self.keep_snapshots.or(kept.and_then(|k| k.keep_snapshots)),
+            restart_intensity: self
+                .restart_intensity
+                .or(kept.and_then(|k| k.restart_intensity)),
+            limits: Limits {
+                fuel_per_call: self.fuel_per_call.unwrap_or(limits.fuel_per_call),
+                max_memory_bytes: self.max_memory_bytes.unwrap_or(limits.max_memory_bytes),
+                snapshot_fuel: self.snapshot_fuel.unwrap_or(limits.snapshot_fuel),
+            },
+            group: self
+                .group
+                .clone()
+                .or_else(|| kept.and_then(|k| k.group.clone())),
         }
     }
 }
@@ -68,7 +118,7 @@ impl Submission {
 pub async fn submit(settings: &Settings, submission: Submission) -> Result<String> {
     names::validate_id(&submission.id)?;
     validate_inputs(&submission.id, &submission.inputs)?;
-    if let Some(group) = &submission.group {
+    if let Some(group) = &submission.named.group {
         validate_group(&submission.id, group)?;
     }
     if let Some(why) =
@@ -80,19 +130,17 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         .map_err(|e| anyhow!("{e}"))?
         .compile(&submission.module)
         .map_err(|e| anyhow!("{e}"))?;
-    if submission.snapshot_every == 0 {
+    let named = &submission.named;
+    if named.snapshot_every == Some(0) {
         bail!("snapshot_every must be at least 1");
     }
-    if submission.keep_snapshots == Some(0) {
+    if named.keep_snapshots == Some(0) {
         bail!("keep_snapshots must be at least 1");
     }
-    if submission.snapshot_every_ms == Some(0) {
+    if named.snapshot_every_ms == Some(0) {
         bail!("snapshot_every_ms must be at least 1");
     }
-    if submission
-        .restart_intensity
-        .is_some_and(|r| r.window_ms == 0)
-    {
+    if named.restart_intensity.is_some_and(|r| r.window_ms == 0) {
         bail!("the restart intensity window must be at least 1 ms");
     }
     let kind = StreamKind {
@@ -128,18 +176,23 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     let previous = previous_spec(&felix, &submission.id).await?;
     let (module, upgrades, checked) =
         modules_for(&felix, &submission, &hash, previous.as_ref()).await?;
+    // `modules_for` refuses an upgrade with no spec to replace.
+    let kept = previous
+        .as_ref()
+        .filter(|_| submission.upgrade_at.is_some());
+    let settings = submission.named.over(kept);
     let mut spec = WorkloadSpec {
         module,
         inputs: submission.inputs,
         output,
-        snapshot_every: submission.snapshot_every,
-        snapshot_every_ms: submission.snapshot_every_ms,
-        keep_snapshots: submission.keep_snapshots,
-        restart_intensity: submission.restart_intensity,
+        snapshot_every: settings.snapshot_every,
+        snapshot_every_ms: settings.snapshot_every_ms,
+        keep_snapshots: settings.keep_snapshots,
+        restart_intensity: settings.restart_intensity,
         upgrades,
         state: WorkloadState::Running,
-        group: submission.group,
-        limits: submission.limits,
+        group: settings.group,
+        limits: settings.limits,
         failure: None,
         record: None,
     };
@@ -313,3 +366,6 @@ async fn has_records(felix: &Felix, stream: &str) -> Result<bool> {
     let tail = felix.tail(stream).await?;
     Ok(felix.last_record(stream, tail).await?.is_some())
 }
+
+#[cfg(test)]
+mod tests;
