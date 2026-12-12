@@ -335,8 +335,17 @@ async fn a_gap_longer_than_one_write_is_merged_in_several() {
     })
     .await;
     t.publish_all(ORDERS, [meta(), meta(), meta()]).await;
-    t.publish_all(PAYMENTS, [meta(), meta()]).await;
-    assert_merged(&t, &module, 6).await;
+    // The fault drops offset `first` on every input. A dropped delivery is
+    // read back only when a later one on the same input arrives, so
+    // `payments` must not end at `first`. A stream's first record need not
+    // be at offset 0 (a new leader's first offset can hold no event), so two
+    // records on `payments` can end at `first` when `orders` started later.
+    let mut payments = 0;
+    while payments < 2 || t.felix.tail(PAYMENTS).await.unwrap() <= first + 1 {
+        t.publish_all(PAYMENTS, [meta()]).await;
+        payments += 1;
+    }
+    assert_merged(&t, &module, 4 + payments).await;
 }
 
 /// The holder is frozen after reading the merge log's tail, before its
