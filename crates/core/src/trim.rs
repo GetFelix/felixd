@@ -76,13 +76,15 @@ pub enum Owned {
 }
 
 /// The floors a holder has already deleted below, on the streams it owns, on
-/// its `.out` and on `sys.facts`. Zero where it has deleted nothing.
+/// its `.out` and `.placed` and on `sys.facts`. Zero where it has deleted
+/// nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Deleted {
     pub snap_floor: u64,
     pub merge_floor: u64,
     pub facts_floor: u64,
     pub out_floor: u64,
+    pub placed_floor: u64,
 }
 
 impl Trim {
