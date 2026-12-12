@@ -2819,8 +2819,11 @@ running agent. The broker and control plane token files are read again each
 time a token is used, so an operator rotates a credential in place and the
 agent keeps its leases; a file caught missing or half written keeps the
 previous token. Brokers are addressed by `ip:port` or `host:port`, and a name
-is resolved again when no known broker answers. Per-lease tokens are not built;
-see below.
+is resolved again when no known broker answers. felixd presents a client
+certificate to the brokers and to the control plane when given one (#275), so a
+broker that binds tokens to certificates refuses a copied token on another
+machine; the certificate files are read again for each new connection, like
+the token files. Per-lease tokens are not built; see below.
 
 - **Secrets never enter the log.** A workload names a credential in an effect
   request; the executor resolves the name through a credential agent on its

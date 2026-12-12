@@ -22,6 +22,13 @@ wasmparser = { version = "=0.262.0", default-features = false, features = ["std"
 anyhow = "=1.0.104"
 bytes = "=1.12.1"
 felix-client = { git = "https://github.com/GetFelix/felix", rev = "82b71c58d63693751a2dd4f74b8c6e7c4608fb60" }
+# The same commit as felix-client, for the ALPN felixd offers when it builds the
+# brokers' TLS itself.
+felix-wire = { git = "https://github.com/GetFelix/felix", rev = "82b71c58d63693751a2dd4f74b8c6e7c4608fb60" }
+# The versions felix-client already uses.
+quinn = { version = "=0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-platform-verifier = "=0.7.1"
 sha2 = "=0.10.9"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "=0.1.44"

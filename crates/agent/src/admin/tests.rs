@@ -120,7 +120,9 @@ fn settings_at(url: String) -> Settings {
         namespace: "ns".into(),
         token: crate::settings::Secret::new("t").into(),
         ca_file: None,
+        client_cert: None,
         controlplane_url: url,
+        controlplane_tls: Default::default(),
         controlplane_token: Some(crate::settings::Secret::new("c").into()),
     }
 }

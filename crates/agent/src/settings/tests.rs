@@ -13,7 +13,9 @@ fn settings() -> Settings {
         namespace: "default".into(),
         token: Secret::new(TOKEN).into(),
         ca_file: None,
+        client_cert: None,
         controlplane_url: "http://127.0.0.1:8443".into(),
+        controlplane_tls: Default::default(),
         controlplane_token: Some(Secret::new(CP_TOKEN).into()),
     }
 }

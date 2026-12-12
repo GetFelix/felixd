@@ -270,18 +270,6 @@ fn says_already_exists(body: &str) -> bool {
     message.contains("already exists") && !message.contains("was deleted")
 }
 
-/// The process's one HTTP agent, so calls in a row reuse a connection instead
-/// of opening one each.
-fn agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .into()
-    })
-}
-
 /// Calls `/v1/tenants/{tenant}/{path}` with the control plane token, and
 /// returns the status and body.
 async fn call(
@@ -302,8 +290,8 @@ async fn call(
         settings.tenant,
         path
     );
+    let agent = settings.controlplane_tls.agent()?;
     tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
-        let agent = agent();
         let sent = match body {
             Some(body) => agent
                 .post(&url)
