@@ -23,6 +23,7 @@ pin() {
 }
 
 pin Cargo.toml 'felix-client = "={V}"'
+pin Cargo.toml 'felix-wire = "={V}"'
 for f in deploy/compose.yaml tests/felix/compose.yaml tests/felix/cluster.yaml; do
   pin "$f" '${FELIX_VERSION:-{V}}'
 done

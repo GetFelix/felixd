@@ -667,7 +667,8 @@ dependencies = [
 [[package]]
 name = "felix-client"
 version = "0.8.0-preview.3"
-source = "git+https://github.com/GetFelix/felix?rev=82b71c58d63693751a2dd4f74b8c6e7c4608fb60#82b71c58d63693751a2dd4f74b8c6e7c4608fb60"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "237ee87c6730932e439615276330d1db17e73799d2761ada6084d44ce74a9022"
 dependencies = [
  "ahash",
  "anyhow",
@@ -692,7 +693,8 @@ dependencies = [
 [[package]]
 name = "felix-transport"
 version = "0.8.0-preview.3"
-source = "git+https://github.com/GetFelix/felix?rev=82b71c58d63693751a2dd4f74b8c6e7c4608fb60#82b71c58d63693751a2dd4f74b8c6e7c4608fb60"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48ef6ce2778ca96b1d025b4a7fc406296c8ef0da04a38b7433cc6e72b66bfd57"
 dependencies = [
  "anyhow",
  "libc",
@@ -707,7 +709,8 @@ dependencies = [
 [[package]]
 name = "felix-wire"
 version = "0.8.0-preview.3"
-source = "git+https://github.com/GetFelix/felix?rev=82b71c58d63693751a2dd4f74b8c6e7c4608fb60#82b71c58d63693751a2dd4f74b8c6e7c4608fb60"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dfd418756ae544917be0dc3b67d76be4c5cb30a8819e2c01b14c165a111cc07"
 dependencies = [
  "base64",
  "bytes",
