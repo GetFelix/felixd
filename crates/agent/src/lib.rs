@@ -44,6 +44,7 @@ pub mod ps;
 pub mod replay;
 pub mod settings;
 pub mod submit;
+pub mod tls;
 
 mod faults;
 mod input;

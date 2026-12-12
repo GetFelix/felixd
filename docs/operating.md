@@ -100,12 +100,25 @@ those that never call the control plane.
 | `FELIX_NAMESPACE` | `--namespace` | The namespace for felixd's streams and caches (`default`) |
 | `FELIX_AUTH_TOKEN_FILE` | `--token-file` | File holding the broker token |
 | `FELIX_CA_FILE` | `--ca-file` | PEM file to trust for the brokers' certificate. The platform roots are used when left out |
+| `FELIX_CLIENT_CERT_FILE` | `--client-cert-file` | PEM certificate chain, leaf first, to present to the brokers. Needed when the brokers require a client certificate, and with `FELIX_TLS_CLIENT_CERT_BIND_SUBJECT=true` it must be issued to the token's subject. Set both or neither |
+| `FELIX_CLIENT_KEY_FILE` | `--client-key-file` | PEM private key for that certificate |
 | `FELIX_CONTROLPLANE_URL` | `--controlplane-url` | The control plane, such as `http://felix-controlplane:8443` |
+| `FELIX_CONTROLPLANE_CA` | `--controlplane-ca-file` | PEM file to trust for an `https` control plane, and nothing else. Mozilla's roots are used when left out. `FELIX_CA_FILE` does not apply to the control plane |
+| `FELIX_CONTROLPLANE_CLIENT_CERT` | `--controlplane-client-cert-file` | PEM certificate chain to present to the control plane, for one with a client CA. Set both or neither |
+| `FELIX_CONTROLPLANE_CLIENT_KEY` | `--controlplane-client-key-file` | PEM private key for that certificate |
 | `FELIX_CONTROLPLANE_TOKEN_FILE` | `--controlplane-token-file` | File holding the control plane token. Needed by whatever creates streams and caches: `init`, `drain`, `run` without admission, and the agent that runs admission. `run` through admission, `undrain`, `ps`, `check`, `replay` and other agents do not need it |
 
 Tokens are read from files only, never from arguments or the environment, and are read again each
 time they are used. Replace the file in place to rotate a token; an agent keeps its leases. A file
 caught empty or half written keeps the previous token. felixd never writes a token to a log.
+
+Client certificates work the same way. The variable names are `felixctl`'s. The files must be readable,
+and the key must match the certificate, when felixd starts. After that they are read again for each new
+connection, so a certificate renewed in place is presented without a restart; connections already open
+keep the one they were opened with, and felixd does not resume a broker's TLS session made with an
+older certificate. A read that fails, or finds a key that does not match the certificate (a renewal
+caught between writing the two files), keeps the previous pair and logs the file names, never the
+contents.
 
 `RUST_LOG` sets the log level (`felixd=info,felixd_agent=info` by default).
 

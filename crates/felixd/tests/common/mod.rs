@@ -70,7 +70,9 @@ pub(crate) async fn test_felix_in(namespace: Option<&str>) -> Option<TestFelix> 
         ),
         token: read("FELIX_AUTH_TOKEN_FILE").into(),
         ca_file: Some(PathBuf::from(var("FELIX_CA_FILE"))),
+        client_cert: None,
         controlplane_url: var("FELIX_CONTROLPLANE_URL"),
+        controlplane_tls: Default::default(),
         controlplane_token: Some(read("FELIX_CONTROLPLANE_TOKEN_FILE").into()),
     };
     felixd_agent::admin::ensure_namespace(&settings)

@@ -129,3 +129,32 @@ fn a_broker_without_a_usable_port_is_refused() {
         assert!(brokers(bad).is_err(), "{bad} was accepted");
     }
 }
+
+#[test]
+fn a_client_certificate_needs_its_key_and_the_other_way_round() {
+    let parse = |extra: &[&str]| {
+        let mut args = vec![
+            "felixd",
+            "agent",
+            "--brokers=127.0.0.1:5000",
+            "--tenant=t",
+            "--token-file=t.jwt",
+            "--controlplane-url=https://127.0.0.1",
+        ];
+        args.extend(extra);
+        Cli::try_parse_from(args)
+    };
+    assert!(parse(&["--client-cert-file=c.pem", "--client-key-file=c.key"]).is_ok());
+    assert!(parse(&["--client-cert-file=c.pem"]).is_err());
+    assert!(parse(&["--client-key-file=c.key"]).is_err());
+    let control_plane = [
+        "--controlplane-ca-file=ca.pem",
+        "--controlplane-client-cert-file=c.pem",
+        "--controlplane-client-key-file=c.key",
+    ];
+    assert!(parse(&control_plane).is_ok());
+    assert!(parse(&control_plane[..2]).is_err());
+    assert!(parse(&[control_plane[0], control_plane[2]]).is_err());
+    // A CA alone is fine: it only changes what is trusted.
+    assert!(parse(&control_plane[..1]).is_ok());
+}

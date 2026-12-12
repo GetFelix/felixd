@@ -9,7 +9,7 @@ use bytes::Bytes;
 use felix_client::{
     AckMode, BrokerError, CacheCondition, CacheConditionResult, Client, ClientConfig,
     ConditionalTrim, ConditionalWrite, CursorErrorReason, ErrorCode, ReconnectPolicy,
-    StartPosition, StreamRecord, SubscribeCursorError, VersionedValue, root_store_from_pem_file,
+    StartPosition, StreamRecord, SubscribeCursorError, VersionedValue,
 };
 
 use felixd_core::names;
@@ -55,12 +55,11 @@ pub enum Lookup {
 
 impl Felix {
     pub async fn connect(settings: &Settings) -> Result<Felix> {
-        let roots = match &settings.ca_file {
-            Some(path) => Some(Arc::new(root_store_from_pem_file(path)?)),
-            None => None,
-        };
         names::validate_namespace(&settings.namespace)?;
-        let quinn = felix_client::quic_client_config(roots, true)?;
+        let quinn = crate::tls::broker_quic_config(
+            settings.ca_file.as_deref(),
+            settings.client_cert.as_ref(),
+        )?;
         let config = ClientConfig {
             auth_tenant_id: Some(settings.tenant.clone()),
             // The provider is asked on every stream open, so a rotated token

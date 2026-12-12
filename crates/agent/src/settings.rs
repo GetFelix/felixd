@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use felix_client::{Seed, TokenFuture, TokenProvider};
 
+use crate::tls::{ClientCert, ControlPlaneTls};
+
 /// Where Felix is and who felixd is talking to it as.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -19,7 +21,13 @@ pub struct Settings {
     /// Extra trust roots for the brokers' certificate. The platform roots are
     /// used when this is `None`.
     pub ca_file: Option<PathBuf>,
+    /// Certificate presented to the brokers, for a broker that asks for one.
+    /// A token is then bound to the machine holding its certificate's key.
+    pub client_cert: Option<ClientCert>,
     pub controlplane_url: String,
+    /// How an `https` control plane is checked, and the certificate presented
+    /// to it.
+    pub controlplane_tls: ControlPlaneTls,
     /// Token for the control plane. Needed only to create streams and caches.
     pub controlplane_token: Option<TokenSource>,
 }
