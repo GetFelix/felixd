@@ -16,12 +16,12 @@ use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
 use felixd_agent::replay::{Target, diff, replay};
 use felixd_agent::settings::TokenSource;
-use felixd_agent::submit::{Submission, submit};
+use felixd_agent::submit::{Named, Submission, submit};
 use felixd_core::lease::LeaseTiming;
 use felixd_core::placement::{self, FirstClaimWins};
 use felixd_core::spec::{Group, RestartIntensity, WorkloadSpec, WorkloadState, validate_group};
 use felixd_core::{module, names};
-use felixd_runtime::{Limits, Runtime};
+use felixd_runtime::Runtime;
 
 /// Runs deterministic WebAssembly workloads on a Felix log.
 #[derive(Parser)]
@@ -278,9 +278,11 @@ enum Command {
         /// holder records on the workload's merge log.
         #[arg(long = "input", required = true)]
         inputs: Vec<String>,
-        /// Write a snapshot after this many inputs.
-        #[arg(long, default_value_t = felixd_core::spec::DEFAULT_SNAPSHOT_EVERY)]
-        snapshot_every: u64,
+        /// Write a snapshot after this many inputs. Default 1000. Like every
+        /// setting below, an upgrade (`--upgrade-at`) keeps the spec's value
+        /// unless the flag is given.
+        #[arg(long)]
+        snapshot_every: Option<u64>,
         /// Also write a snapshot at the first input of every interval this
         /// many milliseconds long, by the inputs' append times.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -305,15 +307,17 @@ enum Command {
         takeover_window_ms: Option<u64>,
         /// Fuel given to each call into the workload. It is stored in the
         /// spec, so every node runs the workload under the same limit.
-        #[arg(long, default_value_t = Limits::default().fuel_per_call)]
-        fuel: u64,
+        /// Default 50000000.
+        #[arg(long)]
+        fuel: Option<u64>,
         /// The most memory the workload may use, in bytes. Stored in the spec.
-        #[arg(long, default_value_t = Limits::default().max_memory_bytes)]
-        max_memory: u64,
+        /// Default 67108864 (64 MiB).
+        #[arg(long)]
+        max_memory: Option<u64>,
         /// Fuel for a whole snapshot or restore, every chunk call together.
-        /// Stored in the spec.
-        #[arg(long, default_value_t = Limits::default().snapshot_fuel)]
-        snapshot_fuel: u64,
+        /// Stored in the spec. Default 500000000.
+        #[arg(long)]
+        snapshot_fuel: Option<u64>,
         /// Place this workload together with others or not at all, as
         /// `name=a,b,c`: the group's name and every member's id, this
         /// workload among them. Submit every member with the same flag. A
@@ -332,7 +336,9 @@ enum Command {
         wait_secs: u64,
         /// Replace the module of the existing workload `--id` with this one
         /// from this input on. Earlier inputs keep their old module, so the
-        /// outputs on the stream stay reproducible. Choose an input after
+        /// outputs on the stream stay reproducible. Settings not given keep
+        /// the spec's values; to unset one, run the current module again
+        /// without this flag. Choose an input after
         /// everything the workload has run; check the module first with
         /// `felixd replay --diff --module`. Writes the spec directly, so it
         /// needs the operator's token and does not go through admission.
@@ -599,11 +605,6 @@ async fn main() -> Result<()> {
             let bytes =
                 std::fs::read(&module).with_context(|| format!("read {}", module.display()))?;
             let settings = connection.settings()?;
-            let limits = Limits {
-                fuel_per_call: fuel,
-                max_memory_bytes: max_memory,
-                snapshot_fuel,
-            };
             let restart_intensity =
                 max_takeovers
                     .zip(takeover_window_ms)
@@ -614,6 +615,16 @@ async fn main() -> Result<()> {
             if let Some(group) = &group {
                 validate_group(&id, group)?;
             }
+            let named = Named {
+                snapshot_every,
+                snapshot_every_ms,
+                keep_snapshots,
+                restart_intensity,
+                fuel_per_call: fuel,
+                max_memory_bytes: max_memory,
+                snapshot_fuel,
+                group,
+            };
             if !names::is_system(&id) && upgrade_at.is_none() {
                 let felix = Felix::connect(&settings).await?;
                 if admission::runs(&felix).await? {
@@ -622,12 +633,14 @@ async fn main() -> Result<()> {
                         .compile(&bytes)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let mut spec = admission::running(&id, &module::hash(&bytes), inputs);
-                    spec.snapshot_every = snapshot_every;
-                    spec.snapshot_every_ms = snapshot_every_ms;
-                    spec.keep_snapshots = keep_snapshots;
-                    spec.restart_intensity = restart_intensity;
-                    spec.limits = limits;
-                    spec.group = group;
+                    // Not an upgrade, so nothing is kept.
+                    let settings = named.over(None);
+                    spec.snapshot_every = settings.snapshot_every;
+                    spec.snapshot_every_ms = settings.snapshot_every_ms;
+                    spec.keep_snapshots = settings.keep_snapshots;
+                    spec.restart_intensity = settings.restart_intensity;
+                    spec.limits = settings.limits;
+                    spec.group = settings.group;
                     let within = Duration::from_secs(wait_secs);
                     let submitted =
                         admission::request(&felix, &id, bytes, spec, replication_factor, within)
@@ -641,12 +654,7 @@ async fn main() -> Result<()> {
             }
             let mut submission = Submission::new(&id, bytes, &inputs[0]);
             submission.inputs = inputs;
-            submission.snapshot_every = snapshot_every;
-            submission.snapshot_every_ms = snapshot_every_ms;
-            submission.keep_snapshots = keep_snapshots;
-            submission.restart_intensity = restart_intensity;
-            submission.limits = limits;
-            submission.group = group;
+            submission.named = named;
             submission.replication_factor = replication_factor;
             submission.upgrade_at = upgrade_at;
             let hash = submit(&settings, submission).await?;
