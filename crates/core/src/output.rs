@@ -19,7 +19,8 @@
 //!   claim alone says whether a spec is older than one that ran.
 //! - A failure: `spec_version (8) | class (1) | reason`. The workload
 //!   failed under that version of its spec. It is the last record of that
-//!   run. Kind 2 failures have no class and read as poison.
+//!   run, and the only place a failure is kept: no node writes `failed` into
+//!   the spec (#238). Kind 2 failures have no class and read as poison.
 //! - Needs operator: `spec (8) | reason code (2) | detail`. No node can run
 //!   the spec record at `spec` until an operator acts. It is the last record
 //!   of that run, and an owner of that spec record that finds it stops.

@@ -443,6 +443,46 @@ async fn init_grants_trim_only_with_the_flag() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A namespace an earlier `init` set up holds the node's write on
+/// `workloads`, which builds before #238 need to mark a workload failed.
+/// `init` neither refuses it nor takes it back, and never writes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn init_keeps_the_nodes_retired_workloads_write_and_never_writes_it() {
+    let Some(t) = test_felix_in(None).await else {
+        return;
+    };
+    let retired = grants::retired_policies(&t.settings.tenant, &t.settings.namespace);
+    let dir = std::env::temp_dir().join(format!("felixd-retired-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = dir.join("admission.wasm");
+    std::fs::write(&module, felixd_testkit::workload("admission")).unwrap();
+    let replicas = replication_factor().to_string();
+    let init = |t: &TestFelix| {
+        let status = t
+            .felixd(&["init", "--replication-factor", &replicas])
+            .arg(&module)
+            .status()
+            .unwrap();
+        assert!(status.success(), "felixd init failed");
+    };
+    let held = |t: &TestFelix| {
+        list_policies(&t.settings)
+            .iter()
+            .filter(|p| retired.contains(p))
+            .count()
+    };
+    init(&t);
+    assert_eq!(held(&t), 0, "init granted the retired write");
+    operator_post(
+        &t.settings,
+        "rbac/policies",
+        serde_json::to_value(&retired[0]).unwrap(),
+    );
+    init(&t);
+    assert_eq!(held(&t), 1, "init took the retired write back");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn init_refuses_old_system_streams_in_the_namespace() {
     let Some(t) = test_felix_in(Some("legacy")).await else {

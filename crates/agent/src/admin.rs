@@ -95,7 +95,8 @@ pub async fn ensure_cache(settings: &Settings, cache: &str, kind: StreamKind) ->
 /// refuses, writing nothing, when a felixd role holds more than
 /// [`grants::policies`] and the trim rules give it or one principal holds two
 /// roles ([`grants::audit`]). Trim rules already held stay when `grant_trim`
-/// is off, with a warning. Needs `rbac.view` over the whole tenant, because a
+/// is off, with a warning, and so does the node's retired write on
+/// `workloads` ([`grants::retired_policies`]), with a note. Needs `rbac.view` over the whole tenant, because a
 /// scope-filtered listing could hide the rule that breaks the roles apart; a
 /// token with less is refused. Also needs `rbac.policy.manage`. Assigning
 /// principals to the roles is left to an operator.
@@ -123,6 +124,15 @@ pub async fn ensure_grants(settings: &Settings, grant_trim: bool) -> Result<()> 
             } else {
                 "it"
             }
+        );
+    }
+    let retired = grants::retired_policies(&settings.tenant, &settings.namespace);
+    if held.iter().any(|p| retired.contains(p)) {
+        eprintln!(
+            "note: nodes of {} can still write workloads, which builds before #238 needed to \
+             mark a workload failed. Once every node runs this build or later, remove that \
+             rule through the control plane's RBAC API",
+            settings.namespace
         );
     }
     for policy in missing {

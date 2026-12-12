@@ -93,7 +93,8 @@ async fn failure_survives(faults: &str) {
         output::decode(&last).unwrap(),
         Record::Failure { .. }
     ));
-    assert_eq!(t.spec().await.state, WorkloadState::Failed);
+    // Only admission writes the spec: the failure stays on the stream.
+    assert_eq!(t.spec().await.state, WorkloadState::Running);
 }
 
 #[tokio::test(flavor = "multi_thread")]

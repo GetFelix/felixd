@@ -291,11 +291,14 @@ refuses it, and so does the agent when the output stream's first claim names a s
 don't. Each claim names the spec it runs, so `felixd check` and
 `felixd replay --diff` judge each output under the module and limits it ran with. A workload that traps, runs
 out of fuel, returns `poison`, breaks the contract (an invalid output name, an
-effect request, a chunk over 4 MiB) or finds its streams in a state it can't resume from is marked
-`failed` in its spec, with the reason. The failure is first a record on its
-output stream, fenced by epoch like an output, so a node that was frozen
-while another took over can't fail it. Its class says whether it is poison or
-needs an operator.
+effect request, a chunk over 4 MiB) or finds its streams in a state it can't resume from is
+failed, with the reason. The failure is a record on its output stream, fenced
+by epoch like an output, so a node that was frozen while another took over
+can't fail it. Its class says whether it is poison or needs an operator. No
+node writes the spec, which only admission writes and which stays `running`:
+`felixd ps` reads the failure from the stream, and no node runs the workload
+again until its spec changes. Nodes of builds before this one still write
+`failed` into the spec, which every build reads.
 
 `felixd ps` shows where every workload is: its state (`running`, `waiting`
 for a holder, `needs-operator` with the reason, `degraded` with the class and

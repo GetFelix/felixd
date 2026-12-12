@@ -440,7 +440,7 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
     );
     let spec = t.spec().await;
     assert_eq!(spec.state, WorkloadState::Running);
-    assert_eq!(spec.failure, None);
+    assert_eq!(t.recorded_failure().await, None);
 }
 
 /// The module is not in the cache. Once that has lasted, the agent records
@@ -494,7 +494,7 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
     );
     let current = t.spec().await;
     assert_eq!(current.state, WorkloadState::Running);
-    assert_eq!(current.failure, None);
+    assert_eq!(t.recorded_failure().await, None);
 
     t.put_spec(&spec).await;
     produced(&t, OUTPUT, 1).await;
@@ -531,7 +531,7 @@ async fn a_snapshot_that_runs_out_of_fuel_is_skipped_and_the_workload_goes_on() 
     assert_eq!(snapshot_layout(&t).await, before, "a snapshot was written");
     let spec = t.spec().await;
     assert_eq!(spec.state, WorkloadState::Running);
-    assert_eq!(spec.failure, None);
+    assert_eq!(t.recorded_failure().await, None);
     assert!(t.lease(ID).await.is_some(), "the workload is still held");
 
     // The next owner restores the older snapshot and replays from it.
@@ -587,5 +587,5 @@ async fn a_restore_that_runs_out_of_fuel_is_left_for_an_operator() {
     );
     let spec = t.spec().await;
     assert_eq!(spec.state, WorkloadState::Running);
-    assert_eq!(spec.failure, None);
+    assert_eq!(t.recorded_failure().await, None);
 }

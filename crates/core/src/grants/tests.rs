@@ -201,3 +201,42 @@ fn a_held_trim_grant_is_not_an_error_without_the_flag() {
     });
     assert!(audit("t", "prod", &other, &[], true).is_err());
 }
+
+/// Only admission writes specs (#238). A namespace `init` set up before still
+/// holds the node's write, which an older node in the cluster needs, so it is
+/// not an error and `init` neither writes it nor takes it back.
+#[test]
+fn only_admission_writes_specs_and_a_held_node_write_is_not_an_error() {
+    let workloads = "cache:t/prod/workloads";
+    for role in Role::ALL {
+        assert_eq!(
+            holds(role, "cache.write", workloads),
+            role == Role::Admission,
+            "{role:?}"
+        );
+    }
+    let retired = retired_policies("t", "prod");
+    assert_eq!(
+        retired,
+        [Policy {
+            subject: Role::Node.subject("prod"),
+            object: workloads.to_owned(),
+            action: "cache.write".to_owned(),
+        }]
+    );
+    let mut held = all();
+    held.extend(retired.clone());
+    assert!(audit("t", "prod", &held, &[], false).unwrap().is_empty());
+    assert!(
+        !audit("t", "prod", &[], &[], true)
+            .unwrap()
+            .contains(&retired[0])
+    );
+    // Another role holding it is still refused.
+    let mut other = all();
+    other.push(Policy {
+        subject: Role::Submitter.subject("prod"),
+        ..retired_policies("t", "prod").remove(0)
+    });
+    assert!(audit("t", "prod", &other, &[], false).is_err());
+}

@@ -175,7 +175,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 
 | Principal | Used by | May |
 |---|---|---|
-| Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to workload streams and `sys.facts`; write `leases`, `epochs`, `nodes` and `workloads` |
+| Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to workload streams and `sys.facts`; write `leases`, `epochs` and `nodes` |
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads |
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
 | Viewer | `felixd ps`, `check`, `replay` | Read everything. `check` and `replay` append no records, but probe a stream's tail with a conditional publish, so they need publish on the streams they read |
@@ -378,7 +378,7 @@ under Docker and under rootless Podman.
 | `waiting` | No node holds it | If no agent is up, start one. If every node is draining or full, undrain a node or raise `--max-workloads`. Otherwise give it a few seconds |
 | `needs-operator` with a reason | Something no node can get past: a missing module, a module built for contract 0.1, a restore out of fuel, or more takeovers in a row than the spec's `--max-takeovers` (`restart intensity exceeded`) | Fix the cause. For a limit, such as a restore out of fuel, raise it and run `felixd run` again for the same id; for restart intensity, find why each holder lost the workload (`felixd ps`, the nodes' logs), fix that, and run `felixd run` again; a new spec record clears it. A new module or input is refused once the workload has written anything, so a module built for contract 0.1 needs a new id |
 | `degraded` | A node kept failing on a transient error, such as an unreachable Felix, and released the workload so another node can try | Check the node's log and Felix. Nothing else to do if another node has taken it. If it keeps coming back on every node, the cause is the workload's streams or module, not a node: look with `felixd check --id`. Draining only moves the problem |
-| `failed` with a reason | A trap, out of fuel, `poison`, or a contract break. The workload is stopped | Read the reason. Submit a fixed module under a new id |
+| `failed` with a reason | A trap, out of fuel, `poison`, or a contract break. No node runs it until its spec changes. The failure is the last record on its output stream; its spec still says `running` | Read the reason. Submit a fixed module under a new id |
 | `failed` with a divergence line under the table | A node replayed the inputs and got an output other than the one on the stream | The line names the input, the node, the build and both digests. Find out whether the module, the inputs or the build changed; `felixd replay --diff` reproduces it |
 
 Stop a workload by deleting its entry in the `workloads` cache:
@@ -413,6 +413,14 @@ scheduler is back and has answered one of its facts.
 
 Builds after 0.1.0-preview.1 leave a workload alone when they meet a record from a newer build,
 instead of failing it. Upgrade every node before you rely on a feature of the new build.
+
+Nodes no longer write `failed` into a workload's spec (#238): the failure stays on its output
+stream, where every build finds it. An older node still writes `failed` there, and every build reads
+it, so a cluster mid-upgrade agrees on what failed. That write needs the node role's old grant on
+`workloads`, which `felixd init` no longer gives and does not take back, printing a note while it
+is held. Once every node is new, remove it with `felixctl`, using a control plane token with
+`rbac.policy.manage`. Without it an older node that finds a failure keeps retrying the write while
+it holds the lease, so never run an older node against a namespace a newer `init` set up.
 
 A node on 0.1.0-preview.1 cannot read the degraded record and fails the workload as poison, so
 while any such node is left, start the new agents with `--stuck-after-ms 0`. The new nodes then

@@ -26,6 +26,7 @@ fn the_lease_says_whether_a_running_workload_is_held() {
         spec: &running,
         lease,
         last_record: None,
+        spec_version: None,
     };
     let (claimed, held) = (Lease::claim("a"), Lease::held("a", 4));
     assert_eq!(state(found(None)), State::Waiting);
@@ -42,6 +43,7 @@ fn a_needs_operator_record_for_this_spec_record_parks_it_whoever_holds_it() {
         spec: &running,
         lease: Some(&held),
         last_record: Some(&ours),
+        spec_version: None,
     };
     assert_eq!(
         state(found),
@@ -80,6 +82,7 @@ fn the_spec_state_comes_first() {
         spec: &failed,
         lease: None,
         last_record: Some(&parks),
+        spec_version: None,
     };
     assert_eq!(state(found).to_string(), "failed (poison): trap");
     let stopped = spec(WorkloadState::Stopped, Some(3));
@@ -115,6 +118,7 @@ fn a_degraded_record_for_this_spec_record_shows_until_the_next_claim() {
         spec: &running,
         lease,
         last_record: last,
+        spec_version: None,
     };
     let degraded = State::Degraded(Degraded {
         class: "transient".into(),
@@ -158,6 +162,7 @@ fn degraded_comes_after_the_spec_state_and_a_needs_operator_record() {
         spec: &failed,
         lease: None,
         last_record: Some(&degraded_record),
+        spec_version: None,
     };
     assert_eq!(state(found).to_string(), "failed (poison): trap");
     let stopped = spec(WorkloadState::Stopped, Some(3));
@@ -175,6 +180,7 @@ fn degraded_comes_after_the_spec_state_and_a_needs_operator_record() {
         spec: &running,
         lease: None,
         last_record: Some(&parks),
+        spec_version: None,
     };
     assert!(matches!(state(found), State::NeedsOperator(_)));
     let found = Found {
@@ -298,4 +304,32 @@ fn only_a_note_a_divergence_can_sit_behind_is_worth_a_look() {
         1, 2, 2, "n"
     )));
     assert!(!may_follow_divergence(b"junk"));
+}
+
+#[test]
+fn a_failure_under_the_spec_version_or_a_later_one_fails_a_running_spec() {
+    let running = spec(WorkloadState::Running, Some(3));
+    let failure = output::encode_failure(2, 7, ErrorClass::Poison, "a trap");
+    let held = Lease::held("a", 2);
+    let found = |spec_version| Found {
+        spec: &running,
+        lease: Some(&held),
+        last_record: Some(&failure),
+        spec_version,
+    };
+    let fails = State::Failed(Failure {
+        class: ErrorClass::Poison,
+        detail: "a trap".into(),
+    });
+    assert_eq!(state(found(Some(7))), fails);
+    assert_eq!(state(found(Some(7))).to_string(), "failed (poison): a trap");
+    // A stale read of the spec still finds the failure.
+    assert_eq!(state(found(Some(6))), fails);
+    // The spec was written again since, so the failure is an earlier run's.
+    assert_eq!(state(found(Some(8))), State::Running);
+    // Without the version only a `failed` spec shows it.
+    assert_eq!(state(found(None)), State::Running);
+    assert_eq!(failure_version(&failure), Some(7));
+    assert_eq!(failure_version(&output::encode_claim(1, "n")), None);
+    assert_eq!(failed(&output::encode_claim(1, "n"), 0), None);
 }
