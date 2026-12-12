@@ -832,7 +832,10 @@ it. For each workload:
   be dense, so it is a difference, not a record count): `0` when current,
   `ahead` when the held offset is higher than the one in force (a restarted
   scheduler rebuilt its table from earlier output), `epoch` when the two were
-  written by different scheduler epochs, so no difference is taken, and `-`
+  written by different scheduler epochs, so no difference is taken, `trimmed`
+  when the held offset is below the oldest record `wl.scheduler.out` still
+  holds, so what that assignment said can no longer be read (a line below the
+  table says so; `HELD_AT` still shows the offset), and `-`
   when the claim was not placed by an assignment or none is in force. In
   `PLACED` and `HELD_AT`, `?` means the holder has a claim but its placement
   record could not be read (the line below the table says why), and `-` means
@@ -2233,12 +2236,10 @@ Part built (#100). Built: the placement record on `wl.<id>.placed`, its
 check in `felixd check` and the PLACED column of `ps`, ticks from
 `sys.facts`, and groups: the `group` field of a spec, the scheduler's `group`
 record, the agents' barrier with `--group-bound-ms`, the reason `group-bound`,
-and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, and the `.placed` head trim.
+and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, with `trimmed` for an assignment offset `wl.scheduler.out` no longer holds, and the `.placed` head trim.
 Built for the status records (#246): the fact fields `assignments` and
 `held_at`, `assignments` in `nodes`, and the node lag and stale spec they
-bound in `ps`. Not built yet: `ps` showing an assignment offset that was trimmed as
-`trimmed`, and the
-TLA model. Built for #238: only admission writes `workloads`, and a failure
+bound in `ps`. Not built yet: the TLA model of these rules. Built for #238: only admission writes `workloads`, and a failure
 stays on the output stream. These rules fix what the scheduler and the agents
 may assume about each other before rebalancing, groups and moving a running
 workload are built on them. One thing does not change: the lease and the

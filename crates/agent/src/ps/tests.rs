@@ -151,6 +151,50 @@ fn an_assignment_claim_is_behind_by_the_records_since() {
     assert_eq!(HeldAt::of(4, &PlacedBy::Unknown).assignment, None);
 }
 
+#[test]
+fn an_assignment_below_the_oldest_scheduler_record_is_trimmed() {
+    let placed = Placed {
+        node: "n".into(),
+        offset: 25,
+        epoch: 1,
+    };
+    let held = HeldAt::of(
+        2,
+        &PlacedBy::Recorded(Authority::Assigned {
+            assignment: 10,
+            scheduler_epoch: 1,
+        }),
+    );
+    assert!(!held.held_from(10).trimmed);
+    assert_eq!(
+        held.held_from(10).assignment_lag(Some(&placed)),
+        Some(AssignmentLag::Behind(15))
+    );
+    let gone = held.held_from(11);
+    assert!(gone.trimmed);
+    assert_eq!(gone.assignment, Some(10));
+    assert_eq!(
+        gone.assignment_lag(Some(&placed)),
+        Some(AssignmentLag::Trimmed)
+    );
+    // Trimmed says more than the epoch: the record cannot be read at all.
+    let newer = Placed { epoch: 2, ..placed };
+    assert_eq!(
+        gone.assignment_lag(Some(&newer)),
+        Some(AssignmentLag::Trimmed)
+    );
+    // No assignment in force, or a claim no assignment placed: no lag.
+    assert_eq!(gone.assignment_lag(None), None);
+    let first = HeldAt::of(
+        3,
+        &PlacedBy::Recorded(Authority::FirstClaim {
+            reason: Reason::Grace,
+        }),
+    )
+    .held_from(100);
+    assert!(!first.trimmed);
+}
+
 fn landed(offset: u64, landed_micros: u64) -> Option<Landed> {
     Some(Landed {
         offset,
