@@ -311,3 +311,36 @@ fn a_group_does_not_hold_the_scheduler_workload() {
         first(400, Reason::Scheduler)
     );
 }
+
+fn placed_at(epoch: u64) -> Vec<u8> {
+    PlacementRecord {
+        epoch,
+        authority: Authority::FirstClaim {
+            reason: Reason::NoScheduler,
+        },
+    }
+    .encode()
+}
+
+#[test]
+fn placed_is_trimmed_to_the_first_record_of_a_kept_epoch() {
+    let records = [(3, placed_at(4)), (5, placed_at(6)), (6, placed_at(7))];
+    let read = || records.iter().map(|(o, r)| (*o, &r[..]));
+    assert_eq!(placed_floor(read(), 4, 9), 3, "nothing is older");
+    assert_eq!(placed_floor(read(), 6, 9), 5);
+    assert_eq!(placed_floor(read(), 7, 9), 6, "the claim's own epoch stays");
+    assert_eq!(placed_floor(read(), 8, 9), 9, "every record is older");
+    assert_eq!(placed_floor([], 8, 9), 9, "nothing read");
+}
+
+#[test]
+fn placed_keeps_an_older_record_after_a_kept_one_and_an_unknown_one() {
+    // A retried append landed epoch 5's record after epoch 6's.
+    let late = [(1, placed_at(4)), (2, placed_at(6)), (3, placed_at(5))];
+    let read = late.iter().map(|(o, r)| (*o, &r[..]));
+    assert_eq!(placed_floor(read, 6, 4), 2);
+    let newer = codec::encode_json(PLACEMENT_FORMAT + 1, &1u64);
+    let unknown = [(1, placed_at(4)), (2, newer), (3, placed_at(4))];
+    let read = unknown.iter().map(|(o, r)| (*o, &r[..]));
+    assert_eq!(placed_floor(read, 6, 4), 2);
+}

@@ -19,7 +19,9 @@ use common::{
     ID, INPUT, OUTPUT, SNAPSHOTS, TestFelix, assert_uninterrupted, eventually, test_felix,
 };
 use felixd_core::class::OperatorReason;
+use felixd_core::names;
 use felixd_core::output::{self, Record};
+use felixd_core::placement::PlacementRecord;
 use felixd_core::snapshot;
 use felixd_core::trim::Trim;
 
@@ -217,6 +219,16 @@ async fn output_need(t: &TestFelix, snapshots: &str, trim: &Trim) -> u64 {
 }
 
 /// The reason a needs-operator record on `output` gives.
+/// The epochs of the placement records `wl.<ID>.placed` still holds, in
+/// order.
+async fn placements(t: &TestFelix) -> Vec<u64> {
+    t.read_readable(&names::placed_stream(ID))
+        .await
+        .iter()
+        .map(|(_, r)| PlacementRecord::decode(r).unwrap().epoch)
+        .collect()
+}
+
 async fn parked_for(t: &TestFelix, output: &str) -> Option<OperatorReason> {
     t.read_readable(output)
         .await
@@ -416,6 +428,7 @@ async fn a_pipeline_stage_is_deleted_only_below_its_readers_floor() {
 /// oldest kept snapshot needs it. The holder dies right after the second trim
 /// record lands. The next holder finishes the deletion of `.snap`, `.out` and
 /// the input from that record alone, and goes on to write every output once.
+/// Once `.out` keeps nothing of the first holder's, neither does `.placed`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failover_after_the_trim_landed_finishes_deleting_out_and_the_input() {
     let Some(t) = test_felix().await else { return };
@@ -428,6 +441,12 @@ async fn a_failover_after_the_trim_landed_finishes_deleting_out_and_the_input() 
     let faults = format!("crash-after-trim-sent=2,{DELETE_SHARED}");
     let mut first = t.start_agent_with_faults(&faults);
     assert!(!first.exited(Duration::from_secs(60)).await.success());
+
+    let first_epochs = placements(&t).await;
+    assert!(
+        !first_epochs.is_empty(),
+        "the first holder placed its claim"
+    );
 
     let found = trims_on(&t, OUTPUT).await;
     let second = found.last().expect("the second trim landed").clone();
@@ -462,6 +481,18 @@ async fn a_failover_after_the_trim_landed_finishes_deleting_out_and_the_input() 
         stepped(&t, OUTPUT, 27).await.then_some(())
     })
     .await;
+    let (lease, _) = t.lease(ID).await.expect("the next holder's lease");
+    eventually(
+        "`.placed` to keep only the next holder's claim",
+        Duration::from_secs(60),
+        || async {
+            let left = placements(&t).await;
+            let gone = first_epochs.iter().all(|e| !left.contains(e));
+            (gone && left.contains(&lease.epoch)).then_some(())
+        },
+    )
+    .await;
+    assert!(t.readable_from(&names::placed_stream(ID)).await > 0);
     // Stopped, so a later trim cannot delete what the check is reading.
     next.kill();
     let totals = counts(&t, OUTPUT).await;
