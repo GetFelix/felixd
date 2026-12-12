@@ -12,7 +12,8 @@ use felixd_core::status::State;
 /// and the offset of that assignment on its output stream, and a PLACED
 /// column: who placed the holder's claim. HELD_AT is the claim's epoch and
 /// the assignment it acted on, and ASSIGN_LAG how many scheduler records that
-/// assignment is behind the one in force (0 when current). The nodes table
+/// assignment is behind the one in force (0 when current), or `trimmed` when
+/// the scheduler's output no longer holds it. The nodes table
 /// then has ASSIGNMENT: the offset of the newest assignment naming the node,
 /// READ_TO: the next scheduler offset its latest fact says it has not read,
 /// and READING: whether it has read that assignment, by its facts.
@@ -32,6 +33,7 @@ pub(crate) fn render(report: &Report) -> String {
     }
     let mut rows = vec![header];
     let mut details = Vec::new();
+    let mut trimmed = false;
     for w in &report.workloads {
         let holder = match &w.holder {
             Some(lease) if w.holder_draining => format!("{} (draining)", lease.owner),
@@ -75,15 +77,16 @@ pub(crate) fn render(report: &Report) -> String {
         cells.extend(first);
         if report.scheduled {
             cells.push(held_word(w.held_at.as_ref(), claimed));
-            cells.push(
-                w.held_at
-                    .and_then(|h| h.assignment_lag(w.assigned.as_ref()))
-                    .map_or("-".to_owned(), |l| match l {
-                        AssignmentLag::Behind(n) => n.to_string(),
-                        AssignmentLag::Ahead => "ahead".to_owned(),
-                        AssignmentLag::OtherEpoch => "epoch".to_owned(),
-                    }),
-            );
+            let lag = w
+                .held_at
+                .and_then(|h| h.assignment_lag(w.assigned.as_ref()));
+            trimmed |= lag == Some(AssignmentLag::Trimmed);
+            cells.push(lag.map_or("-".to_owned(), |l| match l {
+                AssignmentLag::Behind(n) => n.to_string(),
+                AssignmentLag::Ahead => "ahead".to_owned(),
+                AssignmentLag::OtherEpoch => "epoch".to_owned(),
+                AssignmentLag::Trimmed => "trimmed".to_owned(),
+            }));
         }
         rows.push(cells);
         for more in lines {
@@ -112,6 +115,13 @@ pub(crate) fn render(report: &Report) -> String {
     table(&mut out, &rows);
     for line in details {
         let _ = writeln!(out, "{line}");
+    }
+    if trimmed {
+        let _ = writeln!(
+            out,
+            "trimmed: the assignment the claim acted on is below the oldest record \
+             wl.scheduler.out still holds"
+        );
     }
 
     if !report.groups.is_empty() {

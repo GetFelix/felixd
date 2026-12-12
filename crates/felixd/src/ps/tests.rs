@@ -398,12 +398,14 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
         epoch: 3,
         assignment: Some(912),
         scheduler_epoch: Some(4),
+        trimmed: false,
     });
     let mut first = workload("fc", State::Running, Some(Lease::held("n-2", 2)));
     first.held_at = Some(HeldAt {
         epoch: 2,
         assignment: None,
         scheduler_epoch: None,
+        trimmed: false,
     });
     let mut ahead = workload("ah", State::Running, Some(Lease::held("n-2", 5)));
     ahead.assigned = Some(felixd_agent::assignments::Placed {
@@ -415,6 +417,7 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
         epoch: 5,
         assignment: Some(30),
         scheduler_epoch: Some(4),
+        trimmed: false,
     });
     let mut other = workload("oe", State::Running, Some(Lease::held("n-2", 6)));
     other.assigned = Some(felixd_agent::assignments::Placed {
@@ -426,8 +429,21 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
         epoch: 6,
         assignment: Some(30),
         scheduler_epoch: Some(4),
+        trimmed: false,
     });
     let unreadable = workload("un", State::Running, Some(Lease::held("n-2", 7)));
+    let mut gone = workload("tr", State::Running, Some(Lease::held("n-2", 8)));
+    gone.assigned = Some(felixd_agent::assignments::Placed {
+        node: "n-2".into(),
+        offset: 920,
+        epoch: 4,
+    });
+    gone.held_at = Some(HeldAt {
+        epoch: 8,
+        assignment: Some(12),
+        scheduler_epoch: Some(4),
+        trimmed: true,
+    });
     let report = Report {
         workloads: vec![
             behind,
@@ -436,6 +452,7 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
             ahead,
             other,
             unreadable,
+            gone,
         ],
         nodes: vec![node("n-2", true, false, 2)],
         scheduled: true,
@@ -444,7 +461,7 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
     let printed = render(&report);
     let lines: Vec<Vec<&str>> = printed
         .lines()
-        .take(7)
+        .take(8)
         .map(|l| l.split_whitespace().collect())
         .collect();
     assert_eq!(lines[0][lines[0].len() - 2..], ["HELD_AT", "ASSIGN_LAG"]);
@@ -456,6 +473,10 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
     // Held, but its placement record could not be read: `?`, not `-`.
     assert_eq!(lines[6][lines[6].len() - 2..], ["?", "-"]);
     assert!(lines[6].contains(&"?"));
+    // Its assignment is gone from the scheduler's output: the offset is
+    // still shown, the lag says why it cannot be checked.
+    assert_eq!(lines[7][lines[7].len() - 2..], ["8@12", "trimmed"]);
+    assert!(printed.contains("trimmed: the assignment the claim acted on is below"));
 }
 
 fn reported(appended_micros: u64, assignments: Option<u64>) -> Option<Reported> {

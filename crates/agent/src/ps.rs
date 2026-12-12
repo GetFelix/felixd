@@ -178,6 +178,9 @@ pub struct HeldAt {
     pub assignment: Option<u64>,
     /// The scheduler epoch that wrote that assignment.
     pub scheduler_epoch: Option<u64>,
+    /// The assignment is below the oldest record `wl.scheduler.out` still
+    /// holds, so what it said can no longer be read.
+    pub trimmed: bool,
 }
 
 /// How a claim's assignment compares with the one now in force.
@@ -191,6 +194,8 @@ pub enum AssignmentLag {
     /// The two were written by different scheduler epochs, so an offset
     /// difference says nothing useful.
     OtherEpoch,
+    /// The claim's assignment has been trimmed from `wl.scheduler.out`.
+    Trimmed,
 }
 
 impl HeldAt {
@@ -207,6 +212,16 @@ impl HeldAt {
             epoch,
             assignment,
             scheduler_epoch,
+            trimmed: false,
+        }
+    }
+
+    /// Marks the claim's assignment as trimmed when it is below `oldest`,
+    /// the oldest offset `wl.scheduler.out` still holds.
+    pub(crate) fn held_from(self, oldest: u64) -> HeldAt {
+        HeldAt {
+            trimmed: self.assignment.is_some_and(|a| a < oldest),
+            ..self
         }
     }
 
@@ -217,6 +232,9 @@ impl HeldAt {
     pub fn assignment_lag(&self, in_force: Option<&Placed>) -> Option<AssignmentLag> {
         let in_force = in_force?;
         let held = self.assignment?;
+        if self.trimmed {
+            return Some(AssignmentLag::Trimmed);
+        }
         if self.scheduler_epoch? != in_force.epoch {
             return Some(AssignmentLag::OtherEpoch);
         }
@@ -389,6 +407,16 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
     } else {
         assignments::Followed::default()
     };
+    // The oldest scheduler record still held. A read that fails is taken as
+    // nothing trimmed: it only leaves a trimmed assignment shown as a lag.
+    let oldest_assignment = if scheduled {
+        felix
+            .oldest_held(&names::output_stream(names::SCHEDULER))
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let mut placed = followed.table.clone();
     let declared: BTreeMap<String, Group> = specs
         .iter()
@@ -439,7 +467,8 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
                 if scheduled && epoch > 0 {
                     match placement(&felix, &workload.id, epoch).await {
                         Ok(placed) => {
-                            workload.held_at = Some(HeldAt::of(epoch, &placed));
+                            workload.held_at =
+                                Some(HeldAt::of(epoch, &placed).held_from(oldest_assignment));
                             workload.placed = Some(placed);
                         }
                         Err(error) if workload.unread.is_none() => {

@@ -798,6 +798,11 @@ async fn without_a_scheduler_nodes_delete_old_facts_and_a_later_one_starts_after
     .await;
 
     scheduler_on(&t, &ids).await;
+    assert!(run_counter(&t, "f-1").await.success());
+    held_by_assignee(&t, "f-1").await;
+    // Read once work is placed: the scheduler's first claim, which opens
+    // its merge log, has landed by then. Right after `scheduler_on` its
+    // holder may still be resuming, with the log empty.
     let merge = t.read_all(&names::merge_stream(names::SCHEDULER)).await;
     let opened = felixd_core::merge::decode(&merge[0].1).unwrap();
     assert!(
@@ -805,8 +810,6 @@ async fn without_a_scheduler_nodes_delete_old_facts_and_a_later_one_starts_after
         "sys.facts starts at {}, below {deleted}, which was deleted",
         opened.next()[1]
     );
-    assert!(run_counter(&t, "f-1").await.success());
-    held_by_assignee(&t, "f-1").await;
 
     for agent in &mut agents {
         agent.kill();
