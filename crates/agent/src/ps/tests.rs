@@ -1,5 +1,6 @@
 use crate::assignments::{Followed, GroupPlacement, Placed};
 use felixd_core::placement::{Authority, PlacementRecord, Reason};
+use felixd_core::schedule::{HeldClaim, NodeFact};
 
 use super::*;
 
@@ -148,4 +149,142 @@ fn an_assignment_claim_is_behind_by_the_records_since() {
     );
     assert_eq!(first.assignment_lag(Some(&placed(25))), None);
     assert_eq!(HeldAt::of(4, &PlacedBy::Unknown).assignment, None);
+}
+
+fn landed(offset: u64, landed_micros: u64) -> Option<Landed> {
+    Some(Landed {
+        offset,
+        landed_micros,
+    })
+}
+
+fn fact_at(appended_micros: u64, assignments: Option<u64>) -> Reported {
+    Reported {
+        appended_micros,
+        assignments,
+        held_at: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn a_node_reads_as_current_once_a_fact_says_it_read_past_its_newest_assignment() {
+    // Even a fact appended right after the assignment counts when it says so.
+    let fact = fact_at(5_000_001, Some(11));
+    assert_eq!(
+        reading(landed(10, 5_000_000), Some(&fact)),
+        Reading::Current
+    );
+}
+
+#[test]
+fn a_node_lags_only_on_a_fact_appended_a_second_after_the_assignment_landed() {
+    let at = landed(10, 5_000_000);
+    let early = fact_at(5_000_000 + REPORT_AFTER_MICROS - 1, Some(10));
+    assert_eq!(reading(at, Some(&early)), Reading::NotYetReported);
+    let late = fact_at(5_000_000 + REPORT_AFTER_MICROS, Some(10));
+    assert_eq!(reading(at, Some(&late)), Reading::Lagging);
+    assert_eq!(reading(at, None), Reading::NotYetReported);
+}
+
+#[test]
+fn a_fact_from_an_older_build_or_no_assignment_says_nothing_about_lag() {
+    let old = fact_at(9_000_000, None);
+    assert_eq!(reading(landed(10, 5_000_000), Some(&old)), Reading::Unknown);
+    let fact = fact_at(9_000_000, Some(3));
+    assert_eq!(reading(None, Some(&fact)), Reading::Unassigned);
+}
+
+#[test]
+fn each_node_is_named_by_its_newest_assignment_in_the_table_or_a_group() {
+    let mut followed = Followed::default();
+    for (id, node, offset) in [("a", "n-1", 4), ("b", "n-1", 9), ("c", "n-2", 3)] {
+        followed.table.insert(
+            id.into(),
+            Placed {
+                node: node.into(),
+                offset,
+                epoch: 1,
+            },
+        );
+    }
+    followed.groups.insert(
+        "g".into(),
+        GroupPlacement {
+            members: [
+                ("x".to_owned(), "n-2".to_owned()),
+                ("y".to_owned(), "n-3".to_owned()),
+            ]
+            .into(),
+            offset: 7,
+            epoch: 1,
+        },
+    );
+    let newest = newest_assignments(&followed);
+    assert_eq!(
+        newest,
+        [
+            ("n-1".to_owned(), 9),
+            ("n-2".to_owned(), 7),
+            ("n-3".to_owned(), 7)
+        ]
+        .into()
+    );
+}
+
+fn node_fact(node: &str, assignments: Option<u64>, held_at: &[(&str, u64, u64)]) -> Vec<u8> {
+    NodeFact {
+        node: node.into(),
+        every_ms: 30_000,
+        max_workloads: 64,
+        held: held_at.len(),
+        holding: held_at.iter().map(|(id, _, _)| (*id).to_owned()).collect(),
+        draining: false,
+        blocked: false,
+        relist: 0,
+        assignments,
+        held_at: held_at
+            .iter()
+            .map(|(id, spec, epoch)| {
+                (
+                    (*id).to_owned(),
+                    HeldClaim {
+                        spec: *spec,
+                        epoch: *epoch,
+                    },
+                )
+            })
+            .collect(),
+    }
+    .encode()
+}
+
+#[test]
+fn the_newest_fact_of_each_wanted_node_is_kept() {
+    let newest = node_fact("n-1", Some(20), &[("wl", 7, 3)]);
+    let older = node_fact("n-1", Some(10), &[]);
+    let other = node_fact("n-9", Some(1), &[]);
+    let wanted: BTreeSet<String> = ["n-1".to_owned()].into();
+    let mut found = HashMap::new();
+    fold_facts(
+        [
+            (30, newest.as_slice()),
+            (25, b"not a fact".as_slice()),
+            (20, other.as_slice()),
+            (10, older.as_slice()),
+        ]
+        .into_iter(),
+        &wanted,
+        &mut found,
+    );
+    assert_eq!(found.len(), 1);
+    let n1 = &found["n-1"];
+    assert_eq!((n1.appended_micros, n1.assignments), (30, Some(20)));
+    // The holder's claim on `wl` names spec record 7 at epoch 3.
+    assert_eq!(
+        claim_spec(Some(&Lease::held("n-1", 3)), "wl", &found),
+        Some(7)
+    );
+    // A claim at another epoch is not the lease's.
+    assert_eq!(claim_spec(Some(&Lease::held("n-1", 4)), "wl", &found), None);
+    assert_eq!(claim_spec(None, "wl", &found), None);
 }

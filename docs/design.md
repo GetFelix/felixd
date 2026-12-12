@@ -824,14 +824,31 @@ it. For each workload:
   record could not be read (the line below the table says why), and `-` means
   nothing holds the workload. Both come from the
   placement record and the scheduler's output, so they show what was recorded,
-  not what a node believes. A node's own `assignments` offset is a separate
-  fact field, which `ps` does not show yet ([Placement rules](#placement-rules)).
+  not what a node believes. A node's own `assignments` offset is in the nodes
+  table below.
+- **Stale spec.** A line below the table when the holder's latest fact names
+  its claim, at the lease's epoch, with an older spec record than the one in
+  force: `wl: running a stale spec: the claim names spec record 7, 12 is in
+  force`. A holder of an older build, or one whose fact `ps` did not find,
+  shows no line.
 
 For each node: whether it has an entry in `nodes`, how many live leases name
 it, its `--max-workloads`, its version and whether it is draining: `yes`, or
 `pending` while it is up and has not said it read its mark. An entry this build
 cannot read shows as up with its version unknown. Drains are
 in [Leases and failure detection](#leases-and-failure-detection).
+
+While a scheduler runs, three more columns say whether each node has read the
+assignments naming it ([Status names what it acts on](#status-names-what-it-acts-on)).
+`ASSIGNMENT` is the offset of the newest assignment in force that names the
+node, in the table or a group record, or `-` for none. `READ_TO` is the
+`assignments` of the node's latest fact: the next `wl.scheduler.out` offset it
+had not read, `?` from a node of an older build, `-` when `ps` found no fact
+within the last 4,096 records of `sys.facts`. `READING` is `current` when that
+offset is past the assignment, `lagging` when a fact appended at least a second
+after the assignment landed is not, `not-yet-reported` until such a fact
+arrives, `unknown` for an older build, and `-` with no assignment. A line
+below the table explains `lagging` and `not-yet-reported` when either shows.
 
 A `degraded` workload needs no action to carry on: its spec is still
 `running`, and any node may claim it. The state lasts until the next holder's
@@ -2188,8 +2205,8 @@ check in `felixd check` and the PLACED column of `ps`, ticks from
 record, the agents' barrier with `--group-bound-ms`, the reason `group-bound`,
 and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, and the `.placed` head trim.
 Built for the status records (#246): the fact fields `assignments` and
-`held_at`, and `assignments` in `nodes`. Not built yet: the node lag they
-bound in `ps`, `ps` showing an assignment offset that was trimmed as
+`held_at`, `assignments` in `nodes`, and the node lag and stale spec they
+bound in `ps`. Not built yet: `ps` showing an assignment offset that was trimmed as
 `trimmed`, the `workloads` writer change, and the
 TLA model. These rules fix what the scheduler and the agents
 may assume about each other before rebalancing, groups and moving a running
@@ -2500,8 +2517,12 @@ assignment change. So `ps` bounds lag by time instead: a node is lagging
 when a fact it appended at least one second after an assignment naming it
 landed still reports `assignments` below that assignment. Until such a fact
 arrives, within `--facts-every-ms` (30 s) or at its next claim or release,
-`ps` shows the assignment as `not yet reported`. A workload whose claim names
+`ps` shows the assignment as `not-yet-reported`. A workload whose claim names
 an older spec record than the one in force shows as running a stale spec.
+`ps` reads each node's latest fact from the last 4,096 records of `sys.facts`
+and the time the newest assignment naming it landed from `wl.scheduler.out`
+([Operating a cluster](#operating-a-cluster)); a fact that says the node read past the
+assignment settles it however soon it was appended.
 
 A stale status is a status, not a command. The scheduler counts a node's load
 from its last fact and its own assignments, each counted once, so a fact from

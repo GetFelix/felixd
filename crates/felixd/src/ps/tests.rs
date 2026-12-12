@@ -1,4 +1,6 @@
-use felixd_agent::ps::{HeldAt, Node, PlacedBy, Position, Report, Workload};
+use std::collections::BTreeMap;
+
+use felixd_agent::ps::{HeldAt, Landed, Node, PlacedBy, Position, Report, Reported, Workload};
 use felixd_core::class::{ErrorClass, Failure};
 use felixd_core::lease::Lease;
 use felixd_core::node::{Drain, NodeInfo};
@@ -16,6 +18,8 @@ fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
         assigned: None,
         placed: None,
         held_at: None,
+        spec_record: None,
+        claim_spec: None,
         outputs: 0,
         last_epoch: None,
         divergence: None,
@@ -44,6 +48,8 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
         draining,
         mark: draining.then_some(Drain { nonce: 1 }),
         leases,
+        newest_assignment: None,
+        reported: None,
     }
 }
 
@@ -450,4 +456,98 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
     // Held, but its placement record could not be read: `?`, not `-`.
     assert_eq!(lines[6][lines[6].len() - 2..], ["?", "-"]);
     assert!(lines[6].contains(&"?"));
+}
+
+fn reported(appended_micros: u64, assignments: Option<u64>) -> Option<Reported> {
+    Some(Reported {
+        appended_micros,
+        assignments,
+        held_at: BTreeMap::new(),
+    })
+}
+
+#[test]
+fn a_scheduled_report_shows_whether_each_node_read_its_newest_assignment() {
+    let landed = Some(Landed {
+        offset: 912,
+        landed_micros: 10_000_000,
+    });
+    let mut current = node("cur", true, false, 1);
+    current.newest_assignment = landed;
+    current.reported = reported(10_200_000, Some(913));
+    let mut lagging = node("lag", true, false, 1);
+    lagging.newest_assignment = landed;
+    lagging.reported = reported(11_000_000, Some(912));
+    let mut soon = node("soon", true, false, 1);
+    soon.newest_assignment = landed;
+    soon.reported = reported(10_900_000, Some(900));
+    let mut older = node("old", true, false, 1);
+    older.newest_assignment = landed;
+    older.reported = reported(20_000_000, None);
+    let mut idle = node("idle", true, false, 0);
+    idle.reported = reported(20_000_000, Some(40));
+    let report = Report {
+        workloads: vec![],
+        nodes: vec![current, lagging, soon, older, idle],
+        scheduled: true,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    let rows: Vec<Vec<&str>> = printed
+        .lines()
+        .skip_while(|l| !l.starts_with("NODE"))
+        .take(6)
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        rows[0][6..],
+        ["ASSIGNMENT", "READ_TO", "READING"],
+        "{printed}"
+    );
+    assert_eq!(rows[1][..1], ["cur"]);
+    assert_eq!(rows[1][6..], ["912", "913", "current"]);
+    assert_eq!(rows[2][6..], ["912", "912", "lagging"]);
+    assert_eq!(rows[3][6..], ["912", "900", "not-yet-reported"]);
+    assert_eq!(rows[4][6..], ["912", "?", "unknown"]);
+    assert_eq!(rows[5][6..], ["-", "40", "-"]);
+    assert!(
+        printed.contains("lagging: a fact the node appended"),
+        "{printed}"
+    );
+    assert!(printed.contains("not-yet-reported: no fact"), "{printed}");
+}
+
+#[test]
+fn without_a_scheduler_the_nodes_table_has_no_assignment_columns() {
+    let report = Report {
+        workloads: vec![],
+        nodes: vec![node("n", true, false, 0)],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(!printed.contains("READING"), "{printed}");
+    assert!(!printed.contains("not-yet-reported"), "{printed}");
+}
+
+#[test]
+fn a_claim_on_an_older_spec_record_prints_as_a_stale_spec() {
+    let mut stale = workload("wl", State::Running, Some(Lease::held("n-2", 3)));
+    stale.spec_record = Some(12);
+    stale.claim_spec = Some(7);
+    let mut fresh = workload("ok", State::Running, Some(Lease::held("n-2", 4)));
+    fresh.spec_record = Some(12);
+    fresh.claim_spec = Some(12);
+    let report = Report {
+        workloads: vec![stale, fresh],
+        nodes: vec![node("n-2", true, false, 2)],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains("wl: running a stale spec: the claim names spec record 7, 12 is in force"),
+        "{printed}"
+    );
+    assert!(!printed.contains("ok: running a stale spec"), "{printed}");
 }
