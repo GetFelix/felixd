@@ -63,6 +63,27 @@ pub struct NodeFact {
     /// step's output.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub relist: u64,
+    /// The next `wl.scheduler.out` offset this node has not read: it has
+    /// read every assignment below it. `None` until it has read the
+    /// scheduler's output once. It never goes down within one agent process;
+    /// a restarted agent reads again from the latest table. Reading an
+    /// assignment does not make the node append a fact, so this is as of the
+    /// fact's own time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignments: Option<u64>,
+    /// Each held workload whose claim is on its output stream, with the spec
+    /// record and the epoch that claim names. A workload in `holding` whose
+    /// claim has not landed yet is not here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_at: BTreeMap<String, HeldClaim>,
+}
+
+/// What a node's claim on a workload names: the `sys.specs` offset of the
+/// spec record it runs, and its epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldClaim {
+    pub spec: u64,
+    pub epoch: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -71,7 +92,8 @@ fn is_zero(n: &u64) -> bool {
 
 /// The most bytes the fact of node `node` can take while it holds
 /// `max_workloads` workloads with the longest ids. Ids are `a-z`, `0-9` and
-/// `-`, so each costs its length, two quotes and a comma.
+/// `-`, so each costs its length, two quotes and a comma in `holding`, and
+/// as much again with a colon and the largest [`HeldClaim`] in `held_at`.
 pub fn worst_fact_bytes(node: &str, max_workloads: usize) -> usize {
     let bare = NodeFact {
         node: node.to_owned(),
@@ -82,9 +104,17 @@ pub fn worst_fact_bytes(node: &str, max_workloads: usize) -> usize {
         draining: true,
         blocked: true,
         relist: u64::MAX,
+        assignments: Some(u64::MAX),
+        held_at: BTreeMap::new(),
     };
-    (bare.encode().len() + r#","holding":[]"#.len())
-        .saturating_add(max_workloads.saturating_mul(names::MAX_ID_LEN + 3))
+    let claim = HeldClaim {
+        spec: u64::MAX,
+        epoch: u64::MAX,
+    };
+    let claim_bytes = serde_json::to_vec(&claim).map_or(0, |c| c.len());
+    let per_workload = (names::MAX_ID_LEN + 3) + (names::MAX_ID_LEN + 4 + claim_bytes);
+    (bare.encode().len() + r#","holding":[],"held_at":{}"#.len())
+        .saturating_add(max_workloads.saturating_mul(per_workload))
 }
 
 /// Checks that a node's fact always fits in one record, so a node is never

@@ -8,6 +8,7 @@ fn node_info_round_trips() {
         held: 1,
         draining: None,
         blocked: false,
+        assignments: None,
     };
     assert_eq!(NodeInfo::decode(&info.encode()), Ok(info.clone()));
     // Not draining is written as before the field.
@@ -15,9 +16,16 @@ fn node_info_round_trips() {
     assert_eq!(info.encode(), older);
     let draining = NodeInfo {
         draining: Some(7),
-        ..info
+        ..info.clone()
     };
     assert_eq!(NodeInfo::decode(&draining.encode()), Ok(draining));
+    let read = NodeInfo {
+        assignments: Some(912),
+        ..info
+    };
+    let bytes = read.encode();
+    assert!(String::from_utf8_lossy(&bytes).contains(r#""assignments":912"#));
+    assert_eq!(NodeInfo::decode(&bytes), Ok(read));
 }
 
 #[test]
@@ -28,6 +36,7 @@ fn only_an_acknowledgement_of_this_mark_counts() {
         held: 0,
         draining,
         blocked: false,
+        assignments: None,
     };
     let mark = Drain { nonce: 9 };
     assert!(acknowledges(Some(&info(Some(9))), Some(&mark)));
@@ -61,6 +70,7 @@ fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
         held: 1,
         draining: None,
         blocked: false,
+        assignments: None,
     };
     assert!(info.takes_work());
     assert!(

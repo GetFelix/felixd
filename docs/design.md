@@ -825,7 +825,7 @@ it. For each workload:
   nothing holds the workload. Both come from the
   placement record and the scheduler's output, so they show what was recorded,
   not what a node believes. A node's own `assignments` offset is a separate
-  fact field, [not built yet](#placement-rules).
+  fact field, which `ps` does not show yet ([Placement rules](#placement-rules)).
 
 For each node: whether it has an entry in `nodes`, how many live leases name
 it, its `--max-workloads`, its version and whether it is draining: `yes`, or
@@ -2187,8 +2187,9 @@ check in `felixd check` and the PLACED column of `ps`, ticks from
 `sys.facts`, and groups: the `group` field of a spec, the scheduler's `group`
 record, the agents' barrier with `--group-bound-ms`, the reason `group-bound`,
 and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, and the `.placed` head trim.
-Not built yet: the node-reported fact fields (`assignments`, `held_at`) and
-the node lag they bound, `ps` showing an assignment offset that was trimmed as
+Built for the status records (#246): the fact fields `assignments` and
+`held_at`, and `assignments` in `nodes`. Not built yet: the node lag they
+bound in `ps`, `ps` showing an assignment offset that was trimmed as
 `trimmed`, the `workloads` writer change, and the
 TLA model. These rules fix what the scheduler and the agents
 may assume about each other before rebalancing, groups and moving a running
@@ -2483,11 +2484,16 @@ visible instead of wrong:
 | Entry in `nodes` | `assignments`, as in the fact |
 
 The fact and `nodes` fields are optional in the current formats, defaulting
-to "not known", as `draining` was added to facts. `held_at` makes a full fact
-larger, so the agent's cap on `--max-workloads` drops to what still fits in
-one record. A fact's `assignments` never decreases within one agent process;
-after a restart the agent reads again from the latest table and may report a
-lower offset.
+to "not known", as `draining` was added to facts. `assignments` is the next
+offset the node has not read, taken once a read reaches the tail it aimed at,
+so every assignment below it is in the view the node claims by. `held_at`
+names a claim only once it is on the output stream, and only while the
+workload is still in `holding`. `held_at` makes a full fact larger, so the
+agent's cap on `--max-workloads` drops to what still fits in one record: about
+43,000 workloads with the longest ids, down from about 125,000, far above the
+default of 64. A fact's `assignments` never decreases within one agent
+process; after a restart the agent reads again from the latest table and may
+report a lower offset.
 
 Reading an assignment does not trigger a fact, which would add a fact per
 assignment change. So `ps` bounds lag by time instead: a node is lagging

@@ -412,8 +412,14 @@ Node facts are on `sys.facts`, one shard, and are the scheduler's second input. 
 nothing changes, `max_workloads`, `held`, how many workloads it holds, `holding`, their ids (at most
 `max_workloads`, left out when empty), and the booleans `draining` and `blocked` (it cannot read
 its drain mark), and `relist`, a nonce the node sends after it starts and after each lift of its
-drain, while not draining, until it has read the scheduler's answer (left out when 0). Those after `max_workloads` default to 0,
-empty and false.
+drain, while not draining, until it has read the scheduler's answer (left out when 0),
+`assignments`, the next `wl.scheduler.out` offset the node has not read (left out until it has
+read the scheduler's output once; it never goes down within one agent process), and `held_at`, an
+object from each held workload whose claim is on its output stream to `{"spec", "epoch"}`, the
+`sys.specs` offset of the spec record and the epoch that claim names (left out when empty). Those
+after `max_workloads` default to 0, empty, false and not known. The scheduler reads neither
+`assignments` nor `held_at`. Reading further into `wl.scheduler.out` alone does not make a node
+append a fact.
 An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
 a second of a change. The scheduler counts a node as gone once the latest `sys.facts` append time
 is more than three of the node's `every_ms` past its last fact, and forgets it after thirty. A gap
@@ -498,6 +504,7 @@ needs an operator). A spec without `limits` gets the defaults. A failed spec
 - A lease has `owner` and `epoch`. Each claim takes an epoch above every earlier claim's and every epoch on the output stream; it is 0 until the claim has taken it. The last epoch handed out is kept in the `epochs` cache, as a number.
 - A node has `version`, `max_workloads` and `held`, and `draining`, the nonce of the drain mark
   it has read, once it also has no claim under way. `draining` is left out when there is none.
+  `assignments` is as in the node's facts, left out until it has read the scheduler's output.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, under a
   node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
   `felixd undrain` deletes it. While it is there the node gives up its leases and claims nothing.

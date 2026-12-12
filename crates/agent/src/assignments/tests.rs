@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use felixd_core::output::{Addressed, OutputHeader, encode_addressed, encode_claim};
+use felixd_core::schedule::HeldClaim;
 use felixd_core::spec::Group;
 
 use super::*;
@@ -413,6 +414,8 @@ fn a_fact_is_written_when_it_changes_or_the_interval_passes() {
         draining: false,
         blocked: false,
         relist: 0,
+        assignments: None,
+        held_at: Default::default(),
     };
     let every = Duration::from_secs(60);
     assert!(due(None, &fact, every));
@@ -424,6 +427,29 @@ fn a_fact_is_written_when_it_changes_or_the_interval_passes() {
     };
     assert!(due(Some(&last), &held, every));
     assert!(due(Some(&last), &fact, Duration::ZERO));
+    // Reading further into the scheduler's output is not a change, so an
+    // assignment does not make the node append a fact.
+    let read = NodeFact {
+        assignments: Some(912),
+        ..fact.clone()
+    };
+    assert!(!due(Some(&last), &read, every));
+    let claimed = NodeFact {
+        held_at: [("w".to_owned(), HeldClaim { spec: 7, epoch: 3 })].into(),
+        ..read
+    };
+    assert!(due(Some(&last), &claimed, every));
+}
+
+#[test]
+fn how_far_the_node_has_read_only_grows() {
+    let a = Assignments::new();
+    assert_eq!(a.read_to(), None);
+    a.read_up_to(0);
+    assert_eq!(a.read_to(), Some(0));
+    a.read_up_to(912);
+    a.read_up_to(40);
+    assert_eq!(a.read_to(), Some(912), "a restarted read from a table");
 }
 
 #[test]
