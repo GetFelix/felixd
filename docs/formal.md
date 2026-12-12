@@ -148,6 +148,8 @@ Paths are from the repository root, as of workload contract 0.2.
 | `GenStart` | Felix's generation-start record on a new shard leader |
 | `Crash`, `Restart` | an agent killed and started again under the same node id |
 | `Recreate` | the `epochs` cache recreated |
+| `Stuck` | a run whose retries made no progress for `--stuck-after-ms`: `stuck::retry` gives up and `own` calls `record_degraded`: `crates/agent/src/stuck.rs`, `crates/agent/src/agent.rs`. Only configurations with `MaxDegraded` above 0 take it |
+| `DConfirm`, `DSend`, `DAck`, `DRetry` | `record_degraded`: the fence, the spec read and the confirm before each try, then `output_log::record_degraded` over `append_last` with `degraded_found` on the last record, and the lease deleted whether or not the record landed (`Release`): `crates/agent/src/agent.rs`, `crates/agent/src/output.rs`; the record is `encode_degraded`: `crates/core/src/output.rs` |
 | `Tick` | the broker's clock moving on, which stamps each record as it lands. Only `Intensity` configurations take it |
 | `ReadSnap` (count) | the restart count before the snapshot is read: `intensity::refuse_over_limit` after the claim and the spec recheck, on every attempt: `crates/agent/src/runner.rs:515-521`, `crates/agent/src/intensity.rs`; the walk is `felixd_core::intensity::Takeovers`: `crates/core/src/intensity.rs`. Over the limit the node writes a needs-operator record (`FailSend`) |
 
@@ -490,8 +492,8 @@ Not modelled: snapshot chunks (a snapshot is its manifest), the `.snap` offsets 
 
 With `Intensity` on, a spec carries `restart_intensity` (`max_takeovers` in a `window`), and every
 record on `.out` carries the broker's append time. A holder walks `.out` back from its claim
-the way `felixd_core::intensity::Takeovers` does. It passes over failure and needs-operator
-records. It sets the window's start from the newest claim, and counts claims of distinct epochs
+the way `felixd_core::intensity::Takeovers` does. It passes over failure, needs-operator and
+degraded records. It sets the window's start from the newest claim, and counts claims of distinct epochs
 until a record older than that, an output or a trim. A run of n claims is n - 1 takeovers.
 Past `max_takeovers` it records needs-operator, fenced like any failure, and runs nothing.
 
@@ -511,9 +513,10 @@ Configurations have `LocalFaults` off, so the only needs-operator records come f
 | Configuration | Expected | Model | Distinct states | Time |
 |---|---|---|---|---|
 | `FelixdIntensity` | pass | one input, three claims, one takeover allowed in a window of 1 tick, a clock of 2 ticks, a crash, a clock fault | 21,116,027 | 3 min 51 s |
-| `FelixdIntensityZero` | pass | the same with no takeover allowed, a clock of 1 tick | 6,800,807 | 1 min 12 s |
+| `FelixdIntensityZero` | pass | the same with no takeover allowed, a clock of 1 tick, and one degraded release | 22,167,542 | 7 min 36 s (`-workers 4`) |
 | `FelixdIntensityNoFence` | `NoStaleFailure` | the needs-operator record a plain append, not fenced at the tail | about 2,300,000 | 16 s |
 | `FelixdIntensityBeforeClaim` | `NoRunPastLimit` | the count made on the tail read before the marker, plus the holder's own claim | about 195,000 at the violation | a few seconds |
+| `FelixdIntensityDegradedProgress` | `NoRunPastLimit` | `FelixdIntensityZero` with a degraded record taken as progress, not passed over | about 1,240,000 at the violation | 2 min 30 s (`-workers 4`) |
 
 Distinct states and times are from TLC 1.7.4 with `-workers 8` on a build box; the `tla-intensity` job has not set CI times yet.
 
@@ -526,9 +529,21 @@ order of records and which are within it. `NoRunPastLimit` checks against the mo
 so it shows that holders reach the verdict for their claim's prefix, not that the window rules
 are right. A record time of 0 means "no append time" in the code (`crates/agent/src/intensity.rs`)
 and is not modelled, and record times that go backwards (a broker failover) are not either.
-Neither affects safety, because every node computes the same verdict from the same stream. Degraded records (a release after a stuck workload) are not
-modelled: the walk passes over them, so a stuck-after release does not count as a takeover here
-(GetFelix/felixd#234).
+Neither affects safety, because every node computes the same verdict from the same stream.
+
+Degraded records are modelled (GetFelix/felixd#234). With `MaxDegraded` above 0 a holder that is
+running may give up (`Stuck`): it confirms its lease, appends a degraded record at the tail it
+read, fenced like the needs-operator record, and releases the lease whether or not the record
+landed. The spec stays running, so any node may claim again. The walk passes over a degraded
+record like the other notes, so the claim after it is a takeover, and `NoRunPastLimit` holds with
+them on. `FelixdIntensityDegradedProgress` turns that off with `DegradedNote`: a holder that reads
+a degraded record as progress counts only its own claim after a stuck release, so with no takeover
+allowed it runs where the rule says it is over the limit. `NoRunPastLimit` keeps the rule's notes,
+degraded records included, whatever `DegradedNote` says.
+
+Only `FelixdIntensityZero` and the twin take a degraded release. `FelixdIntensity` with one goes
+past 30 million distinct states with millions still queued after eight minutes on four workers,
+more than the `tla-intensity` job's 30 minutes allow, so it keeps `MaxDegraded` at 0.
 
 ## Pipelines
 
@@ -762,5 +777,7 @@ agents disagree about the scheduler) are not modelled yet.
   `felixd_core::readers` unit tests and `crates/felixd/tests/retention.rs`, not by TLC.
 
 A degraded record is a fenced append that every reader passes over. It stops no node and
-raises no floor, and the release after it is a holder stopping and deleting its lease, which the
-models already cover as `Crash` followed at once by `Expire`. None has an action for it.
+raises no floor. `Felixd.tla` models it, with the release after it, for the restart count
+([Restart intensity](#restart-intensity)); the other models leave it out, since to them the release
+is a holder stopping and deleting its lease, which they cover as `Crash` followed at once by
+`Expire`.

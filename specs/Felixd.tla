@@ -30,7 +30,9 @@
 (* Intensity on, records carry the broker's append time, and a holder     *)
 (* that finds its claim past MaxTakeovers in a row within Window records  *)
 (* needs operator, fenced like a failure. NoRunPastLimit says no holder   *)
-(* over the limit writes an output.                                        *)
+(* over the limit writes an output. With MaxDegraded above 0 a holder may *)
+(* also give up on a stuck run: it appends a degraded record, fenced the  *)
+(* same way, and releases the lease without failing the workload.         *)
 (*                                                                         *)
 (* Knobs, each turned off in a twin configuration that TLC finds a        *)
 (* violation in:                                                          *)
@@ -57,6 +59,9 @@
 (*                   marker was sent plus its own claim.                   *)
 (*   NopFenced       the needs-operator record is a publish_if at the     *)
 (*                   tail, not a plain append.                             *)
+(*   DegradedNote    the restart count passes over degraded records, as   *)
+(*                   it does failure and needs-operator records, instead  *)
+(*                   of taking one as progress that ends the run.         *)
 (* Assumptions, each dropped in a twin:                                    *)
 (*   RecreateWhenWritten  `epochs` is recreated only while every live     *)
 (*                        epoch is on a record (design.md, Leases).        *)
@@ -100,15 +105,18 @@ CONSTANTS
     Window,            \* its window, in ticks of the broker's clock
     MaxTime,           \* ticks the broker's clock makes
     CountAfterClaim,
-    NopFenced
+    NopFenced,
+    MaxDegraded,       \* degraded records (releases of a stuck run)
+    DegradedNote
 
 ASSUME /\ NoNode \notin Nodes
        /\ \A b \in {ClaimMarker, EpochFloor, Confirmer, LaterEpochWins,
                     ReplayGuard, FoldOnEvents, FailRecord, IndexFold, LocalFaults, TimingFaults,
                     FaultsInFailWindow, RecreateWhenWritten, TrimOwnSnap,
                     TrimLowestStep, TrimAnyTime, Intensity, CountAfterClaim,
-                    NopFenced} : b \in BOOLEAN
+                    NopFenced, DegradedNote} : b \in BOOLEAN
        /\ MaxTrims \in Nat
+       /\ MaxDegraded \in Nat
        /\ {MaxTakeovers, Window, MaxTime} \subseteq Nat
        /\ Keep \in Nat \ {0}
 
@@ -182,7 +190,7 @@ Init ==
     /\ spec = "running"
     /\ nd = [n \in Nodes |-> NodeInit]
     /\ bud = [claims |-> 0, crashes |-> 0, clock |-> 0, gens |-> 0,
-              snaps |-> 0, recreates |-> 0, partials |-> 0, trims |-> 0]
+              snaps |-> 0, recreates |-> 0, partials |-> 0, trims |-> 0, degraded |-> 0]
     /\ del = [snap |-> 0, inp |-> 0]
     /\ started = {}
     /\ staleFail = FALSE
@@ -201,10 +209,10 @@ LastOf(s, kinds) ==
     IN IF ps = {} THEN 0 ELSE Max(ps)
 
 LastEpoch(s) ==
-    LET p == LastOf(s, {"out", "claim", "fail", "nop", "snap"}) IN IF p = 0 THEN 0 ELSE s[p].e
+    LET p == LastOf(s, {"out", "claim", "fail", "nop", "deg", "snap"}) IN IF p = 0 THEN 0 ELSE s[p].e
 
 \* Position of the last record on .out that is not a generation start.
-LastRec(s) == LastOf(s, {"out", "claim", "fail", "nop"})
+LastRec(s) == LastOf(s, {"out", "claim", "fail", "nop", "deg"})
 
 Failed(s) == \E j \in 1..Len(s) : s[j].k = "fail"
 
@@ -222,34 +230,42 @@ Owns(n) == lease.owner = n /\ lease.cid = nd[n].cid
 Stamp(recs) == [j \in 1..Len(recs) |-> [recs[j] EXCEPT !.t = now]]
 
 \* Restart intensity, as `felixd_core::intensity::Takeovers`: the claims in
-\* the run that ends at s[p], walking back. Notes (failure and
-\* needs-operator records) are passed over; before the newest claim they
-\* are passed over without a time. The newest claim sets the window's start.
+\* the run that ends at s[p], walking back. Notes (failure, needs-operator
+\* and degraded records) are passed over; before the newest claim they are
+\* passed over without a time. The newest claim sets the window's start.
 \* The run ends at a record older than that, an output or a trim. A claim of
 \* an epoch already counted is not counted again. Generation-start records
 \* are never read. The model has one spec record, so every claim names it.
-Notes == {"fail", "nop"}
+Notes == {"fail", "nop", "deg"}
 
-RECURSIVE RunClaims(_, _, _, _, _, _)
-RunClaims(s, p, on, since, claims, low) ==
+\* The notes a holder passes over when it counts. Without DegradedNote it
+\* takes a degraded record as the end of the run, like an output.
+NodeNotes == IF DegradedNote THEN Notes ELSE Notes \ {"deg"}
+
+RECURSIVE RunClaims(_, _, _, _, _, _, _)
+RunClaims(s, p, on, since, claims, low, notes) ==
     IF p = 0 THEN claims
     ELSE LET r == s[p]
              sn == IF on THEN since ELSE IF r.t >= Window THEN r.t - Window ELSE 0
-         IN IF r.k = "gen" \/ (~on /\ r.k \in Notes)
-            THEN RunClaims(s, p - 1, on, since, claims, low)
+         IN IF r.k = "gen" \/ (~on /\ r.k \in notes)
+            THEN RunClaims(s, p - 1, on, since, claims, low, notes)
             ELSE IF r.t < sn THEN claims
             ELSE IF r.k = "claim"
-            THEN IF r.e < low THEN RunClaims(s, p - 1, TRUE, sn, claims + 1, r.e)
-                 ELSE RunClaims(s, p - 1, TRUE, sn, claims, low)
-            ELSE IF r.k \in Notes THEN RunClaims(s, p - 1, TRUE, sn, claims, low)
+            THEN IF r.e < low THEN RunClaims(s, p - 1, TRUE, sn, claims + 1, r.e, notes)
+                 ELSE RunClaims(s, p - 1, TRUE, sn, claims, low, notes)
+            ELSE IF r.k \in notes THEN RunClaims(s, p - 1, TRUE, sn, claims, low, notes)
             ELSE claims
 
 \* A run of n claims is n - 1 takeovers: the oldest is its start.
-Takeovers(s) ==
-    LET c == RunClaims(s, Len(s), FALSE, 0, 0, MaxEpoch + 1) IN IF c > 0 THEN c - 1 ELSE 0
+Takeovers(s, notes) ==
+    LET c == RunClaims(s, Len(s), FALSE, 0, 0, MaxEpoch + 1, notes) IN IF c > 0 THEN c - 1 ELSE 0
 
-\* The last claim on s takes the spec record past its limit.
-Over(s) == Intensity /\ Takeovers(s) > MaxTakeovers
+\* The last claim on s takes the spec record past its limit, passing over
+\* `notes`.
+OverWith(s, notes) == Intensity /\ Takeovers(s, notes) > MaxTakeovers
+
+\* The verdict by the rule, which NoRunPastLimit holds holders to.
+Over(s) == OverWith(s, Notes)
 
 InFlight(n) == Cardinality({m \in net : m.n = n})
 
@@ -417,7 +433,7 @@ ReadSnap(n) ==
            own == SelectSeq(below, LAMBDA r : r.k = "claim" /\ r.e = nd[n].ep)
            view == IF CountAfterClaim THEN below
                    ELSE SubSeq(out, 1, nd[n].kc) \o own
-       IN IF Over(view)
+       IN IF OverWith(view, NodeNotes)
           THEN nd' = [nd EXCEPT ![n].pc = "failing", ![n].nop = TRUE]
           ELSE IF p > 0 /\ snap[p].e > nd[n].ep
           THEN Superseded(n)
@@ -673,6 +689,70 @@ Derive(n) ==
     /\ UNCHANGED <<out, snap, net, ctr, bud, ghosts>>
 
 -----------------------------------------------------------------------------
+(* Degraded releases *)
+
+\* The holder lets the lease go. A delete at a version it no longer holds
+\* changes nothing.
+Release(n) ==
+    /\ lease' = IF Owns(n) THEN NoLease ELSE lease
+    /\ nd' = Left(n)
+
+\* A run that made no progress for stuck_after: the holder records that it is
+\* stuck and releases the lease (record_degraded). It is not failed: the
+\* spec stays running and any node may claim again, so the next claim is a
+\* takeover. At most MaxDegraded times.
+Stuck(n) ==
+    /\ bud.degraded < MaxDegraded
+    /\ nd[n].pc \in {"run", "post"}
+    /\ nd' = [nd EXCEPT ![n].pc = "dconfirm"]
+    /\ bud' = [bud EXCEPT !.degraded = @ + 1]
+    /\ UNCHANGED <<out, snap, net, lease, ctr, spec, ghosts>>
+
+\* Before each try the fence must hold, the spec be unchanged, and a renewal
+\* at the held version apply, as before a failure record. Otherwise the run
+\* ends with nothing to release (Ended::Lost).
+DConfirm(n) ==
+    /\ nd[n].pc = "dconfirm"
+    /\ IF nd[n].ok /\ spec = "running" /\ (Confirmer => Owns(n))
+       THEN nd' = [nd EXCEPT ![n].pc = "dsend", ![n].desync = IF Confirmer THEN FALSE ELSE @]
+       ELSE nd' = Left(n)
+    /\ UNCHANGED <<out, snap, net, lease, ctr, spec, bud, ghosts>>
+
+\* output_log::record_degraded, an append_last at the tail just read like a
+\* failure record. A record of a later epoch last, or a needs-operator
+\* record, ends the run with nothing to release; a failure record ends it as
+\* failed; a degraded record last is taken as this holder's own, from a try
+\* whose answer was lost.
+DSend(n) ==
+    /\ nd[n].pc = "dsend" /\ nd[n].ok
+    /\ InFlight(n) < MaxInflight
+    /\ LET p == LastRec(out)
+       IN IF p > 0 /\ (out[p].e > nd[n].ep \/ out[p].k = "nop")
+          THEN nd' = Left(n) /\ UNCHANGED <<net, lease>>
+          ELSE IF p > 0 /\ out[p].k = "fail"
+          THEN FoundFailure(n) /\ UNCHANGED <<net, lease>>
+          ELSE IF p > 0 /\ out[p].k = "deg"
+          THEN Release(n) /\ UNCHANGED net
+          ELSE /\ Send(n, [n |-> n, s |-> "out", at |-> Len(out),
+                           recs |-> <<Rec("deg", nd[n].ep, nd[n].cid, 0, 0)>>], "dwait")
+               /\ UNCHANGED lease
+    /\ UNCHANGED <<out, snap, ctr, spec, bud, ghosts>>
+
+DAck(n) ==
+    /\ nd[n].pc = "dwait" /\ nd[n].rep = "ok"
+    /\ Release(n)
+    /\ UNCHANGED <<out, snap, net, ctr, spec, bud, ghosts>>
+
+\* Refused or unanswered: try again from the fence check, or, once the tries
+\* are used up, release the lease without the record.
+DRetry(n) ==
+    /\ nd[n].pc = "dwait" /\ nd[n].rep \in {"refused", "lost"}
+    /\ \/ /\ nd' = [nd EXCEPT ![n].pc = "dconfirm", ![n].await = NoMsg, ![n].rep = "none"]
+          /\ UNCHANGED lease
+       \/ Release(n)
+    /\ UNCHANGED <<out, snap, net, ctr, spec, bud, ghosts>>
+
+-----------------------------------------------------------------------------
 (* Trimming *)
 
 \* The offsets of the snapshot records Felix still holds, oldest first.
@@ -879,10 +959,12 @@ NodeStep(n) ==
     \/ TrimStep(n) \/ Continue(n) \/ SnapSend(n) \/ SSend(n) \/ SAck(n) \/ SRefused(n) \/ SLost(n)
     \/ Sup(n) \/ ConfirmFail(n) \/ WriteFail(n)
     \/ FailSend(n) \/ FailAck(n) \/ FailRetry(n) \/ Derive(n) \/ Park(n)
+    \/ DConfirm(n) \/ DSend(n) \/ DAck(n) \/ DRetry(n)
     \/ Renew(n) \/ StopLocal(n) \/ Restart(n)
 
 NodeFault(n) ==
     \/ Crash(n) \/ LocalDeadline(n) \/ ClockFault(n) \/ LocalFault(n) \/ NeedsOperator(n)
+    \/ Stuck(n)
     \/ Timeout(n)
 
 Next ==
