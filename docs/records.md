@@ -476,6 +476,8 @@ workload needs an operator gets none. The append is a plain publish, retried unt
 lease is lost, so a lost acknowledgement followed by a retry leaves two records for one epoch;
 `felixd check` and `felixd ps` accept that. A claim with no record
 is `unknown` in `ps`; a record whose epoch names no claim on `.out` is a `felixd check` finding.
+With `keep_snapshots`, the holder trims the stream's head after each trim of `.out`, below the first
+record from the epoch of the first record `.out` keeps.
 A reader refuses another format, but ignores a reason or a kind of `placed` it does not know, so a
 newer build can add them under format 1: `ps` shows such a record plainly and `check` does not
 report it.
