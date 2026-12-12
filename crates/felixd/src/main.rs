@@ -116,6 +116,12 @@ enum Command {
         /// node may run admission. The node's own token when left out.
         #[arg(long, env = "FELIXD_ADMISSION_TOKEN_FILE")]
         admission_token_file: Option<PathBuf>,
+        /// File holding the refresh token for the node token. With it, felixd
+        /// refreshes the token in `--token-file` through the control plane
+        /// before it expires, and writes the new refresh token back here
+        /// (each is single use). Both files must be writable by felixd.
+        #[arg(long, env = "FELIXD_REFRESH_TOKEN_FILE")]
+        refresh_token_file: Option<PathBuf>,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -363,6 +369,7 @@ async fn main() -> Result<()> {
             metrics_bind,
             metrics_max_workloads,
             admission_token_file,
+            refresh_token_file,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -372,6 +379,16 @@ async fn main() -> Result<()> {
             if let Some(bind) = metrics_bind {
                 felixd_agent::metrics::start(bind, &node_id, metrics_max_workloads).await?;
             }
+            // Before the settings read the token file, which a first refresh
+            // may be what writes.
+            let refresher = match refresh_token_file {
+                Some(file) => {
+                    let mut refresher = connection.refresher(file)?;
+                    refresher.prepare().await?;
+                    Some(tokio::spawn(refresher.run()))
+                }
+                None => None,
+            };
             let config = AgentConfig {
                 node_id,
                 lease: LeaseTiming {
@@ -396,7 +413,16 @@ async fn main() -> Result<()> {
                 degraded_backoff: Duration::from_millis(degraded_backoff_ms),
                 admission_token,
             };
-            felixd_agent::agent::run(&connection.settings()?, config, shutdown).await
+            let ran = match connection.settings() {
+                Ok(settings) => felixd_agent::agent::run(&settings, config, shutdown).await,
+                Err(e) => Err(e),
+            };
+            if let Some(refresher) = refresher {
+                // A refresh under way finishes on its blocking thread, which
+                // the runtime waits for before the process exits.
+                refresher.abort();
+            }
+            ran
         }
         Command::Check {
             connection,

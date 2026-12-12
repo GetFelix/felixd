@@ -41,6 +41,7 @@ pub mod felix;
 pub mod metrics;
 pub mod module_store;
 pub mod ps;
+pub mod refresh;
 pub mod replay;
 pub mod settings;
 pub mod submit;

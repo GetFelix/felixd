@@ -125,6 +125,10 @@ services:
           mint "{\"principal\":\"p:felixd-$$role\",\"audience\":\"felix-controlplane\"}"
           field refresh_token > "$$OUT/felixd-$$role-cp-refresh.jwt"
         done
+        # A node token's refresh chain with client.jwt's grants, which
+        # tests/refresh.rs hands to an agent with no token file yet.
+        mint '{"principal":"p:dev","audience":"felix-broker","requested":["stream.publish","stream.subscribe","stream.manage","cache.read","cache.write"]}'
+        field refresh_token > "$$OUT/felixd-refresher-refresh.jwt"
 
         admin="Authorization: Bearer $$(cat "$$OUT/controlplane.jwt")"
         post "$$CP/namespaces" '{"namespace":"default","display_name":"default"}' "$$admin"

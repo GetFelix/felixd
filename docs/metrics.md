@@ -43,6 +43,8 @@ scrape_configs:
 | `felixd_workload_failures_total` | counter | workloads the node marked failed |
 | `felixd_snapshots_total{result}` | counter | `written`, or `skipped` when a snapshot ran out of `snapshot_fuel` |
 | `felixd_snapshot_duration_seconds` | histogram | taking and writing a snapshot, all workloads |
+| `felixd_token_refreshes_total{result}` | counter | node token refreshes: `ok` or `failed`. Stays 0 without `--refresh-token-file` |
+| `felixd_token_expiry_seconds` | gauge | seconds until the node token expires, negative once it has. Only with `--refresh-token-file` and a token that says when it expires |
 
 ## Per workload
 

@@ -38,6 +38,7 @@ FELIX_BROKERS=127.0.0.1:5000 \
 FELIXD_RESTRICTED_TOKEN_FILE=/tmp/felix/restricted-node.jwt \
 FELIXD_GRANTS_DIR=/tmp/felix \
 FELIXD_SECRETS_ADMISSION_TOKEN_FILE=/tmp/felix/admission-client.jwt \
+FELIXD_TEST_REFRESH_TOKEN_FILE=/tmp/felix/felixd-refresher-refresh.jwt \
   cargo test --workspace --no-fail-fast --test '*' -- --test-threads=1
 docker compose -f "$single" down -v
 echo "::endgroup::"

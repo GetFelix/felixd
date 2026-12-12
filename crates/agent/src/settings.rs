@@ -112,7 +112,7 @@ impl TokenSource {
 
 /// A token file's content. A file caught empty or mid-write (whitespace
 /// inside) is an error, so the caller keeps the previous token.
-fn read_token(path: &std::path::Path) -> std::io::Result<Secret> {
+pub(crate) fn read_token(path: &std::path::Path) -> std::io::Result<Secret> {
     let text = std::fs::read_to_string(path)?;
     let token = text.trim();
     if token.is_empty() || token.contains(char::is_whitespace) {

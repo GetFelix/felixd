@@ -1,6 +1,8 @@
+use std::path::PathBuf;
+
 use clap::Parser;
 
-use super::{Cli, Target, parse_target};
+use super::{Cli, Command, Target, parse_target};
 
 #[test]
 fn a_lease_ttl_below_two_seconds_is_refused() {
@@ -157,4 +159,29 @@ fn a_client_certificate_needs_its_key_and_the_other_way_round() {
     assert!(parse(&[control_plane[0], control_plane[2]]).is_err());
     // A CA alone is fine: it only changes what is trusted.
     assert!(parse(&control_plane[..1]).is_ok());
+}
+
+#[test]
+fn only_the_agent_takes_a_refresh_token() {
+    let connection = [
+        "--brokers=127.0.0.1:5000",
+        "--tenant=t",
+        "--token-file=t.jwt",
+        "--controlplane-url=https://127.0.0.1",
+        "--refresh-token-file=r.jwt",
+    ];
+    let parse = |command: &[&str]| {
+        let mut args = vec!["felixd"];
+        args.extend(command);
+        args.extend(connection);
+        Cli::try_parse_from(args)
+    };
+    match parse(&["agent"]).unwrap().command {
+        Command::Agent {
+            refresh_token_file, ..
+        } => assert_eq!(refresh_token_file, Some(PathBuf::from("r.jwt"))),
+        _ => panic!("not the agent"),
+    }
+    // A command that runs once never spends the chain the agent relies on.
+    assert!(parse(&["ps"]).is_err());
 }

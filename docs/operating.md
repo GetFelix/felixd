@@ -137,8 +137,33 @@ The agent's own flags, all optional:
 | `--metrics-bind` (`FELIXD_METRICS_BIND`) | off | Serve Prometheus metrics, such as `127.0.0.1:9464` |
 | `--metrics-max-workloads` | 100 | Workloads that get their own metric series |
 | `--admission-token-file` (`FELIXD_ADMISSION_TOKEN_FILE`) | the node's own token | Broker token of admission's credential, for a node that runs admission |
+| `--refresh-token-file` (`FELIXD_REFRESH_TOKEN_FILE`) | off | Refresh token for the node token. With it the agent [refreshes its own token](#refreshing-the-node-token) |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
+
+### Refreshing the node token
+
+A Felix node token lives 900 s by default. Give the agent the refresh token that came with it, in
+`--refresh-token-file`, and it keeps `--token-file` current itself, so nothing else on the machine has
+to. Two thirds of the way through the token's remaining life it posts the refresh token to the control
+plane's `/v1/tenants/{tenant}/token/refresh` for a broker-audience token, presenting the control plane
+client certificate if one is set (Felix binds a refresh to the certificate the chain was issued to).
+A refresh token is single use, so the new one is written back over the old first, then the new node
+token over the token file. Both writes go through a temporary file and a rename, with mode 0600, so
+either file holds the old token or the new one. felixd must be able to write both files and create
+files in their directories.
+
+At startup the agent refreshes first if the token file is missing or the token has less than 30 s
+left, so a machine can be provisioned with only a refresh token. If that refresh fails and the token
+still has time left, the agent starts on it; with no usable token it exits 1. A failed refresh is
+retried after 1 s, doubling to 60 s, but never later than the next refresh was due, and the refresh
+token file is read again each time, so a chain replaced by hand is picked up. Failures are logged with
+the HTTP status and Felix's error code, never a token. Only `felixd agent` refreshes: a one-shot
+command never spends the chain.
+
+With metrics on, `felixd_token_expiry_seconds` says how long the node token has left. Alert well
+before it reaches 0: a revoked or spent refresh token (HTTP 403) does not recover until the file is
+replaced.
 
 ## Who may do what
 

@@ -17,6 +17,8 @@ fn metrics(max_workloads: usize) -> Metrics {
         snapshots_written: AtomicU64::new(0),
         snapshots_skipped: AtomicU64::new(0),
         snapshot_seconds: Histogram::new(SNAPSHOT_BUCKETS),
+        token_expires_at: AtomicI64::new(NO_EXPIRY),
+        token_refreshes: Default::default(),
         workloads: Mutex::new(BTreeMap::new()),
     }
 }
@@ -174,6 +176,8 @@ fn node_series_have_a_fixed_label_set_and_escape_the_node_name() {
         "felixd_snapshots_total{result=\"written\"} 1",
         "felixd_snapshot_duration_seconds_count 1",
         "felixd_snapshot_duration_seconds_bucket{le=\"0.1\"} 1",
+        "felixd_token_refreshes_total{result=\"ok\"} 0",
+        "felixd_token_refreshes_total{result=\"failed\"} 0",
     ] {
         assert!(
             text.lines().any(|l| l == expected),
@@ -181,6 +185,7 @@ fn node_series_have_a_fixed_label_set_and_escape_the_node_name() {
         );
     }
     assert!(text.contains("node=\"n\\\"1\""), "{text}");
+    assert!(!text.contains("felixd_token_expiry_seconds"), "{text}");
     for l in text.lines().filter(|l| !l.starts_with('#')) {
         assert!(l.starts_with("felixd_"), "{l}");
     }
@@ -332,4 +337,37 @@ async fn a_client_that_never_reads_or_never_finishes_does_not_hold_the_endpoint(
     let mut body = String::new();
     client.read_to_string(&mut body).await.unwrap();
     assert!(body.starts_with("HTTP/1.1 200 OK"), "{body}");
+}
+
+#[test]
+fn the_token_expiry_counts_down_and_refreshes_are_counted() {
+    let m = metrics(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let left = |m: &Metrics| -> i64 {
+        line(&m.render(), "felixd_token_expiry_seconds ")
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    m.token_expires_at.store(now + 600, Ordering::Relaxed);
+    m.token_refreshes[0].fetch_add(3, Ordering::Relaxed);
+    m.token_refreshes[1].fetch_add(1, Ordering::Relaxed);
+    assert!((595..=600).contains(&left(&m)));
+    let text = m.render();
+    for expected in [
+        "felixd_token_refreshes_total{result=\"ok\"} 3",
+        "felixd_token_refreshes_total{result=\"failed\"} 1",
+    ] {
+        assert!(
+            text.lines().any(|l| l == expected),
+            "{expected} missing from\n{text}"
+        );
+    }
+    m.token_expires_at.store(now - 10, Ordering::Relaxed);
+    assert!((-15..=-10).contains(&left(&m)));
 }

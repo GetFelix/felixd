@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::sync::atomic::Ordering;
 
-use super::{CLASSES, Histogram, Metrics, REASONS, class_label, reason_label};
+use super::{CLASSES, Histogram, Metrics, NO_EXPIRY, REASONS, class_label, reason_label};
 
 impl Metrics {
     /// Every series, as a scrape returns them.
@@ -119,6 +119,36 @@ impl Metrics {
             "felixd_workload_failures_total {}",
             self.failures.load(Ordering::Relaxed)
         );
+        family(
+            &mut out,
+            "felixd_token_refreshes_total",
+            "counter",
+            "Node token refreshes, by result: ok or failed.",
+        );
+        for (result, count) in ["ok", "failed"].iter().zip(&self.token_refreshes) {
+            let _ = writeln!(
+                out,
+                "felixd_token_refreshes_total{{result=\"{result}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        let expires_at = self.token_expires_at.load(Ordering::Relaxed);
+        if expires_at != NO_EXPIRY {
+            family(
+                &mut out,
+                "felixd_token_expiry_seconds",
+                "gauge",
+                "Seconds until the node token expires, negative once it has. Only while felixd refreshes it.",
+            );
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let _ = writeln!(
+                out,
+                "felixd_token_expiry_seconds {}",
+                expires_at.saturating_sub(now)
+            );
+        }
         family(
             &mut out,
             "felixd_snapshots_total",
