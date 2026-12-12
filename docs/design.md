@@ -1523,7 +1523,8 @@ same step as `.snap` and the merge log and only after the record has landed.
 A scheduler restored from a snapshot reads facts from the snapshot's position
 on, so what is below the oldest kept snapshot is never read again, and a
 holder that dies mid-way leaves the next one to finish, as for the other
-streams.
+streams. With no scheduler ever submitted, the nodes that append facts trim
+them instead, below two days back ([Placement](#placement), #274).
 
 Because the stream has many writers, its tail moves between the holder reading
 it and Felix applying the trim. For the streams the holder owns, a refused
@@ -1570,6 +1571,7 @@ every workload that reads them needs, and no further.
 | `.out` of a workload with `keep_snapshots` | that workload's holder | the lower of its own need and its readers' lowest floor |
 | `.placed` of a workload whose `.out` is cut | that workload's holder | its first record from the epoch of the first record `.out` keeps |
 | `sys.facts` | the scheduler's holder | the scheduler's floor, it is the only reader |
+| `sys.facts` with no scheduler ever submitted | any node that appends facts | two days back by append time ([Facts with no scheduler](#placement)) |
 | `sys.specs`, `sys.intake`, `wl.admission.out`, `wl.scheduler.out` | nothing | |
 
 A holder acts only after its own trim record has landed, and only on streams of
@@ -2358,8 +2360,25 @@ the stop, so its own facts say it is alive, and a fence it took lifts as
 soon as one lands. A node with no group member at all goes quiet, may be
 forgotten, and fences itself after ten intervals; it has nothing to stop.
 When a member appears it appends again, and claims a member the record
-places on it once the scheduler answers. With no scheduler deployed nothing
-trims `sys.facts`, so these facts accumulate (felixd #274).
+places on it once the scheduler answers.
+
+With no scheduler ever submitted, these facts have no reader, so a node that
+appends them also deletes those older than two days, looking about once an
+hour (#274). It finds that floor by append time first, then reads that
+`workloads` holds no `scheduler` key, then trims at the tail it reads. A
+scheduler started for the first time reads `sys.facts` from its first fact of
+the last day, or from the oldest Felix holds if that is later, rather than from
+offset 0, and its first merge claim records where it started. A fact older
+than a day says nothing a newer one of the same node has not replaced: a node
+silent for three of its intervals is not placed on, so a day covers any
+`--facts-every-ms` up to eight hours. Because the floor is found before the
+`workloads` read, and a scheduler submitted after that read starts at most a
+day back, a node never deletes a fact a new scheduler reads, whatever the gap
+between its read and its trim. A stopped scheduler keeps its spec, and resumes
+from its last snapshot with every fact since, so nodes delete nothing while
+one exists; its facts grow until it runs again and trims them itself.
+`felixd check` reads `sys.facts` from where the first claim started it, and
+takes a first claim that starts no other input past 0 as clean.
 
 The cost is on a node death. A member on a dead node is not placed again
 until the node is forgotten (15 min at the default `--facts-every-ms`), which

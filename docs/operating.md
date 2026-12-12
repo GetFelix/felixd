@@ -410,6 +410,10 @@ A node with a group member to hold or claim keeps appending facts while the sche
 stopped, so a stop by itself releases nothing; a node with no group member sends no facts
 then. A member the record places on a node that fenced is claimed there again only once the
 scheduler is back and has answered one of its facts.
+With no scheduler ever submitted, nodes that append facts delete those older than two days
+(with `felixd init --grant-trim`), and a scheduler submitted later reads the last day of facts.
+A stopped scheduler keeps every fact since its last snapshot, so `sys.facts` grows while it is
+stopped; run it again, with `--keep-snapshots`, to trim it.
 
 Builds after 0.1.0-preview.1 leave a workload alone when they meet a record from a newer build,
 instead of failing it. Upgrade every node before you rely on a feature of the new build.

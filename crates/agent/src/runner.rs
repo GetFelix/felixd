@@ -522,7 +522,7 @@ async fn run(
     log.metrics = workload_metrics.clone();
     let merge_stream = names::merge_stream(id);
     let mut merge = match spec.merged() {
-        true => Some(MergeLog::claim(felix, &merge_stream, fence, spec.inputs.len()).await?),
+        true => Some(MergeLog::claim(felix, &merge_stream, fence, &spec.inputs).await?),
         false => None,
     };
     if let Some(merge) = &mut merge {

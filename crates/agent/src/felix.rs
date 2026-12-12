@@ -285,7 +285,7 @@ impl Felix {
     ///
     /// Not retried: a refused tail is an answer, and a trim that timed out
     /// may have landed.
-    pub(crate) async fn trim_before(
+    pub async fn trim_before(
         &self,
         stream: &str,
         before: u64,
@@ -319,6 +319,23 @@ impl Felix {
             ConditionalWrite::Written { offset } => {
                 bail!("probe write to {stream} landed at offset {offset}")
             }
+        }
+    }
+
+    /// The oldest offset a read of `stream` may start at: past any head Felix
+    /// has trimmed, else 0. A stream that starts past 0 without a trim, as on
+    /// Felix 0.8, reads from 0 as before.
+    pub async fn oldest_held(&self, stream: &str) -> Result<u64> {
+        let tail = self.read_tail(stream).await?;
+        if tail == 0 {
+            return Ok(0);
+        }
+        match self.read_page(stream, 0, tail).await {
+            Ok(_) => Ok(0),
+            Err(error) => match Trimmed::of(&error) {
+                Some(trimmed) => Ok(trimmed.oldest),
+                None => Err(error),
+            },
         }
     }
 
