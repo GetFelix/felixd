@@ -20,6 +20,7 @@ use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_agent::assignments::{self, Placed};
 use felixd_agent::drain;
 use felixd_agent::felix::Felix;
+use felixd_agent::ps;
 use felixd_core::names;
 use felixd_core::node::NodeInfo;
 use felixd_core::output;
@@ -349,6 +350,23 @@ async fn each_claim_records_who_placed_it_and_check_finds_a_record_without_a_cla
             && info.assignments.is_some_and(|a| a > assignment))
         .then_some(())
     })
+    .await;
+    // `ps` reads the same facts: the holder has read its newest assignment,
+    // and its claim names the spec record in force.
+    eventually(
+        "ps to show the holder current on its assignments",
+        SOON,
+        || async {
+            let report = ps::ps(&t.settings, &["placed".to_owned()]).await.ok()?;
+            let node = report.nodes.iter().find(|n| n.id == owner)?;
+            let w = &report.workloads[0];
+            (node.reading() == ps::Reading::Current
+                && w.claim_spec.is_some()
+                && w.claim_spec == w.spec_record
+                && w.stale_spec().is_none())
+            .then_some(())
+        },
+    )
     .await;
 
     // A crash: the next holder records its own claim.

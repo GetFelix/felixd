@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use felixd_agent::ps::{AssignmentLag, HeldAt, PlacedBy, Report};
+use felixd_agent::ps::{AssignmentLag, HeldAt, Node, PlacedBy, Reading, Report};
 use felixd_core::placement::Authority;
 use felixd_core::status::State;
 
@@ -12,7 +12,10 @@ use felixd_core::status::State;
 /// and the offset of that assignment on its output stream, and a PLACED
 /// column: who placed the holder's claim. HELD_AT is the claim's epoch and
 /// the assignment it acted on, and ASSIGN_LAG how many scheduler records that
-/// assignment is behind the one in force (0 when current).
+/// assignment is behind the one in force (0 when current). The nodes table
+/// then has ASSIGNMENT: the offset of the newest assignment naming the node,
+/// READ_TO: the next scheduler offset its latest fact says it has not read,
+/// and READING: whether it has read that assignment, by its facts.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -96,6 +99,12 @@ pub(crate) fn render(report: &Report) -> String {
         if let Some(divergence) = &w.divergence {
             details.push(format!("{}: {divergence}", w.id));
         }
+        if let Some((claim, in_force)) = w.stale_spec() {
+            details.push(format!(
+                "{}: running a stale spec: the claim names spec record {claim}, {in_force} is in force",
+                w.id
+            ));
+        }
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));
         }
@@ -123,7 +132,11 @@ pub(crate) fn render(report: &Report) -> String {
         table(&mut out, &rows);
     }
     let _ = writeln!(out);
-    let mut rows = vec![row(&["NODE", "UP", "LEASES", "MAX", "VERSION", "DRAINING"])];
+    let mut header = row(&["NODE", "UP", "LEASES", "MAX", "VERSION", "DRAINING"]);
+    if report.scheduled {
+        header.extend(row(&["ASSIGNMENT", "READ_TO", "READING"]));
+    }
+    let mut rows = vec![header];
     let mut pending = false;
     for n in &report.nodes {
         let (up, max, version) = match (&n.info, n.up) {
@@ -141,14 +154,18 @@ pub(crate) fn render(report: &Report) -> String {
             (true, false) => "yes",
             (false, _) => "no",
         };
-        rows.push(vec![
+        let mut cells = vec![
             n.id.clone(),
             up.to_owned(),
             n.leases.to_string(),
             max,
             version,
             draining.to_owned(),
-        ]);
+        ];
+        if report.scheduled {
+            cells.extend(reading_cells(n));
+        }
+        rows.push(cells);
     }
     table(&mut out, &rows);
     let waiting = report
@@ -162,6 +179,25 @@ pub(crate) fn render(report: &Report) -> String {
             "no node is up and not draining: waiting workloads wait until one is"
         );
     }
+    let readings: Vec<Reading> = if report.scheduled {
+        report.nodes.iter().map(Node::reading).collect()
+    } else {
+        Vec::new()
+    };
+    if readings.contains(&Reading::Lagging) {
+        let _ = writeln!(
+            out,
+            "lagging: a fact the node appended at least a second after its newest assignment \
+             landed says it has not read that assignment"
+        );
+    }
+    if readings.contains(&Reading::NotYetReported) {
+        let _ = writeln!(
+            out,
+            "not-yet-reported: no fact from the node since a second after its newest assignment \
+             landed; one comes within its facts interval or at its next claim or release"
+        );
+    }
     if pending {
         let _ = writeln!(
             out,
@@ -170,6 +206,21 @@ pub(crate) fn render(report: &Report) -> String {
         );
     }
     out
+}
+
+/// The ASSIGNMENT, READ_TO and READING cells of node `n`: `-` for no
+/// assignment or no fact, `?` for a fact that does not report `assignments`.
+fn reading_cells(n: &Node) -> [String; 3] {
+    let assignment = n
+        .newest_assignment
+        .map_or("-".to_owned(), |a| a.offset.to_string());
+    let read_to = match &n.reported {
+        Some(reported) => reported
+            .assignments
+            .map_or("?".to_owned(), |a| a.to_string()),
+        None => "-".to_owned(),
+    };
+    [assignment, read_to, n.reading().name().to_owned()]
 }
 
 /// `assigned@<offset>`, `first-claim:<reason>`, `unknown` for a claim with
