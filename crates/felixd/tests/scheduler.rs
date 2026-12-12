@@ -162,6 +162,8 @@ async fn fake_fact(t: &TestFelix, node: &str) {
         draining: false,
         blocked: false,
         relist: 0,
+        assignments: None,
+        held_at: Default::default(),
     };
     t.felix.publish(names::FACTS, fact.encode()).await.unwrap();
     facts_from(t, &[node]).await;
@@ -184,6 +186,7 @@ async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
         held,
         draining: None,
         blocked: false,
+        assignments: None,
     };
     let felix = Felix::connect(&t.settings).await.unwrap();
     let node = node.to_owned();
@@ -328,6 +331,25 @@ async fn each_claim_records_who_placed_it_and_check_finds_a_record_without_a_cla
         Some(owner.as_str()),
         "the placement record names no record that put the workload on {owner}"
     );
+    // The holder's facts name its claim, and its facts and `nodes` entry
+    // say it has read past the assignment it claimed on (#246).
+    eventually("the holder to report its claim and reads", SOON, || async {
+        let fact = t
+            .read_readable(names::FACTS)
+            .await
+            .iter()
+            .rev()
+            .filter_map(|(_, r)| NodeFact::decode(r).ok())
+            .find(|f| f.node == owner)?;
+        let claim = fact.held_at.get("placed")?;
+        let entry = t.felix.cache_get(names::NODES, &owner).await.ok()??;
+        let info = NodeInfo::decode(&entry).ok()?;
+        (claim.epoch == first
+            && fact.assignments.is_some_and(|a| a > assignment)
+            && info.assignments.is_some_and(|a| a > assignment))
+        .then_some(())
+    })
+    .await;
 
     // A crash: the next holder records its own claim.
     eprintln!("killing {owner}, which holds the workload");
@@ -1065,6 +1087,8 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
         draining: false,
         blocked: false,
         relist: 0,
+        assignments: None,
+        held_at: Default::default(),
     };
     let forget = FACTS_EVERY * schedule::FORGET_INTERVALS as u32;
     let until = Instant::now() + forget + 5 * FACTS_EVERY;

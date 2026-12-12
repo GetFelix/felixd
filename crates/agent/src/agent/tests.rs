@@ -398,3 +398,20 @@ fn the_fence_bound_outlasts_a_slow_append_but_not_half_the_forget_window() {
         Duration::from_millis(1500)
     );
 }
+
+#[test]
+fn a_fact_names_the_claim_of_each_held_workload_once_it_landed() {
+    let standing = Standing::new();
+    let held = Holds::start(&standing, "w1");
+    assert!(fact_of(&standing).held_at.is_empty(), "not landed yet");
+    let claim = HeldClaim { spec: 7, epoch: 3 };
+    let named = HeldAt::start(&standing, "w1", claim);
+    let fact = fact_of(&standing);
+    assert_eq!(fact.held_at.get("w1"), Some(&claim));
+    assert_eq!(fact.assignments, None, "the caller adds what it read");
+    // A claim whose workload is no longer held is not named.
+    drop(held);
+    assert!(fact_of(&standing).held_at.is_empty());
+    drop(named);
+    assert!(standing.held_at.lock().unwrap().is_empty());
+}

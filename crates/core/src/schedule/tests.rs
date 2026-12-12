@@ -36,6 +36,8 @@ fn fact(node: &str) -> NodeFact {
         draining: false,
         blocked: false,
         relist: 0,
+        assignments: None,
+        held_at: BTreeMap::new(),
     }
 }
 
@@ -420,10 +422,21 @@ fn a_fact_never_exceeds_its_worst_case() {
         every_ms: u64::MAX,
         max_workloads: 100,
         held: 100,
+        held_at: ids
+            .iter()
+            .map(|id| {
+                let claim = HeldClaim {
+                    spec: u64::MAX,
+                    epoch: u64::MAX,
+                };
+                (id.clone(), claim)
+            })
+            .collect(),
         holding: ids,
         draining: true,
         blocked: true,
-        relist: 0,
+        relist: u64::MAX,
+        assignments: Some(u64::MAX),
     };
     let worst = worst_fact_bytes("node-with-a-long-name", 100);
     assert!(fact.encode().len() <= worst);
@@ -432,7 +445,11 @@ fn a_fact_never_exceeds_its_worst_case() {
 
 #[test]
 fn a_max_workloads_whose_facts_cannot_fit_is_refused() {
-    let fits = (crate::MAX_WRITE_BYTES - 1024) / (names::MAX_ID_LEN + 3);
+    // An id in `holding` and again in `held_at` with its claim.
+    let per_workload = 2 * names::MAX_ID_LEN
+        + 7
+        + r#"{"spec":18446744073709551615,"epoch":18446744073709551615}"#.len();
+    let fits = (crate::MAX_WRITE_BYTES - 1024) / per_workload;
     assert_eq!(check_fact_fits("n", 64), Ok(()));
     assert_eq!(check_fact_fits("n", fits), Ok(()));
     assert!(check_fact_fits("n", fits * 2).is_err());
@@ -913,4 +930,37 @@ fn a_fact_without_a_nonce_encodes_as_before() {
     assert!(!encoded.contains("relist"), "{encoded}");
     let back = NodeFact::decode(&relisting("a", 5).encode()).unwrap();
     assert_eq!(back.relist, 5);
+}
+
+#[test]
+fn a_fact_from_before_the_new_fields_reads_as_not_known() {
+    let old = br#"{"format":1,"value":{"node":"a","every_ms":2000,"max_workloads":2,"held":1,"holding":["w1"]}}"#;
+    let fact = NodeFact::decode(old).unwrap();
+    assert_eq!(fact.assignments, None);
+    assert!(fact.held_at.is_empty());
+    assert_eq!(fact, holding("a", &["w1"]));
+}
+
+#[test]
+fn a_fact_carries_what_the_node_read_and_the_claims_it_holds() {
+    let fact = NodeFact {
+        assignments: Some(912),
+        held_at: [("w1".to_owned(), HeldClaim { spec: 7, epoch: 3 })].into(),
+        ..holding("a", &["w1"])
+    };
+    let bytes = fact.encode();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains(r#""assignments":912"#), "{text}");
+    assert!(
+        text.contains(r#""held_at":{"w1":{"spec":7,"epoch":3}}"#),
+        "{text}"
+    );
+    assert_eq!(NodeFact::decode(&bytes), Ok(fact));
+    // A fact with neither reads as before them.
+    let bare = holding("a", &["w1"]).encode();
+    let text = std::str::from_utf8(&bare).unwrap();
+    assert!(
+        !text.contains("assignments") && !text.contains("held_at"),
+        "{text}"
+    );
 }

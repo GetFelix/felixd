@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -309,6 +310,9 @@ pub(crate) struct Assignments {
     /// The group each running workload's spec declares, from the
     /// `workloads` cache, so a node can tell when a whole group is admitted.
     declared: Mutex<HashMap<String, Group>>,
+    /// One past the next scheduler output offset this node has not read,
+    /// once a read reached the tail; 0 before that. It only grows.
+    read_to: AtomicU64,
     /// Replaces the view at the given later lock, as [`follow`] may.
     #[cfg(test)]
     swap_at_lock: Mutex<Option<(usize, Followed)>>,
@@ -322,9 +326,23 @@ impl Assignments {
             scheduler: watch::channel(false).0,
             holder: Mutex::new(None),
             declared: Mutex::new(HashMap::new()),
+            read_to: AtomicU64::new(0),
             #[cfg(test)]
             swap_at_lock: Mutex::new(None),
         }
+    }
+
+    /// The next scheduler output offset this node has not read: every
+    /// assignment below it is in its view. `None` before it first read the
+    /// output to its tail. It never goes down within this process.
+    pub(crate) fn read_to(&self) -> Option<u64> {
+        self.read_to.load(Ordering::SeqCst).checked_sub(1)
+    }
+
+    /// Notes that the view holds every record below `next`.
+    fn read_up_to(&self, next: u64) {
+        self.read_to
+            .fetch_max(next.saturating_add(1), Ordering::SeqCst);
     }
 
     /// Records the group `workload`'s running spec declares, or none.
@@ -470,7 +488,12 @@ pub(crate) async fn follow(felix: &Felix, assignments: &Assignments) {
         })
         .await;
         match read {
-            Ok(()) => failing = false,
+            Ok(()) => {
+                failing = false;
+                if let Some(next) = followed.next {
+                    assignments.read_up_to(next);
+                }
+            }
             // Keeps what it has. Logged once per run of failures.
             Err(error) if !std::mem::replace(&mut failing, true) => {
                 tracing::warn!(error = %format!("{error:#}"), "could not read the scheduler's assignments");
@@ -551,8 +574,17 @@ fn writes_facts(scheduler: bool, members: usize) -> bool {
 
 /// Whether a fact is to be written: none yet, it changed, or `every` has
 /// passed since the last.
+/// How far the node has read the scheduler's output is not a change:
+/// reading an assignment would otherwise append a fact per assignment.
 fn due(last: Option<&(NodeFact, Instant)>, now: &NodeFact, every: Duration) -> bool {
-    last.is_none_or(|(fact, at)| fact != now || at.elapsed() >= every)
+    last.is_none_or(|(fact, at)| !same_but_reads(fact, now) || at.elapsed() >= every)
+}
+
+fn same_but_reads(a: &NodeFact, b: &NodeFact) -> bool {
+    NodeFact {
+        assignments: b.assignments,
+        ..a.clone()
+    } == *b
 }
 
 #[cfg(test)]

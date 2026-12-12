@@ -28,6 +28,11 @@ pub struct NodeInfo {
     /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// The next `wl.scheduler.out` offset the node has not read, as in its
+    /// facts ([`crate::schedule::NodeFact::assignments`]). Left out until it
+    /// has read the scheduler's output once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignments: Option<u64>,
 }
 
 impl NodeInfo {

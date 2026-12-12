@@ -39,6 +39,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
             held: leases,
             draining: draining.then_some(1),
             blocked: false,
+            assignments: None,
         }),
         draining,
         mark: draining.then_some(Drain { nonce: 1 }),

@@ -6,7 +6,7 @@
 //! While a scheduler runs, it follows the scheduler's assignments and appends
 //! this node's facts for it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use felixd_core::placement::{
     Assigned, AssignedTo, Assignee, Authority, FirstClaimWins, GroupHold, GroupPlaced, Placement,
     PlacementRecord, Scheduled, Turn,
 };
-use felixd_core::schedule::{FORGET_INTERVALS, NodeFact};
+use felixd_core::schedule::{FORGET_INTERVALS, HeldClaim, NodeFact};
 use felixd_core::spec::{Group, WorkloadSpec, WorkloadState};
 use felixd_core::{names, output, snapshot, status};
 use felixd_runtime::Runtime;
@@ -185,6 +185,10 @@ struct Standing {
     claiming: AtomicUsize,
     /// The workloads this node holds.
     holding: std::sync::Mutex<BTreeSet<String>>,
+    /// What the claim of each held workload names, once it is on the
+    /// output stream. Set after the workload is in `holding` and taken out
+    /// before it leaves.
+    held_at: std::sync::Mutex<BTreeMap<String, HeldClaim>>,
     /// How many group members this node holds or waits to claim. While any
     /// is, it appends facts whether or not a scheduler is wanted (#271), so
     /// a fence lifts only on a fact that landed.
@@ -223,6 +227,7 @@ impl Standing {
             draining: watch::channel(false).0,
             claiming: AtomicUsize::new(0),
             holding: std::sync::Mutex::new(BTreeSet::new()),
+            held_at: std::sync::Mutex::new(BTreeMap::new()),
             group_members: watch::channel(0).0,
             blocked: AtomicBool::new(false),
             announce_now: Notify::new(),
@@ -326,22 +331,50 @@ impl Standing {
             true => 0,
             false => self.relist.load(Ordering::SeqCst),
         };
+        // Read before `holding`, so every claim named is of a held workload.
+        let mut held_at = self
+            .held_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let holding: BTreeSet<String> = self
+            .holding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        held_at.retain(|id, _| holding.contains(id));
         NodeFact {
             node: node_id.to_owned(),
             every_ms: u64::try_from(facts_every.as_millis()).unwrap_or(u64::MAX),
             max_workloads,
             held: held.load(Ordering::SeqCst),
-            holding: self
-                .holding
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .cloned()
-                .collect(),
+            holding,
             draining,
             blocked: self.blocked.load(Ordering::SeqCst),
             relist,
+            assignments: None,
+            held_at,
         }
+    }
+}
+
+/// A held workload's claim, named in this node's facts while this lives.
+struct HeldAt<'a>(&'a Standing, String);
+
+impl<'a> HeldAt<'a> {
+    fn start(standing: &'a Standing, id: &str, claim: HeldClaim) -> HeldAt<'a> {
+        let mut held_at = standing.held_at.lock().unwrap_or_else(|e| e.into_inner());
+        held_at.insert(id.to_owned(), claim);
+        HeldAt(standing, id.to_owned())
+    }
+}
+
+impl Drop for HeldAt<'_> {
+    fn drop(&mut self) {
+        let mut held_at = self.0.held_at.lock().unwrap_or_else(|e| e.into_inner());
+        held_at.remove(&self.1);
     }
 }
 
@@ -670,6 +703,7 @@ async fn announce(node: Arc<Node>) {
                 .then(|| node.mark_reads.nonce())
                 .flatten(),
             blocked: node.standing.blocked.load(Ordering::SeqCst),
+            assignments: node.assignments.read_to(),
         };
         let put = node
             .felix
@@ -723,12 +757,14 @@ async fn write_facts(node: Arc<Node>) {
     let fact = || {
         // So a node relisted with no group member to claim stops asking.
         node.relisted();
-        node.standing.fact(
+        let mut fact = node.standing.fact(
             &node.node_id,
             node.facts_every,
             node.max_workloads,
             &node.held,
-        )
+        );
+        fact.assignments = node.assignments.read_to();
+        fact
     };
     let landed = || node.standing.facts_due_from(tokio::time::Instant::now());
     assignments::write_facts(
@@ -1673,14 +1709,22 @@ async fn run_held(
         AbortOnDrop(tokio::spawn(sample_tails(node.clone(), w.clone())))
     });
     let progress = Progress::default();
-    // Beside the work, never before it: placement decides no output.
-    let placing = placement::record(
-        &node.felix,
-        id,
-        placement_record(epoch, authority),
-        &fence,
-        &progress,
-    );
+    // Beside the work, never before it: placement decides no output. Once
+    // the claim is on the output stream, the node's facts name it too.
+    let placing = async {
+        progress.claim_on_stream().await;
+        let _named = spec
+            .record
+            .map(|spec| HeldAt::start(&node.standing, id, HeldClaim { spec, epoch }));
+        placement::record(
+            &node.felix,
+            id,
+            placement_record(epoch, authority),
+            &fence,
+            &progress,
+        )
+        .await
+    };
     let work = async {
         if let Some(problem) = pending {
             return record_needs_operator(node, id, spec, problem, &fence, &confirmer).await;
