@@ -22,6 +22,7 @@ fn grouped_record(id: &str, state: WorkloadState, group: Option<Group>) -> Vec<u
         limits: Limits::default(),
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     };
     SpecRecord::new(id, spec).encode()

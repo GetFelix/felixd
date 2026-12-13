@@ -174,6 +174,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
             limits: Limits::default(),
             failure: None,
             effects: Default::default(),
+            skips: Default::default(),
             record: None,
         };
         SpecRecord::new(id, spec).encode()

@@ -322,6 +322,9 @@ fn check(
     if !spec.upgrades.is_empty() {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }
+    if !spec.skips.is_empty() {
+        return invalid("a request names no skipped inputs; an operator skips an input");
+    }
     if spec.record.is_some() || spec.failure.is_some() {
         return invalid("a request names no spec record and no failure");
     }

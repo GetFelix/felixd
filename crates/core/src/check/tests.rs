@@ -597,6 +597,7 @@ fn a_refused_new_module_never_decides_what_a_check_runs() {
         },
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     };
     let (a, b) = (spec("aa", 100), spec("bb", 1));
@@ -639,6 +640,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
         },
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     };
     let (r1, r2) = (spec("in", 100), spec("other", 1));
@@ -677,6 +679,7 @@ fn a_degraded_record_before_the_first_claim_is_passed_over() {
         limits: Default::default(),
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
@@ -1032,6 +1035,7 @@ fn a_check_judges_a_cut_stream_under_the_spec_its_trim_carries() {
         },
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     };
     let (written, refused) = (spec("aa", 100), spec("bb", 1));
@@ -1187,6 +1191,7 @@ fn a_divergence_record_before_the_first_claim_is_passed_over() {
         limits: Default::default(),
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
@@ -1256,6 +1261,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
         limits: Limits::default(),
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     };
     let upgraded = spec(vec![Upgrade {
@@ -1277,6 +1283,42 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
     assert_eq!(lineage.upgrades, upgraded.upgrades);
     assert_eq!(lineage.module_at(9), "aa");
     assert_eq!(lineage.module_at(10), "bb");
+}
+
+#[test]
+fn the_latest_spec_that_ran_decides_the_skips() {
+    use crate::spec::{Limits, WorkloadSpec, WorkloadState};
+    let spec = |skips: &[u64]| WorkloadSpec {
+        module: "aa".into(),
+        inputs: vec!["in".into()],
+        output: "wl.wl.out".into(),
+        snapshot_every: 1000,
+        snapshot_every_ms: None,
+        keep_snapshots: None,
+        restart_intensity: None,
+        upgrades: Vec::new(),
+        state: WorkloadState::Running,
+        group: None,
+        limits: Limits::default(),
+        failure: None,
+        effects: Default::default(),
+        skips: skips.iter().copied().collect(),
+        record: None,
+    };
+    let claimed = HashMap::from([(0, spec(&[])), (1, spec(&[1]))]);
+    let records = [
+        output::encode_claim_under(1, 0, 0, "x"),
+        output::encode(header(0, 0), 1, b"x"),
+        output::encode_claim_under(2, 1, 1, "y"),
+        output::encode(header(2, 0), 2, b"z"),
+    ];
+    let cached = WorkloadSpec {
+        record: Some(1),
+        ..spec(&[1])
+    };
+    let (lineage, _) = judged_under(&cached, &claimed, records.iter().map(Vec::as_slice));
+    assert!(lineage.skips(1));
+    assert!(!lineage.skips(0) && !lineage.skips(2));
 }
 
 fn placed(epoch: u64) -> Vec<u8> {

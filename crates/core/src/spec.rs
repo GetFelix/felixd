@@ -69,6 +69,13 @@ pub struct WorkloadSpec {
     /// fails the same request the same way.
     #[serde(default, skip_serializing_if = "Effects::is_empty")]
     pub effects: Effects,
+    /// Steps passed over, by offset: the input's for a workload with one
+    /// input and the merge log's for one with several (#98). An operator
+    /// skips a poison input this way, so the workload runs on past it, and
+    /// every node, `check` and `replay` pass over the same steps. A skip is
+    /// history: once recorded it is never dropped.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skips: BTreeSet<u64>,
     /// Why the workload failed. Set with [`WorkloadState::Failed`], which
     /// only builds before #238 write: a failure now stays on the output
     /// stream.
@@ -242,6 +249,9 @@ impl WorkloadSpec {
             } else {
                 "it binds effects, whose responses are merged into the input".to_owned()
             })
+        } else if !self.skips.is_subset(&next.skips) {
+            // The workload ran on past a skipped step without it.
+            Some("it drops a skipped input".to_owned())
         } else if !next.upgrades.starts_with(&self.upgrades) {
             // Inputs from an upgrade on ran its module, and a snapshot past
             // it holds that module's state.
@@ -249,6 +259,11 @@ impl WorkloadSpec {
         } else {
             None
         }
+    }
+
+    /// Whether the step at `offset` is passed over (#98).
+    pub fn skips(&self, offset: u64) -> bool {
+        self.skips.contains(&offset)
     }
 
     /// The module that runs input `offset`.

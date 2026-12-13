@@ -410,6 +410,15 @@ was lost and may have acted. Then it reads the output stream from the oldest rec
 performs every request with no start, in the order they were written, so a request is performed at
 most once.
 
+## Dead letters
+
+On `wl.<id>.dead`, the inputs `felixd run --skip` passed over (#98), each copied there before the
+spec that skips it is written. Each record is `version (1) | step (8) | source offset (8) | source
+length (2) | source | payload`, version 1, integers big endian: the skipped step (the input's offset,
+or the merge log's for a workload with several inputs), the stream and offset the input was read
+from, and its payload as Felix holds it. Running the same skip again writes no second record for a
+step already there. No node reads the stream.
+
 ## Spec records
 
 On `sys.specs`, one shard. Each record is JSON: `format` (1), `id`, the workload id, and `spec`, a
@@ -554,7 +563,10 @@ a build and still reads.
 needs an operator). A spec without `limits` gets the defaults. A spec that binds effects has
   `effects`, with `kinds`, a sorted list of versioned interfaces such as `felixd:http/fetch@0.1.0`,
   and `credentials`, a sorted list of names, each left out when empty; a spec that binds none
-  has no `effects` and reads and compares as it did before (#97). A failed spec
+  has no `effects` and reads and compares as it did before (#97). A spec that skips steps has
+  `skips`, a sorted list of step offsets every node, `check` and `replay` pass over unread (#98);
+  absent when it skips none. A spec that drops a skip its predecessor had conflicts with the
+  workload's history, and admission rejects a request that names any. A failed spec
   also has `failure`: `class` (`transient`, `needs-operator` or `poison`) and `detail`. A
   `failure` that is a string is from an older build and reads as poison. The cache value also has `record`, the `sys.specs` offset of the spec record
   it comes from. An agent runs a spec only when that record says the same, state aside, and leaves

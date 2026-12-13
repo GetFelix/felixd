@@ -204,6 +204,10 @@ async fn check_one(
     'steps: while next < input_tail {
         let (page, after) = feed.page(next, input_tail).await?;
         for step in page {
+            // As a node does: unread, before any upgrade at it (#98).
+            if spec.skips(step.at) {
+                continue;
+            }
             while let Some((_, applied)) = limits.next_if(|(from, _)| *from <= step.at) {
                 workload.run_under(&applied);
             }

@@ -133,6 +133,12 @@ pub fn response_stream(id: &str) -> String {
     format!("wl.{id}.resp")
 }
 
+/// The stream the inputs an operator skips are copied to ([`crate::dead`],
+/// #98).
+pub fn dead_letter_stream(id: &str) -> String {
+    format!("wl.{id}.dead")
+}
+
 /// Whether `stream` is a workload's response stream, by its name.
 pub fn is_response_stream(stream: &str) -> bool {
     stream

@@ -358,6 +358,15 @@ enum Command {
         /// needs the operator's token and does not go through admission.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         upgrade_at: Option<u64>,
+        /// Pass over this step of the existing workload `--id`, which has
+        /// failed at it: the input's offset, or the merge log's for a
+        /// workload with several inputs. Repeatable. The input is copied to
+        /// `wl.<id>.dead` first, and every later spec keeps the skip. Run
+        /// the module the workload runs now; settings not given keep the
+        /// spec's values. Writes the spec directly, so it needs the
+        /// operator's token and does not go through admission.
+        #[arg(long = "skip", value_name = "STEP")]
+        skips: Vec<u64>,
         /// The workload, a WebAssembly component of at most 64 MiB. One over
         /// 8 MiB is stored in the `modules` cache as 4 MiB chunks and a
         /// manifest, and nodes join and check it when they run it.
@@ -615,6 +624,7 @@ async fn main() -> Result<()> {
             replication_factor,
             wait_secs,
             upgrade_at,
+            skips,
             module,
         } => {
             // Runs once at startup, before any serving task exists.
@@ -650,7 +660,7 @@ async fn main() -> Result<()> {
             if let Some(effects) = &named.effects {
                 effects.validate()?;
             }
-            if !names::is_system(&id) && upgrade_at.is_none() {
+            if !names::is_system(&id) && upgrade_at.is_none() && skips.is_empty() {
                 let felix = Felix::connect(&settings).await?;
                 if admission::runs(&felix).await? {
                     Runtime::new()
@@ -683,9 +693,17 @@ async fn main() -> Result<()> {
             submission.named = named;
             submission.replication_factor = replication_factor;
             submission.upgrade_at = upgrade_at;
+            submission.skips = skips.iter().copied().collect();
             let hash = submit(&settings, submission).await?;
             match upgrade_at {
                 Some(at) => println!("workload {id} runs module {hash} from input {at}"),
+                None if !skips.is_empty() => {
+                    let skipped: Vec<String> = skips.iter().map(u64::to_string).collect();
+                    println!(
+                        "workload {id} running module {hash}, passing over {}",
+                        skipped.join(", ")
+                    );
+                }
                 None => println!("workload {id} running module {hash}"),
             }
             Ok(())

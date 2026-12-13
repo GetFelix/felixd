@@ -58,6 +58,7 @@ mod placement;
 mod readers;
 mod retention;
 mod runner;
+mod skip;
 mod snapshots;
 mod specs;
 mod stuck;

@@ -2900,7 +2900,15 @@ Payloads stay opaque bytes. The system's own records do not (#73):
   the module from N. Both take effect at a stated offset ([Names and
   incarnations](#names-and-incarnations)), so `check` and replay judge outputs
   under the spec that applied and the skip replays. `failed` and `degraded`
-  stay observations; the spec change is the only action (#98).
+  stay observations; the spec change is the only action (#98). Built: the
+  skip. `felixd run --skip N` on a workload failed under its current spec,
+  with `N` after everything it has run, copies step `N`'s input to
+  `wl.<id>.dead` and writes a spec whose `skips` holds `N`. Every node,
+  `check` and `replay` pass over a skipped step unread, before an upgrade at
+  it, so an input that does not even decode can be skipped. Skips are
+  history: a later spec that drops one conflicts with the output, and
+  admission rejects a request naming any, as it does upgrades. Not built: the
+  retry of a host-dependent trap on another node.
 - **Failure modes are versioned.** The set of outcomes an effect kind can
   return is part of that kind's WIT version and is negotiated like any record
   format. Adding an outcome is a new version. Contract 0.2 already treats

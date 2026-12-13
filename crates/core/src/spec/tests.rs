@@ -20,6 +20,7 @@ fn spec() -> WorkloadSpec {
         },
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     }
 }
@@ -470,4 +471,25 @@ fn effects_are_checked_by_name() {
     effects.kinds = ["felixd:http/fetch@0.1.0".to_owned()].into();
     effects.credentials.insert("Not A Name".to_owned());
     assert!(effects.validate().is_err());
+}
+
+#[test]
+fn a_skip_is_history_and_is_written_only_when_there_is_one() {
+    let old = spec();
+    let json = serde_json::to_string(&old).unwrap();
+    assert!(!json.contains("skips"), "{json}");
+    let mut next = old.clone();
+    next.skips.insert(41);
+    assert!(next.skips(41) && !next.skips(40));
+    let json = serde_json::to_string(&next).unwrap();
+    assert!(json.contains(r#""skips":[41]"#), "{json}");
+    assert_eq!(serde_json::from_str::<WorkloadSpec>(&json).unwrap(), next);
+    assert_eq!(old.conflicts_with_history(&next), None);
+    let mut more = next.clone();
+    more.skips.insert(50);
+    assert_eq!(next.conflicts_with_history(&more), None);
+    assert_eq!(
+        more.conflicts_with_history(&old).as_deref(),
+        Some("it drops a skipped input")
+    );
 }

@@ -17,6 +17,7 @@ fn spec(id: &str) -> WorkloadSpec {
         limits: Limits::default(),
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     }
 }
@@ -344,6 +345,13 @@ fn a_request_cannot_name_module_upgrades() {
         at: 5,
         module: "cd".repeat(32),
     }];
+    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+}
+
+#[test]
+fn a_request_cannot_name_skipped_inputs() {
+    let mut asked = request("wl");
+    asked.spec.skips.insert(5);
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
 

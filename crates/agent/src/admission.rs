@@ -797,6 +797,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         limits: felixd_core::spec::Limits::default(),
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record: None,
     }
 }
