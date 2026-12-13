@@ -1299,7 +1299,7 @@ reaches none of them.
 
 | Principal | May |
 |---|---|
-| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to every stream of the namespace (`wl.*.out`, `wl.*.snap`, `wl.*.merge`, `wl.*.placed`, and inputs too) and to `sys.facts`; write `leases`, `epochs` and `nodes`. No control plane rights, and nothing else in `<namespace>.sys` |
+| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to every stream of the namespace (`wl.*.out`, `wl.*.snap`, `wl.*.merge`, `wl.*.placed`, and inputs too) and to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed` and `.snap`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself. No control plane rights, and nothing else in `<namespace>.sys` |
 | Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`. A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester but the shipped policy has no ownership rule, so any submitter can change or stop any workload that is not a system workload (`admission`, `scheduler`), whoever submitted it; a policy that lists requesters limits who may ask at all |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below). The one direct write left. Not written by `init` |
@@ -1344,7 +1344,9 @@ operator, which leaves placement at first claim wins until it is fixed. A grant 
 workload would need admission to write RBAC policies when it accepts a
 workload, and putting `.snap` and the merge log in a namespace of their own
 would rename every existing stream, so neither is done. Per-lease tokens
-(#74) are what would narrow it.
+(#74) are what would narrow it: holders now write with them, but the node's
+grant on the namespace stays until the steps that still need it move off it
+([Credentials](#credentials)).
 
 Residuals of `stream.manage`: Felix has no create-only stream action, and
 `stream.manage` over `<namespace>/*` also covers deleting or patching a
@@ -2239,7 +2241,10 @@ record, the agents' barrier with `--group-bound-ms`, the reason `group-bound`,
 and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, with `trimmed` for an assignment offset `wl.scheduler.out` no longer holds, and the `.placed` head trim.
 Built for the status records (#246): the fact fields `assignments` and
 `held_at`, `assignments` in `nodes`, and the node lag and stale spec they
-bound in `ps`. Not built yet: the TLA model of these rules. Built for #238: only admission writes `workloads`, and a failure
+bound in `ps`. Modelled: `specs/FelixdAssignments.tla` checks one authority
+per claim, the reason order, status offsets and liveness when agents disagree
+about the scheduler, beside `specs/FelixdPlacement.tla` for groups
+([formal.md](formal.md#placement-rules)). Built for #238: only admission writes `workloads`, and a failure
 stays on the output stream. These rules fix what the scheduler and the agents
 may assume about each other before rebalancing, groups and moving a running
 workload are built on them. One thing does not change: the lease and the
@@ -2670,7 +2675,8 @@ The scheduler reads a recorded stream of node facts (discovered, measured and
 operator-asserted, with asserted winning), not the `nodes` cache, so its view
 replays. See [Lessons from Barrelfish](#lessons-from-barrelfish).
 
-[formal.md](formal.md#placement-groups) models groups; the other rules are not modelled yet.
+[formal.md](formal.md#placement-groups) models groups, and
+[the rules for a workload in no group](formal.md#placement-rules).
 
 ## Effects
 
@@ -2928,7 +2934,9 @@ machine; the certificate files are read again for each new connection, like
 the token files. With a refresh token file, the agent refreshes its own node
 token before it expires (#276), writing the single-use refresh token back
 before it adopts the new node token, so a crash between the two costs one node
-token rather than the chain. Per-lease tokens are not built; see below.
+token rather than the chain. A holder writes its workload's streams with a
+lease token when the brokers mint them; the node's own grant is not taken away
+yet, see below.
 
 - **Secrets never enter the log.** A workload names a credential in an effect
   request; the executor resolves the name through a credential agent on its
@@ -2946,8 +2954,28 @@ token rather than the chain. Per-lease tokens are not built; see below.
   minting its own per-lease token would still hold the authority to mint one
   for any workload, and every claim would wait on the control plane, which
   failover does not today. The mint has to check the lease itself, and refuse
-  a holder whose epoch is no longer the latest. Until Felix has that, output
-  stays protected by the `publish_if` fence alone.
+  a holder whose epoch is no longer the latest.
+
+  Felix 0.8 mints lease tokens. Built (#74, first part): the node role holds
+  a lease template for each stream a holder writes,
+  `stream:<tenant>/<namespace>/wl.{leases}.<kind>`, and the write that makes a
+  node the holder is `cache_put_if_lease`, which the broker applies and mints
+  on together. The token names the four streams of that workload and expires
+  with the lease entry (at most 300 s). Each renewal mints a fresh one, and the
+  holder's streams move to it through a client acting as the token's identity
+  over the same connections; reads and every other write stay on the node
+  token. Felix's client looks for a newer token at most every 5 s, so a holder
+  asks only when leases live at least 10 s. Brokers that mint none, or a node
+  token without the templates, leave the node on its own token, checked again
+  after 10 minutes. A renewal applied without a fresh token keeps the lease and
+  the old token.
+
+  Not built: removing the node's publish on the whole namespace, which is what
+  closes the v0 grant and #229 (only the scheduler's holder writes
+  `wl.scheduler.out`). A node already asks a stream's tail with a read, so
+  the steps before its claim need no publish; short leases, which get no
+  token, still need an answer. Until then, output stays protected by the
+  `publish_if` fence.
 - **Workload identity in the SPIFFE style.** Nodes and workloads have
   identities that executors and grants check, issued by the cluster rather than
   configured by hand. Authentication stays negotiable, so a weak scheme can be

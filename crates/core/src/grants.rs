@@ -5,6 +5,10 @@
 //! allows only. Nodes write every workload's streams, so they hold every
 //! stream of the workload namespace, and the streams no node may write live
 //! in the system namespace ([`names::system_namespace`]).
+//!
+//! Nodes also hold lease templates ([`lease_template`]), which grant nothing
+//! by themselves: a broker mints the holder of a lease a token that may
+//! publish only to that workload's streams, and holders write with it (#74).
 
 use serde::{Deserialize, Serialize};
 
@@ -65,7 +69,7 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
     let rules: Vec<(&str, String)> = match role {
         // Every workload stream, admission's decisions included, until
         // per-lease tokens narrow a node to what it holds (#74).
-        Role::Node => vec![
+        Role::Node => [
             ("stream.subscribe", stream(namespace, "*")),
             ("stream.publish", stream(namespace, "*")),
             ("stream.subscribe", stream(&sys, "*")),
@@ -76,7 +80,13 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("cache.write", cache(names::NODES)),
             // Not `workloads`: a failure stays on the output stream, and only
             // admission writes specs (#238). See [`retired_policies`].
-        ],
+        ]
+        .into_iter()
+        .chain(
+            names::HELD_STREAM_KINDS
+                .map(|kind| ("stream.publish", lease_template(tenant, namespace, kind))),
+        )
+        .collect(),
         Role::Admission => vec![
             ("stream.subscribe", stream(namespace, &decisions)),
             ("stream.subscribe", stream(&sys, names::SPECS)),
@@ -106,6 +116,18 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             action: action.to_owned(),
         })
         .collect()
+}
+
+/// The lease template for the held workload's stream of `kind`
+/// ([`names::HELD_STREAM_KINDS`]): `stream:{tenant}/{namespace}/wl.{leases}.out`
+/// for `out`. Felix fills `{leases}` with the key of the lease in cache
+/// `leases` that a token is minted for, so it grants only through a lease
+/// token, and only on that workload's stream.
+pub fn lease_template(tenant: &str, namespace: &str, kind: &str) -> String {
+    format!(
+        "stream:{tenant}/{namespace}/wl.{{{}}}.{kind}",
+        names::LEASES
+    )
 }
 
 /// The node role's grants to delete history under `keep_snapshots`, which

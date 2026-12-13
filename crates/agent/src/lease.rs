@@ -17,22 +17,37 @@
 //! version conditions, so an applied renewal at the held version is the only
 //! evidence that the lease is still this holder's; a read could be stale.
 //!
+//! When the brokers mint them, the claim's last write and every renewal also
+//! ask for a lease token ([`Minted`]): a short-lived token that lets only the
+//! holder publish to the workload's own streams, and stops working soon after
+//! the lease is lost (#74). See `Felix::holding`.
+//!
 //! The lease decides who should run a workload. What keeps the output correct
 //! when a holder is frozen or its clock is wrong is the claim a new owner
 //! appends to the output stream and the epoch on every record; see
 //! `felixd_core::output`.
 
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use bytes::Bytes;
-use felix_client::{CacheCondition, CacheConditionResult, VersionedValue};
+use felix_client::{
+    CacheCondition, CacheConditionResult, LeaseToken, TokenFuture, TokenProvider, VersionedValue,
+};
 use felixd_core::lease::{self as rules, Lease, LeaseTiming};
 use felixd_core::names;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 
 use crate::felix::Felix;
+
+/// The shortest lease TTL whose claims ask for a lease token. A token lives
+/// as long as the lease entry, and the Felix client moves an open stream to
+/// a fresh token only every five seconds, so with a shorter TTL a holder's
+/// streams would end at a token's expiry before moving. Below it, holders
+/// write with the node's own token, as before tokens.
+pub(crate) const TOKENS_FROM_TTL: Duration = Duration::from_secs(10);
 
 /// How soon a renewal that failed with an error is tried again.
 const RETRY_RENEWAL: Duration = Duration::from_millis(250);
@@ -47,6 +62,17 @@ pub(crate) trait LeaseStore: Send + Sync {
         ttl_ms: u64,
         condition: CacheCondition,
     ) -> impl Future<Output = Result<CacheConditionResult>> + Send;
+
+    /// [`LeaseStore::put_if`], asking for a lease token if it applies. A
+    /// store that cannot mint one, or will not for this caller, writes as
+    /// `put_if` does and answers with no token.
+    fn put_if_lease(
+        &self,
+        key: &str,
+        value: Bytes,
+        ttl_ms: u64,
+        condition: CacheCondition,
+    ) -> impl Future<Output = Result<Leased>> + Send;
 
     fn get_versioned(
         &self,
@@ -82,6 +108,17 @@ impl LeaseStore for Felix {
             .await
     }
 
+    async fn put_if_lease(
+        &self,
+        key: &str,
+        value: Bytes,
+        ttl_ms: u64,
+        condition: CacheCondition,
+    ) -> Result<Leased> {
+        self.cache_put_if_lease(names::LEASES, key, value, Some(ttl_ms), condition)
+            .await
+    }
+
     async fn get_versioned(&self, key: &str) -> Result<Option<VersionedValue>> {
         self.cache_get_versioned(names::LEASES, key).await
     }
@@ -105,6 +142,75 @@ impl LeaseStore for Felix {
     }
 }
 
+/// The answer to [`LeaseStore::put_if_lease`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Leased {
+    pub(crate) result: CacheConditionResult,
+    /// Present when the write applied and a token was minted for it.
+    pub(crate) token: Option<LeaseToken>,
+    /// Why an applied write came back without a token. The write stands.
+    pub(crate) refused: Option<String>,
+}
+
+impl Leased {
+    /// A write that asked for no token, or could not have one.
+    pub(crate) fn plain(result: CacheConditionResult) -> Leased {
+        Leased {
+            result,
+            token: None,
+            refused: None,
+        }
+    }
+}
+
+/// The newest lease token a holder was minted, which its writes to the
+/// workload's streams authenticate with. Shared by the holder and its
+/// renewals, so a renewal's fresh token is what the next stream opens with,
+/// and the Felix client moves its open streams to it.
+pub(crate) struct Minted {
+    current: Mutex<LeaseToken>,
+}
+
+impl Minted {
+    fn new(token: LeaseToken) -> Arc<Minted> {
+        Arc::new(Minted {
+            current: Mutex::new(token),
+        })
+    }
+
+    fn set(&self, token: LeaseToken) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = token;
+    }
+
+    /// When the newest token stops working, in seconds since the Unix epoch.
+    pub(crate) fn expires_at(&self) -> u64 {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expires_at
+    }
+}
+
+impl TokenProvider for Minted {
+    fn token(&self) -> TokenFuture<'_> {
+        let token = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .token
+            .clone();
+        Box::pin(async move { Ok(token) })
+    }
+}
+
+impl std::fmt::Debug for Minted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Minted")
+            .field("expires_at", &self.expires_at())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A lease this node holds.
 #[derive(Clone, Debug)]
 pub(crate) struct Held {
@@ -121,6 +227,9 @@ pub(crate) struct Held {
     /// If a read-back finds that one of them landed, it is credited from here,
     /// since it may have been the earliest.
     pub(crate) unconfirmed_since: Option<Instant>,
+    /// The lease token, when the claim got one. Its renewals then ask for a
+    /// fresh one each time.
+    pub(crate) minted: Option<Arc<Minted>>,
 }
 
 impl Held {
@@ -242,6 +351,9 @@ pub(crate) enum Lost {
 /// streams. It is read only once the claim has won, so every earlier holder's
 /// lease has expired by then.
 ///
+/// With `tokens`, the claim's last write asks for a lease token, and a
+/// claim that gets one renews with tokens too.
+///
 /// An error leaves the claim unknown. It is not adopted even if it was applied:
 /// the lease then expires unused, and the workload waits one TTL.
 pub(crate) async fn claim<S: LeaseStore>(
@@ -249,6 +361,7 @@ pub(crate) async fn claim<S: LeaseStore>(
     node: &str,
     workload: &str,
     timing: LeaseTiming,
+    tokens: bool,
     output_epoch: impl Future<Output = Result<u64>>,
 ) -> Result<Option<Held>> {
     let value = Bytes::from(Lease::claim(node).encode());
@@ -258,7 +371,7 @@ pub(crate) async fn claim<S: LeaseStore>(
     let (true, Some(claimed)) = (result.applied, result.version) else {
         return Ok(None);
     };
-    let held = take_epoch(store, node, workload, timing, claimed, output_epoch).await;
+    let held = take_epoch(store, node, workload, timing, tokens, claimed, output_epoch).await;
     if !matches!(held, Ok(Some(_))) {
         let _ = store.delete_if(workload, claimed).await;
     }
@@ -273,6 +386,7 @@ async fn take_epoch<S: LeaseStore>(
     node: &str,
     workload: &str,
     timing: LeaseTiming,
+    tokens: bool,
     claimed: u64,
     output_epoch: impl Future<Output = Result<u64>>,
 ) -> Result<Option<Held>> {
@@ -293,15 +407,21 @@ async fn take_epoch<S: LeaseStore>(
     }
     let sent_at = Instant::now();
     let value = Bytes::from(Lease::held(node, epoch).encode());
-    let put = store
-        .put_if(
-            workload,
-            value,
-            timing.ttl_millis(),
-            CacheCondition::Version(claimed),
-        )
-        .await?;
-    Ok(match (put.applied, put.version) {
+    let condition = CacheCondition::Version(claimed);
+    let put = if tokens {
+        store
+            .put_if_lease(workload, value, timing.ttl_millis(), condition)
+            .await?
+    } else {
+        let put = store
+            .put_if(workload, value, timing.ttl_millis(), condition)
+            .await?;
+        Leased::plain(put)
+    };
+    if let Some(reason) = &put.refused {
+        tracing::warn!(%workload, %reason, "claimed without a lease token; writing with the node's own token");
+    }
+    Ok(match (put.result.applied, put.result.version) {
         (true, Some(version)) => Some(Held {
             node: node.to_owned(),
             workload: workload.to_owned(),
@@ -310,6 +430,7 @@ async fn take_epoch<S: LeaseStore>(
             version,
             sent_at,
             unconfirmed_since: None,
+            minted: put.token.map(Minted::new),
         }),
         _ => None,
     })
@@ -421,19 +542,42 @@ async fn renew<S: LeaseStore>(store: &S, held: &mut Held) -> Result<bool> {
     let earlier_unknown = held.unconfirmed_since.is_some();
     let first_unknown = *held.unconfirmed_since.get_or_insert(sent_at);
     let value = Lease::held(&held.node, held.epoch);
-    let put = store
-        .put_if(
-            &held.workload,
-            Bytes::from(value.encode()),
-            held.timing.ttl_millis(),
-            CacheCondition::Version(held.version),
-        )
-        .await;
+    let (encoded, ttl, condition) = (
+        Bytes::from(value.encode()),
+        held.timing.ttl_millis(),
+        CacheCondition::Version(held.version),
+    );
+    let put = match &held.minted {
+        Some(_) => {
+            store
+                .put_if_lease(&held.workload, encoded, ttl, condition)
+                .await
+        }
+        None => store
+            .put_if(&held.workload, encoded, ttl, condition)
+            .await
+            .map(Leased::plain),
+    };
     let error = match put {
-        Ok(CacheConditionResult {
-            applied: true,
-            version: Some(version),
+        Ok(Leased {
+            result:
+                CacheConditionResult {
+                    applied: true,
+                    version: Some(version),
+                },
+            token,
+            refused,
         }) => {
+            // The old token works until it expires, so a renewal without a
+            // fresh one is not a lost lease. The next renewal asks again.
+            match (&held.minted, token) {
+                (Some(minted), Some(token)) => minted.set(token),
+                (Some(_), None) => {
+                    let reason = refused.as_deref().unwrap_or("none minted");
+                    tracing::warn!(workload = %held.workload, %reason, "renewed without a fresh lease token");
+                }
+                (None, _) => {}
+            }
             // Any earlier renewal still unknown would have moved the version,
             // and this one would have been refused.
             held.version = version;

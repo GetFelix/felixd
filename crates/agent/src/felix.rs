@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -9,10 +10,12 @@ use bytes::Bytes;
 use felix_client::{
     AckMode, BrokerError, CacheCondition, CacheConditionResult, Client, ClientConfig,
     ConditionalTrim, ConditionalWrite, CursorErrorReason, ErrorCode, ReconnectPolicy,
-    StartPosition, StreamRecord, SubscribeCursorError, VersionedValue,
+    StartPosition, StreamRecord, SubscribeCursorError, TokenProvider, VersionedValue,
 };
 
 use felixd_core::names;
+
+use crate::lease::Leased;
 
 use crate::settings::Settings;
 
@@ -28,6 +31,12 @@ const PAGE_RECORDS: u32 = 256;
 /// served by the broker.
 const READY_WITHIN: Duration = Duration::from_secs(20);
 
+/// How long a node writes leases without asking for lease tokens after the
+/// brokers would not mint one, before it asks again. A broker given the lease
+/// key, or a role given the templates by `felixd init`, is then picked up
+/// without a restart.
+const LEASE_TOKENS_ASKED_AGAIN_AFTER: Duration = Duration::from_secs(600);
+
 /// A connection to Felix, scoped to one tenant and namespace, and that
 /// namespace's system namespace for system streams. All streams here have a
 /// single shard.
@@ -40,6 +49,52 @@ pub struct Felix {
     /// accept by default. A value that would not fit is refused before it is
     /// sent; see [`limit`].
     frame_bytes: usize,
+    /// Whether lease writes ask for lease tokens, shared by every clone.
+    lease_tokens: Arc<LeaseTokens>,
+    /// Set on the handle a holder writes with ([`Felix::holding`]).
+    holder: Option<Holder>,
+}
+
+/// A holder's own identity: the client that authenticates with its lease
+/// token, and the streams it is for.
+#[derive(Clone)]
+struct Holder {
+    /// The held workload's streams ([`names::held_streams`]), in the workload
+    /// namespace.
+    streams: [String; 4],
+    client: Arc<Client>,
+}
+
+/// When the brokers last would not mint a lease token, if they would not.
+#[derive(Default)]
+struct LeaseTokens {
+    /// Milliseconds since `since` from which lease writes ask for tokens
+    /// again. At or before now: they ask.
+    off_until_ms: AtomicU64,
+    since: std::sync::OnceLock<Instant>,
+}
+
+impl LeaseTokens {
+    fn now_ms(&self) -> u64 {
+        let since = *self.since.get_or_init(Instant::now);
+        u64::try_from(since.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    fn asked(&self) -> bool {
+        self.off_until_ms.load(Ordering::Relaxed) <= self.now_ms()
+    }
+
+    /// Stops asking for a while. `true` the first time in a row, so the
+    /// reason is logged once rather than on every claim.
+    fn turn_off(&self) -> bool {
+        let now = self.now_ms();
+        let until = now.saturating_add(
+            u64::try_from(LEASE_TOKENS_ASKED_AGAIN_AFTER.as_millis()).unwrap_or(u64::MAX),
+        );
+        self.off_until_ms.swap(until, Ordering::Relaxed) <= now
+    }
 }
 
 pub use felix_client::{ClusterSubscription as Subscription, Event};
@@ -87,7 +142,46 @@ impl Felix {
             tenant: settings.tenant.clone(),
             namespace: settings.namespace.clone(),
             frame_bytes,
+            lease_tokens: Arc::default(),
+            holder: None,
         })
+    }
+
+    /// The handle `workload`'s holder writes with: publishes to the
+    /// workload's own streams authenticate with the lease token `tokens`
+    /// gives, and everything else goes on as on this handle. Opens a stream
+    /// with the token before returning, so a token the brokers refuse fails
+    /// here.
+    pub(crate) async fn holding(
+        &self,
+        workload: &str,
+        tokens: Arc<dyn TokenProvider>,
+    ) -> Result<Felix> {
+        let client = self
+            .client
+            .with_identity(self.tenant.clone(), tokens)
+            .await
+            .context("open streams with the lease token")?;
+        Ok(Felix {
+            holder: Some(Holder {
+                streams: names::held_streams(workload),
+                client: Arc::new(client),
+            }),
+            ..self.clone()
+        })
+    }
+
+    /// The client that publishes to `stream` in `namespace`: the holder's own
+    /// for its workload's streams, else the node's.
+    fn publisher(&self, namespace: &str, stream: &str) -> &Client {
+        match &self.holder {
+            Some(holder)
+                if namespace == self.namespace && holder.streams.iter().any(|s| s == stream) =>
+            {
+                &holder.client
+            }
+            _ => &self.client,
+        }
     }
 
     /// Fails with [`TooLarge`] if `payloads` would not fit in one request.
@@ -210,6 +304,64 @@ impl Felix {
             .await
     }
 
+    /// [`Self::cache_put_if`], asking for a lease token if the write applies
+    /// ([`Leased`]). Not retried either.
+    ///
+    /// When the brokers do not mint lease tokens (no lease key), or refuse
+    /// this node one (its role holds no lease template, as before
+    /// `felixd init` granted them), nothing was written: the put is sent
+    /// again without asking, and puts stop asking for a while
+    /// ([`LEASE_TOKENS_ASKED_AGAIN_AFTER`]). The node's own token still lets
+    /// it write every workload stream, so it carries on as before.
+    pub(crate) async fn cache_put_if_lease(
+        &self,
+        cache: &str,
+        key: &str,
+        value: Bytes,
+        ttl_ms: Option<u64>,
+        condition: CacheCondition,
+    ) -> Result<Leased> {
+        if self.lease_tokens.asked() {
+            self.cache_value_fits(cache, key, &value)?;
+            let leased = self
+                .client
+                .cache_put_if_lease(
+                    &self.tenant,
+                    &self.namespace,
+                    cache,
+                    key,
+                    value.clone(),
+                    ttl_ms,
+                    condition,
+                )
+                .await;
+            match leased {
+                Ok(write) => {
+                    return Ok(Leased {
+                        result: write.result,
+                        token: write.token,
+                        refused: write.token_refused,
+                    });
+                }
+                Err(error) if mints_none(&error) => {
+                    if self.lease_tokens.turn_off() {
+                        tracing::info!(error = %format!("{error:#}"), "the brokers mint no lease tokens; holders write with the node's own token");
+                    }
+                }
+                Err(error) if mint_refused(&error) => {
+                    if self.lease_tokens.turn_off() {
+                        tracing::warn!(error = %format!("{error:#}"), "the brokers refused this node a lease token; holders write with the node's own token. `felixd init` grants the lease templates");
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let result = self
+            .cache_put_if(cache, key, value, ttl_ms, condition)
+            .await?;
+        Ok(Leased::plain(result))
+    }
+
     /// Removes `key` only if its version is `version`. Not retried, like
     /// [`Self::cache_put_if`].
     pub async fn cache_delete_if(
@@ -243,8 +395,9 @@ impl Felix {
             [payload.len()],
             || format!("the record for stream `{stream}`"),
         )?;
+        let client = self.publisher(&namespace, stream);
         until_ready(|| {
-            self.client.publish(
+            client.publish(
                 &self.tenant,
                 &namespace,
                 stream,
@@ -275,7 +428,7 @@ impl Felix {
                 n => format!("a batch of {n} records for stream `{stream}`"),
             },
         )?;
-        self.client
+        self.publisher(&namespace, stream)
             .publish_if(&self.tenant, &namespace, stream, None, payloads, expected)
             .await
     }
@@ -680,6 +833,18 @@ fn forbidden(error: &anyhow::Error) -> bool {
         .chain()
         .filter_map(|e| e.downcast_ref::<BrokerError>())
         .any(|broker| broker.code == ErrorCode::Forbidden)
+}
+
+/// The brokers mint no lease tokens: they have no lease key, or predate them.
+/// Nothing was sent, or the broker refused the request as malformed.
+fn mints_none(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("does not mint lease tokens")
+}
+
+/// The broker refused the mint, which writes nothing: most often a caller
+/// whose role holds no lease template naming the cache.
+fn mint_refused(error: &anyhow::Error) -> bool {
+    forbidden(error)
 }
 
 fn not_ready(error: &anyhow::Error) -> bool {

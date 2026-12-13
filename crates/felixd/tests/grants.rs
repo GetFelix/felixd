@@ -274,56 +274,9 @@ async fn with_only_its_role_each_principal_runs_a_submitted_workload() {
     let Some((t, roles)) = roles().await else {
         return;
     };
-    // Its own workload and input, since the namespace outlives a run.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = format!("g{nanos:x}");
-    let input = format!("in-{id}");
-    ensure_stream(&t.settings, &input, kind()).await.unwrap();
-
-    // A node, holding admission's credential beside its own token.
     let ttl = common::LEASE_TTL.as_millis().to_string();
-    let child = t
-        .felixd(&[
-            "agent",
-            "--node-id",
-            &format!("node-{id}"),
-            "--lease-ttl-ms",
-            &ttl,
-        ])
-        .env("FELIX_AUTH_TOKEN_FILE", roles.token_file("node", false))
-        .env(
-            "FELIX_CONTROLPLANE_TOKEN_FILE",
-            roles.token_file("admission", true),
-        )
-        .env(
-            "FELIXD_ADMISSION_TOKEN_FILE",
-            roles.token_file("admission", false),
-        )
-        .spawn()
-        .unwrap();
-    let mut agent = common::Agent::new(child, &format!("node-{id}"));
+    let (id, input, mut agent) = submitted(&t, roles, &["--lease-ttl-ms", &ttl]).await;
 
-    // A submitter, with no control plane token.
-    let module = felixd_testkit::workload("counter");
-    let wasm = roles.dir.join(format!("{id}.wasm"));
-    std::fs::write(&wasm, &module).unwrap();
-    let status = t
-        .felixd(&["run", "--id", &id, "--input", &input])
-        .args(["--replication-factor", &replication_factor().to_string()])
-        .env(
-            "FELIX_AUTH_TOKEN_FILE",
-            roles.token_file("submitter", false),
-        )
-        .env_remove("FELIX_CONTROLPLANE_TOKEN_FILE")
-        .arg(&wasm)
-        .status()
-        .unwrap();
-    assert!(status.success(), "the submitter's felixd run failed");
-
-    let output = names::output_stream(&id);
     let recorded = t.read_all(names::SPECS).await.into_iter().any(|(_, r)| {
         SpecRecord::decode(&r).is_ok_and(|r| r.id == id && r.admitted.is_some() && !r.skipped)
     });
@@ -343,10 +296,115 @@ async fn with_only_its_role_each_principal_runs_a_submitted_workload() {
     t.publish_all(&input, (0..3u64).map(|i| i.to_be_bytes().to_vec()))
         .await;
     eventually("the outputs", Duration::from_secs(60), || async {
-        (t.outputs(&output).await.len() >= 3).then_some(())
+        (t.outputs(&names::output_stream(&id)).await.len() >= 3).then_some(())
     })
     .await;
     assert!(agent.alive());
+}
+
+/// With leases long enough to carry one (#74), the holder writes its
+/// workload's streams with the lease token the brokers minted for its
+/// claim. The node's own grants are not used for those writes, so outputs
+/// appearing shows the token's grants are enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_writes_its_streams_with_the_lease_token() {
+    let Some((t, roles)) = roles().await else {
+        return;
+    };
+    let addr = free_addr();
+    let (id, input, mut agent) = submitted(
+        &t,
+        roles,
+        &["--lease-ttl-ms", "10000", "--metrics-bind", &addr],
+    )
+    .await;
+    t.publish_all(&input, (0..3u64).map(|i| i.to_be_bytes().to_vec()))
+        .await;
+    eventually("the outputs", Duration::from_secs(60), || async {
+        (t.outputs(&names::output_stream(&id)).await.len() >= 3).then_some(())
+    })
+    .await;
+    let held = scrape(&addr, "felixd_holds_total{token=\"lease\"}").await;
+    assert!(
+        held.is_some_and(|n| n >= 1.0),
+        "no hold with a lease token: {held:?}"
+    );
+    assert!(agent.alive());
+}
+
+/// Starts a node with `args` holding only the node's and admission's
+/// credentials, and has the submitter run its own `counter` workload on its
+/// own input. Returns the workload's id, its input and the node.
+async fn submitted(t: &TestFelix, roles: &Roles, args: &[&str]) -> (String, String, common::Agent) {
+    // Its own workload and input, since the namespace outlives a run.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = format!("g{nanos:x}");
+    let input = format!("in-{id}");
+    ensure_stream(&t.settings, &input, kind()).await.unwrap();
+
+    // A node, holding admission's credential beside its own token.
+    let node = format!("node-{id}");
+    let child = t
+        .felixd(&["agent", "--node-id", &node])
+        .args(args)
+        .env("FELIX_AUTH_TOKEN_FILE", roles.token_file("node", false))
+        .env(
+            "FELIX_CONTROLPLANE_TOKEN_FILE",
+            roles.token_file("admission", true),
+        )
+        .env(
+            "FELIXD_ADMISSION_TOKEN_FILE",
+            roles.token_file("admission", false),
+        )
+        .spawn()
+        .unwrap();
+    let agent = common::Agent::new(child, &node);
+
+    // A submitter, with no control plane token.
+    let module = felixd_testkit::workload("counter");
+    let wasm = roles.dir.join(format!("{id}.wasm"));
+    std::fs::write(&wasm, &module).unwrap();
+    let status = t
+        .felixd(&["run", "--id", &id, "--input", &input])
+        .args(["--replication-factor", &replication_factor().to_string()])
+        .env(
+            "FELIX_AUTH_TOKEN_FILE",
+            roles.token_file("submitter", false),
+        )
+        .env_remove("FELIX_CONTROLPLANE_TOKEN_FILE")
+        .arg(&wasm)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the submitter's felixd run failed");
+    (id, input, agent)
+}
+
+/// A port nothing listens on, for the agent to bind.
+fn free_addr() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+/// The value of the series that starts with `series`, from a scrape of `addr`.
+async fn scrape(addr: &str, series: &str) -> Option<f64> {
+    let url = format!("http://{addr}/metrics");
+    let body = tokio::task::spawn_blocking(move || {
+        ureq::get(&url)
+            .call()
+            .ok()?
+            .body_mut()
+            .read_to_string()
+            .ok()
+    })
+    .await
+    .unwrap()?;
+    body.lines()
+        .find(|l| l.starts_with(series))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse().ok())
 }
 
 /// POSTs `body` to the control plane as the operator.

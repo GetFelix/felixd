@@ -38,7 +38,7 @@ use crate::drain;
 use crate::faults;
 use crate::felix::Felix;
 use crate::lease::{self, Confirmer, Fence, Held, Losses, Strain};
-use crate::metrics::{self, Claim, Handoff};
+use crate::metrics::{self, Claim, Handoff, HolderToken};
 use crate::output::{self as output_log, Recorded, record_failure};
 use crate::placement;
 use crate::runner::{
@@ -1104,7 +1104,9 @@ async fn own(
         faults::after_drain_read().await;
         let output_tail = std::sync::Mutex::new(None);
         let floor = written_epoch(&node.felix, &id, &spec.output, &output_tail);
-        let claimed = lease::claim(&node.felix, &node.node_id, &id, node.timing, floor).await;
+        let tokens = node.timing.ttl >= lease::TOKENS_FROM_TTL;
+        let claimed =
+            lease::claim(&node.felix, &node.node_id, &id, node.timing, tokens, floor).await;
         let mut failed = false;
         // A lease it won is in the cache, and named in its facts, before the
         // node can say it is draining.
@@ -1751,6 +1753,23 @@ async fn run_held(
         pending,
         authority,
     } = run;
+    let holding = match &held.minted {
+        Some(minted) => match node.felix.holding(id, minted.clone()).await {
+            Ok(felix) => Some(felix),
+            Err(error) => {
+                tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not write with the lease token; writing with the node's own token");
+                None
+            }
+        },
+        None => None,
+    };
+    metrics::hold(match holding {
+        Some(_) => HolderToken::Lease,
+        None => HolderToken::Node,
+    });
+    // The holder's writes to its own streams go with the lease token, when
+    // it has one. Reads, and every other write, are the node's.
+    let felix = holding.as_ref().unwrap_or(&node.felix);
     let (deadline, fence) = held.fence();
     let (confirmer, mut asks) = Confirmer::new();
     let (end_renewals, ended) = oneshot::channel::<()>();
@@ -1781,7 +1800,7 @@ async fn run_held(
             .record
             .map(|spec| HeldAt::start(&node.standing, id, HeldClaim { spec, epoch }));
         placement::record(
-            &node.felix,
+            felix,
             id,
             placement_record(epoch, authority),
             &fence,
@@ -1791,7 +1810,7 @@ async fn run_held(
     };
     let work = async {
         if let Some(problem) = pending {
-            return record_needs_operator(node, id, spec, problem, &fence, &confirmer).await;
+            return record_needs_operator(node, felix, id, spec, problem, &fence, &confirmer).await;
         }
         let retried = {
             // The claim record's tail is read once, so it is handed to each
@@ -1806,16 +1825,8 @@ async fn run_held(
                     anyhow::bail!("injected: a transient failure");
                 }
                 let mut from = *claim_from.lock().unwrap_or_else(|e| e.into_inner());
-                let ran = run_workload(
-                    &node.felix,
-                    &node.modules,
-                    id,
-                    spec,
-                    fence,
-                    &mut from,
-                    progress,
-                )
-                .await;
+                let ran =
+                    run_workload(felix, &node.modules, id, spec, fence, &mut from, progress).await;
                 *claim_from.lock().unwrap_or_else(|e| e.into_inner()) = from;
                 ran
             };
@@ -1830,7 +1841,7 @@ async fn run_held(
         let outcome = match retried {
             Ok(outcome) => outcome,
             Err(error) => {
-                return record_degraded(node, id, spec, &error, &fence, &confirmer).await;
+                return record_degraded(node, felix, id, spec, &error, &fence, &confirmer).await;
             }
         };
         // The failure record's epoch. It is the later epoch found when epochs
@@ -1841,8 +1852,15 @@ async fn run_held(
         let reason = match outcome {
             Outcome::Failed(message) => message,
             Outcome::Diverged { reason, divergence } => {
-                let recorded =
-                    record_divergence(node, id, spec, (&divergence, &reason), &fence, &confirmer);
+                let recorded = record_divergence(
+                    node,
+                    felix,
+                    id,
+                    spec,
+                    (&divergence, &reason),
+                    &fence,
+                    &confirmer,
+                );
                 if let Some(ended) = recorded.await {
                     return ended;
                 }
@@ -1857,7 +1875,8 @@ async fn run_held(
                 return Ended::NeedsOperator(problem);
             }
             Outcome::NeedsOperator { problem, .. } => {
-                return record_needs_operator(node, id, spec, &problem, &fence, &confirmer).await;
+                return record_needs_operator(node, felix, id, spec, &problem, &fence, &confirmer)
+                    .await;
             }
             Outcome::FailedOnStream { failure, .. } => {
                 tracing::error!(workload = %id, reason = %failure.detail, "the output stream records a failure");
@@ -1889,7 +1908,7 @@ async fn run_held(
             },
             epoch: at_epoch,
         };
-        if mark_failed(&node.felix, id, &failing, &fence, &confirmer).await {
+        if mark_failed(felix, id, &failing, &fence, &confirmer).await {
             Ended::Failed
         } else {
             // Not recorded: claim again, fail again and retry.
@@ -1974,6 +1993,7 @@ struct Run<'a> {
 /// and leave the workload alone.
 async fn record_needs_operator(
     node: &Node,
+    felix: &Felix,
     id: &str,
     spec: &WorkloadSpec,
     problem: &NeedsOperator,
@@ -2004,7 +2024,7 @@ async fn record_needs_operator(
             return Ended::Lost;
         }
         let recorded = output_log::record_needs_operator(
-            &node.felix,
+            felix,
             &spec.output,
             fence,
             fence.epoch(),
@@ -2044,6 +2064,7 @@ async fn record_needs_operator(
 /// [`Ended::Lost`].
 async fn record_degraded(
     node: &Node,
+    felix: &Felix,
     id: &str,
     spec: &WorkloadSpec,
     error: &anyhow::Error,
@@ -2082,7 +2103,7 @@ async fn record_degraded(
             return Ended::Lost;
         }
         let recorded = output_log::record_degraded(
-            &node.felix,
+            felix,
             &spec.output,
             fence,
             fence.epoch(),
@@ -2122,6 +2143,7 @@ async fn record_degraded(
 /// already says what comes next.
 async fn record_divergence(
     node: &Node,
+    felix: &Felix,
     id: &str,
     spec: &WorkloadSpec,
     (divergence, reason): (&Divergence, &str),
@@ -2163,7 +2185,7 @@ async fn record_divergence(
             return Some(Ended::Lost);
         }
         let recorded = output_log::record_divergence(
-            &node.felix,
+            felix,
             &spec.output,
             fence,
             (version, record),

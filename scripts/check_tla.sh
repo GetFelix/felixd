@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # Model-check a module in specs/ under each configuration registered for it
 # below, and hold each to its outcome. `TLA_MODULE` picks the module:
-# Felixd (the default), FelixdTrimming, FelixdIntensity, FelixdSpecs, FelixdMerge, FelixdAdmission or FelixdPlacement.
+# Felixd (the default), FelixdTrimming, FelixdIntensity, FelixdSpecs, FelixdMerge, FelixdAdmission,
+# FelixdPlacement or FelixdAssignments.
 #
 # A configuration expected to pass must pass. One expected to find a
-# violation must find exactly that invariant violated: it turns one mechanism
-# off to show the invariant depends on it, or pins a known gap. A violation
+# violation must find exactly that invariant violated ("loses" names a
+# temporal property, which TLC does not name, so such a configuration checks
+# only that one): it turns one mechanism off to show the invariant depends on
+# it, or pins a known gap. A violation
 # that quietly became a pass would be a model that stopped saying anything.
 #
 # `scripts/check_tla.sh Felixd FelixdNoMarker` checks only those; a name not
 # registered below must pass. `TLA_MODULE=FelixdTrimming` checks the trimming
 # configurations of Felixd. `TLA_MODULE=FelixdSpecs scripts/check_tla.sh`
 # checks the spec history model, `TLA_MODULE=FelixdMerge` the merge log
-# model, `TLA_MODULE=FelixdAdmission` the admission model and
-# `TLA_MODULE=FelixdPlacement` the placement groups model. `TLC_WORKERS=4` caps TLC's worker threads.
+# model, `TLA_MODULE=FelixdAdmission` the admission model,
+# `TLA_MODULE=FelixdPlacement` the placement groups model and
+# `TLA_MODULE=FelixdAssignments` the placement rules for ungrouped
+# workloads. `TLC_WORKERS=4` caps TLC's worker threads.
 #
 # `TLC_SIMULATE=N` walks N random behaviours of up to `TLC_DEPTH` (default
 # 100) steps instead of checking every state. The nightly job runs
@@ -176,6 +181,19 @@ felixd_placement_named=(
   "FelixdPlacementFull pass"
 )
 
+felixd_assignments_expectations=(
+  "FelixdAssignments pass"
+  "FelixdAssignmentsLive pass"
+  "FelixdAssignmentsFirstInView violates OneAuthority"
+  "FelixdAssignmentsKeepUnassigned violates OneAuthority"
+  "FelixdAssignmentsWrongReason violates FirstClaimTrue"
+  "FelixdAssignmentsResetRead violates StatusMonotone"
+  "FelixdAssignmentsSkipLease violates OneOwner"
+  # A temporal property: TLC does not name it, so each such config checks
+  # only the one property.
+  "FelixdAssignmentsNoBound loses FreeIsClaimed"
+)
+
 MODULE="${TLA_MODULE:-Felixd}"
 named=()
 case "$MODULE" in
@@ -185,6 +203,7 @@ case "$MODULE" in
   FelixdSpecs) expectations=("${felixd_specs_expectations[@]}") ;;
   FelixdMerge) expectations=("${felixd_merge_expectations[@]}") ;;
   FelixdAdmission) expectations=("${felixd_admission_expectations[@]}") ;;
+  FelixdAssignments) expectations=("${felixd_assignments_expectations[@]}") ;;
   FelixdPlacement) expectations=("${felixd_placement_expectations[@]}"); named=("${felixd_placement_named[@]}") ;;
   *) echo "unknown TLA_MODULE: $MODULE" >&2; exit 1 ;;
 esac
@@ -262,6 +281,15 @@ for entry in "${selected[@]}"; do
       else
         # The trace, for the log.
         echo "$output" | sed -n '/is violated/,/^[0-9]* states generated/p' | head -150 || true
+      fi
+      ;;
+    "loses "*)
+      if ! grep -qE "Temporal properties were violated\." <<<"$output"; then
+        echo "   FAIL: expected TLC to violate ${expect#loses }"
+        echo "$output" | tail -60
+        failed=1
+      else
+        echo "$output" | sed -n '/Temporal properties were violated/,/^[0-9]* states generated/p' | head -150 || true
       fi
       ;;
   esac

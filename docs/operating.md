@@ -226,10 +226,29 @@ image; the README's [Try it](../README.md#try-it) builds it):
 felixd run --id counter --input in --replication-factor 3 counter.wasm
 ```
 
-Today a node can write any workload's output stream. The fence (see
-[What runs where](#what-runs-where)) keeps the output correct, but a
-compromised node could write garbage. Per-lease tokens, which narrow a node to the workloads it
-holds, wait on Felix ([#74](https://github.com/GetFelix/felixd/issues/74)).
+### Lease tokens
+
+When the brokers mint lease tokens, a node that claims a workload writes that workload's streams
+(`wl.<id>.out`, `.merge`, `.placed` and `.snap`) with a token minted for its lease, which names only
+those streams and ends when the lease does ([#74](https://github.com/GetFelix/felixd/issues/74)).
+`felixd init` writes the lease templates the brokers mint from into the node role. To turn it on:
+
+1. Give every broker `FELIX_LEASE_TOKEN_KEY_FILE`: a file with one base64 32-byte Ed25519 seed per
+   line, the same on every broker. See Felix's `docs/auth.md`, "Lease tokens".
+2. Run `felixd init` again, and mint new node tokens so they carry the templates.
+3. Run nodes with `--lease-ttl-ms` of 10000 or more. Felix's client looks for a newer token at most
+   every 5 s, so a holder asks for lease tokens only when a lease lives at least 10 s; with shorter
+   leases it writes with the node token, as before.
+
+A node asks for a token only on the write that makes it the holder, and moves to a fresh one on each
+renewal. If the brokers mint none, or refuse (the node token lacks the templates), the node logs it
+once, writes with its own token and asks again after 10 minutes. `felixd_holds_total{token}` counts
+holds by which token they write with.
+
+The node role still has publish on every stream of the namespace, so today a compromised node can
+still write any workload's streams. The fence (see [What runs where](#what-runs-where)) keeps the
+output correct. Taking that grant away, so that only a lease token can write a workload's streams,
+is the next step of #74.
 
 ## Sizing
 

@@ -10,6 +10,7 @@ fn metrics(max_workloads: usize) -> Metrics {
         leases_held: AtomicI64::new(0),
         claims: Default::default(),
         handoffs: Default::default(),
+        holds: Default::default(),
         needs_operator: Default::default(),
         degraded: Default::default(),
         divergences: AtomicU64::new(0),
@@ -152,6 +153,7 @@ fn node_series_have_a_fixed_label_set_and_escape_the_node_name() {
     m.claims[Claim::Contended as usize].fetch_add(1, Ordering::Relaxed);
     m.handoffs[Handoff::Drained as usize].fetch_add(1, Ordering::Relaxed);
     m.handoffs[Handoff::Degraded as usize].fetch_add(2, Ordering::Relaxed);
+    m.holds[HolderToken::Lease as usize].fetch_add(3, Ordering::Relaxed);
     m.needs_operator[2].fetch_add(1, Ordering::Relaxed);
     m.degraded[0].fetch_add(3, Ordering::Relaxed);
     m.divergences.fetch_add(4, Ordering::Relaxed);
@@ -165,6 +167,8 @@ fn node_series_have_a_fixed_label_set_and_escape_the_node_name() {
         "felixd_lease_claims_total{result=\"contended\"} 1",
         "felixd_lease_handoffs_total{reason=\"drained\"} 1",
         "felixd_lease_handoffs_total{reason=\"degraded\"} 2",
+        "felixd_holds_total{token=\"lease\"} 3",
+        "felixd_holds_total{token=\"node\"} 0",
         "felixd_needs_operator_total{reason=\"spec_unrecorded\"} 1",
         "felixd_needs_operator_total{reason=\"module_missing\"} 0",
         "felixd_degraded_total{class=\"transient\"} 3",
