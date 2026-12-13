@@ -42,12 +42,15 @@ use tokio::time::{Duration, Instant};
 
 use crate::felix::Felix;
 
-/// The shortest lease TTL whose claims ask for a lease token. A token lives
-/// as long as the lease entry, and the Felix client moves an open stream to
-/// a fresh token only every five seconds, so with a shorter TTL a holder's
-/// streams would end at a token's expiry before moving. Below it, holders
+/// The shortest lease TTL whose claims ask for a lease token. A token
+/// expires with the lease entry, rounded down to the second, so it lives at
+/// least a TTL less a second past each renewal, and a holder stops running
+/// two thirds of a TTL after its last renewal ([`LeaseTiming::stop_after`]).
+/// From 3 s a holder so never runs on an expired token. Below it, holders
 /// write with the node's own token, as before tokens.
-pub(crate) const TOKENS_FROM_TTL: Duration = Duration::from_secs(10);
+///
+/// [`LeaseTiming::stop_after`]: felixd_core::lease::LeaseTiming::stop_after
+pub(crate) const TOKENS_FROM_TTL: Duration = Duration::from_secs(3);
 
 /// How soon a renewal that failed with an error is tried again.
 const RETRY_RENEWAL: Duration = Duration::from_millis(250);
