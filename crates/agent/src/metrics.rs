@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use felixd_core::class::{ErrorClass, OperatorReason};
+use felixd_core::response::Outcome;
+
+use crate::executor;
 
 pub use serve::start;
 
@@ -55,6 +58,45 @@ const STEP_BUCKETS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.
 
 /// Snapshot times, in seconds.
 const SNAPSHOT_BUCKETS: &[f64] = &[0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0];
+
+/// Effect times, from its start on the response stream to its response, in
+/// seconds.
+const EFFECT_BUCKETS: &[f64] = &[0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0];
+
+/// The `kind` label of an effect kind no executor on the node performs. A
+/// request's kind is bound by its spec, so it is not used as a label
+/// itself: that would let workloads add series.
+pub(crate) const OTHER_KIND: &str = "other";
+
+/// One slot per kind this build serves, and one for every other kind.
+const EFFECT_KINDS: usize = executor::SERVED.len() + 1;
+
+/// Every outcome label, in the order its series are written.
+const OUTCOMES: [&str; 5] = ["ok", "error", "timeout", "unknown", "backpressure"];
+
+fn outcome_index(outcome: &Outcome) -> usize {
+    match outcome {
+        Outcome::Ok(_) => 0,
+        Outcome::Error { .. } => 1,
+        Outcome::Timeout => 2,
+        Outcome::Unknown => 3,
+        Outcome::Backpressure => 4,
+    }
+}
+
+/// The slot of effect kind `kind`: its place among the kinds served, or
+/// the last for any other.
+fn kind_index(kind: &str) -> usize {
+    executor::SERVED
+        .iter()
+        .position(|&served| served == kind)
+        .unwrap_or(executor::SERVED.len())
+}
+
+/// The `kind` label of each slot.
+fn kind_label(at: usize) -> &'static str {
+    executor::SERVED.get(at).copied().unwrap_or(OTHER_KIND)
+}
 
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
@@ -190,6 +232,12 @@ pub(crate) struct WorkloadMetrics {
     restarts: AtomicU64,
     snapshot_bytes: AtomicU64,
     inputs: Mutex<Vec<Arc<InputMetrics>>>,
+    /// Responses this node's executor appended for the workload.
+    effect_responses: AtomicU64,
+    /// The next output stream offset the workload's executor here reads,
+    /// and the stream's tail as last read, for its queue.
+    effect_next: AtomicU64,
+    effect_tail: AtomicU64,
 }
 
 impl WorkloadMetrics {
@@ -204,6 +252,9 @@ impl WorkloadMetrics {
             restarts: AtomicU64::new(0),
             snapshot_bytes: AtomicU64::new(0),
             inputs: Mutex::new(Vec::new()),
+            effect_responses: AtomicU64::new(0),
+            effect_next: AtomicU64::new(0),
+            effect_tail: AtomicU64::new(UNKNOWN),
         }
     }
 
@@ -285,6 +336,42 @@ impl WorkloadMetrics {
         }
     }
 
+    /// A response the workload's executor appended.
+    pub(crate) fn effect_answered(&self) {
+        self.effect_responses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Where the workload's executor is, as the output stream offset it
+    /// reads next.
+    pub(crate) fn effect_read(&self, next: u64) {
+        self.effect_next.store(next, Ordering::Relaxed);
+        self.effect_tail.fetch_max(next, Ordering::Relaxed);
+    }
+
+    /// Records the output stream's tail, read for the executor's queue.
+    /// Like an input's, it does not shrink.
+    pub(crate) fn effect_tail(&self, tail: u64) {
+        let _ = self
+            .effect_tail
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+                Some(if now == UNKNOWN { tail } else { now.max(tail) })
+            });
+    }
+
+    /// Drops the executor's queue until the tail is read again.
+    pub(crate) fn forget_effect_tail(&self) {
+        self.effect_tail.store(UNKNOWN, Ordering::Relaxed);
+    }
+
+    /// Records on the output stream past the next one the executor reads,
+    /// once the tail has been read.
+    fn effect_queue(&self) -> Option<u64> {
+        match self.effect_tail.load(Ordering::Relaxed) {
+            UNKNOWN => None,
+            tail => Some(tail.saturating_sub(self.effect_next.load(Ordering::Relaxed))),
+        }
+    }
+
     /// Drops the lag of `input` until a tail is read again.
     pub(crate) fn forget_tail(inputs: &[Arc<InputMetrics>], input: usize) {
         if let Some(input) = inputs.get(input) {
@@ -314,6 +401,10 @@ pub(crate) struct Metrics {
     token_expires_at: AtomicI64,
     /// Node token refreshes: ok, failed.
     token_refreshes: [AtomicU64; 2],
+    /// Responses this node's executors appended, by kind slot and outcome.
+    effects: [[AtomicU64; OUTCOMES.len()]; EFFECT_KINDS],
+    /// From start to response, by kind slot.
+    effect_seconds: [Histogram; EFFECT_KINDS],
     workloads: Mutex<BTreeMap<String, Arc<WorkloadMetrics>>>,
 }
 
@@ -340,6 +431,8 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         snapshot_seconds: Histogram::new(SNAPSHOT_BUCKETS),
         token_expires_at: AtomicI64::new(NO_EXPIRY),
         token_refreshes: Default::default(),
+        effects: Default::default(),
+        effect_seconds: std::array::from_fn(|_| Histogram::new(EFFECT_BUCKETS)),
         workloads: Mutex::new(BTreeMap::new()),
     })
 }
@@ -434,6 +527,16 @@ pub(crate) fn snapshot(written: Option<Duration>) {
     }
 }
 
+/// A response an executor on this node appended to a request of kind
+/// `kind`, and how long it took from the request's start, when it was
+/// performed here. An `unknown` answering a request a lost executor started
+/// is not timed.
+pub(crate) fn effect(kind: &str, outcome: &Outcome, took: Option<Duration>) {
+    if let Some(m) = get() {
+        m.effect(kind, outcome, took);
+    }
+}
+
 /// Counts a lease held until dropped.
 pub(crate) struct Holding(Option<Arc<WorkloadMetrics>>);
 
@@ -459,11 +562,20 @@ impl Drop for Holding {
             w.held.fetch_sub(1, Ordering::Relaxed);
             // What it was behind is no longer this node's to report.
             w.inputs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            w.forget_effect_tail();
         }
     }
 }
 
 impl Metrics {
+    fn effect(&self, kind: &str, outcome: &Outcome, took: Option<Duration>) {
+        let at = kind_index(kind);
+        self.effects[at][outcome_index(outcome)].fetch_add(1, Ordering::Relaxed);
+        if let Some(took) = took {
+            self.effect_seconds[at].observe(took);
+        }
+    }
+
     fn workload(&self, id: &str) -> (Arc<WorkloadMetrics>, bool) {
         let mut workloads = self.workloads.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = workloads.get(id) {

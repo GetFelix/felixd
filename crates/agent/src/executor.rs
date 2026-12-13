@@ -19,7 +19,8 @@
 //! executor was lost is answered `unknown`.
 
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use felix_client::ConditionalWrite;
@@ -31,6 +32,7 @@ use tokio::task::JoinHandle;
 use crate::faults;
 use crate::felix::Felix;
 use crate::lease::Fence;
+use crate::metrics::{self, WorkloadMetrics};
 use crate::runner::{LostLease, Superseded};
 
 /// The current time: `ok` with the executor's clock, in microseconds since
@@ -52,23 +54,35 @@ pub const NO_CREDENTIAL: u32 = 2;
 /// How long the executor waits before it starts again after an error.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// The executor of workload `id`, running until dropped.
-pub(crate) struct Executor(JoinHandle<()>);
+/// The executor of workload `id`, running until dropped, and the task that
+/// reads its queue for the metrics, if they are on.
+pub(crate) struct Executor(JoinHandle<()>, Option<JoinHandle<()>>);
 
 impl Drop for Executor {
     fn drop(&mut self) {
         self.0.abort();
+        if let Some(sampler) = &self.1 {
+            sampler.abort();
+        }
     }
 }
 
 /// Starts the executor of workload `id`, held under `fence`. It writes with
 /// `felix`, the holder's handle. It stops once the lease is lost or a later
 /// holder has claimed the response stream, and starts again after any other
-/// error.
-pub(crate) fn start(felix: Felix, id: String, fence: Fence) -> Executor {
-    Executor(tokio::spawn(async move {
+/// error. `workload` is where it counts what it does, with metrics on.
+pub(crate) fn start(
+    felix: Felix,
+    id: String,
+    fence: Fence,
+    workload: Option<Arc<WorkloadMetrics>>,
+) -> Executor {
+    let sampler = workload
+        .clone()
+        .map(|w| tokio::spawn(sample_queue(felix.clone(), names::output_stream(&id), w)));
+    let serving = tokio::spawn(async move {
         loop {
-            match serve(&felix, &id, &fence).await {
+            match serve(&felix, &id, &fence, workload.as_deref()).await {
                 Ok(()) => return,
                 Err(error) if error.is::<LostLease>() || error.is::<Superseded>() => {
                     tracing::info!(workload = id, %error, "the executor stopped");
@@ -84,20 +98,53 @@ pub(crate) fn start(felix: Felix, id: String, fence: Fence) -> Executor {
                 }
             }
         }
-    }))
+    });
+    Executor(serving, sampler)
 }
 
-async fn serve(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
+/// Reads the tail of the output stream now and then, for the executor's
+/// queue. A few failed reads in a row drop the queue until one succeeds.
+async fn sample_queue(felix: Felix, output: String, workload: Arc<WorkloadMetrics>) {
+    let mut failed = 0u32;
+    loop {
+        match felix.read_tail(&output).await {
+            Ok(tail) => {
+                workload.effect_tail(tail);
+                failed = 0;
+            }
+            Err(_) => {
+                failed += 1;
+                if failed >= metrics::FORGET_TAIL_AFTER {
+                    workload.forget_effect_tail();
+                }
+            }
+        }
+        tokio::time::sleep(metrics::sample_wait()).await;
+    }
+}
+
+async fn serve(
+    felix: &Felix,
+    id: &str,
+    fence: &Fence,
+    workload: Option<&WorkloadMetrics>,
+) -> Result<()> {
     let stream = names::response_stream(id);
-    let mut writer = Writer::claim(felix, &stream, fence).await?;
+    let mut writer = Writer::claim(felix, &stream, fence, workload).await?;
     let output = names::output_stream(id);
     let from = felix.oldest_held(&output).await?;
+    if let Some(w) = workload {
+        w.effect_read(from);
+    }
     let mut events = felix.subscribe_from(&output, from).await?;
     loop {
         let event = events
             .next_event()
             .await?
             .context("the output stream closed")?;
+        if let (Some(w), Some(offset)) = (workload, event.offset) {
+            w.effect_read(offset + 1);
+        }
         let Ok(Record::Request(written, requested)) = output::decode(&event.payload) else {
             continue;
         };
@@ -106,19 +153,24 @@ async fn serve(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
             epoch: written.epoch,
         };
         // A request started and not answered was answered `unknown` on
-        // the claim.
+        // the claim. It is counted now, when its kind is known.
         if writer.answered.contains(&request) {
+            if writer.lost.remove(&request) {
+                metrics::effect(requested.kind, &Outcome::Unknown, None);
+            }
             continue;
         }
         writer
             .append(response::encode_started(fence.epoch(), &request), request)
             .await?;
+        let began = Instant::now();
         faults::after_effect_started();
         let outcome = perform(&requested);
         let response = Response { request, outcome };
         writer
             .append(response::encode(fence.epoch(), &response), request)
             .await?;
+        metrics::effect(requested.kind, &response.outcome, Some(began.elapsed()));
     }
 }
 
@@ -153,13 +205,22 @@ struct Writer<'a> {
     answered: HashSet<EffectId>,
     /// The requests a start on the stream names, in the order started.
     started: Vec<EffectId>,
+    /// The requests this executor answered `unknown` on its claim and has
+    /// not counted in the metrics yet, which wait for the request's kind.
+    lost: HashSet<EffectId>,
+    workload: Option<&'a WorkloadMetrics>,
 }
 
 impl<'a> Writer<'a> {
     /// Claims the stream at its tail, as the merge log is claimed, and reads
     /// what it already answers. A claim of this holder's already last, from
     /// an earlier run under the same lease, is not written again.
-    async fn claim(felix: &'a Felix, stream: &'a str, fence: &'a Fence) -> Result<Writer<'a>> {
+    async fn claim(
+        felix: &'a Felix,
+        stream: &'a str,
+        fence: &'a Fence,
+        workload: Option<&'a WorkloadMetrics>,
+    ) -> Result<Writer<'a>> {
         loop {
             if !fence.held().await {
                 return Err(LostLease.into());
@@ -172,6 +233,8 @@ impl<'a> Writer<'a> {
                 tail: 0,
                 answered: HashSet::new(),
                 started: Vec::new(),
+                lost: HashSet::new(),
+                workload,
             };
             let last = writer.read(0, tail).await?;
             if last.is_some_and(|epoch| epoch == fence.epoch()) {
@@ -218,6 +281,7 @@ impl<'a> Writer<'a> {
             };
             let record = response::encode(self.fence.epoch(), &response);
             self.append(record, request).await?;
+            self.lost.insert(request);
         }
         Ok(())
     }
@@ -252,6 +316,13 @@ impl<'a> Writer<'a> {
         Ok(last)
     }
 
+    /// Counts a response this executor appended.
+    fn counted(&self) {
+        if let Some(w) = self.workload {
+            w.effect_answered();
+        }
+    }
+
     /// Appends `record`, a start or a response for `request`, at the tail.
     /// A refused write reads the records past the tail, and is not tried
     /// again if they already hold it: the write landed and its answer was
@@ -276,6 +347,7 @@ impl<'a> Writer<'a> {
                         self.started.push(request);
                     } else {
                         self.answered.insert(request);
+                        self.counted();
                     }
                     return Ok(());
                 }
@@ -290,6 +362,9 @@ impl<'a> Writer<'a> {
                         self.answered.contains(&request)
                     };
                     if landed {
+                        if !started {
+                            self.counted();
+                        }
                         return Ok(());
                     }
                 }

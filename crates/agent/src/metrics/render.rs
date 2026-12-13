@@ -3,7 +3,10 @@
 use std::fmt::Write;
 use std::sync::atomic::Ordering;
 
-use super::{CLASSES, Histogram, Metrics, NO_EXPIRY, REASONS, class_label, reason_label};
+use super::{
+    CLASSES, Histogram, Metrics, NO_EXPIRY, OUTCOMES, REASONS, class_label, kind_label,
+    reason_label,
+};
 
 impl Metrics {
     /// Every series, as a scrape returns them.
@@ -190,6 +193,36 @@ impl Metrics {
             "",
             &self.snapshot_seconds,
         );
+        family(
+            &mut out,
+            "felixd_effects_total",
+            "counter",
+            "Responses this node's executors appended to effect requests, by kind (each kind served, or other) and outcome.",
+        );
+        for (at, outcomes) in self.effects.iter().enumerate() {
+            let kind = escape(kind_label(at));
+            for (outcome, count) in OUTCOMES.iter().zip(outcomes) {
+                let _ = writeln!(
+                    out,
+                    "felixd_effects_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                );
+            }
+        }
+        family(
+            &mut out,
+            "felixd_effect_duration_seconds",
+            "histogram",
+            "Time from an effect's start on the response stream to its response, by kind.",
+        );
+        for (at, h) in self.effect_seconds.iter().enumerate() {
+            histogram(
+                &mut out,
+                "felixd_effect_duration_seconds",
+                &format!("kind=\"{}\"", escape(kind_label(at))),
+                h,
+            );
+        }
 
         let workloads: Vec<_> = self
             .workloads
@@ -272,6 +305,28 @@ impl Metrics {
             "Times the workload's run was restarted after an error talking to Felix.",
             &|w| w.restarts.load(Ordering::Relaxed),
         );
+        each(
+            &mut out,
+            "felixd_effect_responses_total",
+            "counter",
+            "Responses this node's executor appended to the workload's effect requests.",
+            &|w| w.effect_responses.load(Ordering::Relaxed),
+        );
+        // Not for `_other`, where workloads would overwrite each other.
+        family(
+            &mut out,
+            "felixd_effect_queue_records",
+            "gauge",
+            "Records on the workload's output stream past the next one its executor here reads, as of the last tail read (every 5 s).",
+        );
+        for (id, w) in workloads.iter().filter(|(id, _)| id != super::OTHER) {
+            if let Some(queue) = w.effect_queue() {
+                let _ = writeln!(
+                    out,
+                    "felixd_effect_queue_records{{workload=\"{id}\"}} {queue}"
+                );
+            }
+        }
         // Not for `_other`, where workloads would overwrite each other.
         family(
             &mut out,
