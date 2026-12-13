@@ -2671,7 +2671,7 @@ once every node runs #238 or later.
 | A total order of assignments | A single-shard stream | The scheduler as a fenced, replayed workload |
 | An atomic group | One record | The `group` record, and holding members until it lands or the group bound passes |
 | A recorded clock | Broker append times stored with each record | Ticks from `sys.facts` append times |
-| One writer kind | Allow-only grants by stream or namespace ([Security](https://docs.getfelix.dev/features/security/)) | The role table above; the scheduler row waits on #229 |
+| One writer kind | Allow-only grants by stream or namespace, and lease templates that mint a token for one lease's streams ([Security](https://docs.getfelix.dev/features/security/)) | The role table above; only the scheduler's holder writes `wl.scheduler.out`, unless the namespace keeps the node's wide publish rule ([Credentials](#credentials)) |
 
 The scheduler reads a recorded stream of node facts (discovered, measured and
 operator-asserted, with asserted winning), not the `nodes` cache, so its view
