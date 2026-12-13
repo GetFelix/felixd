@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use felix_client::{
     AckMode, BrokerError, CacheCondition, CacheConditionResult, Client, ClientConfig,
-    ConditionalTrim, ConditionalWrite, CursorErrorReason, ErrorCode, ReconnectPolicy,
+    ConditionalTrim, ConditionalWrite, CursorErrorReason, ErrorCode, ReconnectPolicy, RetryClass,
     StartPosition, StreamRecord, SubscribeCursorError, TokenProvider, VersionedValue,
 };
 
@@ -251,7 +251,7 @@ impl Felix {
 
     pub async fn cache_put(&self, cache: &str, key: &str, value: Bytes) -> Result<()> {
         self.cache_value_fits(cache, key, &value)?;
-        until_ready(|| {
+        until(resendable, || {
             self.client.cache_put(
                 &self.tenant,
                 &self.namespace,
@@ -273,7 +273,7 @@ impl Felix {
         ttl_ms: u64,
     ) -> Result<()> {
         self.cache_value_fits(cache, key, &value)?;
-        until_ready(|| {
+        until(resendable, || {
             self.client.cache_put(
                 &self.tenant,
                 &self.namespace,
@@ -287,7 +287,7 @@ impl Felix {
     }
 
     pub async fn cache_delete(&self, cache: &str, key: &str) -> Result<()> {
-        until_ready(|| {
+        until(resendable, || {
             self.client
                 .cache_delete(&self.tenant, &self.namespace, cache, key)
         })
@@ -890,6 +890,26 @@ fn mints_none(error: &anyhow::Error) -> bool {
 /// whose role holds no lease template naming the cache.
 fn mint_refused(error: &anyhow::Error) -> bool {
     forbidden(error)
+}
+
+/// Whether a write that sets a key outright, or deletes it, may be sent
+/// again: the broker was not ready, says the write was not applied (or went
+/// to a broker that no longer leads the shard), or says it may have been,
+/// as when leadership moved before a quorum held it. Sending the same value
+/// again leaves the key as one write would, so even an unknown outcome is
+/// safe to resend. A conditional write is not: its resend would be refused
+/// by the version it wrote.
+fn resendable(error: &anyhow::Error) -> bool {
+    not_ready(error)
+        || error.downcast_ref::<BrokerError>().is_some_and(|broker| {
+            matches!(
+                broker.retry,
+                RetryClass::Retry
+                    | RetryClass::RetryAfter
+                    | RetryClass::Redirect
+                    | RetryClass::OutcomeUnknown
+            )
+        })
 }
 
 fn not_ready(error: &anyhow::Error) -> bool {
