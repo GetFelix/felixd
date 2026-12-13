@@ -246,6 +246,31 @@ jobs:
           name: tla-placement-${{ matrix.name }}
           path: tla-traces/
 
+  # specs/FelixdAssignments.tla, the placement rules for a workload in no
+  # group: one authority per claim, status offsets and liveness.
+  tla-assignments:
+    name: tla-assignments (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: safety, configs: "FelixdAssignments FelixdAssignmentsFirstInView FelixdAssignmentsKeepUnassigned FelixdAssignmentsWrongReason FelixdAssignmentsResetRead FelixdAssignmentsSkipLease" }
+          - { name: liveness, configs: "FelixdAssignmentsLive FelixdAssignmentsNoBound" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: TLA_MODULE=FelixdAssignments TLA_TRACE_DIR=tla-traces TLC_WORKERS=4 scripts/check_tla.sh ${{ matrix.configs }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tla-assignments-${{ matrix.name }}
+          path: tla-traces/
+
   # Cheap: python only. Catches a misnamed or empty fragment before the release does.
   changelog:
     name: changelog fragments
