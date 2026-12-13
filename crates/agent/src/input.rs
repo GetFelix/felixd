@@ -13,6 +13,7 @@ use felixd_core::class::OperatorReason;
 use felixd_core::merge;
 use felixd_core::names;
 use felixd_core::output::{self, DEFAULT_NAME};
+use felixd_core::response::{self, Response};
 use felixd_core::spec::WorkloadSpec;
 use felixd_runtime::{Emit, Input, Stepped};
 
@@ -27,6 +28,9 @@ pub(crate) struct StepInput {
     key: Option<Bytes>,
     payload: Bytes,
     publisher: Option<String>,
+    /// The answer to an effect request, when the input is the workload's
+    /// response stream.
+    response: Option<Response>,
 }
 
 impl StepInput {
@@ -48,6 +52,9 @@ impl StepInput {
         publisher: Option<&str>,
         record: &Bytes,
     ) -> anyhow::Result<Option<StepInput>> {
+        if names::is_response_stream(stream) {
+            return StepInput::response(stream, offset, timestamp_micros, record);
+        }
         let (key, payload, publisher) = if names::is_output_stream(stream) {
             match output::addressed_to(record, DEFAULT_NAME) {
                 Ok(Some(addressed)) => (
@@ -78,6 +85,44 @@ impl StepInput {
             key,
             payload,
             publisher,
+            response: None,
+        }))
+    }
+
+    /// The response at `offset` on the workload's response stream, `None`
+    /// for an executor's claim. One of a
+    /// version or kind this build does not know is [`NeedsOperator`], as for
+    /// an output; one that does not decode is poison.
+    fn response(
+        stream: &str,
+        offset: u64,
+        timestamp_micros: u64,
+        record: &Bytes,
+    ) -> anyhow::Result<Option<StepInput>> {
+        let response = match response::decode(record) {
+            Ok(response::Record::Response { response, .. }) => response,
+            // An executor's claim answers nothing.
+            Ok(response::Record::Claim { .. }) => return Ok(None),
+            Err(error) => {
+                let detail = format!(
+                    "input {offset} on {stream} is not a response record this build reads: {error}"
+                );
+                return Err(match error {
+                    DecodeError::UnknownVersion(_) | DecodeError::UnknownKind(_) => {
+                        NeedsOperator::new(OperatorReason::InputUnreadable, detail).into()
+                    }
+                    _ => poison(detail),
+                });
+            }
+        };
+        Ok(Some(StepInput {
+            stream: stream.to_owned(),
+            offset,
+            timestamp_micros,
+            key: None,
+            payload: Bytes::new(),
+            publisher: None,
+            response: Some(response),
         }))
     }
 
@@ -95,6 +140,7 @@ impl StepInput {
             key: self.key.as_deref(),
             payload: &self.payload,
             publisher: self.publisher.as_deref(),
+            response: self.response.as_ref(),
         }
     }
 }
@@ -127,7 +173,7 @@ impl<'a> Feed<'a> {
                 sources: None,
             };
         }
-        let sources = spec.inputs.iter().map(|s| Source::new(s)).collect();
+        let sources = spec.sources().iter().map(|s| Source::new(s)).collect();
         Feed {
             felix,
             stream: names::merge_stream(id),

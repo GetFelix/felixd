@@ -10,6 +10,7 @@ mod bindings;
 mod runtime;
 mod workload;
 
+pub use felixd_core::response::{Outcome, Response};
 pub use felixd_core::spec::{Effects, Limits, RunsUnder};
 pub use runtime::{Compiled, LoadError, Runtime, WASMTIME_VERSION};
 pub use workload::{

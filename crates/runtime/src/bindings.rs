@@ -6,6 +6,8 @@ use wasmtime::Store;
 use wasmtime::StoreLimits;
 use wasmtime::component::{Component, Linker};
 
+use felixd_core::response::{Outcome, Response};
+
 use crate::Input;
 use crate::workload::{Emitted, Refused};
 
@@ -42,12 +44,36 @@ macro_rules! contract {
                     },
                     offset: input.offset,
                     timestamp_micros: input.timestamp_micros,
-                    body: wit::InputBody::Record(record_in(input)),
+                    body: match input.response {
+                        Some(response) => wit::InputBody::Response(effect_response(response)),
+                        None => wit::InputBody::Record(record_in(input)),
+                    },
                 };
                 let stepped = guest.felixd_workload_step().call_step(store, &input)?;
                 Ok(stepped
                     .map(|outputs| outputs.into_iter().map(output).collect())
                     .map_err(step_error))
+            }
+
+            fn effect_response(response: &Response) -> wit::EffectResponse {
+                let id = response.request;
+                wit::EffectResponse {
+                    request: wit::EffectId {
+                        input_offset: id.header.input_offset,
+                        index: id.header.index,
+                        epoch: id.epoch,
+                    },
+                    outcome: match &response.outcome {
+                        Outcome::Ok(result) => wit::Outcome::Ok(result.clone()),
+                        Outcome::Error { code, detail } => wit::Outcome::Error(wit::ErrorCode {
+                            code: *code,
+                            detail: detail.clone(),
+                        }),
+                        Outcome::Timeout => wit::Outcome::Timeout,
+                        Outcome::Unknown => wit::Outcome::Unknown,
+                        Outcome::Backpressure => wit::Outcome::Backpressure,
+                    },
+                }
             }
 
             fn output(output: wit::Output) -> crate::workload::Emitted {

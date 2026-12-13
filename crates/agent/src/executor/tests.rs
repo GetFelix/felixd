@@ -1,0 +1,44 @@
+use felixd_core::output::Requested;
+use felixd_core::response::Outcome;
+
+use super::*;
+
+fn requested<'a>(kind: &'a str, credential: Option<&'a str>) -> Requested<'a> {
+    Requested {
+        kind,
+        credential,
+        body: b"",
+    }
+}
+
+#[test]
+fn now_answers_with_the_time_in_microseconds() {
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64;
+    let Outcome::Ok(result) = perform(&requested(NOW, None)) else {
+        panic!("not ok");
+    };
+    let now = u64::from_be_bytes(result.try_into().unwrap());
+    assert!(now >= before, "{now} < {before}");
+}
+
+#[test]
+fn a_kind_no_executor_performs_or_a_credential_now_takes_none_of_is_an_error() {
+    assert!(matches!(
+        perform(&requested("felixd:http/fetch@0.1.0", None)),
+        Outcome::Error {
+            code: NOT_SERVED,
+            ..
+        }
+    ));
+    assert!(matches!(
+        perform(&requested(NOW, Some("gh-token"))),
+        Outcome::Error {
+            code: NO_CREDENTIAL,
+            ..
+        }
+    ));
+    assert_eq!(SERVED, [NOW]);
+}

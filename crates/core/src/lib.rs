@@ -36,6 +36,7 @@ pub mod output;
 pub mod placement;
 pub mod readers;
 pub mod replay;
+pub mod response;
 pub mod resume;
 pub mod schedule;
 pub mod snapshot;

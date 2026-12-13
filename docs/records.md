@@ -339,7 +339,8 @@ chunks, reads the chunks it names and checks each hash; a mismatch fails the wor
 
 ## Merge log records
 
-On `wl.<id>.merge`, for a workload with several inputs. It records the order the lease holder chose
+On `wl.<id>.merge`, for a workload with several inputs or one that binds effects, whose response
+stream is merged in as its last input ([Response records](#response-records)). It records the order the lease holder chose
 to step their records in. Each record is `version (1) | kind (1) | epoch (8) | body`, version 1.
 
 | Kind | Body |
@@ -373,6 +374,37 @@ in its input's order, and `felixd check` reports one merged twice, out of order,
 input or passed over, an entry whose append time is not its record's, an entry of an epoch whose
 claim is not the last claim before it, a `next` that does not follow from the entries before it,
 and an epoch that goes backwards. With `--complete` it also reports records no entry names yet.
+
+## Response records
+
+On `wl.<id>.resp`, for a workload whose spec binds effects (#71). Each answers one of the workload's
+effect requests. Each record is `version (1) | kind (1) | epoch (8) | body`, version 1, where
+`epoch` is the lease epoch of the holder whose executor wrote it.
+
+| Kind | Body |
+|---|---|
+| 0, response | request input offset (8), request index (4), request epoch (8), outcome (1), outcome body |
+| 1, claim | node id, UTF-8, to the end of the record |
+
+The first three fields are the request's id: the header and epoch of the request record (kind 10 on
+`.out`). The outcomes are `ok` (0) with the result's bytes to the end of the record, `error` (1)
+with a code (4) and UTF-8 detail to the end, `timeout` (2), `unknown` (3) and `backpressure` (4),
+the last three with nothing after them. A reader refuses another version or kind, and an agent that
+finds one records the workload as needing an operator (reason 7); an unknown outcome or detail that
+is not UTF-8 is poison.
+
+The response stream is the last of the workload's sources: a spec that binds effects merges it in
+after its inputs, through the merge log, even with one input. A step at a response is given the
+response and no record. Binding the first effect, or dropping the last, changes how steps are
+numbered, so it is refused once the workload has written anything, as a change of inputs is.
+
+The holder's executor writes the stream, fenced as the merge log is. Before it answers anything it
+appends a claim at the tail it read, once the last record there is from no later epoch, unless its
+own claim is already last; every response after that is a `publish_if` at the tail it expects, so
+a stale holder's executor is refused once a later claim is on, and stops when it reads a later
+epoch. A step at a claim is no step. On a claim the executor reads the stream for the requests
+already answered, then the output stream from the oldest record Felix holds, and answers every
+request without a response in the order they were written.
 
 ## Spec records
 

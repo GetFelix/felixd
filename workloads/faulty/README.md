@@ -29,6 +29,9 @@ with no key. The list is also at the top of `src/lib.rs`.
 | `touch:<i>` | adds one to counter `i`, changing only its chunk, and outputs the new value in decimal |
 | `big-chunk` | outputs nothing; every later snapshot has a chunk over the 4 MiB limit |
 
+An effect response is answered with one output, as text: `response:<input offset>:<index>:<epoch>:`
+then `ok:<result in hex>`, `error:<code>:<detail>`, `timeout`, `unknown` or `backpressure`.
+
 An effect response as input fails the workload with `poison`.
 
 ## Build

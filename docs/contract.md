@@ -73,8 +73,8 @@ interface step {
     /// A record from the input stream. `key` is the key it was addressed
     /// with, when it is another workload's output.
     %record(record-in),
-    /// The answer to an effect request. No version of felixd delivers one
-    /// yet (#71).
+    /// The answer to an effect request, read from the workload's response
+    /// stream (#71).
     response(effect-response),
   }
 
@@ -92,7 +92,8 @@ interface step {
   variant output {
     /// A record for the named output, under an optional key.
     %record(addressed),
-    /// A request for an effect. Refused until effects exist (#71).
+    /// A request for an effect: checked against what the spec binds (#97)
+    /// and performed by the holder's executor (#71).
     request(effect-request),
   }
 
@@ -475,10 +476,10 @@ There is no shim. A 0.1 workload's outputs would need a name, its snapshots a
 chunk layout and its errors a class it never stated, and a shim that chose
 them would be a second contract to keep deterministic.
 
-## Effects, later
+## Effects
 
-Nothing here performs an effect. The contract only fixes where effects go so
-that adding them needs no new version:
+The contract fixes where effects go, so that adding kinds needs no new
+version:
 
 - A request is an `output` of kind `request`. Its id is the output header,
   which is unique and deterministic, so executors use it as the idempotency
@@ -493,10 +494,18 @@ A request is checked against what the workload's spec binds (#97): a kind
 that is not a versioned interface, a credential name that is not 1 to 64
 characters of `a-z`, `0-9` and `-`, or a kind or credential the spec does not
 bind breaks the contract and fails the workload. `felixd run --effect <kind>
---credential <name>` binds them ([records.md](records.md#caches)). No
-executor performs a request yet (#71): a bound request is recorded and checked
-like any output, and nothing answers it. The record a bound request becomes is
-in [records.md](records.md).
+--credential <name>` binds them ([records.md](records.md#caches)). A bound
+request is recorded and checked like any output. A response written to the
+workload's response stream is merged into its input and given to a step as
+`response` ([records.md](records.md#response-records)).
+
+The holder's executor answers each request (#71). It performs one kind,
+`felixd:time/now@0.1.0`: `ok` with the time it was performed, in microseconds
+since the Unix epoch as 8 bytes big endian. It takes no body; a request that
+names a credential is answered `error` 2. A request of any other kind is
+answered `error` 1, as no executor performs it. A request whose executor was
+lost before its answer was written is performed again by the next holder's,
+so for now a kind is at least once; `unknown` is not given yet.
 
 ## Not in this version
 

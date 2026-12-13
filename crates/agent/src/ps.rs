@@ -811,8 +811,9 @@ async fn read_streams(felix: &Felix, spec: &WorkloadSpec, workload: &mut Workloa
         .as_ref()
         .map(|r| merge::decode(&r.payload))
         .transpose()?;
-    let cursor = merge::cursor(decoded.as_ref(), spec.inputs.len())?;
-    for (input, merged) in spec.inputs.iter().zip(cursor) {
+    let sources = spec.sources();
+    let cursor = merge::cursor(decoded.as_ref(), sources.len())?;
+    for (input, merged) in sources.iter().zip(cursor) {
         workload.inputs.push(Position {
             stream: input.clone(),
             next: merged,

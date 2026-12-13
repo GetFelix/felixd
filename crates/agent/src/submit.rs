@@ -193,21 +193,26 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     let kept = previous
         .as_ref()
         .filter(|_| submission.upgrade_at.is_some());
-    let settings = submission.named.over(kept);
+    let resolved = submission.named.over(kept);
+    if !resolved.effects.is_empty() {
+        // Its responses are merged into the input (#71).
+        admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
+        admin::ensure_stream(settings, &names::response_stream(&submission.id), kind).await?;
+    }
     let mut spec = WorkloadSpec {
         module,
         inputs: submission.inputs,
         output,
-        snapshot_every: settings.snapshot_every,
-        snapshot_every_ms: settings.snapshot_every_ms,
-        keep_snapshots: settings.keep_snapshots,
-        restart_intensity: settings.restart_intensity,
+        snapshot_every: resolved.snapshot_every,
+        snapshot_every_ms: resolved.snapshot_every_ms,
+        keep_snapshots: resolved.keep_snapshots,
+        restart_intensity: resolved.restart_intensity,
         upgrades,
         state: WorkloadState::Running,
-        group: settings.group,
-        limits: settings.limits,
+        group: resolved.group,
+        limits: resolved.limits,
         failure: None,
-        effects: settings.effects,
+        effects: resolved.effects,
         record: None,
     };
     // A new workload has nothing to conflict with, and its streams, just

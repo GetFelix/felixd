@@ -14,8 +14,10 @@ use common::{
     test_felix,
 };
 use felixd_agent::admin::{StreamKind, ensure_stream};
+use felixd_agent::executor;
 use felixd_core::class::OperatorReason;
-use felixd_core::output::{self, OutputHeader, Record, Rejected};
+use felixd_core::output::{self, EffectId, OutputHeader, Record, Rejected};
+use felixd_core::response;
 use felixd_core::snapshot::{self, ChunkRef, Manifest, SnapshotHeader, Taken};
 use felixd_core::spec::{Limits, WorkloadSpec, WorkloadState};
 use felixd_core::{module, names};
@@ -106,13 +108,14 @@ async fn a_request_the_spec_binds_is_recorded_and_checked_after_a_takeover() {
         inputs(&["a", "request:felixd:http/fetch@0.1.0:gh-token:GET /", "b"]),
     )
     .await;
-    produced(&t, OUTPUT, 3).await;
+    // The three, and the executor's answer: no executor performs the kind.
+    produced(&t, OUTPUT, 4).await;
     // The next owner steps the request again under the same binding and
     // checks it against the record.
     first.kill();
     let _second = t.start_agent();
     t.publish_all(INPUT, inputs(&["c"])).await;
-    produced(&t, OUTPUT, 4).await;
+    produced(&t, OUTPUT, 5).await;
     let requests: Vec<_> = t
         .outputs(OUTPUT)
         .await
@@ -135,6 +138,134 @@ async fn a_request_the_spec_binds_is_recorded_and_checked_after_a_takeover() {
         )]
     );
     assert_eq!(t.spec().await.state, WorkloadState::Running);
+    diff_passes(&t, ID);
+}
+
+/// The effect requests on the output stream, in order.
+async fn requests(t: &TestFelix) -> Vec<EffectId> {
+    t.outputs(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Request(written, _)) => Some(EffectId {
+                header: written.header,
+                epoch: written.epoch,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The outputs' payloads, in order.
+async fn payloads(t: &TestFelix) -> Vec<String> {
+    t.outputs(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Output(_, addressed)) => {
+                Some(String::from_utf8_lossy(addressed.payload).into_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The requests the response stream answers, once for each response.
+async fn answered(t: &TestFelix) -> Vec<EffectId> {
+    t.read_all(&names::response_stream(ID))
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match response::decode(&r) {
+            Ok(response::Record::Response { response, .. }) => Some(response.request),
+            _ => None,
+        })
+        .collect()
+}
+
+fn answer_prefix(request: &EffectId) -> String {
+    format!(
+        "response:{}:{}:{}:",
+        request.header.input_offset, request.header.index, request.epoch
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_is_merged_into_the_input_and_replays() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1000",
+            "--effect",
+            "felixd:http/fetch@0.1.0",
+        ],
+    )
+    .await;
+    let mut first = t.start_agent();
+    t.publish_all(INPUT, inputs(&["a", "request"])).await;
+    // The executor answers a kind no executor performs with an error, and
+    // the answer is stepped like an input. Steps are numbered by the merge
+    // log once responses are merged in.
+    produced(&t, OUTPUT, 3).await;
+    first.kill();
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 4).await;
+    let [request] = requests(&t).await[..] else {
+        panic!("one request on the output stream")
+    };
+    let want = format!(
+        "{}error:{}:no executor on this node performs felixd:http/fetch@0.1.0",
+        answer_prefix(&request),
+        executor::NOT_SERVED
+    );
+    assert_eq!(payloads(&t).await, ["a", &want, "b"], "the outputs");
+    assert_eq!(answered(&t).await, [request], "answered once");
+    assert!(
+        t.read_all(&names::merge_stream(ID)).await.len() >= 4,
+        "the merge log numbers the steps"
+    );
+    diff_passes(&t, ID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_executor_answers_now_once_through_a_takeover() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &["--snapshot-every", "1000", "--effect", executor::NOW],
+    )
+    .await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64;
+    let mut first = t.start_agent();
+    let request = format!("request:{}::", executor::NOW);
+    t.publish_all(INPUT, inputs(&["a", &request])).await;
+    produced(&t, OUTPUT, 3).await;
+    // The next holder's executor finds the request answered.
+    first.kill();
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&[&request])).await;
+    produced(&t, OUTPUT, 5).await;
+    let requests = requests(&t).await;
+    assert_eq!(requests.len(), 2, "two requests");
+    let mut answers = answered(&t).await;
+    answers.sort_by_key(|r| (r.header.input_offset, r.header.index, r.epoch));
+    assert_eq!(answers, requests, "each answered once");
+    let payloads = payloads(&t).await;
+    assert_eq!(payloads.len(), 3, "{payloads:?}");
+    assert_eq!(payloads[0], "a");
+    for (request, payload) in requests.iter().zip(&payloads[1..]) {
+        let hex = payload
+            .strip_prefix(&answer_prefix(request))
+            .and_then(|p| p.strip_prefix("ok:"))
+            .unwrap_or_else(|| panic!("{payload} answers {request:?} ok"));
+        let micros = u64::from_str_radix(hex, 16).expect("the time in hex");
+        assert!(micros >= before, "{micros} is the time it was performed");
+    }
     diff_passes(&t, ID);
 }
 

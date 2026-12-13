@@ -127,6 +127,20 @@ pub fn merge_stream(id: &str) -> String {
     format!("wl.{id}.merge")
 }
 
+/// The stream a workload's effect responses go on ([`crate::response`]),
+/// merged into its input.
+pub fn response_stream(id: &str) -> String {
+    format!("wl.{id}.resp")
+}
+
+/// Whether `stream` is a workload's response stream, by its name.
+pub fn is_response_stream(stream: &str) -> bool {
+    stream
+        .strip_prefix("wl.")
+        .and_then(|s| s.strip_suffix(".resp"))
+        .is_some_and(|id| validate_id(id).is_ok())
+}
+
 /// The stream a workload's holders record who placed each claim on
 /// ([`crate::placement::PlacementRecord`]).
 pub fn placed_stream(id: &str) -> String {
@@ -139,12 +153,12 @@ pub fn snapshot_stream(id: &str) -> String {
 }
 
 /// What follows `wl.{id}.` in the name of each stream a workload's holder
-/// writes: its outputs, merge log, placement records and snapshots. A lease
-/// token grants publish on exactly these (#74).
-pub const HELD_STREAM_KINDS: [&str; 4] = ["out", "merge", "placed", "snap"];
+/// writes: its outputs, merge log, placement records, snapshots and effect
+/// responses. A lease token grants publish on exactly these (#74).
+pub const HELD_STREAM_KINDS: [&str; 5] = ["out", "merge", "placed", "snap", "resp"];
 
 /// The streams `id`'s holder writes ([`HELD_STREAM_KINDS`]).
-pub fn held_streams(id: &str) -> [String; 4] {
+pub fn held_streams(id: &str) -> [String; 5] {
     HELD_STREAM_KINDS.map(|kind| format!("wl.{id}.{kind}"))
 }
 

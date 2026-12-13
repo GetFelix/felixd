@@ -1299,7 +1299,7 @@ reaches none of them.
 
 | Principal | May |
 |---|---|
-| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed` and `.snap`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
+| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
 | Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`. A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester but the shipped policy has no ownership rule, so any submitter can change or stop any workload that is not a system workload (`admission`, `scheduler`), whoever submitted it; a policy that lists requesters limits who may ask at all |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
@@ -2734,9 +2734,25 @@ kinds and credential names it binds, set with `felixd run --effect` and
 the binding of the spec that step ran under, as they do limits. Admission
 allows only the kinds and credentials its policy lists, none by default, and
 rejects the rest as `effect_not_allowed`. The binding is not taken from the
-component's WIT yet: the operator names it. Not built: executors, the response
-stream and its merge into the input, `unknown`, and the outstanding-request
-bound.
+component's WIT yet: the operator names it. Built (#71, second part): the
+response stream. A spec that binds effects has `wl.<id>.resp`, merged into its
+input after its inputs through the merge log, so a response is a step like any
+input record, numbered, checked and replayed by its merge entry, and a replay
+reads the recorded response. Built (#71, third part): the executor. The
+node that holds a workload whose spec binds effects runs its executor beside
+its steps: it claims `wl.<id>.resp` at the tail under the holder's epoch, as
+the merge log is claimed, finds the requests already answered, reads `.out`
+from the oldest record Felix holds and answers each other request with a
+`publish_if` at the tail. One kind is served, `felixd:time/now@0.1.0`, which
+answers `ok` with the executor's clock in microseconds; any other kind is
+answered `error` 1, and a credential `now` takes none of `error` 2. Not built:
+`unknown`, so a request performed by an executor lost before its answer
+landed is performed again, at least once, by the next holder's; dropping a
+second response to the same request, which a holder only writes when a
+`publish_if` refused for another reason lands later; the outstanding-request
+bound; advertising the kinds a node serves; resolving credentials; deleting
+the response stream's head; and reading all of `.out` and `.resp` at each
+takeover, which grows with them until the head is deleted.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P

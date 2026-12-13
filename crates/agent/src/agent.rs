@@ -1794,7 +1794,7 @@ async fn run_held(
     let mut fenced = node.standing.fenced.subscribe();
     let workload_metrics = metrics::workload(id);
     let _sampler = workload_metrics.as_ref().map(|(w, shared)| {
-        w.set_inputs(&spec.inputs, *shared);
+        w.set_inputs(&spec.sources(), *shared);
         AbortOnDrop(tokio::spawn(sample_tails(node.clone(), w.clone())))
     });
     let progress = Progress::default();

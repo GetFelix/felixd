@@ -4,9 +4,10 @@
 mod common;
 
 use common::{STREAM, input, outputs, payloads};
+use felixd_core::output::{EffectId, OutputHeader};
 use felixd_runtime::{
-    Effects, Emit, FailureKind, Input, Limits, LoadError, Output, Request, RunsUnder, Runtime,
-    Stepped, Workload, WorkloadError,
+    Effects, Emit, FailureKind, Input, Limits, LoadError, Outcome, Output, Request, Response,
+    RunsUnder, Runtime, Stepped, Workload, WorkloadError,
 };
 
 fn load(limits: Limits) -> Workload {
@@ -174,6 +175,45 @@ fn a_spec_change_that_drops_a_binding_fails_the_next_request() {
 }
 
 #[test]
+fn the_guest_is_given_each_outcome_of_a_response() {
+    let mut wl = load(Limits::default());
+    let request = EffectId {
+        header: OutputHeader {
+            input_offset: 41,
+            index: 2,
+        },
+        epoch: 7,
+    };
+    let cases = [
+        (Outcome::Ok(vec![1, 0xff]), "ok:01ff"),
+        (
+            Outcome::Error {
+                code: 503,
+                detail: "unavailable".to_owned(),
+            },
+            "error:503:unavailable",
+        ),
+        (Outcome::Timeout, "timeout"),
+        (Outcome::Unknown, "unknown"),
+        (Outcome::Backpressure, "backpressure"),
+    ];
+    for (offset, (outcome, want)) in cases.into_iter().enumerate() {
+        let response = Response { request, outcome };
+        let given = Input {
+            // Not passed when the input is a response.
+            payload: b"poison",
+            response: Some(&response),
+            ..input(offset as u64, b"")
+        };
+        let got = outputs(wl.step(given).unwrap());
+        assert_eq!(
+            String::from_utf8(got[0].payload.clone()).unwrap(),
+            format!("response:41:2:7:{want}")
+        );
+    }
+}
+
+#[test]
 fn the_guest_sees_the_metadata_it_is_given() {
     let mut wl = load(Limits::default());
     let meta = Input {
@@ -184,6 +224,7 @@ fn the_guest_sees_the_metadata_it_is_given() {
         key: Some(b"\x01\xff"),
         payload: b"meta",
         publisher: None,
+        response: None,
     };
     let got = outputs(wl.step(meta).unwrap());
     assert_eq!(

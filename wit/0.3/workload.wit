@@ -25,8 +25,8 @@ interface step {
     /// A record from the input stream. `key` is the key it was addressed
     /// with, when it is another workload's output.
     %record(record-in),
-    /// The answer to an effect request. No version of felixd delivers one
-    /// yet (#71).
+    /// The answer to an effect request, read from the workload's response
+    /// stream (#71).
     response(effect-response),
   }
 
@@ -44,7 +44,8 @@ interface step {
   variant output {
     /// A record for the named output, under an optional key.
     %record(addressed),
-    /// A request for an effect. Refused until effects exist (#71).
+    /// A request for an effect: checked against what the spec binds (#97)
+    /// and performed by the holder's executor (#71).
     request(effect-request),
   }
 

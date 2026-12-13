@@ -21,6 +21,7 @@ use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, Runtime, Workloa
 use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
 use crate::input::{self, Feed, StepInput, merge_unreadable};
@@ -522,12 +523,15 @@ async fn run(
     log.metrics = workload_metrics.clone();
     let merge_stream = names::merge_stream(id);
     let mut merge = match spec.merged() {
-        true => Some(MergeLog::claim(felix, &merge_stream, fence, &spec.inputs).await?),
+        true => Some(MergeLog::claim(felix, &merge_stream, fence, &spec.sources()).await?),
         false => None,
     };
     if let Some(merge) = &mut merge {
         merge.metrics = workload_metrics.clone();
     }
+    // Answers the workload's effect requests while this holder runs (#71).
+    let _executor = (!spec.effects.is_empty())
+        .then(|| executor::start(felix.clone(), id.to_owned(), fence.clone()));
     let output_tail = log.tail();
     // Every module the workload will run, so a missing one stops it now
     // and not at the input it takes over.
@@ -593,7 +597,7 @@ async fn run(
         )?,
         Some(merge) => {
             not_behind(&merge_stream, merge.tail(), resume.stepped_to())?;
-            for (stream, &next) in spec.inputs.iter().zip(merge.next()) {
+            for (stream, &next) in spec.sources().iter().zip(merge.next()) {
                 not_behind(stream, felix.read_tail(stream).await?, next)?;
             }
         }
@@ -631,7 +635,7 @@ async fn run(
         (None, _) => None,
         (Some(_), None) => last_input_stamp(felix, input, resume.next_input, skip_claims).await?,
         (Some(_), Some(_)) => {
-            last_merged_stamp(felix, &merge_stream, &spec.inputs, resume.next_input).await?
+            last_merged_stamp(felix, &merge_stream, &spec.sources(), resume.next_input).await?
         }
     };
 
@@ -774,11 +778,12 @@ async fn merged(
         next = after;
     }
 
+    let sources = spec.sources();
     let mut cursor = merge.next().to_vec();
     let (sender, mut arrivals) = mpsc::channel(MERGE_BATCH);
     // Dropped with this function, which ends every subscription.
     let mut subscriptions = JoinSet::new();
-    for (input, stream) in spec.inputs.iter().enumerate() {
+    for (input, stream) in sources.iter().enumerate() {
         let mut events = felix.subscribe_from(stream, cursor[input]).await?;
         let sender = sender.clone();
         subscriptions.spawn(async move {
@@ -809,7 +814,7 @@ async fn merged(
         let mut pending = Vec::new();
         for (input, event) in arrived {
             let event = event?;
-            let stream = &spec.inputs[input];
+            let stream = &sources[input];
             let offset = event
                 .offset
                 .ok_or_else(|| poison(format!("{stream} is not durable, so it has no offsets")))?;
@@ -891,8 +896,9 @@ async fn merge_and_step(
     }
     let entries: Vec<Entry> = pending.iter().map(|(entry, _)| *entry).collect();
     let landed = merge.append(&entries).await?;
+    let sources = spec.sources();
     for ((entry, arrived), at) in pending.drain(..).zip(landed) {
-        let stream = &spec.inputs[usize::from(entry.input)];
+        let stream = &sources[usize::from(entry.input)];
         if let Some(input) = StepInput::read(
             stream,
             entry.offset,
@@ -973,7 +979,7 @@ async fn enforce_floors(felix: &Felix, spec: &WorkloadSpec, trim: &Trim) -> Resu
     if spec.merged() {
         faults::set_floor(id, &names::merge_stream(id), trim.merge_floor);
     }
-    for (input, &floor) in spec.inputs.iter().zip(&trim.input_floors) {
+    for (input, &floor) in spec.sources().iter().zip(&trim.input_floors) {
         faults::set_floor(id, input, floor);
     }
     Ok(())

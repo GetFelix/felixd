@@ -61,13 +61,13 @@ async fn reader(felix: &Felix, id: &str, spec: WorkloadSpec) -> Known {
     };
     let tail = match felix.read_tail_if_exists(&spec.output).await {
         // A workload that has not run has no stream yet.
-        Ok(None) => return held(spec.inputs, None),
+        Ok(None) => return held(spec.sources(), None),
         Ok(Some(tail)) => tail,
-        Err(error) => return unreadable(id, &error, spec.inputs),
+        Err(error) => return unreadable(id, &error, spec.sources()),
     };
     let written = match specs::lineage(felix, id, spec.clone()).await {
         Ok(written) => written,
-        Err(error) => return unreadable(id, &error, spec.inputs),
+        Err(error) => return unreadable(id, &error, spec.sources()),
     };
     if written.inputs != spec.inputs {
         let mut inputs = spec.inputs;
@@ -79,8 +79,8 @@ async fn reader(felix: &Felix, id: &str, spec: WorkloadSpec) -> Known {
         return held(inputs, None);
     }
     match runner::last_trim(felix, &spec.output, tail).await {
-        Ok(trim) => held(spec.inputs, trim.map(|t| t.input_floors)),
-        Err(error) => unreadable(id, &error, spec.inputs),
+        Ok(trim) => held(spec.sources(), trim.map(|t| t.input_floors)),
+        Err(error) => unreadable(id, &error, spec.sources()),
     }
 }
 

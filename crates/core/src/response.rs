@@ -1,0 +1,180 @@
+//! Effect responses (#71): what an executor answers a workload's effect
+//! request with. They go on the workload's response stream,
+//! `wl.<id>.resp` ([`names::response_stream`]), which the workload's holder
+//! merges into its input like another input stream, so a step sees a
+//! response as an input and a replay reads the recorded one and performs
+//! nothing.
+//!
+//! Every record is `version (1) | kind (1) | epoch (8) | body`, integers big
+//! endian, where `epoch` is the lease epoch of the holder whose executor
+//! wrote it. The kinds:
+//!
+//! - A response, kind 0: `request input offset (8) | request index (4) |
+//!   request epoch (8) | outcome (1) | outcome body`. The first three are
+//!   the [`EffectId`] of the request it answers. The outcomes are `ok` (0)
+//!   with the result's bytes, `error` (1) with `code (4) | detail`,
+//!   `timeout` (2), `unknown` (3) and `backpressure` (4), the last three
+//!   with nothing after them.
+//! - A claim, kind 1: the node id. An executor appends one before it
+//!   answers anything, and every append after it is a `publish_if` at the
+//!   tail, so a stale holder's executor cannot add to the stream.
+//!
+//! [`names::response_stream`]: crate::names::response_stream
+
+use crate::codec::{DecodeError, Reader};
+use crate::output::{EffectId, OutputHeader};
+
+const VERSION: u8 = 1;
+const RESPONSE: u8 = 0;
+const CLAIM: u8 = 1;
+
+const OK: u8 = 0;
+const ERROR: u8 = 1;
+const TIMEOUT: u8 = 2;
+const UNKNOWN: u8 = 3;
+const BACKPRESSURE: u8 = 4;
+
+/// How an effect ended, as the workload contract's `outcome` names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Done, with the result the effect kind defines.
+    Ok(Vec<u8>),
+    /// Refused or failed, with a code a program compares and detail for
+    /// people.
+    Error { code: u32, detail: String },
+    /// Not done in the time the executor allows; nothing more will happen.
+    Timeout,
+    /// The executor was lost after it may have acted.
+    Unknown,
+    /// The executor's queue was full; nothing was done.
+    Backpressure,
+}
+
+/// The answer to one effect request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Response {
+    /// The request it answers.
+    pub request: EffectId,
+    pub outcome: Outcome,
+}
+
+/// A decoded response stream record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// A response, written by the executor of the holder at `epoch`.
+    Response { epoch: u64, response: Response },
+    /// The executor of the holder at `epoch`, on node `node`, took the
+    /// stream over here. It answers nothing.
+    Claim { epoch: u64, node: String },
+}
+
+impl Record {
+    /// The epoch of the holder whose executor wrote the record.
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Record::Response { epoch, .. } | Record::Claim { epoch, .. } => *epoch,
+        }
+    }
+
+    pub fn response(&self) -> Option<&Response> {
+        match self {
+            Record::Response { response, .. } => Some(response),
+            Record::Claim { .. } => None,
+        }
+    }
+}
+
+/// Builds the response record an executor of the holder at `epoch` appends.
+pub fn encode(epoch: u64, response: &Response) -> Vec<u8> {
+    let mut out = Vec::with_capacity(31 + outcome_len(&response.outcome));
+    out.extend([VERSION, RESPONSE]);
+    out.extend(epoch.to_be_bytes());
+    out.extend(response.request.header.input_offset.to_be_bytes());
+    out.extend(response.request.header.index.to_be_bytes());
+    out.extend(response.request.epoch.to_be_bytes());
+    match &response.outcome {
+        Outcome::Ok(result) => {
+            out.push(OK);
+            out.extend(result);
+        }
+        Outcome::Error { code, detail } => {
+            out.push(ERROR);
+            out.extend(code.to_be_bytes());
+            out.extend(detail.as_bytes());
+        }
+        Outcome::Timeout => out.push(TIMEOUT),
+        Outcome::Unknown => out.push(UNKNOWN),
+        Outcome::Backpressure => out.push(BACKPRESSURE),
+    }
+    out
+}
+
+/// Builds the claim the executor of the holder at `epoch`, on node `node`,
+/// appends before it answers anything.
+pub fn encode_claim(epoch: u64, node: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + node.len());
+    out.extend([VERSION, CLAIM]);
+    out.extend(epoch.to_be_bytes());
+    out.extend(node.as_bytes());
+    out
+}
+
+fn outcome_len(outcome: &Outcome) -> usize {
+    match outcome {
+        Outcome::Ok(result) => result.len(),
+        Outcome::Error { detail, .. } => 4 + detail.len(),
+        Outcome::Timeout | Outcome::Unknown | Outcome::Backpressure => 0,
+    }
+}
+
+/// Reads a response stream record. A version, kind or outcome this build
+/// does not know is refused, and so is an error's detail that is not UTF-8.
+pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
+    let mut r = Reader::new(record);
+    let version = r.u8()?;
+    if version != VERSION {
+        return Err(DecodeError::UnknownVersion(version));
+    }
+    let kind = r.u8()?;
+    let epoch = r.u64()?;
+    match kind {
+        RESPONSE => {}
+        CLAIM => {
+            return Ok(Record::Claim {
+                epoch,
+                node: String::from_utf8_lossy(r.rest()).into_owned(),
+            });
+        }
+        other => return Err(DecodeError::UnknownKind(other)),
+    }
+    let request = EffectId {
+        header: OutputHeader {
+            input_offset: r.u64()?,
+            index: r.u32()?,
+        },
+        epoch: r.u64()?,
+    };
+    let outcome = match r.u8()? {
+        OK => Outcome::Ok(r.rest().to_vec()),
+        ERROR => {
+            let code = r.u32()?;
+            let detail =
+                String::from_utf8(r.rest().to_vec()).map_err(|_| DecodeError::InvalidResponse)?;
+            Outcome::Error { code, detail }
+        }
+        TIMEOUT => Outcome::Timeout,
+        UNKNOWN => Outcome::Unknown,
+        BACKPRESSURE => Outcome::Backpressure,
+        _ => return Err(DecodeError::InvalidResponse),
+    };
+    if r.remaining() > 0 {
+        return Err(DecodeError::TrailingBytes(r.remaining()));
+    }
+    Ok(Record::Response {
+        epoch,
+        response: Response { request, outcome },
+    })
+}
+
+#[cfg(test)]
+mod tests;

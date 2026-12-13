@@ -107,6 +107,7 @@ async fn expected(t: &TestFelix, module: &[u8]) -> Vec<Vec<u8>> {
             key: None,
             payload,
             publisher: publisher.as_deref(),
+            response: None,
         };
         let Stepped::Outputs(outputs) = workload.step(given).unwrap() else {
             panic!("faulty rejected {entry}");

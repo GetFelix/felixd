@@ -38,7 +38,7 @@ impl Steps<'_> {
         shared: &[(usize, u64)],
     ) {
         let own = Known {
-            inputs: Some(self.spec.inputs.clone()),
+            inputs: Some(self.spec.sources()),
             floors: Some(trim.input_floors.clone()),
         };
         let mut streams: Vec<&str> = shared

@@ -1,4 +1,5 @@
 use felixd_core::output::{Requested, validate_name, validate_request};
+use felixd_core::response::Response;
 use felixd_core::snapshot::{MAX_CHUNK_BYTES, MAX_CHUNKS};
 use thiserror::Error;
 use wasmtime::{Store, StoreLimits, Trap};
@@ -34,6 +35,10 @@ pub struct Input<'a> {
     /// it recorded one. Always `None` for another workload's output. Only a
     /// contract 0.3 workload sees it.
     pub publisher: Option<&'a str>,
+    /// The answer to one of the workload's effect requests, read from its
+    /// response stream (#71). When set, the step is given this response and
+    /// not `key`, `payload` or `publisher`.
+    pub response: Option<&'a Response>,
 }
 
 /// A record for a named output.
