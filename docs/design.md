@@ -1299,10 +1299,10 @@ reaches none of them.
 
 | Principal | May |
 |---|---|
-| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to every stream of the namespace (`wl.*.out`, `wl.*.snap`, `wl.*.merge`, `wl.*.placed`, `wl.*.resp`, and inputs too) and to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself. No control plane rights, and nothing else in `<namespace>.sys` |
+| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
 | Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`. A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester but the shipped policy has no ownership rule, so any submitter can change or stop any workload that is not a system workload (`admission`, `scheduler`), whoever submitted it; a policy that lists requesters limits who may ask at all |
-| Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below). The one direct write left. Not written by `init` |
+| Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
 | Operator (`felixd run` without admission, a system workload) | Read and write `workloads`, `sys.specs` and `modules`, and create streams and caches. Not written by `init` |
 | Viewer (`replay`, `check`, `ps`) | Read everything, including `sys.specs`, write nothing. Not written by `init`. `check` and `replay` ask a stream's tail with a read past its end, so the read grant is enough |
 | Operator (`felixd drain`, `felixd undrain`) | Write `drains`; create it through the control plane. Not written by `init` |
@@ -1344,9 +1344,8 @@ operator, which leaves placement at first claim wins until it is fixed. A grant 
 workload would need admission to write RBAC policies when it accepts a
 workload, and putting `.snap` and the merge log in a namespace of their own
 would rename every existing stream, so neither is done. Per-lease tokens
-(#74) are what would narrow it: holders now write with them, but the node's
-grant on the namespace stays until the steps that still need it move off it
-([Credentials](#credentials)).
+(#74) narrow publish ([Credentials](#credentials)); trim has no lease
+template yet.
 
 Residuals of `stream.manage`: Felix has no create-only stream action, and
 `stream.manage` over `<namespace>/*` also covers deleting or patching a
@@ -1383,7 +1382,8 @@ and do not check. A fresh namespace is the simplest move. To keep the namespace:
 
 In v0 any node may write any workload's output. Fencing keeps that correct,
 but a compromised node could write garbage. Per-lease tokens close that
-([Credentials](#credentials)).
+([Credentials](#credentials)) once the namespace no longer holds the node's
+wide publish rule.
 
 ## Retention
 
@@ -2611,8 +2611,10 @@ One row does not meet the rule yet:
   there. The fence stops a deposed holder; nothing in the broker stops a node
   that never held the lease. felixd issue #229 (`felix-gap`) asks Felix for a
   grant that excludes a stream or is bound to a lease holder. Per-lease tokens
-  (#74) would close it from felixd's side.
-  This gap is accepted until #229 or #74 lands. A node that writes there
+  (#74) close it from felixd's side: the node role has no publish on `wl.*`,
+  so only the scheduler's holder writes there. A namespace that still holds
+  the wide rule (`init --grant-wide-publish`, or one an earlier `init` wrote)
+  keeps the gap, and it is accepted there. A node that writes there
   without the lease writes at whatever epoch it likes; its record is refused
   behind any later scheduler claim, and before that agents would follow it.
   It can only steer who tries first, never make two owners, and every node is
@@ -2669,7 +2671,7 @@ once every node runs #238 or later.
 | A total order of assignments | A single-shard stream | The scheduler as a fenced, replayed workload |
 | An atomic group | One record | The `group` record, and holding members until it lands or the group bound passes |
 | A recorded clock | Broker append times stored with each record | Ticks from `sys.facts` append times |
-| One writer kind | Allow-only grants by stream or namespace ([Security](https://docs.getfelix.dev/features/security/)) | The role table above; the scheduler row waits on #229 |
+| One writer kind | Allow-only grants by stream or namespace, and lease templates that mint a token for one lease's streams ([Security](https://docs.getfelix.dev/features/security/)) | The role table above; only the scheduler's holder writes `wl.scheduler.out`, unless the namespace keeps the node's wide publish rule ([Credentials](#credentials)) |
 
 The scheduler reads a recorded stream of node facts (discovered, measured and
 operator-asserted, with asserted winning), not the `nodes` cache, so its view
@@ -2985,8 +2987,8 @@ the token files. With a refresh token file, the agent refreshes its own node
 token before it expires (#276), writing the single-use refresh token back
 before it adopts the new node token, so a crash between the two costs one node
 token rather than the chain. A holder writes its workload's streams with a
-lease token when the brokers mint them; the node's own grant is not taken away
-yet, see below.
+lease token when the brokers mint them, and the node's own token may not write
+there, see below.
 
 - **Secrets never enter the log.** A workload names a credential in an effect
   request; the executor resolves the name through a credential agent on its
@@ -3026,12 +3028,15 @@ yet, see below.
   after 10 minutes. A renewal applied without a fresh token keeps the lease and
   the old token.
 
-  Not built: removing the node's publish on the whole namespace, which is what
+  Built (#74, last part): the node role has no publish on the namespace, which
   closes the v0 grant and #229 (only the scheduler's holder writes
-  `wl.scheduler.out`). A node already asks a stream's tail with a read, so
-  the steps before its claim need no publish; leases under 3 s, which get no
-  token, still need an answer. Until then, output stays protected by the
-  `publish_if` fence.
+  `wl.scheduler.out`). A node asks a stream's tail with a read, so the steps
+  before its claim need no publish. Brokers without lease tokens and leases
+  under 3 s need the old rule, so `init --grant-wide-publish` writes it and an
+  agent with a shorter TTL warns. `init` never takes a rule back, so a
+  namespace an earlier `init` set up keeps it, with a warning, until the
+  operator removes it; there output stays protected only by the `publish_if`
+  fence.
 - **Workload identity in the SPIFFE style.** Nodes and workloads have
   identities that executors and grants check, issued by the cluster rather than
   configured by hand. Authentication stays negotiable, so a weak scheme can be
@@ -3140,13 +3145,13 @@ skip records included, names.
 
 Built (#117): the [grants](#grants). `felixd init` writes the roles'
 policies, and the system streams live in `<namespace>.sys`, apart from the
-workload streams every node may publish to. Only admission's credential may
+workload streams. Only admission's credential may
 publish to `sys.specs`; a submitter or a node is refused there and on creating
 streams. That closes most of what the gate had to tolerate from #114: no
 submitter or node can append a forged record, an old acceptance again, or a
 system workload's spec directly. A node can still forge a decision on
-`wl.admission.out`, which the projector then records on `sys.specs`; that
-stays open until per-lease tokens (#74). Admission's credential and the operator still can, and
+`wl.admission.out`, which the projector then records on `sys.specs`, only
+where the node role keeps its wide publish rule ([Credentials](#credentials)). Admission's credential and the operator still can, and
 the gate lets a system workload's record through by id alone, so admission's
 credential is as strong as the operator's for `admission` and `scheduler`.
 Nodes can still point `workloads` at an old record, which the gate refuses as
@@ -3174,9 +3179,9 @@ ways:
   --module` checks against past requests.
 
 The requester in the payload is not read, and a payload that claims one is
-ignored. Any node can still write `wl.admission.out`, as it can any output,
-until per-lease tokens (#74, GetFelix/felix#1625), and admission's projector
-records what it finds there. Admission's credential is node configuration
+ignored. Only admission's holder writes `wl.admission.out`, with its lease
+token (#74), unless the node role keeps its wide publish rule, and admission's
+projector records what it finds there. Admission's credential is node configuration
 (`--admission-token-file` and the control plane token) rather than a name bound
 in admission's spec (#97), so a node given it holds it whether or not it holds
 admission's lease.

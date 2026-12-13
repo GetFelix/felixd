@@ -49,7 +49,8 @@
 //!   its Nth snapshot is taken, after the lease was checked and before it is
 //!   written. It carries on at `SIGCONT`.
 //! - `freeze-before-append=N`: stop the whole process with `SIGSTOP` just before
-//!   its Nth output append, after the lease was checked. It carries on when
+//!   its Nth output append, after the lease was checked. Retries of a batch
+//!   after a failed write are not counted. It carries on when
 //!   the test sends `SIGCONT`, as a node out of a long GC pause would.
 //! - `freeze-before-merge=N`: stop the process with `SIGSTOP` just before its
 //!   Nth merge log append, after the lease was checked. It carries on at
