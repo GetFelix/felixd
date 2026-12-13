@@ -125,6 +125,15 @@ pub(crate) enum Handoff {
     Degraded,
 }
 
+/// The token a holder wrote its workload's streams with (#74).
+#[derive(Clone, Copy)]
+pub(crate) enum HolderToken {
+    /// The lease token minted for the claim.
+    Lease,
+    /// The node's own: no lease token was minted, or it could not be used.
+    Node,
+}
+
 /// A histogram with fixed buckets.
 pub(crate) struct Histogram {
     bounds: &'static [f64],
@@ -292,6 +301,7 @@ pub(crate) struct Metrics {
     leases_held: AtomicI64,
     claims: [AtomicU64; 3],
     handoffs: [AtomicU64; 3],
+    holds: [AtomicU64; 2],
     needs_operator: [AtomicU64; REASONS.len()],
     degraded: [AtomicU64; CLASSES.len()],
     divergences: AtomicU64,
@@ -320,6 +330,7 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         leases_held: AtomicI64::new(0),
         claims: Default::default(),
         handoffs: Default::default(),
+        holds: Default::default(),
         needs_operator: Default::default(),
         degraded: Default::default(),
         divergences: AtomicU64::new(0),
@@ -352,6 +363,12 @@ pub(crate) fn claim(result: Claim) {
 pub(crate) fn handoff(reason: Handoff) {
     if let Some(m) = get() {
         m.handoffs[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn hold(token: HolderToken) {
+    if let Some(m) = get() {
+        m.holds[token as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
 

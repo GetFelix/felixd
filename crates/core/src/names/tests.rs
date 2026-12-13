@@ -66,3 +66,16 @@ fn every_state_name_has_a_row_in_the_state_classes_table() {
         assert!(table.contains(&format!("`{name}`")), "no row for {name}");
     }
 }
+
+#[test]
+fn a_holder_writes_the_streams_named_for_its_workload() {
+    assert_eq!(
+        held_streams("w7"),
+        [
+            output_stream("w7"),
+            merge_stream("w7"),
+            placed_stream("w7"),
+            snapshot_stream("w7"),
+        ]
+    );
+}

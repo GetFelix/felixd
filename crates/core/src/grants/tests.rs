@@ -240,3 +240,25 @@ fn only_admission_writes_specs_and_a_held_node_write_is_not_an_error() {
     });
     assert!(audit("t", "prod", &other, &[], false).is_err());
 }
+
+#[test]
+fn a_node_holds_a_lease_template_for_each_stream_a_holder_writes() {
+    let node = held(Role::Node);
+    for kind in names::HELD_STREAM_KINDS {
+        let template = lease_template("t", "prod", kind);
+        assert_eq!(template, format!("stream:t/prod/wl.{{leases}}.{kind}"));
+        assert!(holds(Role::Node, "stream.publish", &template), "{kind}");
+    }
+    // Only the node role, and only publish.
+    for role in [Role::Admission, Role::Submitter] {
+        assert!(
+            !held(role).iter().any(|p| p.object.contains('{')),
+            "{role:?}"
+        );
+    }
+    assert!(
+        node.iter()
+            .filter(|p| p.object.contains('{'))
+            .all(|p| p.action == "stream.publish")
+    );
+}
