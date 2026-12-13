@@ -46,6 +46,8 @@ scrape_configs:
 | `felixd_snapshot_duration_seconds` | histogram | taking and writing a snapshot, all workloads |
 | `felixd_token_refreshes_total{result}` | counter | node token refreshes: `ok` or `failed`. Stays 0 without `--refresh-token-file` |
 | `felixd_token_expiry_seconds` | gauge | seconds until the node token expires, negative once it has. Only with `--refresh-token-file` and a token that says when it expires |
+| `felixd_effects_total{kind,outcome}` | counter | responses the node's executors appended to effect requests (#71), by outcome (`ok`, `error`, `timeout`, `unknown`, `backpressure`) and kind: each kind this build serves by name, such as `felixd:time/now@0.1.0`, and every other kind together as `other`. An `unknown` for a request a lost executor started is counted when the executor reads the request again |
+| `felixd_effect_duration_seconds{kind}` | histogram | from an effect's start on the response stream to its response, 1 ms to 2 min: performing it and writing the answer. An `unknown` is not timed |
 
 ## Per workload
 
@@ -64,6 +66,8 @@ holder going quiet and the new one starting.
 | `felixd_workload_restarts_total` | counter | times its run was restarted after an error talking to Felix |
 | `felixd_workload_snapshot_bytes` | gauge | size of its last snapshot, chunks together |
 | `felixd_input_lag_records{input}` | gauge | records on the input past the next one the workload steps |
+| `felixd_effect_responses_total` | counter | responses this node's executor appended to the workload's effect requests |
+| `felixd_effect_queue_records` | gauge | the executor's queue: records on the workload's output stream past the next one its executor here reads, outputs and requests alike |
 
 Input lag is the input's tail, read every 5 seconds while the node holds the
 workload, minus the next offset the workload steps. It is at most 5 seconds
@@ -71,27 +75,33 @@ stale and shows nothing until the first read. It counts records on the
 stream, claims included when the input is another workload's output, as
 `felixd ps` does. It is not shown for a workload the node does not hold, and it is dropped after three failed reads in a row. Reads are spread over 5 to 6 seconds.
 
+The executor's queue is read the same way, from the tail of the workload's
+output stream, only for a workload whose spec binds effects. The executor
+reads every record of that stream, since a request is one of them, so the
+queue is in records rather than requests. It is not shown for the workloads
+reported together as `_other`.
+
 ## Cardinality
 
 A node keeps series for the workloads it has held or claimed, at most
 `--metrics-max-workloads` of them (default 100). Past that, a workload it no
 longer holds is dropped to make room, and its counters start over if it
-comes back. Each costs about 25 series,
+comes back. Each costs about 27 series,
 mostly the step histogram, and one more per input, so the default is a few
 thousand series per node at most. Past the limit a node reports all further
 workloads together as `workload="_other"`, summed, with no input lag or
 snapshot size, only while every named workload is held. Raise
 the limit if Prometheus can take it, or look at the workloads that matter by
 name with `felixd ps`. Nothing else is labelled by a name: the other labels
-(`result`, `reason`, `le`) have fixed values, and `input` is bounded by the
-workload's inputs.
+(`result`, `reason`, `outcome`, `le`) have fixed values, `kind` has one per
+kind this build serves and `other`, never a kind a spec names, and `input` is
+bounded by the workload's inputs.
 
 ## OpenTelemetry
 
 felixd does not push OTLP. An OpenTelemetry Collector scrapes the endpoint
 with its Prometheus receiver and exports it from there; the metric names and
-labels above are what it sees. Traces, replay time and per-effect latency are
-not built; effects are not either (see
+labels above are what it sees. Traces and replay time are not built (see
 [design.md](design.md#operating-a-cluster)).
 
 ## Questions the metrics answer
@@ -106,6 +116,12 @@ not built; effects are not either (see
 - *Is something stuck?* `felixd_needs_operator_total` by reason, or
   `felixd_degraded_total` for a workload a node gave up on, then
   `felixd ps` for the workload.
+- *Are effects answered, and how fast?*
+  `rate(felixd_effects_total[5m])` by `outcome`, where `unknown` means an
+  executor was lost after it started a request, and
+  `histogram_quantile(0.99, rate(felixd_effect_duration_seconds_bucket[5m]))`.
+  `felixd_effect_queue_records` growing means the executor falls behind the
+  workload.
 - *Did a replay differ from the stream?* `felixd_divergences_total`, then
   `felixd ps` for the workload, which shows where.
 - *Is a drain finished?* `felixd_node_draining` is 1 and `felixd_leases_held`

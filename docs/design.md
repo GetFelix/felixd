@@ -2748,7 +2748,13 @@ answered `error` 1, and a credential `now` takes none of `error` 2. Built
 before it performs it, and the next holder's executor answers a request
 started and not answered `unknown` instead of performing it again, so every
 kind is at most once. A kind safe to perform again, as `now` is, could skip
-the start and be retried; none does yet. Not built: dropping a second
+the start and be retried; none does yet. Built (#71, metrics): each node counts
+the responses its executors append by kind and outcome, times each effect
+from its start to its response, and reports each workload's executor queue
+as the records on its output stream the executor has not read
+([metrics.md](metrics.md)). A kind this build does not serve is counted as
+`other`, so a spec cannot add series. The bound's queue depth per executor
+waits for the bound. Not built: dropping a second
 response to the same request, which a holder only writes when a
 `publish_if` refused for another reason lands later; the outstanding-request
 bound; advertising the kinds a node serves; resolving credentials; deleting
@@ -2940,16 +2946,18 @@ Payloads stay opaque bytes. The system's own records do not (#73):
   when stuck, not as a divergence.
 - **What #73 leaves out on purpose.** Two things. The system records are
   defined once in `core`, not in WIT, because WIT definitions go with the
-  effect records, and effects are not built. Metrics are scraped from each
+  effect records, which are in `core` too until a kind's WIT type states
+  its guarantee. Metrics are scraped from each
   node as Prometheus text, which an OpenTelemetry Collector reads; felixd does
   not push OTLP. The rest is built: typed spec and failure records, error
   classes, and the needs-operator, degraded and divergence records.
 - Metrics are Prometheus text per node, which an OpenTelemetry Collector
   scrapes with its Prometheus receiver; [Metrics](metrics.md) lists them.
   Input lag, claims, handoffs, steps, step latency, outputs, refusals and
-  snapshots are built ([#18](https://github.com/GetFelix/felixd/issues/18)).
-  Pushing OTLP from felixd, traces, and replay time and per-effect latency
-  (effects are not built) are not.
+  snapshots are built ([#18](https://github.com/GetFelix/felixd/issues/18)),
+  and so are effects by kind and outcome, per-effect latency and each
+  workload's executor queue (#71). Pushing OTLP from felixd, traces, and
+  replay time are not.
 
 Plan 9's `ctl` files each had their own text commands and `errstr` returned a
 string that callers matched by text. Linux sysfs had to impose one value per

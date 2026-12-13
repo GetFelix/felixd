@@ -530,8 +530,14 @@ async fn run(
         merge.metrics = workload_metrics.clone();
     }
     // Answers the workload's effect requests while this holder runs (#71).
-    let _executor = (!spec.effects.is_empty())
-        .then(|| executor::start(felix.clone(), id.to_owned(), fence.clone()));
+    let _executor = (!spec.effects.is_empty()).then(|| {
+        executor::start(
+            felix.clone(),
+            id.to_owned(),
+            fence.clone(),
+            workload_metrics.clone(),
+        )
+    });
     let output_tail = log.tail();
     // Every module the workload will run, so a missing one stops it now
     // and not at the input it takes over.

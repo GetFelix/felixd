@@ -20,6 +20,8 @@ fn metrics(max_workloads: usize) -> Metrics {
         snapshot_seconds: Histogram::new(SNAPSHOT_BUCKETS),
         token_expires_at: AtomicI64::new(NO_EXPIRY),
         token_refreshes: Default::default(),
+        effects: Default::default(),
+        effect_seconds: std::array::from_fn(|_| Histogram::new(EFFECT_BUCKETS)),
         workloads: Mutex::new(BTreeMap::new()),
     }
 }
@@ -203,6 +205,7 @@ fn holding_counts_the_lease_until_dropped_and_forgets_the_inputs() {
     let held = Holding::start(&workload);
     let (w, _) = workload.clone().unwrap();
     w.set_inputs(&["in".into()], false);
+    w.effect_tail(4);
     assert_eq!(m.leases_held.load(Ordering::Relaxed), before + 1);
     assert!(
         m.render()
@@ -215,6 +218,7 @@ fn holding_counts_the_lease_until_dropped_and_forgets_the_inputs() {
             .contains("felixd_workload_held{workload=\"held\"} 0")
     );
     assert!(w.inputs().is_empty());
+    assert_eq!(w.effect_queue(), None);
 }
 
 #[tokio::test]
@@ -374,4 +378,107 @@ fn the_token_expiry_counts_down_and_refreshes_are_counted() {
     }
     m.token_expires_at.store(now - 10, Ordering::Relaxed);
     assert!((-15..=-10).contains(&left(&m)));
+}
+
+#[test]
+fn effects_are_counted_by_kind_and_outcome_with_unserved_kinds_together() {
+    let m = metrics(10);
+    m.effect(
+        executor::NOW,
+        &Outcome::Ok(vec![0; 8]),
+        Some(Duration::from_millis(2)),
+    );
+    m.effect(
+        "felixd:http/fetch@0.1.0",
+        &Outcome::Error {
+            code: executor::NOT_SERVED,
+            detail: "not served".into(),
+        },
+        Some(Duration::from_millis(1)),
+    );
+    // An `unknown` for a lost executor's request is counted, not timed.
+    m.effect("custom:x/y@1.0.0", &Outcome::Unknown, None);
+    let text = m.render();
+    for (series, value) in [
+        (
+            "felixd_effects_total{kind=\"felixd:time/now@0.1.0\",outcome=\"ok\"}",
+            "1",
+        ),
+        (
+            "felixd_effects_total{kind=\"felixd:time/now@0.1.0\",outcome=\"error\"}",
+            "0",
+        ),
+        (
+            "felixd_effects_total{kind=\"other\",outcome=\"error\"}",
+            "1",
+        ),
+        (
+            "felixd_effects_total{kind=\"other\",outcome=\"unknown\"}",
+            "1",
+        ),
+        (
+            "felixd_effects_total{kind=\"other\",outcome=\"backpressure\"}",
+            "0",
+        ),
+        (
+            "felixd_effect_duration_seconds_count{kind=\"felixd:time/now@0.1.0\"}",
+            "1",
+        ),
+        (
+            "felixd_effect_duration_seconds_bucket{kind=\"felixd:time/now@0.1.0\",le=\"0.001\"}",
+            "0",
+        ),
+        (
+            "felixd_effect_duration_seconds_bucket{kind=\"felixd:time/now@0.1.0\",le=\"0.005\"}",
+            "1",
+        ),
+        ("felixd_effect_duration_seconds_count{kind=\"other\"}", "1"),
+    ] {
+        assert_eq!(line(&text, series), format!("{series} {value}"), "{text}");
+    }
+    // A workload's kinds never become labels: they are bound by its spec.
+    assert!(
+        !text.contains("http/fetch") && !text.contains("custom:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_executor_queue_is_hidden_until_the_tail_is_read_and_not_shared() {
+    let m = metrics(1);
+    let (w, _) = m.workload("a");
+    w.held.store(1, Ordering::Relaxed);
+    w.effect_read(3);
+    assert!(!m.render().contains("felixd_effect_queue_records{"));
+    w.effect_tail(10);
+    w.effect_answered();
+    let text = m.render();
+    assert!(
+        text.contains("felixd_effect_queue_records{workload=\"a\"} 7"),
+        "{text}"
+    );
+    assert!(
+        text.contains("felixd_effect_responses_total{workload=\"a\"} 1"),
+        "{text}"
+    );
+    // A read past a stale tail raises it, and a lower tail is stale.
+    w.effect_read(12);
+    w.effect_tail(11);
+    assert!(
+        m.render()
+            .contains("felixd_effect_queue_records{workload=\"a\"} 0")
+    );
+    w.forget_effect_tail();
+    assert!(!m.render().contains("felixd_effect_queue_records{"));
+    let (other, shared) = m.workload("b");
+    assert!(shared);
+    other.effect_read(0);
+    other.effect_tail(5);
+    other.effect_answered();
+    let text = m.render();
+    assert!(!text.contains("felixd_effect_queue_records{"), "{text}");
+    assert!(
+        text.contains("felixd_effect_responses_total{workload=\"_other\"} 1"),
+        "{text}"
+    );
 }
