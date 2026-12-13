@@ -290,7 +290,8 @@ its spec, so every node runs it under the same ones. `--effect <kind>` and
 request and the credential names it may give, in the spec the same way; a
 request outside them fails the workload, and admission allows only what its
 policy lists. The node that holds the workload answers its requests on its
-response stream; `felixd:time/now@0.1.0` is the one kind it performs so far. Running `felixd run`
+response stream, at most once, with `unknown` when its executor was lost
+after it began; `felixd:time/now@0.1.0` is the one kind it performs so far. Running `felixd run`
 again for the same id restarts the workload under the new spec, but a new
 module or input is refused once the workload has written anything; use a new
 id for new code, or `--upgrade-at` to switch the module at a later input.

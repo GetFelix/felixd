@@ -385,6 +385,7 @@ effect requests. Each record is `version (1) | kind (1) | epoch (8) | body`, ver
 |---|---|
 | 0, response | request input offset (8), request index (4), request epoch (8), outcome (1), outcome body |
 | 1, claim | node id, UTF-8, to the end of the record |
+| 2, start | request input offset (8), request index (4), request epoch (8) |
 
 The first three fields are the request's id: the header and epoch of the request record (kind 10 on
 `.out`). The outcomes are `ok` (0) with the result's bytes to the end of the record, `error` (1)
@@ -402,9 +403,12 @@ The holder's executor writes the stream, fenced as the merge log is. Before it a
 appends a claim at the tail it read, once the last record there is from no later epoch, unless its
 own claim is already last; every response after that is a `publish_if` at the tail it expects, so
 a stale holder's executor is refused once a later claim is on, and stops when it reads a later
-epoch. A step at a claim is no step. On a claim the executor reads the stream for the requests
-already answered, then the output stream from the oldest record Felix holds, and answers every
-request without a response in the order they were written.
+epoch. A step at a claim or a start is no step. The executor appends a start for a request before
+it performs it, and the response after. On a claim it reads the stream for the requests already
+answered and those started and not answered, and answers each of the second `unknown`: its executor
+was lost and may have acted. Then it reads the output stream from the oldest record Felix holds and
+performs every request with no start, in the order they were written, so a request is performed at
+most once.
 
 ## Spec records
 

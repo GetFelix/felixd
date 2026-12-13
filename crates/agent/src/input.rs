@@ -90,7 +90,7 @@ impl StepInput {
     }
 
     /// The response at `offset` on the workload's response stream, `None`
-    /// for an executor's claim. One of a
+    /// for an executor's claim or start. One of a
     /// version or kind this build does not know is [`NeedsOperator`], as for
     /// an output; one that does not decode is poison.
     fn response(
@@ -101,8 +101,10 @@ impl StepInput {
     ) -> anyhow::Result<Option<StepInput>> {
         let response = match response::decode(record) {
             Ok(response::Record::Response { response, .. }) => response,
-            // An executor's claim answers nothing.
-            Ok(response::Record::Claim { .. }) => return Ok(None),
+            // An executor's claim or start answers nothing.
+            Ok(response::Record::Claim { .. } | response::Record::Started { .. }) => {
+                return Ok(None);
+            }
             Err(error) => {
                 let detail = format!(
                     "input {offset} on {stream} is not a response record this build reads: {error}"

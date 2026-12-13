@@ -18,6 +18,10 @@
 //! - A claim, kind 1: the node id. An executor appends one before it
 //!   answers anything, and every append after it is a `publish_if` at the
 //!   tail, so a stale holder's executor cannot add to the stream.
+//! - A start, kind 2: `request input offset (8) | request index (4) |
+//!   request epoch (8)`. An executor appends one before it performs the
+//!   request, so the next holder's executor answers a request started and
+//!   not answered `unknown` and does not perform it again.
 //!
 //! [`names::response_stream`]: crate::names::response_stream
 
@@ -27,6 +31,7 @@ use crate::output::{EffectId, OutputHeader};
 const VERSION: u8 = 1;
 const RESPONSE: u8 = 0;
 const CLAIM: u8 = 1;
+const STARTED: u8 = 2;
 
 const OK: u8 = 0;
 const ERROR: u8 = 1;
@@ -66,20 +71,25 @@ pub enum Record {
     /// The executor of the holder at `epoch`, on node `node`, took the
     /// stream over here. It answers nothing.
     Claim { epoch: u64, node: String },
+    /// The executor of the holder at `epoch` is about to perform `request`.
+    /// It answers nothing.
+    Started { epoch: u64, request: EffectId },
 }
 
 impl Record {
     /// The epoch of the holder whose executor wrote the record.
     pub fn epoch(&self) -> u64 {
         match self {
-            Record::Response { epoch, .. } | Record::Claim { epoch, .. } => *epoch,
+            Record::Response { epoch, .. }
+            | Record::Claim { epoch, .. }
+            | Record::Started { epoch, .. } => *epoch,
         }
     }
 
     pub fn response(&self) -> Option<&Response> {
         match self {
             Record::Response { response, .. } => Some(response),
-            Record::Claim { .. } => None,
+            Record::Claim { .. } | Record::Started { .. } => None,
         }
     }
 }
@@ -89,9 +99,7 @@ pub fn encode(epoch: u64, response: &Response) -> Vec<u8> {
     let mut out = Vec::with_capacity(31 + outcome_len(&response.outcome));
     out.extend([VERSION, RESPONSE]);
     out.extend(epoch.to_be_bytes());
-    out.extend(response.request.header.input_offset.to_be_bytes());
-    out.extend(response.request.header.index.to_be_bytes());
-    out.extend(response.request.epoch.to_be_bytes());
+    put_request(&mut out, &response.request);
     match &response.outcome {
         Outcome::Ok(result) => {
             out.push(OK);
@@ -117,6 +125,32 @@ pub fn encode_claim(epoch: u64, node: &str) -> Vec<u8> {
     out.extend(epoch.to_be_bytes());
     out.extend(node.as_bytes());
     out
+}
+
+/// Builds the start the executor of the holder at `epoch` appends before
+/// it performs `request`.
+pub fn encode_started(epoch: u64, request: &EffectId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(30);
+    out.extend([VERSION, STARTED]);
+    out.extend(epoch.to_be_bytes());
+    put_request(&mut out, request);
+    out
+}
+
+fn put_request(out: &mut Vec<u8>, request: &EffectId) {
+    out.extend(request.header.input_offset.to_be_bytes());
+    out.extend(request.header.index.to_be_bytes());
+    out.extend(request.epoch.to_be_bytes());
+}
+
+fn get_request(r: &mut Reader<'_>) -> Result<EffectId, DecodeError> {
+    Ok(EffectId {
+        header: OutputHeader {
+            input_offset: r.u64()?,
+            index: r.u32()?,
+        },
+        epoch: r.u64()?,
+    })
 }
 
 fn outcome_len(outcome: &Outcome) -> usize {
@@ -145,15 +179,16 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
                 node: String::from_utf8_lossy(r.rest()).into_owned(),
             });
         }
+        STARTED => {
+            let request = get_request(&mut r)?;
+            if r.remaining() > 0 {
+                return Err(DecodeError::TrailingBytes(r.remaining()));
+            }
+            return Ok(Record::Started { epoch, request });
+        }
         other => return Err(DecodeError::UnknownKind(other)),
     }
-    let request = EffectId {
-        header: OutputHeader {
-            input_offset: r.u64()?,
-            index: r.u32()?,
-        },
-        epoch: r.u64()?,
-    };
+    let request = get_request(&mut r)?;
     let outcome = match r.u8()? {
         OK => Outcome::Ok(r.rest().to_vec()),
         ERROR => {

@@ -1,0 +1,1 @@
+- The executor writes a start on the response stream before it performs an effect request, and the next holder's executor answers a request started and not answered `unknown` instead of performing it again, so every effect is performed at most once (#71).
