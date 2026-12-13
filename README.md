@@ -307,7 +307,14 @@ can't fail it. Its class says whether it is poison or needs an operator. No
 node writes the spec, which only admission writes and which stays `running`:
 `felixd ps` reads the failure from the stream, and no node runs the workload
 again until its spec changes. Nodes of builds before this one still write
-`failed` into the spec, which every build reads.
+`failed` into the spec, which every build reads. To run a workload that failed
+on a poison input on past it, `felixd run --id counter --input in --skip 52
+counter.wasm`, with the module it runs now, passes over input 52 (the merge
+log's step 52 for a workload with several inputs) on every node and in
+`check` and `replay`, after copying the input to `wl.counter.dead`. It
+refuses an input the workload has already run, and a workload that has not
+failed. Like `--upgrade-at`, it writes the spec directly with the operator's
+token.
 
 `felixd ps` shows where every workload is: its state (`running`, `waiting`
 for a holder, `needs-operator` with the reason, `degraded` with the class and

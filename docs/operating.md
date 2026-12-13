@@ -445,6 +445,10 @@ stopped; run it again, with `--keep-snapshots`, to trim it.
 Builds after 0.1.0-preview.1 leave a workload alone when they meet a record from a newer build,
 instead of failing it. Upgrade every node before you rely on a feature of the new build.
 
+Upgrade every node before you skip an input with `felixd run --skip` (#98). An older node reads
+the spec without its `skips`, steps the poison input again and fails the workload again under the
+new spec.
+
 Upgrade every node, and admission's module, before you run a workload with `--effect` or
 `--credential` (#97). An older node reads the spec without its binding, so the workload's first
 effect request fails it there. An older admission accepts the spec without the binding and

@@ -866,9 +866,11 @@ pub fn judged_from<'a>(
     let applied = specs_applied(records, ran);
     // The module takes over at the offset the spec states, not where the
     // claim lands, so the latest spec that ran decides every input's module.
+    // Skips too: a spec only adds them, at steps no spec before it ran (#98).
     let mut lineage = lineage;
     if let Some(&(_, latest)) = applied.last() {
         lineage.upgrades = claimed[&latest].upgrades.clone();
+        lineage.skips = claimed[&latest].skips.clone();
     }
     let limits = applied
         .into_iter()

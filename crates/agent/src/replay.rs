@@ -4,6 +4,8 @@
 //! Another module may replay the recorded inputs, from the recorded module's
 //! snapshot when it declares it can read it.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, anyhow, bail};
 use felixd_core::check::Produced;
 use felixd_core::module::{self, ModuleInfo, SectionError, Unreadable};
@@ -91,6 +93,7 @@ pub async fn replay(
     run_inputs(
         &mut feed,
         (&mut workload, &mut upgrades),
+        &spec.skips,
         &[],
         replay::first_input(start.snapshot()),
         end,
@@ -167,6 +170,7 @@ pub async fn diff(
     let first = run_inputs(
         &mut feed,
         (&mut workload, &mut upgrades),
+        &judged_spec.skips,
         &limits,
         replay::first_input(start.snapshot()),
         end,
@@ -414,6 +418,7 @@ async fn unreadable(felix: &Felix, module: &str, candidate: &[u8]) -> Result<Opt
 async fn run_inputs<T>(
     feed: &mut Feed<'_>,
     (workload, upgrades): (&mut Workload, &mut Upgrades),
+    skips: &BTreeSet<u64>,
     limits: &[(u64, RunsUnder)],
     from: u64,
     end: u64,
@@ -424,6 +429,10 @@ async fn run_inputs<T>(
     while next < end {
         let (page, after) = feed.page(next, end).await?;
         for step in page {
+            // As a node does: unread, before any upgrade at it (#98).
+            if skips.contains(&step.at) {
+                continue;
+            }
             while let Some((_, applied)) = limits.next_if(|(at, _)| *at <= step.at) {
                 workload.run_under(applied);
             }

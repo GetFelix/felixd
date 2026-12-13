@@ -25,6 +25,7 @@
 pub mod admission;
 pub mod check;
 pub mod class;
+pub mod dead;
 pub mod grants;
 pub mod intensity;
 pub mod lease;

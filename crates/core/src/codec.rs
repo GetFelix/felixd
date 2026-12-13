@@ -19,6 +19,8 @@ pub enum DecodeError {
     InvalidRequest,
     #[error("effect response has an unknown outcome or an error detail that is not UTF-8")]
     InvalidResponse,
+    #[error("dead letter's source stream name is not UTF-8 or longer than 65535 bytes")]
+    InvalidDeadLetter,
     #[error("key flag is {0}, not 0 or 1")]
     InvalidKeyFlag(u8),
     #[error("rejection has index {0}, not 0")]
@@ -76,6 +78,10 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.array::<1>()?[0])
+    }
+
+    pub(crate) fn u16(&mut self) -> Result<u16, DecodeError> {
+        self.array().map(u16::from_be_bytes)
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32, DecodeError> {

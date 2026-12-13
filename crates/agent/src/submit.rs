@@ -1,5 +1,7 @@
 //! `felixd run`: store a module and start a workload.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, anyhow, bail};
 use felix_client::ConditionalWrite;
 use felixd_core::module::ModuleInfo;
@@ -17,6 +19,7 @@ use crate::felix::Felix;
 use crate::module_store;
 use crate::runner::last_output;
 use crate::settings::Settings;
+use crate::skip;
 use crate::snapshots;
 use crate::specs;
 
@@ -35,6 +38,9 @@ pub struct Submission {
     /// Replace the workload's module with `module` from this input on, and
     /// keep running its earlier inputs under the old one.
     pub upgrade_at: Option<u64>,
+    /// Steps to pass over, for a workload that failed at one of them (#98).
+    /// Their inputs are copied to the workload's dead-letter stream first.
+    pub skips: BTreeSet<u64>,
 }
 
 impl Submission {
@@ -46,6 +52,7 @@ impl Submission {
             named: Named::default(),
             replication_factor: DEFAULT_REPLICATION_FACTOR,
             upgrade_at: None,
+            skips: BTreeSet::new(),
         }
     }
 }
@@ -156,6 +163,9 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     if let Some(effects) = &named.effects {
         effects.validate()?;
     }
+    if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
+        bail!("skip an input and upgrade the module in two runs");
+    }
     let kind = StreamKind {
         replication_factor: submission.replication_factor,
     };
@@ -189,10 +199,13 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     let previous = previous_spec(&felix, &submission.id).await?;
     let (module, upgrades, checked) =
         modules_for(&felix, &submission, &hash, previous.as_ref()).await?;
-    // `modules_for` refuses an upgrade with no spec to replace.
+    let (skips, letters) =
+        skip::skips_for(&felix, &submission.id, previous.as_ref(), &submission.skips).await?;
+    // `modules_for` refuses an upgrade, and `skips_for` a skip, with no
+    // spec to replace. Both keep the spec's settings.
     let kept = previous
         .as_ref()
-        .filter(|_| submission.upgrade_at.is_some());
+        .filter(|_| submission.upgrade_at.is_some() || !submission.skips.is_empty());
     let resolved = submission.named.over(kept);
     if !resolved.effects.is_empty() {
         // Its responses are merged into the input (#71).
@@ -213,6 +226,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         limits: resolved.limits,
         failure: None,
         effects: resolved.effects,
+        skips,
         record: None,
     };
     // A new workload has nothing to conflict with, and its streams, just
@@ -236,6 +250,10 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
             "workload {} already has output, and {conflict}; submit the change under a new id",
             submission.id
         );
+    }
+    if !letters.is_empty() {
+        admin::ensure_stream(settings, &names::dead_letter_stream(&submission.id), kind).await?;
+        skip::bury(&felix, &submission.id, &letters).await?;
     }
     if let Some(checked) = &checked {
         record_upgrade(&felix, checked).await?;

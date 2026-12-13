@@ -771,6 +771,11 @@ async fn merged(
     while next < end {
         let (page, after) = feed.page(next, end).await?;
         for step in page {
+            // A skipped step is passed over unread, so a poison input that
+            // does not even decode can be skipped (#98).
+            if spec.skips(step.at) {
+                continue;
+            }
             if let Some(input) = step.input? {
                 steps.step(step.at, input).await?;
             }
@@ -899,13 +904,18 @@ async fn merge_and_step(
     let sources = spec.sources();
     for ((entry, arrived), at) in pending.drain(..).zip(landed) {
         let stream = &sources[usize::from(entry.input)];
-        if let Some(input) = StepInput::read(
-            stream,
-            entry.offset,
-            entry.timestamp_micros,
-            arrived.publisher.as_deref(),
-            &arrived.payload,
-        )? {
+        let input = if spec.skips(at) {
+            None
+        } else {
+            StepInput::read(
+                stream,
+                entry.offset,
+                entry.timestamp_micros,
+                arrived.publisher.as_deref(),
+                &arrived.payload,
+            )?
+        };
+        if let Some(input) = input {
             steps.step(at, input).await?;
         }
         steps.position(usize::from(entry.input), entry.offset + 1);
@@ -1082,6 +1092,9 @@ impl Steps<'_> {
         publisher: Option<&str>,
         record: Bytes,
     ) -> Result<()> {
+        if self.spec.skips(offset) {
+            return Ok(());
+        }
         match StepInput::read(stream, offset, stamp, publisher, &record)? {
             Some(input) => self.step(offset, input).await,
             None => Ok(()),

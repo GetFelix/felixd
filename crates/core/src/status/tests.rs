@@ -16,6 +16,7 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         limits: Default::default(),
         failure: None,
         effects: Default::default(),
+        skips: Default::default(),
         record,
     }
 }
