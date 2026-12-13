@@ -9,12 +9,14 @@
 //! `publish_if` at the tail it expects. A stale holder's executor is
 //! refused once the new claim is on, and stops when it finds a later epoch.
 //!
-//! On a claim it reads the response stream for the requests already
-//! answered, then reads the output stream from the oldest record Felix holds
-//! and answers every request without a response, in the order they were
-//! written. A request an earlier executor performed and did not answer
-//! before it was lost is performed again, so each kind is at least once for
-//! now; answering such a request `unknown` is #71's next part.
+//! Before it performs a request it appends a start for it, and after it
+//! the response. On a claim it reads the response stream for the requests
+//! already answered and those started and not answered, and answers each of
+//! the second `unknown`: an executor began it and was lost, so it may have
+//! acted. Then it reads the output stream from the oldest record Felix holds
+//! and performs every request with no start, in the order they were
+//! written. So each request is performed at most once, and one whose
+//! executor was lost is answered `unknown`.
 
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,6 +28,7 @@ use felixd_core::output::{self, EffectId, Record, Requested};
 use felixd_core::response::{self, Outcome, Response};
 use tokio::task::JoinHandle;
 
+use crate::faults;
 use crate::felix::Felix;
 use crate::lease::Fence;
 use crate::runner::{LostLease, Superseded};
@@ -102,11 +105,20 @@ async fn serve(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
             header: written.header,
             epoch: written.epoch,
         };
+        // A request started and not answered was answered `unknown` on
+        // the claim.
         if writer.answered.contains(&request) {
             continue;
         }
+        writer
+            .append(response::encode_started(fence.epoch(), &request), request)
+            .await?;
+        faults::after_effect_started();
         let outcome = perform(&requested);
-        writer.append(Response { request, outcome }).await?;
+        let response = Response { request, outcome };
+        writer
+            .append(response::encode(fence.epoch(), &response), request)
+            .await?;
     }
 }
 
@@ -139,6 +151,8 @@ struct Writer<'a> {
     tail: u64,
     /// The requests a response on the stream answers.
     answered: HashSet<EffectId>,
+    /// The requests a start on the stream names, in the order started.
+    started: Vec<EffectId>,
 }
 
 impl<'a> Writer<'a> {
@@ -157,15 +171,18 @@ impl<'a> Writer<'a> {
                 fence,
                 tail: 0,
                 answered: HashSet::new(),
+                started: Vec::new(),
             };
             let last = writer.read(0, tail).await?;
             if last.is_some_and(|epoch| epoch == fence.epoch()) {
+                writer.lost().await?;
                 return Ok(writer);
             }
             let claim = response::encode_claim(fence.epoch(), fence.node());
             match felix.publish_if(stream, vec![claim], tail).await? {
                 ConditionalWrite::Written { offset } if offset == tail => {
                     writer.tail = tail + 1;
+                    writer.lost().await?;
                     return Ok(writer);
                 }
                 ConditionalWrite::Written { offset } => {
@@ -175,6 +192,34 @@ impl<'a> Writer<'a> {
                 ConditionalWrite::Refused { .. } => {}
             }
         }
+    }
+
+    /// Answers `unknown` each request started and not answered: the
+    /// executor that started it was lost, and may have acted. That includes
+    /// one this holder's executor started before an error made it start
+    /// again.
+    async fn lost(&mut self) -> Result<()> {
+        let mut seen = HashSet::new();
+        let lost: Vec<EffectId> = self
+            .started
+            .iter()
+            .filter(|request| !self.answered.contains(request) && seen.insert(**request))
+            .copied()
+            .collect();
+        for request in lost {
+            tracing::warn!(
+                stream = self.stream,
+                request = ?request,
+                "an effect's executor was lost after it started it, answering unknown"
+            );
+            let response = Response {
+                request,
+                outcome: Outcome::Unknown,
+            };
+            let record = response::encode(self.fence.epoch(), &response);
+            self.append(record, request).await?;
+        }
+        Ok(())
     }
 
     /// Reads the records at `from..end`, noting each request they answer,
@@ -192,8 +237,12 @@ impl<'a> Writer<'a> {
                 if decoded.epoch() > self.fence.epoch() {
                     return Err(Superseded(decoded.epoch()).into());
                 }
-                if let Some(response) = decoded.response() {
-                    self.answered.insert(response.request);
+                match &decoded {
+                    response::Record::Response { response, .. } => {
+                        self.answered.insert(response.request);
+                    }
+                    response::Record::Started { request, .. } => self.started.push(*request),
+                    response::Record::Claim { .. } => {}
                 }
                 last = Some(decoded.epoch());
             }
@@ -203,11 +252,15 @@ impl<'a> Writer<'a> {
         Ok(last)
     }
 
-    /// Appends `response` at the tail. A refused write reads the records
-    /// past the tail, and is not tried again if they already answer the
-    /// request: the write landed and its answer was lost.
-    async fn append(&mut self, response: Response) -> Result<()> {
-        let record = response::encode(self.fence.epoch(), &response);
+    /// Appends `record`, a start or a response for `request`, at the tail.
+    /// A refused write reads the records past the tail, and is not tried
+    /// again if they already hold it: the write landed and its answer was
+    /// lost.
+    async fn append(&mut self, record: Vec<u8>, request: EffectId) -> Result<()> {
+        let started = matches!(
+            response::decode(&record),
+            Ok(response::Record::Started { .. })
+        );
         loop {
             if !self.fence.held().await {
                 return Err(LostLease.into());
@@ -219,7 +272,11 @@ impl<'a> Writer<'a> {
             {
                 ConditionalWrite::Written { offset } if offset == self.tail => {
                     self.tail += 1;
-                    self.answered.insert(response.request);
+                    if started {
+                        self.started.push(request);
+                    } else {
+                        self.answered.insert(request);
+                    }
                     return Ok(());
                 }
                 ConditionalWrite::Written { offset } => {
@@ -227,7 +284,12 @@ impl<'a> Writer<'a> {
                 }
                 ConditionalWrite::Refused { tail } => {
                     self.read(self.tail, tail).await?;
-                    if self.answered.contains(&response.request) {
+                    let landed = if started {
+                        self.started.contains(&request)
+                    } else {
+                        self.answered.contains(&request)
+                    };
+                    if landed {
                         return Ok(());
                     }
                 }

@@ -74,8 +74,8 @@ fn an_unknown_version_kind_or_outcome_is_refused() {
     version[0] = 2;
     assert_eq!(decode(&version), Err(DecodeError::UnknownVersion(2)));
     let mut kind = good.clone();
-    kind[1] = 2;
-    assert_eq!(decode(&kind), Err(DecodeError::UnknownKind(2)));
+    kind[1] = 3;
+    assert_eq!(decode(&kind), Err(DecodeError::UnknownKind(3)));
     let mut outcome = good.clone();
     *outcome.last_mut().unwrap() = 5;
     assert_eq!(decode(&outcome), Err(DecodeError::InvalidResponse));
@@ -121,4 +121,27 @@ fn a_claim_round_trips_and_answers_nothing() {
     );
     assert_eq!(decoded.epoch(), 4);
     assert_eq!(decoded.response(), None);
+}
+
+#[test]
+fn a_start_round_trips_and_answers_nothing() {
+    let started = encode_started(5, &id());
+    let mut want = vec![1, 2];
+    want.extend(5u64.to_be_bytes());
+    want.extend(41u64.to_be_bytes());
+    want.extend(2u32.to_be_bytes());
+    want.extend(7u64.to_be_bytes());
+    let decoded = decode(&started).unwrap();
+    assert_eq!(
+        decoded,
+        Record::Started {
+            epoch: 5,
+            request: id()
+        }
+    );
+    assert_eq!(decoded.response(), None);
+    assert_eq!(started, want);
+    let mut longer = started.clone();
+    longer.push(0);
+    assert_eq!(decode(&longer), Err(DecodeError::TrailingBytes(1)));
 }

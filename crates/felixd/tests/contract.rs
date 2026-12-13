@@ -269,6 +269,38 @@ async fn the_executor_answers_now_once_through_a_takeover() {
     diff_passes(&t, ID);
 }
 
+/// The holder is lost after its executor started a request and before it
+/// answered. The next holder's executor does not perform it again: it
+/// answers it `unknown`, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_executor_was_lost_is_answered_unknown() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &["--snapshot-every", "1000", "--effect", executor::NOW],
+    )
+    .await;
+    let mut first = t.start_agent_with_faults("crash-after-effect-started=1");
+    let request = format!("request:{}::", executor::NOW);
+    t.publish_all(INPUT, inputs(&["a", &request])).await;
+    first.exited(Duration::from_secs(60)).await;
+    assert!(answered(&t).await.is_empty(), "nothing was answered");
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 4).await;
+    let [request] = requests(&t).await[..] else {
+        panic!("one request on the output stream")
+    };
+    let want = format!("{}unknown", answer_prefix(&request));
+    let payloads = payloads(&t).await;
+    assert!(
+        payloads == ["a", &want, "b"] || payloads == ["a", "b", &want],
+        "{payloads:?}"
+    );
+    assert_eq!(answered(&t).await, [request], "answered once");
+    diff_passes(&t, ID);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn poison_fails_the_workload() {
     let Some(t) = test_felix().await else { return };

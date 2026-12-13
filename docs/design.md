@@ -2743,10 +2743,13 @@ the merge log is claimed, finds the requests already answered, reads `.out`
 from the oldest record Felix holds and answers each other request with a
 `publish_if` at the tail. One kind is served, `felixd:time/now@0.1.0`, which
 answers `ok` with the executor's clock in microseconds; any other kind is
-answered `error` 1, and a credential `now` takes none of `error` 2. Not built:
-`unknown`, so a request performed by an executor lost before its answer
-landed is performed again, at least once, by the next holder's; dropping a
-second response to the same request, which a holder only writes when a
+answered `error` 1, and a credential `now` takes none of `error` 2. Built
+(#71, fourth part): `unknown`. The executor appends a start for a request
+before it performs it, and the next holder's executor answers a request
+started and not answered `unknown` instead of performing it again, so every
+kind is at most once. A kind safe to perform again, as `now` is, could skip
+the start and be retried; none does yet. Not built: dropping a second
+response to the same request, which a holder only writes when a
 `publish_if` refused for another reason lands later; the outstanding-request
 bound; advertising the kinds a node serves; resolving credentials; deleting
 the response stream's head; and reading all of `.out` and `.resp` at each
