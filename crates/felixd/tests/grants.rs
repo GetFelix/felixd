@@ -267,6 +267,14 @@ async fn a_node_is_refused_on_specs_and_on_creating_streams() {
     let before = felix.read_tail(names::SPECS).await.unwrap();
     let tail = felix.tail(names::SPECS).await.unwrap();
     assert!(tail >= before, "the tail went back from {before} to {tail}");
+    // Nor, with its own token, may it write a workload's output: that takes
+    // the lease token of the workload's holder.
+    let out = names::output_stream(names::ADMISSION);
+    let tail = felix.read_tail(&out).await.unwrap();
+    match felix.publish_if(&out, vec![b"forged".to_vec()], tail).await {
+        Err(error) => assert!(forbidden(&error), "the node: {error:#}"),
+        Ok(written) => panic!("the node appended to {out}: {written:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -274,8 +282,10 @@ async fn with_only_its_role_each_principal_runs_a_submitted_workload() {
     let Some((t, roles)) = roles().await else {
         return;
     };
-    let ttl = common::LEASE_TTL.as_millis().to_string();
-    let (id, input, mut agent) = submitted(&t, roles, &["--lease-ttl-ms", &ttl]).await;
+    // The node's role writes a workload's streams only with a lease token,
+    // and holders mint one only from a TTL of `TOKENS_FROM_TTL`.
+    let ttl = "3000";
+    let (id, input, mut agent) = submitted(&t, roles, &["--lease-ttl-ms", ttl]).await;
 
     let recorded = t.read_all(names::SPECS).await.into_iter().any(|(_, r)| {
         SpecRecord::decode(&r).is_ok_and(|r| r.id == id && r.admitted.is_some() && !r.skipped)
