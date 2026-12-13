@@ -2964,8 +2964,14 @@ yet, see below.
   with the lease entry (at most 300 s). Each renewal mints a fresh one, and the
   holder's streams move to it through a client acting as the token's identity
   over the same connections; reads and every other write stay on the node
-  token. Felix's client looks for a newer token at most every 5 s, so a holder
-  asks only when leases live at least 10 s. Brokers that mint none, or a node
+  token. Felix's client moves a stream to a newer token only when a request
+  comes and at most every 5 s, a write forwarded with an expired token is
+  refused, and an idle stream ends 2 s after its token expires, so before a
+  write a holder whose client opened its streams with a token within 6 s of
+  expiring opens a new client with the newest one. A token lives at least a
+  TTL less a second past each renewal and a holder stops two thirds of a TTL
+  after its last, so holders ask only when leases live at least 3 s, and then
+  never run on an expired token. Brokers that mint none, or a node
   token without the templates, leave the node on its own token, checked again
   after 10 minutes. A renewal applied without a fresh token keeps the lease and
   the old token.
@@ -2973,7 +2979,7 @@ yet, see below.
   Not built: removing the node's publish on the whole namespace, which is what
   closes the v0 grant and #229 (only the scheduler's holder writes
   `wl.scheduler.out`). A node already asks a stream's tail with a read, so
-  the steps before its claim need no publish; short leases, which get no
+  the steps before its claim need no publish; leases under 3 s, which get no
   token, still need an answer. Until then, output stays protected by the
   `publish_if` fence.
 - **Workload identity in the SPIFFE style.** Nodes and workloads have
