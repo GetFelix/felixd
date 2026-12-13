@@ -304,15 +304,25 @@ impl Felix {
             .await
     }
 
-    /// The stream's next offset.
+    /// The stream's next offset, asked with a read past the end, which the
+    /// read grant allows and which writes nothing.
     ///
-    /// Felix has no call for this that a node's own grants allow, so this asks
-    /// for a conditional write at an offset no stream reaches. The refusal
-    /// carries the tail. A Felix before 0.8.0-preview.4 stores a refused
-    /// conditional write on a Raft shard as a blank, so there this probe
-    /// takes an offset and refuses the owner's next append. An owner that
-    /// knows its tail passes it instead.
+    /// A principal that may publish to the stream but not read it, as a
+    /// submitter on `sys.intake`, is refused the read; for it this asks
+    /// instead for a conditional write at an offset no stream reaches, and
+    /// the refusal carries the tail. A Felix before 0.8.0-preview.4 stores a
+    /// refused conditional write on a Raft shard as a blank, so there that
+    /// probe takes an offset and refuses the owner's next append once.
     pub async fn tail(&self, stream: &str) -> Result<u64> {
+        match self.read_tail(stream).await {
+            Err(error) if forbidden(&error) => self.probe_tail(stream).await,
+            tail => tail,
+        }
+    }
+
+    /// The stream's next offset from a refused conditional write. See
+    /// [`Self::tail`].
+    async fn probe_tail(&self, stream: &str) -> Result<u64> {
         let probe = until_ready(|| self.publish_if(stream, vec![vec![0]], u64::MAX)).await?;
         match probe {
             ConditionalWrite::Refused { tail } => Ok(tail),
@@ -662,6 +672,14 @@ fn unavailable(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<BrokerError>()
         .is_some_and(|broker| broker.code == ErrorCode::ShardUnavailable)
+}
+
+/// The broker refused the request for want of a grant.
+fn forbidden(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|e| e.downcast_ref::<BrokerError>())
+        .any(|broker| broker.code == ErrorCode::Forbidden)
 }
 
 fn not_ready(error: &anyhow::Error) -> bool {

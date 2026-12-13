@@ -178,7 +178,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to workload streams and `sys.facts`; write `leases`, `epochs` and `nodes` |
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads |
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
-| Viewer | `felixd ps`, `check`, `replay` | Read everything. `check` and `replay` append no records, but probe a stream's tail with a conditional publish, so they need publish on the streams they read |
+| Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
 | Operator | `felixd init`, `drain`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache |
 
 [design.md](design.md#grants) has the exact rules. To set them up:

@@ -247,7 +247,9 @@ async fn a_submitter_is_refused_on_specs_and_on_creating_streams() {
     };
     let submitter = roles.settings(&t, "submitter");
     refused_specs_and_streams("the submitter", &submitter).await;
-    // What it may do: probe sys.intake's tail, which asks for a publish.
+    // What it may do: ask sys.intake's tail. It may not read the stream, so
+    // the read is refused and the tail comes from a refused conditional
+    // write, which its publish grant allows.
     let felix = Felix::connect(&submitter).await.unwrap();
     felix.tail(names::INTAKE).await.unwrap();
 }
@@ -257,7 +259,14 @@ async fn a_node_is_refused_on_specs_and_on_creating_streams() {
     let Some((t, roles)) = roles().await else {
         return;
     };
-    refused_specs_and_streams("the node", &roles.settings(&t, "node")).await;
+    let node = roles.settings(&t, "node");
+    refused_specs_and_streams("the node", &node).await;
+    // What it may do: ask the tail of a stream it may read but not publish
+    // to, which is asked with a read and writes nothing.
+    let felix = Felix::connect(&node).await.unwrap();
+    let before = felix.read_tail(names::SPECS).await.unwrap();
+    let tail = felix.tail(names::SPECS).await.unwrap();
+    assert!(tail >= before, "the tail went back from {before} to {tail}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
