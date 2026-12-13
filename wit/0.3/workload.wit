@@ -44,7 +44,8 @@ interface step {
   variant output {
     /// A record for the named output, under an optional key.
     %record(addressed),
-    /// A request for an effect. Refused until effects exist (#71).
+    /// A request for an effect: checked against what the spec binds (#97)
+    /// and performed by the holder's executor (#71).
     request(effect-request),
   }
 

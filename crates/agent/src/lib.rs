@@ -37,6 +37,7 @@ pub mod agent;
 pub mod assignments;
 pub mod check;
 pub mod drain;
+pub mod executor;
 pub mod felix;
 pub mod metrics;
 pub mod module_store;

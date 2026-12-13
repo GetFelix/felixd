@@ -229,7 +229,7 @@ felixd run --id counter --input in --replication-factor 3 counter.wasm
 ### Lease tokens
 
 When the brokers mint lease tokens, a node that claims a workload writes that workload's streams
-(`wl.<id>.out`, `.merge`, `.placed` and `.snap`) with a token minted for its lease, which names only
+(`wl.<id>.out`, `.merge`, `.placed`, `.snap` and `.resp`) with a token minted for its lease, which names only
 those streams and ends when the lease does ([#74](https://github.com/GetFelix/felixd/issues/74)).
 `felixd init` writes the lease templates the brokers mint from into the node role. To turn it on:
 
@@ -443,6 +443,13 @@ effect request fails it there. An older admission accepts the spec without the b
 records that, so the workload runs unbound; `felixd run` sees the accepted spec differ from the
 one it asked for and exits with an error saying so. Upgrade admission and submit again. Admission's default policy allows no effects: list the kinds and credentials
 a deployment allows in its `Policy` ([workloads/admission](../workloads/admission/README.md)).
+
+The holder of a workload that binds effects runs its executor (#71), which answers each request on
+`wl.<id>.resp`. This build performs only `felixd:time/now@0.1.0` and answers any other kind with
+`error` 1. With lease tokens, run `felixd init` again so the node role carries the template for
+`.resp`; until then a holder writes the response stream with its node token. An older node that
+holds such a workload runs no executor, so its requests wait until a newer node holds it; upgrade
+every node first.
 
 Nodes no longer write `failed` into a workload's spec (#238): the failure stays on its output
 stream, where every build finds it. An older node still writes `failed` there, and every build reads

@@ -7,7 +7,7 @@
 //!
 //! Every record is `version (1) | kind (1) | epoch (8) | body`, integers big
 //! endian, where `epoch` is the lease epoch of the holder whose executor
-//! wrote it. The one kind so far:
+//! wrote it. The kinds:
 //!
 //! - A response, kind 0: `request input offset (8) | request index (4) |
 //!   request epoch (8) | outcome (1) | outcome body`. The first three are
@@ -15,6 +15,9 @@
 //!   with the result's bytes, `error` (1) with `code (4) | detail`,
 //!   `timeout` (2), `unknown` (3) and `backpressure` (4), the last three
 //!   with nothing after them.
+//! - A claim, kind 1: the node id. An executor appends one before it
+//!   answers anything, and every append after it is a `publish_if` at the
+//!   tail, so a stale holder's executor cannot add to the stream.
 //!
 //! [`names::response_stream`]: crate::names::response_stream
 
@@ -23,6 +26,7 @@ use crate::output::{EffectId, OutputHeader};
 
 const VERSION: u8 = 1;
 const RESPONSE: u8 = 0;
+const CLAIM: u8 = 1;
 
 const OK: u8 = 0;
 const ERROR: u8 = 1;
@@ -59,19 +63,23 @@ pub struct Response {
 pub enum Record {
     /// A response, written by the executor of the holder at `epoch`.
     Response { epoch: u64, response: Response },
+    /// The executor of the holder at `epoch`, on node `node`, took the
+    /// stream over here. It answers nothing.
+    Claim { epoch: u64, node: String },
 }
 
 impl Record {
     /// The epoch of the holder whose executor wrote the record.
     pub fn epoch(&self) -> u64 {
         match self {
-            Record::Response { epoch, .. } => *epoch,
+            Record::Response { epoch, .. } | Record::Claim { epoch, .. } => *epoch,
         }
     }
 
     pub fn response(&self) -> Option<&Response> {
         match self {
             Record::Response { response, .. } => Some(response),
+            Record::Claim { .. } => None,
         }
     }
 }
@@ -101,6 +109,16 @@ pub fn encode(epoch: u64, response: &Response) -> Vec<u8> {
     out
 }
 
+/// Builds the claim the executor of the holder at `epoch`, on node `node`,
+/// appends before it answers anything.
+pub fn encode_claim(epoch: u64, node: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + node.len());
+    out.extend([VERSION, CLAIM]);
+    out.extend(epoch.to_be_bytes());
+    out.extend(node.as_bytes());
+    out
+}
+
 fn outcome_len(outcome: &Outcome) -> usize {
     match outcome {
         Outcome::Ok(result) => result.len(),
@@ -119,8 +137,15 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
     }
     let kind = r.u8()?;
     let epoch = r.u64()?;
-    if kind != RESPONSE {
-        return Err(DecodeError::UnknownKind(kind));
+    match kind {
+        RESPONSE => {}
+        CLAIM => {
+            return Ok(Record::Claim {
+                epoch,
+                node: String::from_utf8_lossy(r.rest()).into_owned(),
+            });
+        }
+        other => return Err(DecodeError::UnknownKind(other)),
     }
     let request = EffectId {
         header: OutputHeader {

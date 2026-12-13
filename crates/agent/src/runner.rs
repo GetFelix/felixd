@@ -21,6 +21,7 @@ use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, Runtime, Workloa
 use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
 use crate::input::{self, Feed, StepInput, merge_unreadable};
@@ -528,6 +529,9 @@ async fn run(
     if let Some(merge) = &mut merge {
         merge.metrics = workload_metrics.clone();
     }
+    // Answers the workload's effect requests while this holder runs (#71).
+    let _executor = (!spec.effects.is_empty())
+        .then(|| executor::start(felix.clone(), id.to_owned(), fence.clone()));
     let output_tail = log.tail();
     // Every module the workload will run, so a missing one stops it now
     // and not at the input it takes over.

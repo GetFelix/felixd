@@ -153,12 +153,12 @@ pub fn snapshot_stream(id: &str) -> String {
 }
 
 /// What follows `wl.{id}.` in the name of each stream a workload's holder
-/// writes: its outputs, merge log, placement records and snapshots. A lease
-/// token grants publish on exactly these (#74).
-pub const HELD_STREAM_KINDS: [&str; 4] = ["out", "merge", "placed", "snap"];
+/// writes: its outputs, merge log, placement records, snapshots and effect
+/// responses. A lease token grants publish on exactly these (#74).
+pub const HELD_STREAM_KINDS: [&str; 5] = ["out", "merge", "placed", "snap", "resp"];
 
 /// The streams `id`'s holder writes ([`HELD_STREAM_KINDS`]).
-pub fn held_streams(id: &str) -> [String; 4] {
+pub fn held_streams(id: &str) -> [String; 5] {
     HELD_STREAM_KINDS.map(|kind| format!("wl.{id}.{kind}"))
 }
 

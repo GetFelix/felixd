@@ -61,7 +61,7 @@ pub struct Felix {
 struct Holder {
     /// The held workload's streams ([`names::held_streams`]), in the workload
     /// namespace.
-    streams: [String; 4],
+    streams: [String; 5],
     client: Arc<Client>,
 }
 

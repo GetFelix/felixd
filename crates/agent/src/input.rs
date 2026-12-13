@@ -53,7 +53,7 @@ impl StepInput {
         record: &Bytes,
     ) -> anyhow::Result<Option<StepInput>> {
         if names::is_response_stream(stream) {
-            return StepInput::response(stream, offset, timestamp_micros, record).map(Some);
+            return StepInput::response(stream, offset, timestamp_micros, record);
         }
         let (key, payload, publisher) = if names::is_output_stream(stream) {
             match output::addressed_to(record, DEFAULT_NAME) {
@@ -89,7 +89,8 @@ impl StepInput {
         }))
     }
 
-    /// The response at `offset` on the workload's response stream. One of a
+    /// The response at `offset` on the workload's response stream, `None`
+    /// for an executor's claim. One of a
     /// version or kind this build does not know is [`NeedsOperator`], as for
     /// an output; one that does not decode is poison.
     fn response(
@@ -97,9 +98,11 @@ impl StepInput {
         offset: u64,
         timestamp_micros: u64,
         record: &Bytes,
-    ) -> anyhow::Result<StepInput> {
+    ) -> anyhow::Result<Option<StepInput>> {
         let response = match response::decode(record) {
             Ok(response::Record::Response { response, .. }) => response,
+            // An executor's claim answers nothing.
+            Ok(response::Record::Claim { .. }) => return Ok(None),
             Err(error) => {
                 let detail = format!(
                     "input {offset} on {stream} is not a response record this build reads: {error}"
@@ -112,7 +115,7 @@ impl StepInput {
                 });
             }
         };
-        Ok(StepInput {
+        Ok(Some(StepInput {
             stream: stream.to_owned(),
             offset,
             timestamp_micros,
@@ -120,7 +123,7 @@ impl StepInput {
             payload: Bytes::new(),
             publisher: None,
             response: Some(response),
-        })
+        }))
     }
 
     pub(crate) fn timestamp_micros(&self) -> u64 {

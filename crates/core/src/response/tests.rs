@@ -74,8 +74,8 @@ fn an_unknown_version_kind_or_outcome_is_refused() {
     version[0] = 2;
     assert_eq!(decode(&version), Err(DecodeError::UnknownVersion(2)));
     let mut kind = good.clone();
-    kind[1] = 1;
-    assert_eq!(decode(&kind), Err(DecodeError::UnknownKind(1)));
+    kind[1] = 2;
+    assert_eq!(decode(&kind), Err(DecodeError::UnknownKind(2)));
     let mut outcome = good.clone();
     *outcome.last_mut().unwrap() = 5;
     assert_eq!(decode(&outcome), Err(DecodeError::InvalidResponse));
@@ -102,4 +102,23 @@ fn an_error_detail_must_be_utf8() {
     );
     record.push(0xff);
     assert_eq!(decode(&record), Err(DecodeError::InvalidResponse));
+}
+
+#[test]
+fn a_claim_round_trips_and_answers_nothing() {
+    let claim = encode_claim(4, "node-1");
+    let mut want = vec![1, 1];
+    want.extend(4u64.to_be_bytes());
+    want.extend(b"node-1");
+    assert_eq!(claim, want);
+    let decoded = decode(&claim).unwrap();
+    assert_eq!(
+        decoded,
+        Record::Claim {
+            epoch: 4,
+            node: "node-1".to_owned()
+        }
+    );
+    assert_eq!(decoded.epoch(), 4);
+    assert_eq!(decoded.response(), None);
 }
