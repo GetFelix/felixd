@@ -15,7 +15,7 @@ use felix_client::{
 
 use felixd_core::names;
 
-use crate::lease::Leased;
+use crate::lease::{Leased, Minted};
 
 use crate::settings::Settings;
 
@@ -62,8 +62,21 @@ struct Holder {
     /// The held workload's streams ([`names::held_streams`]), in the workload
     /// namespace.
     streams: [String; 5],
-    client: Arc<Client>,
+    /// The newest token the holder's renewals were given.
+    tokens: Arc<Minted>,
+    /// The client its writes go through, and when the token it opened its
+    /// streams with expires.
+    client: Arc<tokio::sync::Mutex<(Arc<Client>, u64)>>,
 }
+
+/// How long before the token a holder's client opened its streams with
+/// expires that the client is replaced by one opened with the newest token.
+/// The Felix client moves a stream to a newer token itself, but only when a
+/// request comes and at most every five seconds, and a write forwarded with
+/// an expired token is refused; a stream left idle ends two seconds after
+/// its token expires. Opening a client with the newest token before each
+/// write that needs it covers both.
+const REOPEN_WITHIN_SECS: u64 = 6;
 
 /// When the brokers last would not mint a lease token, if they would not.
 #[derive(Default)]
@@ -152,36 +165,54 @@ impl Felix {
     /// gives, and everything else goes on as on this handle. Opens a stream
     /// with the token before returning, so a token the brokers refuse fails
     /// here.
-    pub(crate) async fn holding(
-        &self,
-        workload: &str,
-        tokens: Arc<dyn TokenProvider>,
-    ) -> Result<Felix> {
-        let client = self
-            .client
-            .with_identity(self.tenant.clone(), tokens)
-            .await
-            .context("open streams with the lease token")?;
+    pub(crate) async fn holding(&self, workload: &str, tokens: Arc<Minted>) -> Result<Felix> {
+        let expires_at = tokens.expires_at();
+        let client = self.identity(&tokens).await?;
         Ok(Felix {
             holder: Some(Holder {
                 streams: names::held_streams(workload),
-                client: Arc::new(client),
+                tokens,
+                client: Arc::new(tokio::sync::Mutex::new((client, expires_at))),
             }),
             ..self.clone()
         })
     }
 
+    /// A client acting as the lease token's identity over this handle's
+    /// connections. It opens its streams before returning.
+    async fn identity(&self, tokens: &Arc<Minted>) -> Result<Arc<Client>> {
+        let provider: Arc<dyn TokenProvider> = tokens.clone();
+        let client = self
+            .client
+            .with_identity(self.tenant.clone(), provider)
+            .await
+            .context("open streams with the lease token")?;
+        Ok(Arc::new(client))
+    }
+
     /// The client that publishes to `stream` in `namespace`: the holder's own
-    /// for its workload's streams, else the node's.
-    fn publisher(&self, namespace: &str, stream: &str) -> &Client {
-        match &self.holder {
-            Some(holder)
-                if namespace == self.namespace && holder.streams.iter().any(|s| s == stream) =>
-            {
-                &holder.client
-            }
-            _ => &self.client,
+    /// for its workload's streams, else the node's. The holder's is first
+    /// opened again with the newest token when the one it holds is within
+    /// [`REOPEN_WITHIN_SECS`] of expiring; if that fails, the old one is
+    /// used and the write's own error says why.
+    async fn publisher(&self, namespace: &str, stream: &str) -> Arc<Client> {
+        let Some(holder) = &self.holder else {
+            return self.client.clone();
+        };
+        if namespace != self.namespace || !holder.streams.iter().any(|s| s == stream) {
+            return self.client.clone();
         }
+        let mut current = holder.client.lock().await;
+        let newest = holder.tokens.expires_at();
+        if reopen(current.1, newest, unix_secs()) {
+            match self.identity(&holder.tokens).await {
+                Ok(client) => *current = (client, newest),
+                Err(error) => {
+                    tracing::warn!(stream, error = %format!("{error:#}"), "could not open streams with the newest lease token; writing with the previous one");
+                }
+            }
+        }
+        current.0.clone()
     }
 
     /// Fails with [`TooLarge`] if `payloads` would not fit in one request.
@@ -395,7 +426,7 @@ impl Felix {
             [payload.len()],
             || format!("the record for stream `{stream}`"),
         )?;
-        let client = self.publisher(&namespace, stream);
+        let client = self.publisher(&namespace, stream).await;
         until_ready(|| {
             client.publish(
                 &self.tenant,
@@ -429,6 +460,7 @@ impl Felix {
             },
         )?;
         self.publisher(&namespace, stream)
+            .await
             .publish_if(&self.tenant, &namespace, stream, None, payloads, expected)
             .await
     }
@@ -825,6 +857,19 @@ fn unavailable(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<BrokerError>()
         .is_some_and(|broker| broker.code == ErrorCode::ShardUnavailable)
+}
+
+/// Whether a holder's client, whose streams were opened with a token that
+/// expires at `held` (seconds since the Unix epoch), is opened again with
+/// the newest token, which expires at `newest`, at `now`.
+fn reopen(held: u64, newest: u64, now: u64) -> bool {
+    newest > held && held <= now + REOPEN_WITHIN_SECS
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The broker refused the request for want of a grant.

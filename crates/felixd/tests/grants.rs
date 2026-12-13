@@ -305,7 +305,9 @@ async fn with_only_its_role_each_principal_runs_a_submitted_workload() {
 /// With leases long enough to carry one (#74), the holder writes its
 /// workload's streams with the lease token the brokers minted for its
 /// claim. The node's own grants are not used for those writes, so outputs
-/// appearing shows the token's grants are enough.
+/// appearing shows the token's grants are enough. With 3 s leases a token
+/// lives under 3 s, so the writes after an idle spell come well after the
+/// token the holder's streams were first opened with expired.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_holder_writes_its_streams_with_the_lease_token() {
     let Some((t, roles)) = roles().await else {
@@ -315,7 +317,7 @@ async fn a_holder_writes_its_streams_with_the_lease_token() {
     let (id, input, mut agent) = submitted(
         &t,
         roles,
-        &["--lease-ttl-ms", "10000", "--metrics-bind", &addr],
+        &["--lease-ttl-ms", "3000", "--metrics-bind", &addr],
     )
     .await;
     t.publish_all(&input, (0..3u64).map(|i| i.to_be_bytes().to_vec()))
@@ -323,6 +325,15 @@ async fn a_holder_writes_its_streams_with_the_lease_token() {
     eventually("the outputs", Duration::from_secs(60), || async {
         (t.outputs(&names::output_stream(&id)).await.len() >= 3).then_some(())
     })
+    .await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    t.publish_all(&input, (3..6u64).map(|i| i.to_be_bytes().to_vec()))
+        .await;
+    eventually(
+        "the outputs after idling",
+        Duration::from_secs(60),
+        || async { (t.outputs(&names::output_stream(&id)).await.len() >= 6).then_some(()) },
+    )
     .await;
     let held = scrape(&addr, "felixd_holds_total{token=\"lease\"}").await;
     assert!(
