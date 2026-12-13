@@ -7,7 +7,7 @@ use wasmtime::StoreLimits;
 use wasmtime::component::{Component, Linker};
 
 use crate::Input;
-use crate::workload::{Called, Stepped, stepped_from};
+use crate::workload::{Emitted, Refused};
 
 macro_rules! contract {
     ($version:ident, $dir:literal, $record_in:expr) => {
@@ -33,7 +33,7 @@ macro_rules! contract {
                 guest: &Workload,
                 store: &mut Store<StoreLimits>,
                 input: &Input<'_>,
-            ) -> wasmtime::Result<Called<Stepped>> {
+            ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
                 let record_in: fn(&Input<'_>) -> wit::RecordIn = $record_in;
                 let input = wit::Input {
                     source: wit::Source {
@@ -45,11 +45,9 @@ macro_rules! contract {
                     body: wit::InputBody::Record(record_in(input)),
                 };
                 let stepped = guest.felixd_workload_step().call_step(store, &input)?;
-                Ok(stepped_from(
-                    stepped
-                        .map(|outputs| outputs.into_iter().map(output).collect())
-                        .map_err(step_error),
-                ))
+                Ok(stepped
+                    .map(|outputs| outputs.into_iter().map(output).collect())
+                    .map_err(step_error))
             }
 
             fn output(output: wit::Output) -> crate::workload::Emitted {
@@ -59,9 +57,11 @@ macro_rules! contract {
                         key: addressed.key,
                         payload: addressed.payload,
                     },
-                    wit::Output::Request(request) => {
-                        crate::workload::Emitted::Request { kind: request.kind }
-                    }
+                    wit::Output::Request(request) => crate::workload::Emitted::Request {
+                        kind: request.kind,
+                        credential: request.credential,
+                        body: request.body,
+                    },
                 }
             }
 
@@ -178,7 +178,7 @@ impl Guest {
         &self,
         store: &mut Store<StoreLimits>,
         input: &Input<'_>,
-    ) -> wasmtime::Result<Called<Stepped>> {
+    ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
         match self {
             Guest::V02(guest) => v02::step(guest, store, input),
             Guest::V03(guest) => v03::step(guest, store, input),

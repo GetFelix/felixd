@@ -38,6 +38,11 @@
 //! - A rejection: `input_offset (8) | index (4, always 0) | code (4) |
 //!   detail`. It is that input's only output, and is matched, skipped and
 //!   compared like one.
+//! - An effect request: `input_offset (8) | index (4) | kind length (1) |
+//!   kind | credential length (1, 0 for none) | credential | body`. One of
+//!   a step's outputs, matched, skipped and compared like one. Its header
+//!   and epoch are the effect's id ([`EffectId`]). A workload reading this
+//!   stream as its input passes over it.
 //!
 //! Version 3 outputs have no name or key and read as name `out`. Version 2
 //! records are outputs without a kind byte, with the epoch after the index.
@@ -60,6 +65,7 @@ const NEEDS_OPERATOR: u8 = 6;
 const TRIM: u8 = 7;
 const DEGRADED: u8 = 8;
 const DIVERGENCE: u8 = 9;
+const REQUEST: u8 = 10;
 
 mod divergence;
 
@@ -113,6 +119,28 @@ pub struct Rejected<'a> {
     pub detail: &'a [u8],
 }
 
+/// An effect request a step produced (#71): the versioned interface its body
+/// follows, the name of the credential the executor is to use, and the body.
+/// Never a secret: a credential is named, and the executor resolves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Requested<'a> {
+    /// Valid by [`validate_effect_kind`], such as `felixd:http/fetch@0.1.0`.
+    pub kind: &'a str,
+    /// Valid by [`validate_name`].
+    pub credential: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+/// An effect's id: the header and epoch of the request record that asked for
+/// it. Unique and the same on every replay, so an executor passes it on as
+/// the idempotency key, and a response names its request by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EffectId {
+    pub header: OutputHeader,
+    /// The epoch of the owner that wrote the request.
+    pub epoch: u64,
+}
+
 /// A decoded record of an output stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Record<'a> {
@@ -121,6 +149,8 @@ pub enum Record<'a> {
     /// The workload rejected the input at `header.input_offset`. Its index
     /// is always 0.
     Rejection(Written, Rejected<'a>),
+    /// One of the workload's outputs that asks for an effect.
+    Request(Written, Requested<'a>),
     /// The owner at `epoch`, on node `node`, took the workload over here. It
     /// holds no output. `node` is empty in claims written before it was
     /// recorded. `spec` is the `sys.specs` offset of the spec record the
@@ -173,7 +203,9 @@ impl<'a> Record<'a> {
     /// The epoch of the owner that wrote the record.
     pub fn epoch(&self) -> u64 {
         match self {
-            Record::Output(written, _) | Record::Rejection(written, _) => written.epoch,
+            Record::Output(written, _)
+            | Record::Rejection(written, _)
+            | Record::Request(written, _) => written.epoch,
             Record::Claim { epoch, .. }
             | Record::Failure { epoch, .. }
             | Record::NeedsOperator { epoch, .. }
@@ -202,10 +234,13 @@ impl<'a> Record<'a> {
         }
     }
 
-    /// The header of an output or a rejection, the records a step produces.
+    /// The header of an output, a rejection or a request, the records a
+    /// step produces.
     pub fn written(&self) -> Option<Written> {
         match self {
-            Record::Output(written, _) | Record::Rejection(written, _) => Some(*written),
+            Record::Output(written, _)
+            | Record::Rejection(written, _)
+            | Record::Request(written, _) => Some(*written),
             Record::Claim { .. }
             | Record::Failure { .. }
             | Record::NeedsOperator { .. }
@@ -266,6 +301,20 @@ impl<'a> Record<'a> {
         )
     }
 
+    /// The effect request and its id, unless this is another kind of record.
+    pub fn request(self) -> Option<(EffectId, Requested<'a>)> {
+        match self {
+            Record::Request(written, requested) => Some((
+                EffectId {
+                    header: written.header,
+                    epoch: written.epoch,
+                },
+                requested,
+            )),
+            _ => None,
+        }
+    }
+
     /// The output, unless this is another kind of record.
     pub fn output(self) -> Option<(Written, Addressed<'a>)> {
         match self {
@@ -283,6 +332,55 @@ pub struct InvalidName;
 /// Checks an output name. Names follow the rules for workload ids.
 pub fn validate_name(name: &str) -> Result<(), InvalidName> {
     validate_id(name).map_err(|_| InvalidName)
+}
+
+/// An effect request whose kind or credential does not follow the rules.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidRequest {
+    #[error(
+        "an effect kind is a versioned interface, `namespace:package/interface@version`, of at most 255 bytes: each name a-z, 0-9 and '-' starting with a letter, the version a-z, A-Z, 0-9, '.', '-' and '+'"
+    )]
+    Kind,
+    #[error("a credential name is 1 to 64 characters of a-z, 0-9 and '-'")]
+    Credential,
+}
+
+/// Checks an effect kind: a versioned WIT interface such as
+/// `felixd:http/fetch@0.1.0`, at most 255 bytes.
+pub fn validate_effect_kind(kind: &str) -> Result<(), InvalidRequest> {
+    fn wit_name(name: &str) -> bool {
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+    let parsed = (|| {
+        let (path, version) = kind.split_once('@')?;
+        let (namespace, rest) = path.split_once(':')?;
+        let (package, interface) = rest.split_once('/')?;
+        Some(
+            kind.len() <= u8::MAX as usize
+                && [namespace, package, interface].iter().all(|n| wit_name(n))
+                && !version.is_empty()
+                && version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')),
+        )
+    })();
+    if parsed == Some(true) {
+        Ok(())
+    } else {
+        Err(InvalidRequest::Kind)
+    }
+}
+
+/// Checks an effect request's kind and credential name.
+pub fn validate_request(requested: &Requested<'_>) -> Result<(), InvalidRequest> {
+    validate_effect_kind(requested.kind)?;
+    if let Some(credential) = requested.credential {
+        validate_id(credential).map_err(|_| InvalidRequest::Credential)?;
+    }
+    Ok(())
 }
 
 /// Builds an output record under [`DEFAULT_NAME`] with no key.
@@ -321,6 +419,29 @@ pub fn encode_addressed(
 fn key_len(key: &[u8]) -> u32 {
     // A key that does not fit is far past what one write to Felix holds.
     u32::try_from(key.len()).unwrap_or(u32::MAX)
+}
+
+/// Builds an effect request record from its header, its writer's epoch and
+/// what the workload asked for.
+pub fn encode_request(
+    header: OutputHeader,
+    epoch: u64,
+    requested: Requested<'_>,
+) -> Result<Vec<u8>, InvalidRequest> {
+    validate_request(&requested)?;
+    let credential = requested.credential.unwrap_or("");
+    let mut out =
+        Vec::with_capacity(24 + requested.kind.len() + credential.len() + requested.body.len());
+    out.extend([VERSION, REQUEST]);
+    out.extend(epoch.to_be_bytes());
+    out.extend(header.input_offset.to_be_bytes());
+    out.extend(header.index.to_be_bytes());
+    out.push(requested.kind.len() as u8);
+    out.extend(requested.kind.as_bytes());
+    out.push(credential.len() as u8);
+    out.extend(credential.as_bytes());
+    out.extend(requested.body);
+    Ok(out)
 }
 
 /// Builds the record an owner at `epoch` appends when the workload rejects
@@ -497,6 +618,30 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
             crate::trim::decode_body(body)?;
             Ok(Record::Trim { epoch, body })
         }
+        REQUEST => {
+            let header = OutputHeader {
+                input_offset: r.u64()?,
+                index: r.u32()?,
+            };
+            let kind_len = r.u8()?;
+            let kind = std::str::from_utf8(r.bytes(kind_len.into())?)
+                .map_err(|_| DecodeError::InvalidRequest)?;
+            let credential_len = r.u8()?;
+            let credential = match credential_len {
+                0 => None,
+                len => Some(
+                    std::str::from_utf8(r.bytes(len.into())?)
+                        .map_err(|_| DecodeError::InvalidRequest)?,
+                ),
+            };
+            let requested = Requested {
+                kind,
+                credential,
+                body: r.rest(),
+            };
+            validate_request(&requested).map_err(|_| DecodeError::InvalidRequest)?;
+            Ok(Record::Request(Written { header, epoch }, requested))
+        }
         REJECTION => {
             let input_offset = r.u64()?;
             let index = r.u32()?;
@@ -568,6 +713,7 @@ fn kind_after(version: u8, r: &mut Reader<'_>) -> Result<u8, DecodeError> {
                 | TRIM
                 | DEGRADED
                 | DIVERGENCE
+                | REQUEST
         ) && version == VERSION)
     {
         return Err(DecodeError::UnknownKind(kind));
@@ -689,6 +835,7 @@ fn same_produced(a: &Record<'_>, b: &Record<'_>) -> bool {
     match (a, b) {
         (Record::Output(wa, a), Record::Output(wb, b)) => wa.header == wb.header && a == b,
         (Record::Rejection(wa, a), Record::Rejection(wb, b)) => wa.header == wb.header && a == b,
+        (Record::Request(wa, a), Record::Request(wb, b)) => wa.header == wb.header && a == b,
         _ => false,
     }
 }

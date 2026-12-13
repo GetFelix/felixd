@@ -14,7 +14,7 @@ On `wl.<id>.out`. The version is 4, followed by a kind byte.
 | Bytes | Field |
 |---|---|
 | 1 | version, 4 |
-| 1 | kind: 0 for an output, 1 for a claim, 2 for an unclassed failure, 3 for a rejection, 4 for a claim under a spec, 5 for a failure, 6 for needs operator, 7 for a trim, 8 for degraded, 9 for a divergence |
+| 1 | kind: 0 for an output, 1 for a claim, 2 for an unclassed failure, 3 for a rejection, 4 for a claim under a spec, 5 for a failure, 6 for needs operator, 7 for a trim, 8 for degraded, 9 for a divergence, 10 for an effect request |
 | 8 | the writer's lease epoch |
 
 An output continues with:
@@ -216,11 +216,30 @@ A rejection says the workload's `step` returned `reject` for an input and carrie
 | 4 | the error code |
 | rest | detail for people |
 
+An effect request, kind 10, is one of a step's outputs that asks for an effect (#71). It continues
+with:
+
+| Bytes | Field |
+|---|---|
+| 8 | input offset of the step that produced it |
+| 4 | index among that step's outputs, from 0, counted with its other outputs |
+| 1 | kind length |
+| kind length | the effect kind: a versioned interface, `namespace:package/interface@version`, such as `felixd:http/fetch@0.1.0` |
+| 1 | credential length, 0 for none |
+| credential length | the name of the credential the executor resolves: 1 to 64 bytes of `a-z`, `0-9` and `-`. Never a secret |
+| rest | the body the workload returned |
+
+Its input offset, index and epoch are the effect's id, which an executor passes on as the
+idempotency key. A step may ask only for kinds and credentials its spec binds; any other request
+fails the workload as a contract failure. No spec binds any yet, and no executor answers, so this
+build writes none ([design.md](design.md#effects)). A build from before kind 10 refuses it, as it
+does any kind it does not know.
+
 A rejection is that input's only output. The resume fold, the skipped-output checks, reconcile and
 `felixd check` match it by `(input offset, index)` and compare it exactly like an output, so a
-stream with a rejection where a replay produces an output, or the other way round, diverges. They
+stream with a rejection where a replay produces an output, or the other way round, diverges. Effect requests are matched and compared the same way. They
 pass over claims, failures, needs-operator, trim, degraded and divergence records. A workload whose input is another workload's output stream reads only
-the outputs addressed to one name, `out`, and passes over these, rejections and outputs of
+the outputs addressed to one name, `out`, and passes over these, rejections, effect requests and outputs of
 other names (`output::addressed_to`). Its step gets the output's key and payload, not the record. It
 decides by the version and kind bytes and reads the body of outputs only, so a failure, needs-operator,
 degraded or divergence record with a class, reason or field this build does not know is still passed over. A

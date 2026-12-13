@@ -5,7 +5,8 @@ mod common;
 
 use common::{STREAM, input, outputs, payloads};
 use felixd_runtime::{
-    FailureKind, Input, Limits, LoadError, Output, Runtime, Stepped, Workload, WorkloadError,
+    Effects, Emit, FailureKind, Input, Limits, LoadError, Output, Request, Runtime, Stepped,
+    Workload, WorkloadError,
 };
 
 fn load(limits: Limits) -> Workload {
@@ -80,17 +81,79 @@ fn an_invalid_output_name_breaks_the_contract() {
 }
 
 #[test]
-fn an_effect_request_breaks_the_contract() {
+fn an_effect_request_the_spec_does_not_bind_breaks_the_contract() {
     let mut wl = load(Limits::default());
     let failed = failure(wl.step(input(0, b"request")));
     assert_eq!(failed.kind, FailureKind::Contract);
     assert!(
         failed
             .message
-            .contains("this build has no effect executors"),
+            .contains("requests a felixd:http/fetch@0.1.0 effect, which the spec does not bind"),
         "{}",
         failed.message
     );
+}
+
+fn bound(kinds: &[&str], credentials: &[&str]) -> Effects {
+    Effects {
+        kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+        credentials: credentials.iter().map(|c| (*c).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn a_bound_effect_request_is_an_output() {
+    let mut wl = load(Limits::default());
+    wl.set_effects(bound(&["felixd:http/fetch@0.1.0"], &["gh-token"]));
+    let stepped = wl
+        .step(input(0, b"request:felixd:http/fetch@0.1.0:gh-token:GET /"))
+        .unwrap();
+    assert_eq!(
+        stepped,
+        Stepped::Outputs(vec![Emit::Request(Request {
+            kind: "felixd:http/fetch@0.1.0".to_owned(),
+            credential: Some("gh-token".to_owned()),
+            body: b"GET /".to_vec(),
+        })])
+    );
+    let stepped = wl.step(input(1, b"request")).unwrap();
+    assert!(
+        matches!(&stepped, Stepped::Outputs(o) if matches!(&o[..], [Emit::Request(r)] if r.credential.is_none())),
+        "{stepped:?}"
+    );
+}
+
+#[test]
+fn a_request_outside_what_the_spec_binds_breaks_the_contract() {
+    let cases: [(&[u8], &str); 4] = [
+        (
+            b"request:felixd:http/fetch@0.1.0:other:",
+            "names the credential other, which the spec does not bind",
+        ),
+        (
+            b"request:felixd:http/fetch@0.2.0::",
+            "requests a felixd:http/fetch@0.2.0 effect, which the spec does not bind",
+        ),
+        (
+            b"request:felixd:http/fetch::",
+            "an effect kind is a versioned interface",
+        ),
+        (
+            b"request:felixd:http/fetch@0.1.0:Not-Valid:",
+            "a credential name is 1 to 64 characters",
+        ),
+    ];
+    for (step, want) in cases {
+        let mut wl = load(Limits::default());
+        wl.set_effects(bound(&["felixd:http/fetch@0.1.0"], &["gh-token"]));
+        let failed = failure(wl.step(input(0, step)));
+        assert_eq!(failed.kind, FailureKind::Contract);
+        assert!(
+            failed.message.contains(want),
+            "{want:?} not in {}",
+            failed.message
+        );
+    }
 }
 
 #[test]

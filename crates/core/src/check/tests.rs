@@ -43,6 +43,7 @@ fn encode(e: &Expected, epoch: u64) -> Vec<u8> {
                 detail,
             },
         ),
+        Produced::Request { .. } => e.produced.encode(e.header, epoch).unwrap(),
     }
 }
 
@@ -362,6 +363,45 @@ fn a_rejection_is_checked_like_an_output() {
             header: header(3, 0)
         }]
     );
+}
+
+fn request(credential: Option<&str>) -> Produced {
+    Produced::Request {
+        kind: "felixd:http/fetch@0.1.0".to_owned(),
+        credential: credential.map(str::to_owned),
+        body: b"GET /".to_vec(),
+    }
+}
+
+#[test]
+fn a_request_is_checked_like_an_output() {
+    let mut expected = replay(5);
+    let at = expected
+        .iter()
+        .position(|e| e.header == header(3, 0))
+        .unwrap();
+    expected[at].produced = request(None);
+    let records = clean(&expected);
+    assert_eq!(run(&expected, &records, true), []);
+    let mut missing = records.clone();
+    missing.remove(4);
+    assert_eq!(
+        run(&expected, &missing, true),
+        [Finding::Gap {
+            header: header(3, 0)
+        }]
+    );
+    for differs in [request(Some("k")), Produced::unnamed(b"GET /".to_vec())] {
+        let mut other = records.clone();
+        other[4] = differs.encode(header(3, 0), 1).unwrap();
+        assert_eq!(
+            run(&expected, &other, true),
+            [Finding::Differs {
+                offset: 4,
+                header: header(3, 0)
+            }]
+        );
+    }
 }
 
 #[test]

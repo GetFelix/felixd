@@ -143,7 +143,7 @@ fn a_marker_with_a_code_this_build_does_not_know_is_passed_over() {
 #[test]
 fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
     let mut kind = output::encode_claim(2, "node-a");
-    kind[1] = 10;
+    kind[1] = 11;
     for record in [b"\x09junk".to_vec(), kind] {
         let error = StepInput::read("wl.up.out", 4, 0, None, &Bytes::from(record))
             .err()
@@ -202,4 +202,21 @@ fn a_divergence_record_is_passed_over_even_when_this_build_cannot_read_it() {
     for record in [readable, unreadable] {
         assert_eq!(read("wl.up.out", 5, record.clone()), None, "{record:?}");
     }
+}
+
+/// An effect request on another workload's stream is passed over like a
+/// rejection: it is not a record for the reader.
+#[test]
+fn a_reader_passes_over_an_effect_request() {
+    let requested = output::Requested {
+        kind: "felixd:http/fetch@0.1.0",
+        credential: None,
+        body: b"GET /",
+    };
+    let header = output::OutputHeader {
+        input_offset: 1,
+        index: 0,
+    };
+    let record = output::encode_request(header, 2, requested).unwrap();
+    assert_eq!(read("wl.up.out", 5, record), None);
 }

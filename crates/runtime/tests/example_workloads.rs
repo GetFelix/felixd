@@ -5,7 +5,7 @@ mod common;
 
 use common::input;
 use felixd_core::names;
-use felixd_runtime::{Input, Limits, Output, Runtime, Stepped, Workload};
+use felixd_runtime::{Emit, Input, Limits, Output, Runtime, Stepped, Workload};
 
 fn load(name: &str) -> Workload {
     Runtime::new()
@@ -48,8 +48,8 @@ fn run_all(name: &str, inputs: &[Vec<u8>]) -> Run {
     }
 }
 
-fn out(payload: &[u8]) -> Output {
-    Output::unnamed(payload.to_vec())
+fn out(payload: &[u8]) -> Emit {
+    Output::unnamed(payload.to_vec()).into()
 }
 
 #[test]
@@ -229,6 +229,7 @@ fn scheduler_assigns_as_the_core_fold_does() {
                 let got: Vec<Record> = got
                     .iter()
                     .map(|o| {
+                        let o = o.record().expect("the scheduler asks for no effects");
                         let r = Record::decode(&o.payload).unwrap();
                         assert_eq!(o.key.as_deref(), r.key().map(str::as_bytes));
                         r

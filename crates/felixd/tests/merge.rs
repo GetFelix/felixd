@@ -116,6 +116,7 @@ async fn expected(t: &TestFelix, module: &[u8]) -> Vec<Vec<u8>> {
                 input_offset: at,
                 index: index as u32,
             };
+            let out = out.record().expect("faulty asks for no effects");
             let addressed = Addressed {
                 name: &out.name,
                 key: out.key.as_deref(),

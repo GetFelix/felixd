@@ -14,7 +14,7 @@ use felixd_core::merge;
 use felixd_core::names;
 use felixd_core::output::{self, DEFAULT_NAME};
 use felixd_core::spec::WorkloadSpec;
-use felixd_runtime::{Input, Stepped};
+use felixd_runtime::{Emit, Input, Stepped};
 
 use crate::felix::Felix;
 use crate::runner::{NeedsOperator, poison};
@@ -270,10 +270,17 @@ pub(crate) fn produced(stepped: Stepped) -> Vec<Produced> {
     match stepped {
         Stepped::Outputs(outputs) => outputs
             .into_iter()
-            .map(|o| Produced::Output {
-                name: o.name,
-                key: o.key,
-                payload: o.payload,
+            .map(|o| match o {
+                Emit::Record(o) => Produced::Output {
+                    name: o.name,
+                    key: o.key,
+                    payload: o.payload,
+                },
+                Emit::Request(r) => Produced::Request {
+                    kind: r.kind,
+                    credential: r.credential,
+                    body: r.body,
+                },
             })
             .collect(),
         Stepped::Rejected { code, detail } => vec![Produced::Rejection {

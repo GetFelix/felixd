@@ -489,8 +489,12 @@ that adding them needs no new version:
 - `outcome` has every case design.md names, including `unknown` and
   `backpressure`.
 
-Until #71, a step that returns a request is poison, with the reason that this
-build has no effect executors.
+A request is checked against what the workload's spec binds (#97): a kind
+that is not a versioned interface, a credential name that is not 1 to 64
+characters of `a-z`, `0-9` and `-`, or a kind or credential the spec does not
+bind breaks the contract and fails the workload. No spec binds any yet, so
+until executors exist (#71) every request fails the workload that way. The
+record a bound request becomes is in [records.md](records.md).
 
 ## Not in this version
 

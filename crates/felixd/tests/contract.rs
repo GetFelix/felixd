@@ -102,7 +102,7 @@ async fn poison_fails_the_workload() {
 async fn a_result_that_breaks_the_contract_fails_the_workload() {
     let Some(t) = test_felix().await else { return };
     let cases = [
-        ("request", "request", "this build has no effect executors"),
+        ("request", "request", "which the spec does not bind"),
         (
             "name",
             "named:Not-Valid::x",

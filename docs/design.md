@@ -2723,6 +2723,16 @@ settle #27 and are tracked in #71:
   typed backpressure outcome. Queue depth is a metric per workload and per
   executor. Barrelfish found its performance anomalies in queue lengths.
 
+Built (#71, first part): the request record. A request is an output of kind
+10 on `.out` ([records.md](records.md)), matched, skipped, reconciled and
+compared like any output by `felixd check`, `replay --diff` and a new owner,
+and passed over by a workload that reads the stream. The runtime checks a
+request's kind and credential against what the caller binds and fails the
+workload otherwise. Not built: binding kinds and credentials in the spec
+(#97), so nothing is bound and every request still fails the workload;
+executors, the response stream and its merge into the input, `unknown`, and
+the outstanding-request bound.
+
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P
 with Op because 9P took too many round trips for interactive use at WAN

@@ -21,7 +21,8 @@ with no key. The list is also at the top of `src/lib.rs`.
 | `split:<bytes>` | outputs each byte after the colon as its own record, so one step writes a batch |
 | `reject:<code>` | rejects the input with that code |
 | `poison` | returns `poison` |
-| `request` | returns an effect request, which this build refuses |
+| `request` | returns an effect request of kind `felixd:http/fetch@0.1.0` with no credential, which fails a workload whose spec does not bind it |
+| `request:<kind>:<credential>:<body>` | returns an effect request of that kind and credential (none when empty); neither is checked here |
 | `named:<name>:<key>:<payload>` | one output under that name and key (no key when empty); the name is not checked, so an invalid one tests the host |
 | `meta` | outputs the input's metadata as text: stream, incarnation, offset, timestamp, key in hex (`-` for none) and payload in hex |
 | `chunks:<n>` | the state becomes `n` counters, each its own snapshot chunk |
