@@ -470,6 +470,12 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     check(&config)?;
+    if config.lease.ttl < lease::TOKENS_FROM_TTL {
+        tracing::warn!(
+            ttl_ms = config.lease.ttl.as_millis(),
+            "leases this short carry no lease token, so holders write a workload's streams with the node's own token, which a namespace set up by `felixd init` without --grant-wide-publish does not allow"
+        );
+    }
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
