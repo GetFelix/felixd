@@ -3,7 +3,7 @@
 //! streams.
 
 use anyhow::{Context, Result, bail};
-use felixd_core::grants::{self, Grouping, Policy};
+use felixd_core::grants::{self, Extras, Grouping, Policy};
 use felixd_core::names;
 use serde_json::{Value, json};
 
@@ -90,17 +90,18 @@ pub async fn ensure_cache(settings: &Settings, cache: &str, kind: StreamKind) ->
 }
 
 /// Writes every rule of [`grants::policies`] the control plane does not hold,
-/// and the node's [`grants::trim_policies`] when `grant_trim`, so running it
-/// again writes nothing. It first lists every rule and role assignment and
+/// and the node's [`grants::trim_policies`] and
+/// [`grants::wide_publish_policies`] when `extras` asks, so running it again
+/// writes nothing. It first lists every rule and role assignment and
 /// refuses, writing nothing, when a felixd role holds more than
-/// [`grants::policies`] and the trim rules give it or one principal holds two
-/// roles ([`grants::audit`]). Trim rules already held stay when `grant_trim`
-/// is off, with a warning, and so does the node's retired write on
+/// [`grants::policies`] and the opt-in rules give it or one principal holds
+/// two roles ([`grants::audit`]). Opt-in rules already held stay when not
+/// asked for, with a warning, and so does the node's retired write on
 /// `workloads` ([`grants::retired_policies`]), with a note. Needs `rbac.view` over the whole tenant, because a
 /// scope-filtered listing could hide the rule that breaks the roles apart; a
 /// token with less is refused. Also needs `rbac.policy.manage`. Assigning
 /// principals to the roles is left to an operator.
-pub async fn ensure_grants(settings: &Settings, grant_trim: bool) -> Result<()> {
+pub async fn ensure_grants(settings: &Settings, extras: Extras) -> Result<()> {
     names::validate_namespace(&settings.namespace)?;
     require_tenant_view(settings)?;
     let held: Vec<Policy> = list(settings, "rbac/policies").await?;
@@ -110,11 +111,11 @@ pub async fn ensure_grants(settings: &Settings, grant_trim: bool) -> Result<()> 
         &settings.namespace,
         &held,
         &groupings,
-        grant_trim,
+        extras,
     )
     .map_err(|why| anyhow::anyhow!("refusing to continue: {why}"))?;
     let trims = grants::trim_policies(&settings.tenant, &settings.namespace);
-    if !grant_trim && held.iter().any(|p| trims.contains(p)) {
+    if !extras.trim && held.iter().any(|p| trims.contains(p)) {
         eprintln!(
             "warning: nodes of {} can still delete history: the node role keeps a stream.trim \
              rule. Remove {} through the control plane's RBAC API to turn deletion off",
@@ -124,6 +125,16 @@ pub async fn ensure_grants(settings: &Settings, grant_trim: bool) -> Result<()> 
             } else {
                 "it"
             }
+        );
+    }
+    let wide = grants::wide_publish_policies(&settings.tenant, &settings.namespace);
+    if !extras.wide_publish && held.iter().any(|p| wide.contains(p)) {
+        eprintln!(
+            "warning: nodes of {} can still write any workload's streams with their own token: \
+             the node role keeps publish on every stream of the namespace. Once the brokers mint \
+             lease tokens and every node runs with --lease-ttl-ms of 3000 or more, remove that \
+             rule through the control plane's RBAC API, so that only a workload's holder writes it",
+            settings.namespace
         );
     }
     let retired = grants::retired_policies(&settings.tenant, &settings.namespace);
