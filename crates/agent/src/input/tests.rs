@@ -220,3 +220,41 @@ fn a_reader_passes_over_an_effect_request() {
     let record = output::encode_request(header, 2, requested).unwrap();
     assert_eq!(read("wl.up.out", 5, record), None);
 }
+
+#[test]
+fn a_response_is_given_as_a_response_and_nothing_else() {
+    use felixd_core::output::EffectId;
+    use felixd_core::response::{self, Outcome, Response};
+    let answer = Response {
+        request: EffectId {
+            header: header(3, 1),
+            epoch: 2,
+        },
+        outcome: Outcome::Timeout,
+    };
+    let record = Bytes::from(response::encode(2, &answer));
+    let step = StepInput::read("wl.wl.resp", 5, 7, Some("p:alice"), &record)
+        .unwrap()
+        .unwrap();
+    let given = step.as_input();
+    assert_eq!(given.response, Some(&answer));
+    assert_eq!(
+        (given.key, given.payload, given.publisher),
+        (None, &b""[..], None)
+    );
+    assert_eq!((given.offset, given.timestamp_micros), (5, 7));
+
+    let mut newer = response::encode(2, &answer);
+    newer[0] = 9;
+    let error = StepInput::read("wl.wl.resp", 5, 7, None, &Bytes::from(newer))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<NeedsOperator>().map(|n| n.reason),
+        Some(OperatorReason::InputUnreadable)
+    );
+    let error = StepInput::read("wl.wl.resp", 5, 7, None, &Bytes::from_static(b"\x01\x00"))
+        .err()
+        .unwrap();
+    assert!(error.downcast_ref::<Poison>().is_some(), "{error}");
+}

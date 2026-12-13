@@ -27,6 +27,10 @@
 //!   outputs the counter's new value in decimal.
 //! - `big-chunk`: outputs nothing, and every later snapshot has one chunk
 //!   larger than the host allows.
+//!
+//! An effect response is answered with one output under `out`, as text:
+//! `response:<input offset>:<index>:<epoch>:` and then `ok:<result in hex>`,
+//! `error:<code>:<detail>`, `timeout`, `unknown` or `backpressure`.
 
 use std::cell::{Cell, RefCell};
 
@@ -37,7 +41,8 @@ wit_bindgen::generate!({
 
 use exports::felixd::workload::state;
 use exports::felixd::workload::step::{
-    self, Addressed, EffectRequest, ErrorCode, Input, InputBody, Output, StepError,
+    self, Addressed, EffectRequest, EffectResponse, ErrorCode, Input, InputBody, Outcome, Output,
+    StepError,
 };
 
 thread_local! {
@@ -47,6 +52,22 @@ thread_local! {
 }
 
 struct Faulty;
+
+fn answered(response: &EffectResponse) -> Vec<u8> {
+    let id = &response.request;
+    let outcome = match &response.outcome {
+        Outcome::Ok(result) => format!("ok:{}", hex(result)),
+        Outcome::Error(error) => format!("error:{}:{}", error.code, error.detail),
+        Outcome::Timeout => "timeout".to_string(),
+        Outcome::Unknown => "unknown".to_string(),
+        Outcome::Backpressure => "backpressure".to_string(),
+    };
+    format!(
+        "response:{}:{}:{}:{outcome}",
+        id.input_offset, id.index, id.epoch
+    )
+    .into_bytes()
+}
 
 fn out(payload: Vec<u8>) -> Output {
     named("out", None, payload)
@@ -73,10 +94,9 @@ fn number(bytes: &[u8]) -> u32 {
 
 impl step::Guest for Faulty {
     fn step(input: Input) -> Result<Vec<Output>, StepError> {
-        let InputBody::Record(record) = &input.body else {
-            return Err(StepError::Poison(
-                "faulty takes no effect responses".to_string(),
-            ));
+        let record = match &input.body {
+            InputBody::Record(record) => record,
+            InputBody::Response(response) => return Ok(vec![out(answered(response))]),
         };
         let payload = record.payload.as_slice();
         let outputs = match payload {

@@ -25,8 +25,8 @@ interface step {
     /// A record from the input stream. `key` is the key it was addressed
     /// with, when it is another workload's output.
     %record(record-in),
-    /// The answer to an effect request. No version of felixd delivers one
-    /// yet (#71).
+    /// The answer to an effect request, read from the workload's response
+    /// stream (#71).
     response(effect-response),
   }
 

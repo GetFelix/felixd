@@ -493,10 +493,11 @@ A request is checked against what the workload's spec binds (#97): a kind
 that is not a versioned interface, a credential name that is not 1 to 64
 characters of `a-z`, `0-9` and `-`, or a kind or credential the spec does not
 bind breaks the contract and fails the workload. `felixd run --effect <kind>
---credential <name>` binds them ([records.md](records.md#caches)). No
-executor performs a request yet (#71): a bound request is recorded and checked
-like any output, and nothing answers it. The record a bound request becomes is
-in [records.md](records.md).
+--credential <name>` binds them ([records.md](records.md#caches)). A bound
+request is recorded and checked like any output. A response written to the
+workload's response stream is merged into its input and given to a step as
+`response` ([records.md](records.md#response-records)); no executor writes one
+yet (#71).
 
 ## Not in this version
 

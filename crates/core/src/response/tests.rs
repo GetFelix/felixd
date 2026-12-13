@@ -1,0 +1,105 @@
+use super::*;
+
+fn id() -> EffectId {
+    EffectId {
+        header: OutputHeader {
+            input_offset: 41,
+            index: 2,
+        },
+        epoch: 7,
+    }
+}
+
+fn every_outcome() -> Vec<Outcome> {
+    vec![
+        Outcome::Ok(b"200 OK".to_vec()),
+        Outcome::Ok(Vec::new()),
+        Outcome::Error {
+            code: 503,
+            detail: "unavailable".to_owned(),
+        },
+        Outcome::Timeout,
+        Outcome::Unknown,
+        Outcome::Backpressure,
+    ]
+}
+
+#[test]
+fn every_outcome_round_trips() {
+    for outcome in every_outcome() {
+        let response = Response {
+            request: id(),
+            outcome,
+        };
+        let record = encode(9, &response);
+        let decoded = decode(&record).unwrap();
+        assert_eq!(decoded.epoch(), 9);
+        assert_eq!(decoded.response(), Some(&response));
+    }
+}
+
+#[test]
+fn the_layout_is_fixed() {
+    let record = encode(
+        9,
+        &Response {
+            request: id(),
+            outcome: Outcome::Error {
+                code: 1,
+                detail: "x".to_owned(),
+            },
+        },
+    );
+    let mut want = vec![1, 0];
+    want.extend(9u64.to_be_bytes());
+    want.extend(41u64.to_be_bytes());
+    want.extend(2u32.to_be_bytes());
+    want.extend(7u64.to_be_bytes());
+    want.push(1);
+    want.extend(1u32.to_be_bytes());
+    want.push(b'x');
+    assert_eq!(record, want);
+}
+
+#[test]
+fn an_unknown_version_kind_or_outcome_is_refused() {
+    let good = encode(
+        1,
+        &Response {
+            request: id(),
+            outcome: Outcome::Timeout,
+        },
+    );
+    let mut version = good.clone();
+    version[0] = 2;
+    assert_eq!(decode(&version), Err(DecodeError::UnknownVersion(2)));
+    let mut kind = good.clone();
+    kind[1] = 1;
+    assert_eq!(decode(&kind), Err(DecodeError::UnknownKind(1)));
+    let mut outcome = good.clone();
+    *outcome.last_mut().unwrap() = 5;
+    assert_eq!(decode(&outcome), Err(DecodeError::InvalidResponse));
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert_eq!(decode(&trailing), Err(DecodeError::TrailingBytes(1)));
+    assert!(matches!(
+        decode(&good[..good.len() - 1]),
+        Err(DecodeError::Truncated { .. })
+    ));
+}
+
+#[test]
+fn an_error_detail_must_be_utf8() {
+    let mut record = encode(
+        1,
+        &Response {
+            request: id(),
+            outcome: Outcome::Error {
+                code: 1,
+                detail: "".to_owned(),
+            },
+        },
+    );
+    record.push(0xff);
+    assert_eq!(decode(&record), Err(DecodeError::InvalidResponse));
+}

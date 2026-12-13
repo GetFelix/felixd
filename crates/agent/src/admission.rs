@@ -567,6 +567,9 @@ impl Projector {
             if spec.merged() {
                 admin::ensure_stream(settings, &names::merge_stream(&id), kind).await?;
             }
+            if !spec.effects.is_empty() {
+                admin::ensure_stream(settings, &names::response_stream(&id), kind).await?;
+            }
         }
         let payload = record.encode();
         let offset = loop {

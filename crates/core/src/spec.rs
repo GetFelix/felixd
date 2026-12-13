@@ -204,9 +204,23 @@ impl WorkloadSpec {
         }
     }
 
-    /// Whether the workload has several inputs, and so a merge log.
+    /// Whether the workload steps more than one stream, and so has a merge
+    /// log: several inputs, or effects whose responses it reads.
     pub fn merged(&self) -> bool {
-        self.inputs.len() > 1
+        self.inputs.len() > 1 || !self.effects.is_empty()
+    }
+
+    /// The streams the workload steps, in the order merge entries number
+    /// them: its inputs, then its response stream when it binds effects
+    /// (#71), whose records are the answers to its requests.
+    pub fn sources(&self) -> Vec<String> {
+        let mut sources = self.inputs.clone();
+        if !self.effects.is_empty()
+            && let Some(id) = names::output_of(&self.output)
+        {
+            sources.push(names::response_stream(id));
+        }
+        sources
     }
 
     /// Why `next` cannot replace this spec on streams that already hold its
@@ -219,6 +233,15 @@ impl WorkloadSpec {
             Some(format!("it runs module {}", self.module))
         } else if self.inputs != next.inputs {
             Some(format!("it reads {}", self.inputs.join(", ")))
+        } else if self.effects.is_empty() != next.effects.is_empty() {
+            // Responses are merged in, so binding the first effect or
+            // dropping the last changes what numbers its steps.
+            Some(if self.effects.is_empty() {
+                "it binds no effects, and binding some merges its responses into the input"
+                    .to_owned()
+            } else {
+                "it binds effects, whose responses are merged into the input".to_owned()
+            })
         } else if !next.upgrades.starts_with(&self.upgrades) {
             // Inputs from an upgrade on ran its module, and a snapshot past
             // it holds that module's state.

@@ -13,6 +13,7 @@ fn step(workload: &mut Workload, offset: u64) {
             key: None,
             payload: &[],
             publisher: None,
+            response: None,
         })
         .unwrap();
 }

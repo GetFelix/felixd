@@ -449,8 +449,16 @@ fn effects_are_written_only_when_bound_and_read_in_one_order() {
     );
     assert_eq!(WorkloadSpec::decode(json.as_bytes()), Ok(bound.clone()));
     assert_eq!(bound.runs_under().effects, bound.effects);
-    // Bound effects are not history: a spec may change them like limits.
-    assert_eq!(spec().conflicts_with_history(&bound), None);
+    // Responses are merged in, so binding the first effect is history; a
+    // spec that binds some may change which, like limits.
+    assert!(spec().conflicts_with_history(&bound).is_some());
+    assert!(bound.conflicts_with_history(&spec()).is_some());
+    let mut fewer = bound.clone();
+    fewer.effects.kinds.pop_first();
+    assert_eq!(bound.conflicts_with_history(&fewer), None);
+    assert!(bound.merged());
+    assert_eq!(bound.sources(), ["sensors", "wl.temp.resp"]);
+    assert_eq!(spec().sources(), ["sensors"]);
 }
 
 #[test]

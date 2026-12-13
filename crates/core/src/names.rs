@@ -127,6 +127,20 @@ pub fn merge_stream(id: &str) -> String {
     format!("wl.{id}.merge")
 }
 
+/// The stream a workload's effect responses go on ([`crate::response`]),
+/// merged into its input.
+pub fn response_stream(id: &str) -> String {
+    format!("wl.{id}.resp")
+}
+
+/// Whether `stream` is a workload's response stream, by its name.
+pub fn is_response_stream(stream: &str) -> bool {
+    stream
+        .strip_prefix("wl.")
+        .and_then(|s| s.strip_suffix(".resp"))
+        .is_some_and(|id| validate_id(id).is_ok())
+}
+
 /// The stream a workload's holders record who placed each claim on
 /// ([`crate::placement::PlacementRecord`]).
 pub fn placed_stream(id: &str) -> String {

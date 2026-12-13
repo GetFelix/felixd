@@ -191,7 +191,7 @@ async fn check_one(
             check_merge(
                 felix,
                 feed.stream(),
-                &spec.inputs,
+                &spec.sources(),
                 complete,
                 start.map(|h| h.input_offset),
             )

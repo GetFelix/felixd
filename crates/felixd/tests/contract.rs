@@ -15,7 +15,8 @@ use common::{
 };
 use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_core::class::OperatorReason;
-use felixd_core::output::{self, OutputHeader, Record, Rejected};
+use felixd_core::output::{self, EffectId, OutputHeader, Record, Rejected};
+use felixd_core::response::{self, Outcome, Response};
 use felixd_core::snapshot::{self, ChunkRef, Manifest, SnapshotHeader, Taken};
 use felixd_core::spec::{Limits, WorkloadSpec, WorkloadState};
 use felixd_core::{module, names};
@@ -135,6 +136,74 @@ async fn a_request_the_spec_binds_is_recorded_and_checked_after_a_takeover() {
         )]
     );
     assert_eq!(t.spec().await.state, WorkloadState::Running);
+    diff_passes(&t, ID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_is_merged_into_the_input_and_replays() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1000",
+            "--effect",
+            "felixd:http/fetch@0.1.0",
+        ],
+    )
+    .await;
+    let mut first = t.start_agent();
+    t.publish_all(INPUT, inputs(&["a", "request"])).await;
+    produced(&t, OUTPUT, 2).await;
+    let request = t
+        .outputs(OUTPUT)
+        .await
+        .into_iter()
+        .find_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Request(written, _)) => Some(EffectId {
+                header: written.header,
+                epoch: written.epoch,
+            }),
+            _ => None,
+        })
+        .expect("the request is on the output stream");
+    // Written here as an executor would. Steps are numbered by the merge
+    // log once responses are merged in.
+    let answer = response::encode(
+        request.epoch,
+        &Response {
+            request,
+            outcome: Outcome::Ok(b"200".to_vec()),
+        },
+    );
+    t.publish_all(&names::response_stream(ID), [answer]).await;
+    produced(&t, OUTPUT, 3).await;
+    first.kill();
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 4).await;
+    let payloads: Vec<Vec<u8>> = t
+        .outputs(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Output(_, addressed)) => Some(addressed.payload.to_vec()),
+            _ => None,
+        })
+        .collect();
+    let want = format!(
+        "response:{}:{}:{}:ok:323030",
+        request.header.input_offset, request.header.index, request.epoch
+    );
+    assert_eq!(
+        payloads,
+        [b"a".to_vec(), want.into_bytes(), b"b".to_vec()],
+        "the outputs"
+    );
+    assert!(
+        t.read_all(&names::merge_stream(ID)).await.len() >= 4,
+        "the merge log numbers the steps"
+    );
     diff_passes(&t, ID);
 }
 

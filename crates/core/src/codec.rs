@@ -17,6 +17,8 @@ pub enum DecodeError {
     InvalidName,
     #[error("effect request's kind or credential name does not follow the rules")]
     InvalidRequest,
+    #[error("effect response has an unknown outcome or an error detail that is not UTF-8")]
+    InvalidResponse,
     #[error("key flag is {0}, not 0 or 1")]
     InvalidKeyFlag(u8),
     #[error("rejection has index {0}, not 0")]

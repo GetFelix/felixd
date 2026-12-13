@@ -622,6 +622,7 @@ pub(crate) fn input(offset: u64, timestamp_micros: u64, payload: &[u8]) -> Input
         key: None,
         payload,
         publisher: None,
+        response: None,
     }
 }
 

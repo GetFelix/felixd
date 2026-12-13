@@ -2732,9 +2732,13 @@ kinds and credential names it binds, set with `felixd run --effect` and
 the binding of the spec that step ran under, as they do limits. Admission
 allows only the kinds and credentials its policy lists, none by default, and
 rejects the rest as `effect_not_allowed`. The binding is not taken from the
-component's WIT yet: the operator names it. Not built: executors, the response
-stream and its merge into the input, `unknown`, and the outstanding-request
-bound.
+component's WIT yet: the operator names it. Built (#71, second part): the
+response stream. A spec that binds effects has `wl.<id>.resp`, merged into its
+input after its inputs through the merge log, so a response is a step like any
+input record, numbered, checked and replayed by its merge entry, and a replay
+reads the recorded response. Not built: executors, so nothing writes a
+response yet; dropping a second response to the same request; `unknown`; the
+outstanding-request bound; and deleting the response stream's head.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P
