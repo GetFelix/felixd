@@ -15,7 +15,7 @@ use crate::names;
 use crate::output::{self, OutputHeader, Record};
 use crate::placement::PlacementRecord;
 use crate::snapshot::{self, SnapshotHeader};
-use crate::spec::{Limits, WorkloadSpec};
+use crate::spec::{RunsUnder, WorkloadSpec};
 
 /// One output or rejection a replay produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -828,8 +828,8 @@ pub fn specs_applied<'a>(
 
 /// What a check or replay of an output stream runs: the spec it was written
 /// under, which is the first claim's when that names one and `cached`, the
-/// `workloads` value, otherwise; and the limits each input ran under, as
-/// `(first input, limits)`. `claimed` holds the spec record of every spec
+/// `workloads` value, otherwise; and the limits and effects each input ran
+/// under, as `(first input, runs under)`. `claimed` holds the spec record of every spec
 /// the claims name ([`specs_claimed`]). A needs-operator or degraded record
 /// before the first claim ran nothing and is passed over. A claim whose spec has another module
 /// or input than the first claim's was refused by its owner and is passed
@@ -839,7 +839,7 @@ pub fn judged_under<'a, R>(
     cached: &WorkloadSpec,
     claimed: &HashMap<u64, WorkloadSpec>,
     records: R,
-) -> (WorkloadSpec, Vec<(u64, Limits)>)
+) -> (WorkloadSpec, Vec<(u64, RunsUnder)>)
 where
     R: IntoIterator<Item = &'a [u8]> + Clone,
 {
@@ -854,7 +854,7 @@ pub fn judged_from<'a>(
     claimed: &HashMap<u64, WorkloadSpec>,
     lineage: Option<u64>,
     records: impl IntoIterator<Item = &'a [u8]>,
-) -> (WorkloadSpec, Vec<(u64, Limits)>) {
+) -> (WorkloadSpec, Vec<(u64, RunsUnder)>) {
     let lineage = lineage
         .and_then(|spec| claimed.get(&spec).cloned())
         .unwrap_or_else(|| cached.clone());
@@ -872,7 +872,7 @@ pub fn judged_from<'a>(
     }
     let limits = applied
         .into_iter()
-        .map(|(from, spec)| (from, claimed[&spec].limits))
+        .map(|(from, spec)| (from, claimed[&spec].runs_under()))
         .collect();
     (lineage, limits)
 }

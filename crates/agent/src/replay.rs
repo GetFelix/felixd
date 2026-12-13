@@ -11,7 +11,7 @@ use felixd_core::names;
 use felixd_core::output;
 use felixd_core::replay::{self, Divergence, Initial, Recorded, Start};
 use felixd_core::snapshot::SnapshotHeader;
-use felixd_core::spec::{Limits, WorkloadSpec};
+use felixd_core::spec::{RunsUnder, WorkloadSpec};
 use felixd_runtime::{Runtime, Workload};
 
 use crate::check::{judged, module_bytes, read_held};
@@ -262,7 +262,8 @@ async fn start(
             Some(module) => candidate(felix, module).await?,
             None => (recorded.clone(), module_bytes(felix, &recorded).await?),
         };
-        let workload = rt.load(&bytes, spec.limits).map_err(|e| anyhow!("{e}"))?;
+        let mut workload = rt.load(&bytes, spec.limits).map_err(|e| anyhow!("{e}"))?;
+        workload.set_effects(spec.effects.clone());
         Ok::<_, anyhow::Error>((workload, hash, bytes, recorded))
     };
     if from_start {
@@ -408,12 +409,12 @@ async fn unreadable(felix: &Felix, module: &str, candidate: &[u8]) -> Result<Opt
 
 /// Runs the steps at offsets `from..end` of `feed` through `workload`,
 /// handing each step's offset and outputs to `each`, and stops at the first
-/// step `each` returns something for. `limits` are `(first input, limits)`
-/// changes, as [`judged`] gives them.
+/// step `each` returns something for. `limits` are `(first input, runs
+/// under)` changes, as [`judged`] gives them.
 async fn run_inputs<T>(
     feed: &mut Feed<'_>,
     (workload, upgrades): (&mut Workload, &mut Upgrades),
-    limits: &[(u64, Limits)],
+    limits: &[(u64, RunsUnder)],
     from: u64,
     end: u64,
     mut each: impl FnMut(u64, &[Produced]) -> Option<T>,
@@ -424,7 +425,7 @@ async fn run_inputs<T>(
         let (page, after) = feed.page(next, end).await?;
         for step in page {
             while let Some((_, applied)) = limits.next_if(|(at, _)| *at <= step.at) {
-                workload.set_limits(*applied);
+                workload.run_under(applied);
             }
             upgrades.reach(workload, step.at)?;
             let Some(input) = step.input? else {

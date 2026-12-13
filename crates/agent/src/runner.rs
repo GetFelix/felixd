@@ -580,6 +580,9 @@ async fn run(
             .instantiate(&compiled, spec.limits)
             .map_err(poison)?,
     );
+    if let Some(workload) = &mut workload {
+        workload.set_effects(spec.effects.clone());
+    }
     let mut upgrades = spec.upgrades_after(taken).to_vec();
     upgrades.reverse();
     match &merge {
@@ -1161,6 +1164,9 @@ impl Steps<'_> {
                 .instantiate(&compiled, self.spec.limits)
                 .map_err(poison)?,
         );
+        if let Some(next) = &mut next {
+            next.set_effects(self.spec.effects.clone());
+        }
         blocking(&self.modules.calls, &mut next, move |w| {
             let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
             w.restore(&chunks)

@@ -1,12 +1,10 @@
-use std::collections::BTreeSet;
-
 use felixd_core::output::{Requested, validate_name, validate_request};
 use felixd_core::snapshot::{MAX_CHUNK_BYTES, MAX_CHUNKS};
 use thiserror::Error;
 use wasmtime::{Store, StoreLimits, Trap};
 
-use crate::Limits;
 use crate::bindings::Guest;
+use crate::{Effects, Limits, RunsUnder};
 
 /// A loaded workload. Calls take `&mut self`, so they never overlap.
 pub struct Workload {
@@ -15,17 +13,6 @@ pub struct Workload {
     limits: Limits,
     effects: Effects,
     failure: Option<Failure>,
-}
-
-/// The effect kinds and credential names a workload's spec binds (#97). A
-/// step that asks for another kind, or names another credential, breaks the
-/// contract and fails the workload, so a replay under the same spec fails
-/// the same way. None are bound unless the caller says so.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Effects {
-    /// Versioned interfaces, such as `felixd:http/fetch@0.1.0`.
-    pub kinds: BTreeSet<String>,
-    pub credentials: BTreeSet<String>,
 }
 
 /// One input record and where it sits in the input. Every field comes from
@@ -170,6 +157,13 @@ impl Workload {
         self.effects = effects;
     }
 
+    /// Runs later calls under a spec's limits and effects, as
+    /// [`Workload::set_limits`] and [`Workload::set_effects`].
+    pub fn run_under(&mut self, under: &RunsUnder) {
+        self.set_limits(under.limits);
+        self.set_effects(under.effects.clone());
+    }
+
     /// Runs later calls under `limits`, for a replay that crosses a spec
     /// change. Memory already grown stays; only growth past it is refused.
     pub fn set_limits(&mut self, limits: Limits) {
@@ -180,6 +174,11 @@ impl Workload {
     /// The limits later calls run under.
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// The effect kinds and credentials later steps may ask for.
+    pub fn effects(&self) -> &Effects {
+        &self.effects
     }
 
     /// The reason the workload was stopped, if it was.

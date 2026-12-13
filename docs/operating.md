@@ -437,6 +437,13 @@ stopped; run it again, with `--keep-snapshots`, to trim it.
 Builds after 0.1.0-preview.1 leave a workload alone when they meet a record from a newer build,
 instead of failing it. Upgrade every node before you rely on a feature of the new build.
 
+Upgrade every node, and admission's module, before you run a workload with `--effect` or
+`--credential` (#97). An older node reads the spec without its binding, so the workload's first
+effect request fails it there. An older admission accepts the spec without the binding and
+records that, so the workload runs unbound; `felixd run` sees the accepted spec differ from the
+one it asked for and exits with an error saying so. Upgrade admission and submit again. Admission's default policy allows no effects: list the kinds and credentials
+a deployment allows in its `Policy` ([workloads/admission](../workloads/admission/README.md)).
+
 Nodes no longer write `failed` into a workload's spec (#238): the failure stays on its output
 stream, where every build finds it. An older node still writes `failed` there, and every build reads
 it, so a cluster mid-upgrade agrees on what failed. That write needs the node role's old grant on

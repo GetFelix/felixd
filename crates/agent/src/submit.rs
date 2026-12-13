@@ -5,8 +5,8 @@ use felix_client::ConditionalWrite;
 use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
-    DEFAULT_SNAPSHOT_EVERY, Group, Limits, RestartIntensity, SpecRecord, Upgrade, WorkloadSpec,
-    WorkloadState, validate_group, validate_inputs,
+    DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SpecRecord, Upgrade,
+    WorkloadSpec, WorkloadState, validate_group, validate_inputs,
 };
 use felixd_core::{module, names};
 use felixd_runtime::Runtime;
@@ -68,6 +68,10 @@ pub struct Named {
     pub snapshot_fuel: Option<u64>,
     /// Workloads placed together with this one or not at all.
     pub group: Option<Group>,
+    /// The effect kinds and credentials the workload may name in its
+    /// requests. Named means the whole set: an upgrade that names it
+    /// replaces the spec's, one that does not keeps it.
+    pub effects: Option<Effects>,
 }
 
 /// The settings a spec gets from a submission.
@@ -79,6 +83,7 @@ pub struct Resolved {
     pub restart_intensity: Option<RestartIntensity>,
     pub limits: Limits,
     pub group: Option<Group>,
+    pub effects: Effects,
 }
 
 impl Named {
@@ -107,6 +112,11 @@ impl Named {
                 .group
                 .clone()
                 .or_else(|| kept.and_then(|k| k.group.clone())),
+            effects: self
+                .effects
+                .clone()
+                .or_else(|| kept.map(|k| k.effects.clone()))
+                .unwrap_or_default(),
         }
     }
 }
@@ -142,6 +152,9 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     }
     if named.restart_intensity.is_some_and(|r| r.window_ms == 0) {
         bail!("the restart intensity window must be at least 1 ms");
+    }
+    if let Some(effects) = &named.effects {
+        effects.validate()?;
     }
     let kind = StreamKind {
         replication_factor: submission.replication_factor,
@@ -194,6 +207,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         group: settings.group,
         limits: settings.limits,
         failure: None,
+        effects: settings.effects,
         record: None,
     };
     // A new workload has nothing to conflict with, and its streams, just

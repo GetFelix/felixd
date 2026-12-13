@@ -130,6 +130,9 @@ pub enum Reason {
     NoRequester,
     /// The policy lists who may ask, and the requester is not on it.
     NotPermitted,
+    /// The spec binds an effect kind or a credential the policy does not
+    /// allow (#97).
+    EffectNotAllowed,
     /// A reason a newer build wrote. Readers of an older build see the
     /// rejection and not an error.
     #[serde(other)]
@@ -149,6 +152,7 @@ impl Reason {
             Reason::ModuleTooLarge => 7,
             Reason::NoRequester => 8,
             Reason::NotPermitted => 9,
+            Reason::EffectNotAllowed => 10,
             Reason::Unknown => 0,
         }
     }
@@ -166,6 +170,7 @@ impl std::fmt::Display for Reason {
             Reason::ModuleTooLarge => "module_too_large",
             Reason::NoRequester => "no_requester",
             Reason::NotPermitted => "not_permitted",
+            Reason::EffectNotAllowed => "effect_not_allowed",
             Reason::Unknown => "unknown",
         })
     }
@@ -211,6 +216,12 @@ pub struct Policy {
     /// means any requester the broker recorded; the intake stream's publish
     /// grant already limits who can publish at all.
     pub requesters: &'static [&'static str],
+    /// The effect kinds a spec may bind. Empty allows none, so an admission
+    /// built before effects existed, and one that names none, admit no
+    /// workload that asks for effects.
+    pub effect_kinds: &'static [&'static str],
+    /// The credential names a spec may bind. Empty allows none.
+    pub credentials: &'static [&'static str],
 }
 
 impl Default for Policy {
@@ -223,6 +234,8 @@ impl Default for Policy {
             max_module_bytes: module::MAX_MODULE_BYTES,
             max_replication_factor: 7,
             requesters: &[],
+            effect_kinds: &[],
+            credentials: &[],
         }
     }
 }
@@ -360,6 +373,25 @@ fn check(
     }
     if let Some(why) = module::size_problem(request.module_bytes, policy.max_module_bytes) {
         return Err((Reason::ModuleTooLarge, why));
+    }
+    spec.effects
+        .validate()
+        .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+    for kind in &spec.effects.kinds {
+        if !policy.effect_kinds.contains(&kind.as_str()) {
+            return Err((
+                Reason::EffectNotAllowed,
+                format!("the policy does not allow {kind} effects"),
+            ));
+        }
+    }
+    for credential in &spec.effects.credentials {
+        if !policy.credentials.contains(&credential.as_str()) {
+            return Err((
+                Reason::EffectNotAllowed,
+                format!("the policy does not allow the credential {credential}"),
+            ));
+        }
     }
     Ok(())
 }

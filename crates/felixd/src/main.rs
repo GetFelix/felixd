@@ -19,7 +19,9 @@ use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, submit};
 use felixd_core::lease::LeaseTiming;
 use felixd_core::placement::{self, FirstClaimWins};
-use felixd_core::spec::{Group, RestartIntensity, WorkloadSpec, WorkloadState, validate_group};
+use felixd_core::spec::{
+    Effects, Group, RestartIntensity, WorkloadSpec, WorkloadState, validate_group,
+};
 use felixd_core::{module, names};
 use felixd_runtime::Runtime;
 
@@ -325,6 +327,18 @@ enum Command {
         /// `--group-bound-ms`, then runs wherever it is claimed.
         #[arg(long, value_parser = parse_group)]
         group: Option<Group>,
+        /// Let the workload request this kind of effect, a versioned
+        /// interface such as `felixd:http/fetch@0.1.0`. Repeat it for more
+        /// kinds. A step that requests a kind its spec does not bind fails
+        /// the workload. Admission refuses kinds its policy does not allow.
+        /// Upgrade every node and admission before binding any: an older
+        /// build drops the binding (#97).
+        #[arg(long = "effect", value_name = "KIND")]
+        effects: Vec<String>,
+        /// Let the workload's requests name this credential, which the
+        /// executor resolves; never a secret itself. Repeat it for more.
+        #[arg(long = "credential", value_name = "NAME")]
+        credentials: Vec<String>,
         /// Replicas of felixd's caches and the workload's output and snapshot
         /// streams. More than one makes them `Quorum`. Use 1 against a single
         /// broker. Caches that already exist keep their replicas.
@@ -596,6 +610,8 @@ async fn main() -> Result<()> {
             max_memory,
             snapshot_fuel,
             group,
+            effects,
+            credentials,
             replication_factor,
             wait_secs,
             upgrade_at,
@@ -624,7 +640,16 @@ async fn main() -> Result<()> {
                 max_memory_bytes: max_memory,
                 snapshot_fuel,
                 group,
+                // Either flag names the whole set; an upgrade with neither
+                // keeps the spec's.
+                effects: (!effects.is_empty() || !credentials.is_empty()).then(|| Effects {
+                    kinds: effects.into_iter().collect(),
+                    credentials: credentials.into_iter().collect(),
+                }),
             };
+            if let Some(effects) = &named.effects {
+                effects.validate()?;
+            }
             if !names::is_system(&id) && upgrade_at.is_none() {
                 let felix = Felix::connect(&settings).await?;
                 if admission::runs(&felix).await? {
@@ -641,6 +666,7 @@ async fn main() -> Result<()> {
                     spec.restart_intensity = settings.restart_intensity;
                     spec.limits = settings.limits;
                     spec.group = settings.group;
+                    spec.effects = settings.effects;
                     let within = Duration::from_secs(wait_secs);
                     let submitted =
                         admission::request(&felix, &id, bytes, spec, replication_factor, within)

@@ -2,6 +2,8 @@
 //! `workloads` cache holds the latest one per workload with the offset of
 //! the record it came from, plus the state an owner writes.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::class::{ErrorClass, Failure};
@@ -62,6 +64,11 @@ pub struct WorkloadSpec {
     /// the same step.
     #[serde(default)]
     pub limits: Limits,
+    /// The effect kinds a step may ask for and the credentials it may name
+    /// (#97). In the spec, like the limits, so every node and every replay
+    /// fails the same request the same way.
+    #[serde(default, skip_serializing_if = "Effects::is_empty")]
+    pub effects: Effects,
     /// Why the workload failed. Set with [`WorkloadState::Failed`], which
     /// only builds before #238 write: a failure now stays on the output
     /// stream.
@@ -96,6 +103,49 @@ pub struct RestartIntensity {
     /// By the append times of the claim records, so every node measures the
     /// same window. At least 1.
     pub window_ms: u64,
+}
+
+/// The effect kinds and credential names a workload's spec binds (#97). A
+/// step that asks for another kind, or names another credential, breaks the
+/// contract and fails the workload. Sets, so a spec has one form whatever
+/// order they were named in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Effects {
+    /// Versioned interfaces, such as `felixd:http/fetch@0.1.0`
+    /// ([`crate::output::validate_effect_kind`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub kinds: BTreeSet<String>,
+    /// Names an executor resolves, never secrets: 1 to 64 characters of
+    /// `a-z`, `0-9` and `-`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub credentials: BTreeSet<String>,
+}
+
+impl Effects {
+    /// Binds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && self.credentials.is_empty()
+    }
+
+    /// Checks every kind and credential name.
+    pub fn validate(&self) -> Result<(), crate::output::InvalidRequest> {
+        for kind in &self.kinds {
+            crate::output::validate_effect_kind(kind)?;
+        }
+        for credential in &self.credentials {
+            crate::names::validate_id(credential)
+                .map_err(|_| crate::output::InvalidRequest::Credential)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a spec sets that a step runs under, which a check or replay applies
+/// from the input each spec took over at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunsUnder {
+    pub limits: Limits,
+    pub effects: Effects,
 }
 
 /// What a workload may use.
@@ -146,6 +196,14 @@ fn default_snapshot_every() -> u64 {
 }
 
 impl WorkloadSpec {
+    /// The limits and effects a step of this spec runs under.
+    pub fn runs_under(&self) -> RunsUnder {
+        RunsUnder {
+            limits: self.limits,
+            effects: self.effects.clone(),
+        }
+    }
+
     /// Whether the workload has several inputs, and so a merge log.
     pub fn merged(&self) -> bool {
         self.inputs.len() > 1

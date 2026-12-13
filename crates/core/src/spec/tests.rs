@@ -19,6 +19,7 @@ fn spec() -> WorkloadSpec {
             snapshot_fuel: 5000,
         },
         failure: None,
+        effects: Default::default(),
         record: None,
     }
 }
@@ -430,4 +431,35 @@ fn a_group_is_two_or_more_sorted_members_one_of_them_the_workload() {
         validate_group("a", &group("g", &["a", names::SCHEDULER])),
         Err(InvalidGroup::System(names::SCHEDULER.into()))
     );
+}
+
+#[test]
+fn effects_are_written_only_when_bound_and_read_in_one_order() {
+    let mut bound = spec();
+    bound.effects = Effects {
+        kinds: ["felixd:mail/send@0.1.0", "felixd:http/fetch@0.1.0"]
+            .map(str::to_owned)
+            .into(),
+        credentials: ["github".to_owned()].into(),
+    };
+    let json = String::from_utf8(bound.encode()).unwrap();
+    assert!(
+        json.contains(r#""effects":{"kinds":["felixd:http/fetch@0.1.0","felixd:mail/send@0.1.0"],"credentials":["github"]}"#),
+        "{json}"
+    );
+    assert_eq!(WorkloadSpec::decode(json.as_bytes()), Ok(bound.clone()));
+    assert_eq!(bound.runs_under().effects, bound.effects);
+    // Bound effects are not history: a spec may change them like limits.
+    assert_eq!(spec().conflicts_with_history(&bound), None);
+}
+
+#[test]
+fn effects_are_checked_by_name() {
+    let mut effects = Effects::default();
+    assert!(effects.validate().is_ok());
+    effects.kinds.insert("http".to_owned());
+    assert!(effects.validate().is_err());
+    effects.kinds = ["felixd:http/fetch@0.1.0".to_owned()].into();
+    effects.credentials.insert("Not A Name".to_owned());
+    assert!(effects.validate().is_err());
 }

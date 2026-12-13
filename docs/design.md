@@ -2726,10 +2726,15 @@ Built (#71, first part): the request record. A request is an output of kind
 compared like any output by `felixd check`, `replay --diff` and a new owner,
 and passed over by a workload that reads the stream. The runtime checks a
 request's kind and credential against what the caller binds and fails the
-workload otherwise. Not built: binding kinds and credentials in the spec
-(#97), so nothing is bound and every request still fails the workload;
-executors, the response stream and its merge into the input, `unknown`, and
-the outstanding-request bound.
+workload otherwise. Built (#97): the binding. A spec's `effects` lists the
+kinds and credential names it binds, set with `felixd run --effect` and
+`--credential`; every node, `felixd check` and `replay` run each step under
+the binding of the spec that step ran under, as they do limits. Admission
+allows only the kinds and credentials its policy lists, none by default, and
+rejects the rest as `effect_not_allowed`. The binding is not taken from the
+component's WIT yet: the operator names it. Not built: executors, the response
+stream and its merge into the input, `unknown`, and the outstanding-request
+bound.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P

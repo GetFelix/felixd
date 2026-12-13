@@ -709,7 +709,18 @@ pub async fn request(
             reason,
             detail,
         }),
-        Outcome::Accepted { .. } => {
+        Outcome::Accepted { spec, .. } => {
+            // An admission module older than this build decodes the request
+            // without the settings it does not know, such as bound effects
+            // (#97), and accepts what it read. Its projector records that.
+            if spec != request.spec {
+                bail!(
+                    "admission accepted the request at {decisions}:{decision_at} as a spec that \
+                     leaves out settings this one asks for; its module is older than this \
+                     build. Upgrade admission's module, then submit again; until then the \
+                     workload runs without them"
+                );
+            }
             let (found, record) = wait_for(felix, names::SPECS, specs_from, deadline, |payload| {
                 SpecRecord::decode(payload)
                     .ok()
@@ -782,6 +793,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         group: None,
         limits: felixd_core::spec::Limits::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     }
 }

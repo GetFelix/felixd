@@ -1,4 +1,6 @@
-use felixd_core::spec::{DEFAULT_SNAPSHOT_EVERY, Group, Limits, RestartIntensity, WorkloadSpec};
+use felixd_core::spec::{
+    DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, WorkloadSpec,
+};
 
 use super::Named;
 use crate::admission;
@@ -21,6 +23,10 @@ fn kept() -> WorkloadSpec {
         name: "pair".to_owned(),
         members: vec!["counter".to_owned(), "other".to_owned()],
     });
+    spec.effects = Effects {
+        kinds: ["felixd:http/fetch@0.1.0".to_owned()].into(),
+        credentials: ["github".to_owned()].into(),
+    };
     spec
 }
 
@@ -33,6 +39,7 @@ fn a_run_with_nothing_to_keep_takes_the_defaults_for_what_it_leaves_out() {
     assert_eq!(settings.restart_intensity, None);
     assert_eq!(settings.limits, Limits::default());
     assert_eq!(settings.group, None);
+    assert!(settings.effects.is_empty());
 }
 
 #[test]
@@ -45,6 +52,7 @@ fn an_upgrade_that_names_nothing_keeps_every_setting_of_the_spec_it_replaces() {
     assert_eq!(settings.restart_intensity, kept.restart_intensity);
     assert_eq!(settings.limits, kept.limits);
     assert_eq!(settings.group, kept.group);
+    assert_eq!(settings.effects, kept.effects);
 }
 
 #[test]
@@ -65,4 +73,19 @@ fn a_setting_named_on_an_upgrade_replaces_only_that_setting() {
             ..kept.limits
         }
     );
+}
+
+#[test]
+fn effects_named_on_an_upgrade_replace_the_whole_set() {
+    let kept = kept();
+    let named = Named {
+        effects: Some(Effects {
+            kinds: ["felixd:mail/send@0.1.0".to_owned()].into(),
+            credentials: Default::default(),
+        }),
+        ..Named::default()
+    };
+    let settings = named.over(Some(&kept));
+    assert_eq!(settings.effects, named.effects.unwrap());
+    assert_eq!(settings.limits, kept.limits);
 }

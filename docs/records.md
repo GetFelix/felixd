@@ -419,8 +419,10 @@ requesters were recorded, which read the same way:
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
-  `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request) and
-  `not_permitted` (9, the policy lists who may ask and the requester is not on it).
+  `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
+  `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
+  `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list).
+  A reader of an older build reads a reason it does not know as a rejection with code 0.
 
 Every request gets exactly one decision. A reader refuses another format.
 
@@ -513,7 +515,10 @@ a build and still reads.
   `snapshot_every_ms` (absent unless set), `keep_snapshots` (absent unless set: keep every snapshot), `state` (`running`, `stopped` or `failed`) and `limits`, with `fuel_per_call` (default 50,000,000),
   `max_memory_bytes` (default 64 MiB) and `snapshot_fuel` (default 500,000,000, for a whole
   snapshot or restore; a snapshot that runs out is skipped, a restore that runs out
-needs an operator). A spec without `limits` gets the defaults. A failed spec
+needs an operator). A spec without `limits` gets the defaults. A spec that binds effects has
+  `effects`, with `kinds`, a sorted list of versioned interfaces such as `felixd:http/fetch@0.1.0`,
+  and `credentials`, a sorted list of names, each left out when empty; a spec that binds none
+  has no `effects` and reads and compares as it did before (#97). A failed spec
   also has `failure`: `class` (`transient`, `needs-operator` or `poison`) and `detail`. A
   `failure` that is a string is from an older build and reads as poison. The cache value also has `record`, the `sys.specs` offset of the spec record
   it comes from. An agent runs a spec only when that record says the same, state aside, and leaves

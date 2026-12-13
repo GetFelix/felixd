@@ -20,7 +20,9 @@ it: `felixd init` writes it.
 - **Policy:** the request has a recorded requester (a request with none is rejected as
   `no_requester`, so admission fails closed; an empty name counts as none), and the requester is on the policy's list when it has
   one (`Policy::requesters`, empty by default, so any recorded requester; another is rejected as
-  `not_permitted`). The id is valid and not a system workload's (`admission`, `scheduler`), whose specs
+  `not_permitted`). A spec binds only the effect kinds and credentials the policy lists
+  (`Policy::effect_kinds` and `Policy::credentials`, both empty by default, so a spec that binds
+  any is rejected as `effect_not_allowed`). The id is valid and not a system workload's (`admission`, `scheduler`), whose specs
   only an operator writes; the inputs are 1 to 64 different streams, none of them a `sys.` stream
   or one of admission's own; the output stream is `wl.<id>.out`; the
   state is `running` or `stopped`; snapshot settings are at least 1; fuel per call is at most ten
