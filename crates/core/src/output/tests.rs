@@ -368,7 +368,7 @@ fn a_reader_of_another_stream_passes_over_a_marker_with_an_unknown_code() {
 #[test]
 fn a_reader_of_another_stream_refuses_an_unknown_version_or_kind() {
     let mut kind = encode_claim(1, "node");
-    kind[1] = 11;
+    kind[1] = 12;
     for record in [vec![9, 0], kind] {
         assert!(addressed_to(&record, "out").is_err(), "{record:?}");
         assert!(!passed_over(&record, "out"), "{record:?}");
@@ -382,10 +382,10 @@ fn an_unknown_version_or_kind_is_refused() {
     record[0] = 5;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(5)));
     record[0] = 4;
-    record[1] = 11;
-    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(11)));
-    // A trim, degraded, divergence or request record is version 4 only.
-    for kind in [7, 8, 9, 10] {
+    record[1] = 12;
+    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(12)));
+    // A trim, degraded, divergence, request or host trap record is version 4 only.
+    for kind in [7, 8, 9, 10, 11] {
         record[0] = 3;
         record[1] = kind;
         assert_eq!(decode(&record), Err(DecodeError::UnknownKind(kind)));
@@ -1096,4 +1096,80 @@ fn effect_kinds_and_credentials_are_checked() {
     let mut record = encode_request(h(0, 0), 1, fetch(None)).unwrap();
     record[23] = b'F';
     assert_eq!(decode(&record), Err(DecodeError::InvalidRequest));
+}
+
+#[test]
+fn a_host_trap_record_round_trips_and_holds_no_output() {
+    let record = encode_host_trap(3, 40, 17, "node-a", "wasm trap: call stack exhausted");
+    let mut want = vec![4, 11];
+    want.extend(3u64.to_be_bytes());
+    want.extend(40u64.to_be_bytes());
+    want.extend(17u64.to_be_bytes());
+    want.push(6);
+    want.extend(b"node-a");
+    want.extend(b"wasm trap: call stack exhausted");
+    assert_eq!(record, want);
+    let decoded = decode(&record).unwrap();
+    assert_eq!(
+        decoded,
+        Record::HostTrap {
+            epoch: 3,
+            spec: 40,
+            step: 17,
+            node: b"node-a",
+            detail: b"wasm trap: call stack exhausted",
+        }
+    );
+    assert_eq!(decoded.epoch(), 3);
+    assert_eq!(decoded.written(), None);
+    assert_eq!(decoded.output(), None);
+    assert_eq!(decoded.host_trap_at(40, 17), Some(&b"node-a"[..]));
+    assert_eq!(decoded.host_trap_at(40, 18), None);
+    assert_eq!(decoded.host_trap_at(41, 17), None);
+    // It is not a degraded record, which a claimer reads as being stuck.
+    assert_eq!(decoded.degraded_under(40), None);
+    assert!(decoded.precedes_claims());
+    assert!(is_marker(&record));
+    assert!(passed_over(&record, DEFAULT_NAME));
+    assert!(!same_output(&record, &record));
+    assert_eq!(host_trap_spec_of(&record), Some(40));
+    assert_eq!(degraded_spec_of(&record), None);
+    assert_eq!(
+        host_trap_spec_of(&encode_degraded(3, 40, ErrorClass::Transient, "n", "")),
+        None
+    );
+    assert!(matches!(
+        decode(&record[..26]),
+        Err(DecodeError::Truncated { .. })
+    ));
+}
+
+#[test]
+fn a_long_node_id_in_a_host_trap_record_is_cut_at_a_character_boundary() {
+    let node = "é".repeat(200);
+    let record = encode_host_trap(1, 2, 3, &node, "x");
+    let Ok(Record::HostTrap {
+        node: found,
+        detail,
+        ..
+    }) = decode(&record)
+    else {
+        panic!("a host trap record");
+    };
+    assert_eq!(found.len(), 254);
+    assert!(std::str::from_utf8(found).is_ok());
+    assert_eq!(detail, b"x");
+}
+
+#[test]
+fn a_host_trap_record_is_passed_over_by_reconcile_unless_a_later_owner_wrote_it() {
+    let ours = batch(7, &[10]);
+    let trap = |epoch| encode_host_trap(epoch, 3, 10, "node-a", "x");
+    let theirs = [trap(3)];
+    assert_eq!(reconcile(7, &ours, &refs(&theirs)), Reconciled::Skip(0));
+    let theirs = [trap(8)];
+    assert_eq!(
+        reconcile(7, &ours, &refs(&theirs)),
+        Reconciled::Superseded { epoch: 8 }
+    );
 }

@@ -39,7 +39,7 @@ scrape_configs:
 | `felixd_lease_handoffs_total{reason}` | counter | leases the node let go of for another to take: `drained`, `lost` when it was not renewed in time or was taken, or `degraded` when the workload stayed stuck on an error |
 | `felixd_holds_total{token}` | counter | leases the node started holding, by the token its writes to the workload's streams use: `lease` for a token minted for the lease (#74), `node` for the node's own |
 | `felixd_needs_operator_total{reason}` | counter | workloads the node stopped for an operator, by the reason code `ps` shows, as `module_refused`, `module_missing`, `spec_unrecorded`, `spec_conflict`, `spec_stale`, `restore_fuel`, `input_unreadable`, `input_behind`, `history_trimmed`, `spec_unadmitted`, `restart_intensity` |
-| `felixd_degraded_total{class}` | counter | workloads the node released after they stayed stuck on an error for `--stuck-after-ms`, by the error's class: `transient`, `needs_operator` or `poison`. Only `transient` is produced today |
+| `felixd_degraded_total{class}` | counter | workloads the node released after they stayed stuck on an error for `--stuck-after-ms`, by the error's class: `transient`, `needs_operator` or `poison`. `poison` counts a step released after a stack overflow, to be tried once more (#98) |
 | `felixd_divergences_total` | counter | divergence records the node wrote: replays that differed from the output stream, just before the workload failed as poison |
 | `felixd_workload_failures_total` | counter | workloads the node marked failed |
 | `felixd_snapshots_total{result}` | counter | `written`, or `skipped` when a snapshot ran out of `snapshot_fuel` |

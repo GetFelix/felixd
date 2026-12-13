@@ -14,7 +14,7 @@ On `wl.<id>.out`. The version is 4, followed by a kind byte.
 | Bytes | Field |
 |---|---|
 | 1 | version, 4 |
-| 1 | kind: 0 for an output, 1 for a claim, 2 for an unclassed failure, 3 for a rejection, 4 for a claim under a spec, 5 for a failure, 6 for needs operator, 7 for a trim, 8 for degraded, 9 for a divergence, 10 for an effect request |
+| 1 | kind: 0 for an output, 1 for a claim, 2 for an unclassed failure, 3 for a rejection, 4 for a claim under a spec, 5 for a failure, 6 for needs operator, 7 for a trim, 8 for degraded, 9 for a divergence, 10 for an effect request, 11 for a host trap |
 | 8 | the writer's lease epoch |
 
 An output continues with:
@@ -42,7 +42,7 @@ The floor is the highest spec record claimed on the stream so far, this claim's 
 owner takes it from the last claim before its own, and from any claim it finds past the tail when
 its claim is refused, so the last claim alone says whether an older spec is being run, even when
 that claim's owner refused its spec. A needs-operator record after the last claim, whatever its reason, raises the floor
-to its spec record too, since it can be written with no claim. Neither a degraded nor a divergence record does. Kind 1 claims
+to its spec record too, since it can be written with no claim. No degraded, divergence or host trap record does. Kind 1 claims
 still read, with no spec. `felixd check` and `felixd replay --diff` use the spec each claim names to
 judge the inputs after it, passing over claims whose owner refused the spec. An agent refuses to
 run a spec whose module or input differ from the one the stream's first claim names (a trim
@@ -207,6 +207,50 @@ How readers treat it:
   the stream needs an operator. There is no switch to stop the record being written. Finish the
   rolling upgrade before submitting a failed workload again.
 
+A host trap record, kind 11, says that the holder of a spec record trapped at a step in a way
+that can depend on the host, and let go of its lease so the step is tried once more, by another
+node if one takes it first (#98). It continues with:
+
+| Bytes | Field |
+|---|---|
+| 8 | the `sys.specs` offset of the spec record the holder ran |
+| 8 | the step that trapped: the input offset for a workload with one input, the merge entry's for one with several |
+| 1 | the length of the node id |
+| node id length | the node that trapped, UTF-8; an id past 255 bytes is cut there |
+| rest | the trap, UTF-8, for people |
+
+Only a stack overflow counts as such a trap: how deep a stack goes depends on the build and the
+instruction set, so another node may get past it. A guest panic or running out of fuel depends only
+on the inputs, and is poison at once ([design.md](design.md#determinism)).
+
+When it is written:
+
+- The holder traps at a step and finds no host trap record for that step and spec record after the
+  last record a step produced. It appends one with `publish_if` at the tail, behind everything of
+  earlier epochs, deletes its lease and waits `--degraded-backoff-ms` before it claims the workload
+  again, so another node's claim usually comes first. On a cluster of one node, the same node tries
+  again after the wait.
+- A holder that traps at the same step and finds such a record fails the workload as poison, naming
+  the node that trapped first. The record it found stays.
+- A step's records come before any trap at a later step, since outputs are appended as each step
+  ends, so the search back stops at the first output, rejection or effect request it meets.
+- It is not written over a failure record under the same spec version or later, or a needs-operator
+  record for the same spec record. The same trap already last is not written again. A degraded
+  record last does not stand in for it.
+- A spec with no recorded spec record has nowhere to count the trap, so it fails as poison as before.
+
+How readers treat it:
+
+- It is an observation like a degraded record: no step produced it, so the resume fold, the
+  skipped-output checks, reconcile, `felixd check`, `felixd replay` and a downstream workload pass
+  over it as they pass over a claim. It does not raise the spec floor, and the search for the first
+  claim passes over it.
+- `felixd ps` shows it as `degraded (host trap at step N, retried once)` while it is the last
+  record, until the next holder's claim. `felixd_degraded_total{class="poison"}` counts the release.
+- A build from before kind 11 refuses it. A node of that build that claims the workload while the
+  record is last fails it as poison, which is what that build does with the trap anyway. A workload
+  reading the stream needs an operator. There is no switch to stop the record being written.
+
 A rejection says the workload's `step` returned `reject` for an input and carried on. It continues with:
 
 | Bytes | Field |
@@ -238,11 +282,11 @@ does any kind it does not know.
 A rejection is that input's only output. The resume fold, the skipped-output checks, reconcile and
 `felixd check` match it by `(input offset, index)` and compare it exactly like an output, so a
 stream with a rejection where a replay produces an output, or the other way round, diverges. Effect requests are matched and compared the same way. They
-pass over claims, failures, needs-operator, trim, degraded and divergence records. A workload whose input is another workload's output stream reads only
+pass over claims, failures, needs-operator, trim, degraded, divergence and host trap records. A workload whose input is another workload's output stream reads only
 the outputs addressed to one name, `out`, and passes over these, rejections, effect requests and outputs of
 other names (`output::addressed_to`). Its step gets the output's key and payload, not the record. It
 decides by the version and kind bytes and reads the body of outputs only, so a failure, needs-operator,
-degraded or divergence record with a class, reason or field this build does not know is still passed over. A
+degraded, divergence or host trap record with a class, reason or field this build does not know is still passed over. A
 version or kind it does not know is refused, never skipped: the reader cannot tell whether it holds
 an input, so the workload is recorded as needing an operator (reason 7), and upgrading the node
 fixes it. That includes kinds 5 and 6 read by a build from before them, kind 8 read by a build from

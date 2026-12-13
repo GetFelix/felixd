@@ -28,6 +28,13 @@
 //!   holder on `node` released the workload after it stayed stuck on an
 //!   error of that class while running the spec record at `spec`. It is an
 //!   observation: nothing stops, and any node may claim after it.
+//! - Host trap: `spec (8) | step (8) | node length (1) | node | detail`.
+//!   The holder on `node` trapped at step `step` of the spec record at
+//!   `spec` in a way that can depend on the host, such as a stack overflow,
+//!   and released the workload so another node tries the step once more
+//!   (#98). It is an observation like a degraded record: any node may claim
+//!   after it, and the next holder that traps at the same step fails the
+//!   workload as poison.
 //! - Divergence: `spec (8) | input_offset (8) | index (4) | snapshot flag (1)
 //!   | snapshot input offset (8) | expected length (1) | expected | actual
 //!   length (1) | actual | node, contract, wasmtime and felixd version, each
@@ -66,6 +73,7 @@ const TRIM: u8 = 7;
 const DEGRADED: u8 = 8;
 const DIVERGENCE: u8 = 9;
 const REQUEST: u8 = 10;
+const HOST_TRAP: u8 = 11;
 
 mod divergence;
 
@@ -197,6 +205,17 @@ pub enum Record<'a> {
     /// outputs for and got something else. It holds no output, and the
     /// failure record that follows ends the run.
     Divergence { epoch: u64, found: Diverged<'a> },
+    /// The owner at `epoch`, on node `node`, trapped at step `step` of spec
+    /// record `spec` in a way that can depend on the host, and released the
+    /// workload for another node to try that step once more. It holds no
+    /// output, and no node is kept from claiming after it.
+    HostTrap {
+        epoch: u64,
+        spec: u64,
+        step: u64,
+        node: &'a [u8],
+        detail: &'a [u8],
+    },
 }
 
 impl<'a> Record<'a> {
@@ -211,6 +230,7 @@ impl<'a> Record<'a> {
             | Record::NeedsOperator { epoch, .. }
             | Record::Trim { epoch, .. }
             | Record::Degraded { epoch, .. }
+            | Record::HostTrap { epoch, .. }
             | Record::Divergence { epoch, .. } => *epoch,
         }
     }
@@ -246,6 +266,7 @@ impl<'a> Record<'a> {
             | Record::NeedsOperator { .. }
             | Record::Trim { .. }
             | Record::Degraded { .. }
+            | Record::HostTrap { .. }
             | Record::Divergence { .. } => None,
         }
     }
@@ -282,6 +303,20 @@ impl<'a> Record<'a> {
         }
     }
 
+    /// The node, if this records that a holder of spec record `spec` trapped
+    /// at step `step` in a way that can depend on the host.
+    pub fn host_trap_at(&self, spec: u64, step: u64) -> Option<&'a [u8]> {
+        match self {
+            Record::HostTrap {
+                spec: found,
+                step: at,
+                node,
+                ..
+            } if *found == spec && *at == step => Some(node),
+            _ => None,
+        }
+    }
+
     /// What the record says, if it is a divergence record naming spec
     /// record `spec`.
     pub fn divergence_under(&self, spec: u64) -> Option<&Diverged<'a>> {
@@ -292,12 +327,15 @@ impl<'a> Record<'a> {
     }
 
     /// Whether code that looks for the first claim passes over the record:
-    /// a needs-operator record, or a degraded or divergence record, which
-    /// ran nothing the claim after it did not.
+    /// a needs-operator record, or a degraded, host trap or divergence
+    /// record, which ran nothing the claim after it did not.
     pub fn precedes_claims(&self) -> bool {
         matches!(
             self,
-            Record::NeedsOperator { .. } | Record::Degraded { .. } | Record::Divergence { .. }
+            Record::NeedsOperator { .. }
+                | Record::Degraded { .. }
+                | Record::HostTrap { .. }
+                | Record::Divergence { .. }
         )
     }
 
@@ -521,11 +559,7 @@ pub fn encode_degraded(
     node: &str,
     detail: &str,
 ) -> Vec<u8> {
-    let mut end = node.len().min(usize::from(u8::MAX));
-    while !node.is_char_boundary(end) {
-        end -= 1;
-    }
-    let node = &node[..end];
+    let node = cut_node(node);
     let mut out = Vec::with_capacity(20 + node.len() + detail.len());
     out.extend([VERSION, DEGRADED]);
     out.extend(epoch.to_be_bytes());
@@ -535,6 +569,31 @@ pub fn encode_degraded(
     out.extend(node.as_bytes());
     out.extend(detail.as_bytes());
     out
+}
+
+/// Builds the record a holder at `epoch` on `node` appends when it trapped at
+/// step `step` of spec record `spec` in a way that can depend on the host.
+/// A node id past 255 bytes is cut there.
+pub fn encode_host_trap(epoch: u64, spec: u64, step: u64, node: &str, detail: &str) -> Vec<u8> {
+    let node = cut_node(node);
+    let mut out = Vec::with_capacity(27 + node.len() + detail.len());
+    out.extend([VERSION, HOST_TRAP]);
+    out.extend(epoch.to_be_bytes());
+    out.extend(spec.to_be_bytes());
+    out.extend(step.to_be_bytes());
+    out.push(node.len() as u8);
+    out.extend(node.as_bytes());
+    out.extend(detail.as_bytes());
+    out
+}
+
+/// `node`, cut to 255 bytes at a character boundary.
+fn cut_node(node: &str) -> &str {
+    let mut end = node.len().min(usize::from(u8::MAX));
+    while !node.is_char_boundary(end) {
+        end -= 1;
+    }
+    &node[..end]
 }
 
 /// Builds the trim record an owner at `epoch` appends.
@@ -613,6 +672,19 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
             epoch,
             found: divergence::decode_body(&mut r)?,
         }),
+        HOST_TRAP => {
+            let spec = r.u64()?;
+            let step = r.u64()?;
+            let node_len = r.u8()?;
+            let node = r.bytes(node_len.into())?;
+            Ok(Record::HostTrap {
+                epoch,
+                spec,
+                step,
+                node,
+                detail: r.rest(),
+            })
+        }
         TRIM => {
             let body = r.rest();
             crate::trim::decode_body(body)?;
@@ -714,6 +786,7 @@ fn kind_after(version: u8, r: &mut Reader<'_>) -> Result<u8, DecodeError> {
                 | DEGRADED
                 | DIVERGENCE
                 | REQUEST
+                | HOST_TRAP
         ) && version == VERSION)
     {
         return Err(DecodeError::UnknownKind(kind));
@@ -734,8 +807,8 @@ fn kind_of(record: &[u8]) -> Result<u8, DecodeError> {
 }
 
 /// Whether `record` is a claim, a failure, a needs-operator, a trim, a
-/// degraded or a divergence record, which no step produced, judged by its version and kind
-/// bytes only. The owner's own checks pass over them; rejections are not
+/// degraded, a host trap or a divergence record, which no step produced,
+/// judged by its version and kind bytes only. The owner's own checks pass over them; rejections are not
 /// passed over, since they stand in for an input's outputs.
 pub fn is_marker(record: &[u8]) -> bool {
     matches!(
@@ -747,6 +820,7 @@ pub fn is_marker(record: &[u8]) -> bool {
             | NEEDS_OPERATOR
             | TRIM
             | DEGRADED
+            | HOST_TRAP
             | DIVERGENCE)
     )
 }
@@ -761,6 +835,12 @@ pub fn needs_operator_spec_of(record: &[u8]) -> Option<u64> {
 /// a record whose class this build does not know still counts.
 pub fn degraded_spec_of(record: &[u8]) -> Option<u64> {
     spec_of(record, DEGRADED)
+}
+
+/// The spec record a host trap record names, read from its header alone, so
+/// a record whose later fields this build cannot read still counts.
+pub fn host_trap_spec_of(record: &[u8]) -> Option<u64> {
+    spec_of(record, HOST_TRAP)
 }
 
 /// The spec record a divergence record names, read from its header alone, so

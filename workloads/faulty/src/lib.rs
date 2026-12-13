@@ -4,6 +4,8 @@
 //!
 //! - `spin`: loops forever.
 //! - `trap`: panics, which traps.
+//! - `recurse`: recurses until the Wasm stack overflows, the one trap that
+//!   can depend on the host.
 //! - `grow`: allocates 64 MiB.
 //! - `huge`: outputs one 17 MiB record, more than Felix takes in one frame.
 //! - `trap-snapshot`: outputs nothing, and every later `snapshot` traps.
@@ -52,6 +54,17 @@ thread_local! {
 }
 
 struct Faulty;
+
+/// Calls itself `n` times, keeping its state in Wasm locals so the Wasm
+/// stack, not the stack in linear memory, overflows first. The result mixes
+/// in each level, so the compiler cannot turn the recursion into a loop.
+#[inline(never)]
+fn deep(n: u64) -> u64 {
+    if n == u64::MAX {
+        return 0;
+    }
+    deep(n.wrapping_add(1)).rotate_left(1) ^ n
+}
 
 fn answered(response: &EffectResponse) -> Vec<u8> {
     let id = &response.request;
@@ -104,6 +117,7 @@ impl step::Guest for Faulty {
                 std::hint::spin_loop();
             },
             b"trap" => panic!("asked to trap"),
+            b"recurse" => vec![out(deep(input.offset).to_be_bytes().to_vec())],
             b"grow" => {
                 let mut big = vec![0u8; 64 << 20];
                 big[0] = 1;

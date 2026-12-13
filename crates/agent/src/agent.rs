@@ -1841,7 +1841,8 @@ async fn run_held(
         let outcome = match retried {
             Ok(outcome) => outcome,
             Err(error) => {
-                return record_degraded(node, felix, id, spec, &error, &fence, &confirmer).await;
+                let stuck = Release::Stuck(&error);
+                return record_degraded(node, felix, id, spec, stuck, &fence, &confirmer).await;
             }
         };
         // The failure record's epoch. It is the later epoch found when epochs
@@ -1865,6 +1866,14 @@ async fn run_held(
                     return ended;
                 }
                 reason
+            }
+            Outcome::HostTrap { step, reason } => {
+                let retried =
+                    retry_host_trap(node, felix, id, spec, (step, &reason), &fence, &confirmer);
+                match retried.await {
+                    Ok(ended) => return ended,
+                    Err(reason) => reason,
+                }
             }
             Outcome::Lost => return Ended::Lost,
             Outcome::NeedsOperator {
@@ -2067,15 +2076,24 @@ async fn record_degraded(
     felix: &Felix,
     id: &str,
     spec: &WorkloadSpec,
-    error: &anyhow::Error,
+    release: Release<'_>,
     fence: &Fence,
     confirmer: &Confirmer,
 ) -> Ended {
-    let class = ErrorClass::Transient;
-    let detail = format!("{error:#}");
+    let (class, detail) = match release {
+        Release::Stuck(error) => (ErrorClass::Transient, format!("{error:#}")),
+        Release::HostTrap { reason, .. } => (ErrorClass::Poison, reason.to_owned()),
+    };
     let detail = detail.lines().next().unwrap_or_default();
     let (epoch, node_id) = (fence.epoch(), fence.node());
-    tracing::warn!(workload = %id, epoch, node = node_id, %class, %detail, "stuck, recording it and releasing the lease");
+    match release {
+        Release::Stuck(_) => {
+            tracing::warn!(workload = %id, epoch, node = node_id, %class, %detail, "stuck, recording it and releasing the lease");
+        }
+        Release::HostTrap { step, .. } => {
+            tracing::warn!(workload = %id, epoch, node = node_id, step, %detail, "trapped in a way that can depend on the host, releasing the lease for another node to try again");
+        }
+    }
     let released = Ended::Degraded { class };
     let Some(record) = spec.record else {
         tracing::warn!(workload = %id, "the spec names no spec record, not recording that it is stuck");
@@ -2102,15 +2120,29 @@ async fn record_degraded(
             tracing::warn!(workload = %id, "the lease is lost, not recording that it is stuck");
             return Ended::Lost;
         }
-        let recorded = output_log::record_degraded(
-            felix,
-            &spec.output,
-            fence,
-            fence.epoch(),
-            (version, record),
-            (class, detail),
-        )
-        .await;
+        let recorded = match release {
+            Release::Stuck(_) => {
+                output_log::record_degraded(
+                    felix,
+                    &spec.output,
+                    fence,
+                    fence.epoch(),
+                    (version, record),
+                    (class, detail),
+                )
+                .await
+            }
+            Release::HostTrap { step, .. } => {
+                output_log::record_host_trap(
+                    felix,
+                    &spec.output,
+                    fence,
+                    (version, record),
+                    (step, detail),
+                )
+                .await
+            }
+        };
         match recorded {
             Ok(Recorded::Degraded) => return released,
             Ok(Recorded::Superseded(epoch)) => {
@@ -2133,6 +2165,52 @@ async fn record_degraded(
     }
     tracing::warn!(workload = %id, "could not record that it is stuck, releasing the lease anyway");
     released
+}
+
+/// Why a holder lets go of a workload for another node to take.
+#[derive(Clone, Copy)]
+enum Release<'a> {
+    /// It stayed stuck on an error for the stuck bound.
+    Stuck(&'a anyhow::Error),
+    /// The step at `step` trapped in a way that can depend on the host.
+    HostTrap { step: u64, reason: &'a str },
+}
+
+/// Handles a step that trapped in a way that can depend on the host (#98).
+/// The first time a holder of the spec record traps at that step, it
+/// records the trap and lets the workload go, and leaves it alone for
+/// `--degraded-backoff-ms`, so another node tries the step once more.
+/// `Err` is the failure reason when that try was made already, or the spec
+/// names no spec record to count it under: the workload fails as poison.
+async fn retry_host_trap(
+    node: &Node,
+    felix: &Felix,
+    id: &str,
+    spec: &WorkloadSpec,
+    (step, reason): (u64, &str),
+    fence: &Fence,
+    confirmer: &Confirmer,
+) -> Result<Ended, String> {
+    let Some(record) = spec.record else {
+        return Err(reason.to_owned());
+    };
+    let earlier = async {
+        let tail = felix.tail(&spec.output).await?;
+        output_log::earlier_host_trap(felix, &spec.output, tail, (record, step)).await
+    };
+    match earlier.await {
+        Ok(Some(earlier)) => Err(format!(
+            "{reason}, as it did on {earlier}, so it does not depend on the host"
+        )),
+        Ok(None) => {
+            let release = Release::HostTrap { step, reason };
+            Ok(record_degraded(node, felix, id, spec, release, fence, confirmer).await)
+        }
+        Err(error) => {
+            tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not read the output stream to count a host trap");
+            Ok(Ended::Lost)
+        }
+    }
 }
 
 /// Records where the holder's replay and the output stream disagreed, before

@@ -157,6 +157,11 @@ pub(crate) enum Outcome {
         reason: String,
         divergence: Divergence,
     },
+    /// The step at `step` trapped in a way that can depend on the host, a
+    /// stack overflow, so another node may get past it (#98). The holder
+    /// lets the workload go for one more try elsewhere, or fails it as
+    /// poison if this was that try.
+    HostTrap { step: u64, reason: String },
     /// This node no longer holds the lease by its own clock.
     Lost,
     /// A record at this epoch was found on the output stream, above the
@@ -351,6 +356,33 @@ pub(crate) fn poison(message: impl fmt::Display) -> anyhow::Error {
     Poison(message.to_string()).into()
 }
 
+/// The step at `step` trapped in a way that can depend on the host.
+#[derive(Debug)]
+pub(crate) struct HostTrap {
+    step: u64,
+    message: String,
+}
+
+impl fmt::Display for HostTrap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "step {} trapped: {}", self.step, self.message)
+    }
+}
+
+impl std::error::Error for HostTrap {}
+
+/// How the step at `step` failed: a stack overflow is a [`HostTrap`], and
+/// anything else poison.
+fn step_failed(step: u64, error: WorkloadError) -> anyhow::Error {
+    match error {
+        WorkloadError::Failed(Failure {
+            kind: FailureKind::StackOverflow,
+            message,
+        }) => HostTrap { step, message }.into(),
+        error => failed(error),
+    }
+}
+
 fn failed(error: WorkloadError) -> anyhow::Error {
     match error {
         WorkloadError::Failed(failure) => poison(failure.message),
@@ -459,6 +491,12 @@ pub(crate) async fn run_workload(
         return Ok(Outcome::NeedsOperator {
             problem: problem.clone(),
             recorded: true,
+        });
+    }
+    if let Some(HostTrap { step, message }) = error.downcast_ref::<HostTrap>() {
+        return Ok(Outcome::HostTrap {
+            step: *step,
+            reason: format!("step {step} trapped: {message}"),
         });
     }
     if let Some(found) = error.downcast_ref::<Diverged>() {
@@ -1117,12 +1155,19 @@ impl Steps<'_> {
             .snapshot_every_ms
             .is_some_and(|ms| snapshot::starts_interval(ms, self.previous_stamp, stamp));
         self.previous_stamp = Some(stamp);
+        if faults::host_trap_at(offset) {
+            return Err(HostTrap {
+                step: offset,
+                message: "injected: wasm trap: call stack exhausted".to_owned(),
+            }
+            .into());
+        }
         let started = self.metrics.is_some().then(Instant::now);
         let stepped = blocking(&self.modules.calls, &mut self.workload, move |w| {
             w.step(input.as_input())
         })
         .await?
-        .map_err(failed)?;
+        .map_err(|error| step_failed(offset, error))?;
         if let (Some(m), Some(started)) = (&self.metrics, started) {
             m.step(started.elapsed());
         }

@@ -143,7 +143,7 @@ fn a_marker_with_a_code_this_build_does_not_know_is_passed_over() {
 #[test]
 fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
     let mut kind = output::encode_claim(2, "node-a");
-    kind[1] = 11;
+    kind[1] = 12;
     for record in [b"\x09junk".to_vec(), kind] {
         let error = StepInput::read("wl.up.out", 4, 0, None, &Bytes::from(record))
             .err()

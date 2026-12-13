@@ -39,6 +39,21 @@ fn a_trap_fails_the_workload() {
     assert_eq!(failure(payloads(&mut wl, b"trap")).kind, FailureKind::Trap);
 }
 
+/// A stack overflow is the trap that can depend on the host, so it has a
+/// kind of its own for the node to retry elsewhere.
+#[test]
+fn overflowing_the_stack_fails_the_workload_as_a_stack_overflow() {
+    let mut wl = load(Limits::default());
+    let failed = failure(payloads(&mut wl, b"recurse"));
+    assert_eq!(
+        failed.kind,
+        FailureKind::StackOverflow,
+        "{}",
+        failed.message
+    );
+    assert_eq!(wl.failure().unwrap().kind, FailureKind::StackOverflow);
+}
+
 #[test]
 fn growing_past_the_memory_cap_fails_the_workload() {
     let mut wl = load(Limits {
