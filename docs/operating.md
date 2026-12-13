@@ -175,7 +175,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 
 | Principal | Used by | May |
 |---|---|---|
-| Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to workload streams and `sys.facts`; write `leases`, `epochs` and `nodes` |
+| Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to `sys.facts`, and to a workload's streams with the lease token of a workload it holds ([Lease tokens](#lease-tokens)); write `leases`, `epochs` and `nodes` |
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads |
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
 | Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
@@ -238,7 +238,8 @@ those streams and ends when the lease does ([#74](https://github.com/GetFelix/fe
 2. Run `felixd init` again, and mint new node tokens so they carry the templates.
 3. Run nodes with `--lease-ttl-ms` of 3000 or more (the default is 10000). A token expires with
    the lease, rounded down to the second, so below 3 s a holder could still be running after its
-   token expired; with such short leases it writes with the node token, as before.
+   token expired; with such short leases it writes with the node token, which the node role may
+   do only with `--grant-wide-publish` (below). An agent with a shorter TTL logs a warning.
 
 A node asks for a token only on the write that makes it the holder, and gets a fresh one with each
 renewal. Before a write to its workload's streams, a holder whose streams were opened with a token
@@ -246,10 +247,14 @@ that has 6 s or less left opens them again with the newest one. If the brokers m
 once, writes with its own token and asks again after 10 minutes. `felixd_holds_total{token}` counts
 holds by which token they write with.
 
-The node role still has publish on every stream of the namespace, so today a compromised node can
-still write any workload's streams. The fence (see [What runs where](#what-runs-where)) keeps the
-output correct. Taking that grant away, so that only a lease token can write a workload's streams,
-is the next step of #74.
+The node role has no publish on the namespace's streams: only a lease token writes a workload's
+streams, so a compromised node can write those of the workloads it holds and no others, and only
+the scheduler's holder writes `wl.scheduler.out` ([#229](https://github.com/GetFelix/felixd/issues/229)).
+That needs every step above. Until brokers mint tokens, or for leases under 3 s, run
+`felixd init --grant-wide-publish`, which grants the node role publish on every stream of the
+namespace, as before. A namespace an earlier `init` set up still holds that rule: `init` keeps it
+and warns. Once the brokers mint tokens and every node runs with a TTL of 3000 or more, remove the
+rule through the control plane's RBAC API (the warning names it).
 
 ## Sizing
 
@@ -354,7 +359,9 @@ What it does not promise:
   subscription.
 - **Lease exclusivity rests on the broker's clock.** A broker whose clock jumps forward can
   expire leases early. That costs duplicate work and refused writes, never wrong output.
-- **No protection from a hostile node** until per-lease tokens exist (see above).
+- **A hostile node can write only what it holds**, and only once the node role has no publish on
+  the namespace (see [Lease tokens](#lease-tokens)). With `--grant-wide-publish`, or the rule an
+  earlier `init` wrote, it can write any workload's streams, and the fence keeps the output correct.
 
 ## Try a failover on three nodes
 

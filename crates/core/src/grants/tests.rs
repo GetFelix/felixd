@@ -1,5 +1,18 @@
 use super::*;
 
+const NONE: Extras = Extras {
+    trim: false,
+    wide_publish: false,
+};
+const TRIM: Extras = Extras {
+    trim: true,
+    wide_publish: false,
+};
+const WIDE: Extras = Extras {
+    trim: false,
+    wide_publish: true,
+};
+
 fn holds(role: Role, action: &str, object: &str) -> bool {
     role_policies(role, "t", "prod")
         .iter()
@@ -75,9 +88,9 @@ fn group(user: &str, role: Role) -> Grouping {
 
 #[test]
 fn an_audit_returns_only_the_missing_rules() {
-    assert_eq!(audit("t", "prod", &[], &[], false).unwrap(), all());
-    assert!(audit("t", "prod", &all(), &[], false).unwrap().is_empty());
-    let missing = audit("t", "prod", &held(Role::Node), &[], false).unwrap();
+    assert_eq!(audit("t", "prod", &[], &[], NONE).unwrap(), all());
+    assert!(audit("t", "prod", &all(), &[], NONE).unwrap().is_empty());
+    let missing = audit("t", "prod", &held(Role::Node), &[], NONE).unwrap();
     assert_eq!(missing.len(), all().len() - held(Role::Node).len());
 }
 
@@ -89,7 +102,7 @@ fn a_wider_rule_under_a_felixd_role_is_refused() {
         object: "stream:t/prod.sys/*".to_owned(),
         action: "stream.publish".to_owned(),
     });
-    assert!(audit("t", "prod", &rules, &[], false).is_err());
+    assert!(audit("t", "prod", &rules, &[], NONE).is_err());
     // Rules of other subjects and of another namespace's roles are not ours.
     let mut other = all();
     other.push(Policy {
@@ -102,32 +115,32 @@ fn a_wider_rule_under_a_felixd_role_is_refused() {
         object: "stream:t/prod.x/*".to_owned(),
         action: "stream.publish".to_owned(),
     });
-    assert!(audit("t", "prod", &other, &[], false).unwrap().is_empty());
+    assert!(audit("t", "prod", &other, &[], NONE).unwrap().is_empty());
     let mut unknown = all();
     unknown.push(Policy {
         subject: "role:felixd.prod.extra".to_owned(),
         object: "stream:t/prod/*".to_owned(),
         action: "stream.manage".to_owned(),
     });
-    assert!(audit("t", "prod", &unknown, &[], false).is_err());
+    assert!(audit("t", "prod", &unknown, &[], NONE).is_err());
 }
 
 #[test]
 fn a_principal_holding_two_roles_or_a_nested_role_is_refused() {
     let one = [group("alice", Role::Node), group("bob", Role::Admission)];
-    assert!(audit("t", "prod", &all(), &one, false).is_ok());
+    assert!(audit("t", "prod", &all(), &one, NONE).is_ok());
     let both = [group("alice", Role::Node), group("alice", Role::Admission)];
-    assert!(audit("t", "prod", &all(), &both, false).is_err());
+    assert!(audit("t", "prod", &all(), &both, NONE).is_err());
     let nested = [Grouping {
         user: Role::Node.subject("prod"),
         role: "role:admin".to_owned(),
     }];
-    assert!(audit("t", "prod", &all(), &nested, false).is_err());
+    assert!(audit("t", "prod", &all(), &nested, NONE).is_err());
     let unknown = [Grouping {
         user: "alice".to_owned(),
         role: "role:felixd.prod.extra".to_owned(),
     }];
-    assert!(audit("t", "prod", &all(), &unknown, false).is_err());
+    assert!(audit("t", "prod", &all(), &unknown, NONE).is_err());
 }
 
 /// Deleting history is off until the operator asks for it: no role holds
@@ -161,20 +174,20 @@ fn no_role_is_granted_trim_unless_asked() {
 /// with `--grant-trim`, and only once.
 #[test]
 fn init_writes_the_trim_grant_only_when_asked() {
-    assert_eq!(audit("t", "prod", &[], &[], false).unwrap(), all());
+    assert_eq!(audit("t", "prod", &[], &[], NONE).unwrap(), all());
     let mut with_trim = all();
     with_trim.extend(trim_policies("t", "prod"));
-    assert_eq!(audit("t", "prod", &[], &[], true).unwrap(), with_trim);
+    assert_eq!(audit("t", "prod", &[], &[], TRIM).unwrap(), with_trim);
     assert_eq!(
-        audit("t", "prod", &all(), &[], true).unwrap(),
+        audit("t", "prod", &all(), &[], TRIM).unwrap(),
         trim_policies("t", "prod")
     );
     let mut held = with_trim;
-    assert!(audit("t", "prod", &held, &[], true).unwrap().is_empty());
+    assert!(audit("t", "prod", &held, &[], TRIM).unwrap().is_empty());
     // A namespace that holds only the workload rule gets the facts rule.
     held.pop();
     assert_eq!(
-        audit("t", "prod", &held, &[], true).unwrap(),
+        audit("t", "prod", &held, &[], TRIM).unwrap(),
         [trim_policies("t", "prod").pop().unwrap()]
     );
 }
@@ -185,21 +198,21 @@ fn init_writes_the_trim_grant_only_when_asked() {
 fn a_held_trim_grant_is_not_an_error_without_the_flag() {
     let mut held = all();
     held.extend(trim_policies("t", "prod"));
-    assert!(audit("t", "prod", &held, &[], false).unwrap().is_empty());
+    assert!(audit("t", "prod", &held, &[], NONE).unwrap().is_empty());
     // Only that rule: the same action on the system namespace is too wide.
     let mut wider = all();
     wider.push(Policy {
         object: "stream:t/prod.sys/*".to_owned(),
         ..trim_policies("t", "prod").remove(0)
     });
-    assert!(audit("t", "prod", &wider, &[], true).is_err());
+    assert!(audit("t", "prod", &wider, &[], TRIM).is_err());
     // And another role does not get it.
     let mut other = all();
     other.push(Policy {
         subject: Role::Submitter.subject("prod"),
         ..trim_policies("t", "prod").remove(0)
     });
-    assert!(audit("t", "prod", &other, &[], true).is_err());
+    assert!(audit("t", "prod", &other, &[], TRIM).is_err());
 }
 
 /// Only admission writes specs (#238). A namespace `init` set up before still
@@ -226,9 +239,9 @@ fn only_admission_writes_specs_and_a_held_node_write_is_not_an_error() {
     );
     let mut held = all();
     held.extend(retired.clone());
-    assert!(audit("t", "prod", &held, &[], false).unwrap().is_empty());
+    assert!(audit("t", "prod", &held, &[], NONE).unwrap().is_empty());
     assert!(
-        !audit("t", "prod", &[], &[], true)
+        !audit("t", "prod", &[], &[], TRIM)
             .unwrap()
             .contains(&retired[0])
     );
@@ -238,7 +251,7 @@ fn only_admission_writes_specs_and_a_held_node_write_is_not_an_error() {
         subject: Role::Submitter.subject("prod"),
         ..retired_policies("t", "prod").remove(0)
     });
-    assert!(audit("t", "prod", &other, &[], false).is_err());
+    assert!(audit("t", "prod", &other, &[], NONE).is_err());
 }
 
 #[test]
@@ -261,4 +274,69 @@ fn a_node_holds_a_lease_template_for_each_stream_a_holder_writes() {
             .filter(|p| p.object.contains('{'))
             .all(|p| p.action == "stream.publish")
     );
+}
+
+/// A node writes a workload's streams only through the lease templates: no
+/// rule of its own reaches a workload stream, unless asked for (#74, #229).
+#[test]
+fn a_node_publishes_to_workload_streams_only_with_a_lease_token_unless_asked() {
+    let publishes: Vec<_> = role_policies(Role::Node, "t", "prod")
+        .into_iter()
+        .filter(|p| p.action == "stream.publish")
+        .map(|p| p.object)
+        .collect();
+    assert_eq!(
+        publishes,
+        [
+            "stream:t/prod.sys/sys.facts",
+            "stream:t/prod/wl.{leases}.out",
+            "stream:t/prod/wl.{leases}.merge",
+            "stream:t/prod/wl.{leases}.placed",
+            "stream:t/prod/wl.{leases}.snap",
+            "stream:t/prod/wl.{leases}.resp",
+        ]
+    );
+    let wide = wide_publish_policies("t", "prod");
+    assert_eq!(
+        wide,
+        [Policy {
+            subject: Role::Node.subject("prod"),
+            object: "stream:t/prod/*".to_owned(),
+            action: "stream.publish".to_owned(),
+        }]
+    );
+    assert!(!all().contains(&wide[0]));
+}
+
+/// `init --grant-wide-publish` writes the wide rule once. A namespace set up
+/// before #74 holds it, which is not an error with or without the flag, and
+/// `init` does not take it back. Another role holding it is refused.
+#[test]
+fn the_wide_publish_grant_is_written_only_when_asked_and_kept_when_held() {
+    let mut with_wide = all();
+    with_wide.extend(wide_publish_policies("t", "prod"));
+    assert_eq!(audit("t", "prod", &[], &[], WIDE).unwrap(), with_wide);
+    assert!(
+        audit("t", "prod", &with_wide, &[], WIDE)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        audit("t", "prod", &with_wide, &[], NONE)
+            .unwrap()
+            .is_empty()
+    );
+    let both = Extras {
+        trim: true,
+        wide_publish: true,
+    };
+    let mut everything = with_wide.clone();
+    everything.extend(trim_policies("t", "prod"));
+    assert_eq!(audit("t", "prod", &[], &[], both).unwrap(), everything);
+    let mut other = all();
+    other.push(Policy {
+        subject: Role::Admission.subject("prod"),
+        ..wide_publish_policies("t", "prod").remove(0)
+    });
+    assert!(audit("t", "prod", &other, &[], WIDE).is_err());
 }
