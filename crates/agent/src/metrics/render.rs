@@ -71,6 +71,19 @@ impl Metrics {
         }
         family(
             &mut out,
+            "felixd_holds_total",
+            "counter",
+            "Leases this node won and ran, by the token its holder wrote the workload's streams with: lease or node.",
+        );
+        for (token, count) in ["lease", "node"].iter().zip(&self.holds) {
+            let _ = writeln!(
+                out,
+                "felixd_holds_total{{token=\"{token}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        family(
+            &mut out,
             "felixd_needs_operator_total",
             "counter",
             "Workloads this node stopped because they need an operator, by reason.",

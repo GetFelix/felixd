@@ -98,6 +98,9 @@ services:
           [ "$$status" = 200 ] && [ -n "$$(field felix_token)" ] || fail "minting a token failed"
         }
         umask 077
+        # The brokers' lease key, with which they sign lease tokens. A fixed
+        # seed, like the bootstrap token above: DEVELOPMENT ONLY.
+        echo 'HbR61HKF+73cqUyZQRgK4h3yRUEyBGo51a1LNeKISQo=' > "$$OUT/lease-keys"
         mint '{"principal":"p:broker","audience":"felix-controlplane"}'
         field felix_token > "$$OUT/node.jwt"
         field refresh_token > "$$OUT/node-refresh.jwt"
@@ -160,6 +163,8 @@ services:
       # Store who published each record. Admission decides on it, and fails
       # closed for a record with none.
       FELIX_RECORD_PUBLISHERS: "true"
+      # Mint lease tokens, which holders write a workload's streams with.
+      FELIX_LEASE_TOKEN_KEY_FILE: /var/lib/felix/lease-keys
       RUST_LOG: info
     ports:
       - "127.0.0.1:5000-5003:5000-5003/udp"  # client QUIC, one port per listener

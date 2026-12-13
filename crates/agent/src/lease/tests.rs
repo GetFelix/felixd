@@ -2,6 +2,8 @@ use std::sync::Mutex;
 
 use anyhow::bail;
 
+use felix_client::TokenProvider;
+
 use super::*;
 
 const TTL: Duration = Duration::from_secs(9);
@@ -38,6 +40,13 @@ struct State {
     /// broker.
     slow_puts: Duration,
     conditions: Vec<CacheCondition>,
+    /// Whether an applied lease put that asks for one gets a token, named
+    /// for the version it wrote: `t3`.
+    mints: bool,
+    /// Applied lease puts that ask for a token and get none.
+    refuse_tokens: u32,
+    /// How many lease puts asked for a token.
+    asked_tokens: u32,
 }
 
 impl State {
@@ -109,6 +118,31 @@ impl LeaseStore for FakeStore {
         })
     }
 
+    async fn put_if_lease(
+        &self,
+        key: &str,
+        value: Bytes,
+        ttl_ms: u64,
+        condition: CacheCondition,
+    ) -> Result<Leased> {
+        self.set(|s| s.asked_tokens += 1);
+        let result = self.put_if(key, value, ttl_ms, condition).await?;
+        let mut s = self.state.lock().unwrap();
+        let mut leased = Leased::plain(result);
+        if let (true, Some(version)) = (result.applied, result.version) {
+            if s.refuse_tokens > 0 {
+                s.refuse_tokens -= 1;
+                leased.refused = Some("expired".to_owned());
+            } else if s.mints {
+                leased.token = Some(LeaseToken {
+                    token: format!("t{version}"),
+                    expires_at: 0,
+                });
+            }
+        }
+        Ok(leased)
+    }
+
     async fn get_versioned(&self, _key: &str) -> Result<Option<VersionedValue>> {
         let mut s = self.state.lock().unwrap();
         if s.down {
@@ -178,7 +212,7 @@ impl LeaseStore for FakeStore {
 }
 
 async fn take(store: &FakeStore, node: &str) -> Option<Held> {
-    claim(store, node, "w", timing(), async { Ok(0) })
+    claim(store, node, "w", timing(), false, async { Ok(0) })
         .await
         .unwrap()
 }
@@ -202,7 +236,7 @@ async fn a_claim_takes_an_epoch_above_the_output_streams_even_with_a_new_counter
     // The leases and epochs caches were recreated, so their versions and the
     // counter start again, but the output stream still holds epoch 500.
     let store = FakeStore::default();
-    let held = claim(&store, "a", "w", timing(), async { Ok(500) })
+    let held = claim(&store, "a", "w", timing(), false, async { Ok(500) })
         .await
         .unwrap()
         .unwrap();
@@ -564,6 +598,90 @@ async fn the_holder_reports_slow_renewals() {
     let start = Instant::now();
     strain.calm(TTL).await;
     assert_eq!(Instant::now() - start, Duration::from_secs(2));
+}
+
+async fn take_with_tokens(store: &FakeStore, node: &str) -> Option<Held> {
+    claim(store, node, "w", timing(), true, async { Ok(0) })
+        .await
+        .unwrap()
+}
+
+/// The token a holder's streams would open with now.
+async fn current(held: &Held) -> String {
+    held.minted.as_ref().unwrap().token().await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_asks_for_a_token_only_on_the_write_that_makes_it_the_holder() {
+    let store = FakeStore::default();
+    store.set(|s| s.mints = true);
+    let held = take_with_tokens(&store, "a").await.unwrap();
+    // The first put only reserves the key; the epoch write is the claim.
+    assert_eq!(store.state.lock().unwrap().asked_tokens, 1);
+    assert_eq!(current(&held).await, format!("t{}", held.version));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_does_not_ask_gets_no_token_and_renews_without_one() {
+    let store = FakeStore::default();
+    store.set(|s| s.mints = true);
+    let mut held = take(&store, "a").await.unwrap();
+    assert!(held.minted.is_none());
+    let (tx, _fence) = held.fence();
+    let (_confirmer, mut asks) = Confirmer::new();
+    let strain = Strain::default();
+    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain);
+    let _ = tokio::time::timeout(TTL * 2, renewing).await;
+    assert_eq!(store.state.lock().unwrap().asked_tokens, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_on_brokers_that_mint_none_holds_without_a_token() {
+    let store = FakeStore::default();
+    let held = take_with_tokens(&store, "a").await.unwrap();
+    assert!(held.minted.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_renewal_moves_the_holder_to_its_fresh_token() {
+    let store = FakeStore::default();
+    store.set(|s| s.mints = true);
+    let mut held = take_with_tokens(&store, "a").await.unwrap();
+    let claimed = current(&held).await;
+    let (tx, _fence) = held.fence();
+    let (_confirmer, mut asks) = Confirmer::new();
+    // Clones share the token, as the renewal task's copy and the holder's
+    // writes do.
+    let writer = held.clone();
+    let strain = Strain::default();
+    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain);
+    let _ = tokio::time::timeout(
+        timing().renew_after() * 2 + Duration::from_millis(1),
+        renewing,
+    )
+    .await;
+    let renewed = current(&writer).await;
+    assert_ne!(renewed, claimed);
+    assert_eq!(renewed, format!("t{}", store.version().unwrap()));
+    assert_eq!(store.state.lock().unwrap().asked_tokens, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewal_applied_without_a_token_keeps_the_lease_and_the_old_token() {
+    let store = FakeStore::default();
+    store.set(|s| s.mints = true);
+    let mut held = take_with_tokens(&store, "a").await.unwrap();
+    let claimed = current(&held).await;
+    store.set(|s| s.refuse_tokens = 1);
+    let (tx, fence) = held.fence();
+    let (_confirmer, mut asks) = Confirmer::new();
+    let writer = held.clone();
+    let strain = Strain::default();
+    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain);
+    let _ = tokio::time::timeout(timing().renew_after() + Duration::from_millis(1), renewing).await;
+    assert_eq!(current(&writer).await, claimed);
+    assert_eq!(held.version, store.version().unwrap(), "the renewal stands");
+    assert!(fence.holds());
 }
 
 #[test]
