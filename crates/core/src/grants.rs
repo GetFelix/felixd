@@ -67,11 +67,11 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
     let cache = |name: &str| format!("cache:{tenant}/{namespace}/{name}");
     let decisions = names::output_stream(names::ADMISSION);
     let rules: Vec<(&str, String)> = match role {
-        // Every workload stream, admission's decisions included, until
-        // per-lease tokens narrow a node to what it holds (#74).
+        // Reads every stream. Writes a workload's streams only with the
+        // lease token minted for its claim, from the templates below (#74);
+        // [`wide_publish_policies`] is the opt-in grant on all of them.
         Role::Node => [
             ("stream.subscribe", stream(namespace, "*")),
-            ("stream.publish", stream(namespace, "*")),
             ("stream.subscribe", stream(&sys, "*")),
             ("stream.publish", stream(&sys, names::FACTS)),
             ("cache.read", cache("*")),
@@ -130,6 +130,32 @@ pub fn lease_template(tenant: &str, namespace: &str, kind: &str) -> String {
     )
 }
 
+/// The node role's publish on every stream of the workload namespace, which
+/// `felixd init --grant-wide-publish` writes and plain `init` does not. With
+/// it a node writes any workload's streams with its own token, as before
+/// lease tokens: needed with brokers that mint none, or leases too short to
+/// carry one. Without it only a workload's holder, with its lease token,
+/// writes the workload's streams, so a node cannot write a workload it does
+/// not hold, and only the scheduler's holder writes `wl.scheduler.out`
+/// (#229). Namespaces `init` set up before #74 hold it, and `init` takes
+/// nothing back.
+pub fn wide_publish_policies(tenant: &str, namespace: &str) -> Vec<Policy> {
+    vec![Policy {
+        subject: Role::Node.subject(namespace),
+        object: format!("stream:{tenant}/{namespace}/*"),
+        action: "stream.publish".to_owned(),
+    }]
+}
+
+/// Grants `felixd init` writes only when asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// `--grant-trim`: [`trim_policies`].
+    pub trim: bool,
+    /// `--grant-wide-publish`: [`wide_publish_policies`].
+    pub wide_publish: bool,
+}
+
 /// The node role's grants to delete history under `keep_snapshots`, which
 /// `felixd init --grant-trim` writes and plain `init` does not: `stream.trim`
 /// on the workload namespace, and on `sys.facts` by exact name (a grant on
@@ -185,9 +211,9 @@ fn is_felixd_subject(namespace: &str, subject: &str) -> bool {
 
 /// Checks what the control plane holds for `namespace` against
 /// [`policies`] and returns the rules still missing, plus [`trim_policies`]
-/// when `grant_trim`. Holding the trim rules is fine either way: `init`
-/// without the flag does not take them back. So is holding
-/// [`retired_policies`], which `init` no longer writes. Any other rule under a felixd
+/// and [`wide_publish_policies`] when `extras` asks for them. Holding either
+/// is fine either way: `init` without the flag does not take them back. So
+/// is holding [`retired_policies`], which `init` no longer writes. Any other rule under a felixd
 /// role that is not in [`policies`] (a wider one, or another role) is an
 /// error, and so is any grouping that makes a felixd role inherit another
 /// role, or gives one principal two of the roles: the roles' separation
@@ -197,15 +223,17 @@ pub fn audit(
     namespace: &str,
     held: &[Policy],
     groupings: &[Grouping],
-    grant_trim: bool,
+    extras: Extras,
 ) -> Result<Vec<Policy>, String> {
     let mut wanted = policies(tenant, namespace);
     let trim = trim_policies(tenant, namespace);
+    let wide = wide_publish_policies(tenant, namespace);
     let retired = retired_policies(tenant, namespace);
     for policy in held {
         if is_felixd_subject(namespace, &policy.subject)
             && !wanted.contains(policy)
             && !trim.contains(policy)
+            && !wide.contains(policy)
             && !retired.contains(policy)
         {
             return Err(format!(
@@ -242,7 +270,10 @@ pub fn audit(
             ));
         }
     }
-    if grant_trim {
+    if extras.wide_publish {
+        wanted.extend(wide);
+    }
+    if extras.trim {
         wanted.extend(trim);
     }
     Ok(wanted.into_iter().filter(|p| !held.contains(p)).collect())

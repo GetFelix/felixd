@@ -17,6 +17,7 @@ use felixd_agent::felix::{Felix, Lookup};
 use felixd_agent::replay::{Target, diff, replay};
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, submit};
+use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
 use felixd_core::placement::{self, FirstClaimWins};
 use felixd_core::spec::{
@@ -260,6 +261,13 @@ enum Command {
         /// and delete nothing.
         #[arg(long)]
         grant_trim: bool,
+        /// Let every node write any workload's streams with its own token:
+        /// grants the node role publish on every stream of the namespace.
+        /// Without it only a workload's holder writes them, with the lease
+        /// token the brokers mint for its claim, which needs brokers with a
+        /// lease key and nodes with `--lease-ttl-ms` of 3000 or more.
+        #[arg(long)]
+        grant_wide_publish: bool,
         /// The admission workload, a WebAssembly component.
         module: PathBuf,
     },
@@ -712,6 +720,7 @@ async fn main() -> Result<()> {
             connection,
             replication_factor,
             grant_trim,
+            grant_wide_publish,
             module,
         } => {
             // Runs once at startup, before any serving task exists.
@@ -722,7 +731,11 @@ async fn main() -> Result<()> {
             felixd_agent::admin::refuse_legacy_streams(&settings).await?;
             let felix = Felix::connect(&settings).await?;
             felixd_agent::admin::ensure_namespace(&settings).await?;
-            felixd_agent::admin::ensure_grants(&settings, grant_trim).await?;
+            let extras = Extras {
+                trim: grant_trim,
+                wide_publish: grant_wide_publish,
+            };
+            felixd_agent::admin::ensure_grants(&settings, extras).await?;
             if let Lookup::Value(Some(found)) = felix
                 .cache_lookup(names::WORKLOADS, names::ADMISSION)
                 .await?
