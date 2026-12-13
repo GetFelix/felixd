@@ -2239,7 +2239,10 @@ record, the agents' barrier with `--group-bound-ms`, the reason `group-bound`,
 and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, with `trimmed` for an assignment offset `wl.scheduler.out` no longer holds, and the `.placed` head trim.
 Built for the status records (#246): the fact fields `assignments` and
 `held_at`, `assignments` in `nodes`, and the node lag and stale spec they
-bound in `ps`. Not built yet: the TLA model of these rules. Built for #238: only admission writes `workloads`, and a failure
+bound in `ps`. Modelled: `specs/FelixdAssignments.tla` checks one authority
+per claim, the reason order, status offsets and liveness when agents disagree
+about the scheduler, beside `specs/FelixdPlacement.tla` for groups
+([formal.md](formal.md#placement-rules)). Built for #238: only admission writes `workloads`, and a failure
 stays on the output stream. These rules fix what the scheduler and the agents
 may assume about each other before rebalancing, groups and moving a running
 workload are built on them. One thing does not change: the lease and the
@@ -2670,7 +2673,8 @@ The scheduler reads a recorded stream of node facts (discovered, measured and
 operator-asserted, with asserted winning), not the `nodes` cache, so its view
 replays. See [Lessons from Barrelfish](#lessons-from-barrelfish).
 
-[formal.md](formal.md#placement-groups) models groups; the other rules are not modelled yet.
+[formal.md](formal.md#placement-groups) models groups, and
+[the rules for a workload in no group](formal.md#placement-rules).
 
 ## Effects
 

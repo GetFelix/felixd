@@ -12,6 +12,8 @@ it ([Spec history](#spec-history)).
 before it runs, and the `tla-admission` job checks it ([Admission](#admission)).
 `specs/FelixdPlacement.tla` models placement groups, and the `tla-placement` job checks it
 ([Placement groups](#placement-groups)).
+`specs/FelixdAssignments.tla` models the placement rules for a workload in no group, and the
+`tla-assignments` job checks it ([Placement rules](#placement-rules)).
 `Felixd.tla` and `FelixdMerge.tla` also model trimming and the deletion it allows
 ([Trimming](#trimming)).
 
@@ -23,6 +25,7 @@ TLA_MODULE=FelixdSpecs scripts/check_tla.sh          # the spec history model
 TLA_MODULE=FelixdMerge scripts/check_tla.sh          # the merge log model
 TLA_MODULE=FelixdAdmission scripts/check_tla.sh      # the admission model
 TLA_MODULE=FelixdPlacement scripts/check_tla.sh      # the placement groups model
+TLA_MODULE=FelixdAssignments scripts/check_tla.sh    # the placement rules model
 ```
 
 ## What it checks
@@ -725,7 +728,83 @@ silent or blocked, until that node takes work again, says it is draining while n
 forgotten. design.md's "no assignment moves a running member" holds in that sense.
 
 The other promises in the placement rules (one authority per claim, status offsets, liveness when
-agents disagree about the scheduler) are not modelled yet.
+agents disagree about the scheduler) are `FelixdAssignments.tla`'s ([Placement
+rules](#placement-rules)).
+
+## Placement rules
+
+`specs/FelixdAssignments.tla` models the placement rules for a workload in no group (#100): a node
+follows the scheduler's assignments on `wl.scheduler.out` while it judges the scheduler healthy,
+falls back to first claim for the reasons in design.md's order, and names one authority on each
+claim in its placement record. The `tla-assignments` job checks it, the safety configurations in
+one leg and the liveness ones in another.
+
+```bash
+TLA_MODULE=FelixdAssignments scripts/check_tla.sh
+```
+
+One workload and two nodes. The scheduler side is free: whoever holds the scheduler's lease
+appends any `assign` (to a node or to none), `table` or progress record at its own epoch, an
+assignment only once it has read the workload's spec record, and a takeover bumps the epoch. A
+deposed holder's records are fenced, which `Felixd.tla` checks, so only the current holder writes.
+A node's `Read` is one round of `read_new` (`crates/agent/src/assignments.rs`): it aims at the tail
+it read, folds every record up to it through `Followed::fold`, from the latest table on after a
+start, and only then shows the view and the offset its facts report, so a round is one step. Its
+decision is `Scheduled::turn` (`crates/core/src/placement.rs`) for a workload in no group, with
+the grace and the bound counted in the node's own steps since it first saw the workload free. A
+claim is the decision and the conditional lease write in one step: the code decides again when its
+view or the lease changes during the claim delay, and an assigned claim has no delay. In the safety
+configurations each node judges the scheduler's health and the assignee's `nodes` entry afresh at
+each claim, any way at all, so every disagreement between nodes is explored. In the liveness ones
+each node keeps one judgement for good, the hardest case for the bound: a judgement that changes
+cannot hold a claim off longer, since the grace and the bound count the node's steps whatever it
+judges, and past the bound every judgement claims. A node crashes, may never restart, and starts
+its view and its counters over when it does; a holder releases the workload, and a lease nobody
+renews expires.
+
+The invariants restate the rules from `wl.scheduler.out` alone, not from the agent's fold: the
+record in force for the workload is the latest `assign` or `table` record below the offset the
+claimer had read, whatever offset its view started at. The placement record is a ghost kept for
+one state, with the claimer's judgements, its counter and the offset it had read, so each record
+is checked once without adding states.
+
+| Invariant | Says |
+|---|---|
+| `OneAuthority` | An `assigned` placement's `assignment` is the record in force in the claimer's view, that record names the claimer and was written at the `scheduler_epoch` the placement gives, and the claimer judged the scheduler healthy. |
+| `FirstClaimTrue` | A `first-claim` placement's reason held in what the claimer had read and judged, its counter included, and no reason earlier in the order did. |
+| `StatusMonotone` | Within one incarnation of a node, the `assignments` offset on its facts never decreases, and is never past the tail of `wl.scheduler.out`. |
+| `OneOwner` | At most one node holds the workload, whatever the assignments say: placement adds no way to own it. |
+
+Under weak fairness of every node's reads, steps and claims and of expiry, `FelixdAssignmentsLive`
+checks `FreeIsClaimed`: while a node runs, a free workload is claimed, whatever the assignments
+say and however the nodes judge the scheduler and the assignee.
+
+| Configuration | Expected | Model | Distinct states | Time |
+|---|---|---|---|---|
+| `FelixdAssignments` | pass | two nodes judging afresh at each claim, two records on `wl.scheduler.out`, a scheduler takeover, two claims, a node crash | 11,273,241 | 3 min 31 s |
+| `FelixdAssignmentsLive` | pass | two nodes each keeping one judgement, two records, one claim, a node crash that may never restart, no facts | 3,320,364 | 8 min 59 s |
+| `FelixdAssignmentsFirstInView` | `OneAuthority` | a node keeps the first `assign` record in its view rather than the latest | about 1,200 | under 3 s |
+| `FelixdAssignmentsKeepUnassigned` | `OneAuthority` | a node passes over an `assign` record with no node | about 2,100 | under 3 s |
+| `FelixdAssignmentsWrongReason` | `FirstClaimTrue` | a node past the bound records `bound` without checking the reasons before it | about 4,300 | under 3 s |
+| `FelixdAssignmentsResetRead` | `StatusMonotone` | a failed read sends the view back to the latest table within one incarnation | about 16,000 | under 3 s |
+| `FelixdAssignmentsSkipLease` | `OneOwner` | an assigned node writes the lease without the conditional write | about 4,000 | under 3 s |
+| `FelixdAssignmentsNoBound` | `FreeIsClaimed` | first claim closed while the view holds an assignment: assigned to a node that crashes and stays down | about 920,000 | 1 min 04 s |
+
+Three records on `wl.scheduler.out` do not finish in a CI leg (still growing after ten minutes on four
+workers). Two already give a reassignment, an unassignment, a table, and an
+assignment on either side of a takeover, which is what each twin needs. `FelixdAssignmentsNoBound` checks only `FreeIsClaimed`, as TLC does not name the
+temporal property it finds violated; `scripts/check_tla.sh` expects such a configuration to
+`lose` it.
+
+What the model leaves out: groups and the `group-bound` reason, which
+[Placement groups](#placement-groups) models; the scheduler workload itself, which is always
+placed by first claim with reason `scheduler`; the claim delay and `max_workloads`, which only
+order claims; a lease lost by a live holder, which `Felixd.tla` covers; a trimmed range in
+`read_new`, which for one workload is a view that lags; `felixd check`'s reading of
+`wl.<id>.placed` beside `.out`, and a crash between the claim and its placement record, which
+leaves the claim `unknown` and decides no output; and the tick rule, a scheduler input that only
+changes which records it writes, and the scheduler's replay, which [Placement
+groups](#placement-groups) checks as `ReplaySame`.
 
 ## Not modelled
 
@@ -762,7 +841,8 @@ agents disagree about the scheduler) are not modelled yet.
   only for at most `--assignment-bound-ms` from when it first saw the workload free, whatever the
   assignment does meanwhile, then claims as before, so a free workload is still claimed. The
   scheduler itself is a workload with two inputs, which `Felixd.tla` and `FelixdMerge.tla` already
-  cover. [Placement groups](#placement-groups) models groups.
+  cover. [Placement groups](#placement-groups) models groups, and [Placement
+  rules](#placement-rules) the rules for a workload in no group.
 - The retry limit in `OutputLog::append`.
 - Nondeterministic workloads, and the instance-history effects of design review finding 1.
 
