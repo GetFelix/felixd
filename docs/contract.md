@@ -508,6 +508,14 @@ once: one whose executor was lost after it started it and before its answer was
 written is answered `unknown`, since it may have been performed, and the
 workload decides what that means for it.
 
+A spec may bound the requests a workload has outstanding, asked for and not
+yet answered (`felixd run --max-outstanding <n>`). A request asked for at the
+bound is held: recorded, never performed, and answered `backpressure` at once.
+Its answer frees no place; every other answer frees one. Which requests are
+held is decided in the step's fold, so every owner and every replay holds the
+same ones. A workload that is answered `backpressure` should ask again later,
+after an answer to another request.
+
 ## Not in this version
 
 - The system records defined in WIT (#73). They wait for the effect records,

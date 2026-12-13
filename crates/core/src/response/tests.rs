@@ -21,6 +21,7 @@ fn every_outcome() -> Vec<Outcome> {
         Outcome::Timeout,
         Outcome::Unknown,
         Outcome::Backpressure,
+        Outcome::Held,
     ]
 }
 
@@ -77,7 +78,7 @@ fn an_unknown_version_kind_or_outcome_is_refused() {
     kind[1] = 3;
     assert_eq!(decode(&kind), Err(DecodeError::UnknownKind(3)));
     let mut outcome = good.clone();
-    *outcome.last_mut().unwrap() = 5;
+    *outcome.last_mut().unwrap() = 6;
     assert_eq!(decode(&outcome), Err(DecodeError::InvalidResponse));
     let mut trailing = good.clone();
     trailing.push(0);
@@ -144,4 +145,21 @@ fn a_start_round_trips_and_answers_nothing() {
     let mut longer = started.clone();
     longer.push(0);
     assert_eq!(decode(&longer), Err(DecodeError::TrailingBytes(1)));
+}
+
+#[test]
+fn a_held_answer_is_one_byte_and_answers_no_outstanding_request() {
+    let record = encode(
+        9,
+        &Response {
+            request: id(),
+            outcome: Outcome::Held,
+        },
+    );
+    assert_eq!(record.last(), Some(&5));
+    assert_eq!(record.len(), 2 + 8 + 8 + 4 + 8 + 1);
+    assert!(!Outcome::Held.answers_outstanding());
+    for outcome in every_outcome() {
+        assert_eq!(outcome.answers_outstanding(), outcome != Outcome::Held);
+    }
 }

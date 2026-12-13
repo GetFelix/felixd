@@ -160,6 +160,19 @@ async fn serve(
             }
             continue;
         }
+        // A request held at the spec's bound is never performed: it is
+        // answered `held` at once, with no start before it.
+        if requested.held {
+            let response = Response {
+                request,
+                outcome: Outcome::Held,
+            };
+            writer
+                .append(response::encode(fence.epoch(), &response), request)
+                .await?;
+            metrics::effect(requested.kind, &response.outcome, None);
+            continue;
+        }
         writer
             .append(response::encode_started(fence.epoch(), &request), request)
             .await?;

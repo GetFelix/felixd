@@ -442,6 +442,7 @@ fn effects_are_written_only_when_bound_and_read_in_one_order() {
             .map(str::to_owned)
             .into(),
         credentials: ["github".to_owned()].into(),
+        max_outstanding: None,
     };
     let json = String::from_utf8(bound.encode()).unwrap();
     assert!(
@@ -471,6 +472,35 @@ fn effects_are_checked_by_name() {
     effects.kinds = ["felixd:http/fetch@0.1.0".to_owned()].into();
     effects.credentials.insert("Not A Name".to_owned());
     assert!(effects.validate().is_err());
+}
+
+#[test]
+fn a_bound_on_outstanding_requests_is_at_least_1_and_needs_an_effect() {
+    let mut effects = Effects {
+        max_outstanding: Some(1),
+        ..Effects::default()
+    };
+    assert_eq!(
+        effects.validate(),
+        Err(crate::output::InvalidRequest::Bound)
+    );
+    effects.kinds = ["felixd:http/fetch@0.1.0".to_owned()].into();
+    assert_eq!(effects.validate(), Ok(()));
+    effects.max_outstanding = Some(0);
+    assert_eq!(
+        effects.validate(),
+        Err(crate::output::InvalidRequest::Bound)
+    );
+    effects.max_outstanding = Some(3);
+    let mut bound = spec();
+    bound.effects = effects;
+    let json = String::from_utf8(bound.encode()).unwrap();
+    assert!(json.contains(r#""max_outstanding":3"#), "{json}");
+    assert_eq!(WorkloadSpec::decode(json.as_bytes()), Ok(bound.clone()));
+    // A spec without one writes nothing for it, as before it existed.
+    bound.effects.max_outstanding = None;
+    let json = String::from_utf8(bound.encode()).unwrap();
+    assert!(!json.contains("max_outstanding"), "{json}");
 }
 
 #[test]

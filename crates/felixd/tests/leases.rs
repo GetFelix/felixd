@@ -392,6 +392,7 @@ async fn a_claim_takes_an_epoch_above_the_last_snapshot() {
     let header = SnapshotHeader {
         input_offset: i0 + 4,
         output_tail: o0 + 5,
+        outstanding: 0,
     };
     t.publish_all(SNAPSHOTS, [snapshot::encode(header, 7, &state[0])])
         .await;

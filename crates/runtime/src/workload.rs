@@ -13,6 +13,9 @@ pub struct Workload {
     guest: Guest,
     limits: Limits,
     effects: Effects,
+    /// Effect requests asked for, not held, and not yet answered by a
+    /// response this workload has stepped (#71).
+    outstanding: u64,
     failure: Option<Failure>,
 }
 
@@ -70,6 +73,9 @@ pub struct Request {
     pub kind: String,
     pub credential: Option<String>,
     pub body: Vec<u8>,
+    /// Asked for at the spec's bound on outstanding requests, so it is
+    /// written held: never performed, and answered `held`.
+    pub held: bool,
 }
 
 /// One of a step's outputs: a record, or a request for an effect.
@@ -156,6 +162,7 @@ impl Workload {
             guest,
             limits,
             effects: Effects::default(),
+            outstanding: 0,
             failure: None,
         }
     }
@@ -190,6 +197,20 @@ impl Workload {
         &self.effects
     }
 
+    /// The effect requests outstanding: asked for, not held, and not yet
+    /// answered by a response this workload has stepped (#71). A snapshot
+    /// records it, so a restore can carry it on.
+    pub fn outstanding(&self) -> u64 {
+        self.outstanding
+    }
+
+    /// Carries on the count of outstanding requests a snapshot recorded,
+    /// after [`Workload::restore`], or from the instance an upgrade
+    /// replaces.
+    pub fn set_outstanding(&mut self, outstanding: u64) {
+        self.outstanding = outstanding;
+    }
+
     /// The reason the workload was stopped, if it was.
     pub fn failure(&self) -> Option<&Failure> {
         self.failure.as_ref()
@@ -198,6 +219,10 @@ impl Workload {
     /// Handles one input record. A rejection leaves the workload running;
     /// `poison`, a trap, running out of fuel or a result that breaks the
     /// contract fails it.
+    ///
+    /// A response the step is given answers an outstanding request, unless
+    /// it answers a held one. Each request the step asks for is outstanding,
+    /// or held when the spec's bound is reached (#71).
     pub fn step(&mut self, input: Input<'_>) -> Result<Stepped, WorkloadError> {
         let fuel = self.limits.fuel_per_call;
         // Taken for the call, which borrows the workload, and put back.
@@ -205,8 +230,17 @@ impl Workload {
         let result = self.attempt(fuel, |guest, store| {
             Ok(stepped_from(guest.step(store, &input)?, &effects))
         });
+        let bound = effects.max_outstanding;
         self.effects = effects;
-        result.map_err(|failure| self.fail(failure))
+        let mut stepped = result.map_err(|failure| self.fail(failure))?;
+        if input
+            .response
+            .is_some_and(|response| response.outcome.answers_outstanding())
+        {
+            self.outstanding = self.outstanding.saturating_sub(1);
+        }
+        self.outstanding = hold(&mut stepped, self.outstanding, bound);
+        Ok(stepped)
     }
 
     /// The state, as the chunks `snapshot` and `snapshot-chunk` return. The
@@ -310,6 +344,25 @@ impl Workload {
     }
 }
 
+/// Marks the requests in `stepped` asked for while `outstanding` requests
+/// were outstanding and `bound` reached as held, in order, and returns how
+/// many are outstanding after it.
+fn hold(stepped: &mut Stepped, mut outstanding: u64, bound: Option<u32>) -> u64 {
+    let Stepped::Outputs(outputs) = stepped else {
+        return outstanding;
+    };
+    for output in outputs {
+        if let Emit::Request(request) = output {
+            if bound.is_some_and(|bound| outstanding >= u64::from(bound)) {
+                request.held = true;
+            } else {
+                outstanding += 1;
+            }
+        }
+    }
+    outstanding
+}
+
 /// What a guest returned from `step`, in the host's own types so both
 /// contract versions share the checks below.
 pub(crate) enum Emitted {
@@ -364,6 +417,7 @@ pub(crate) fn stepped_from(
                     kind: &kind,
                     credential: credential.as_deref(),
                     body: &body,
+                    held: false,
                 };
                 if let Err(invalid) = validate_request(&requested) {
                     return Err(broke(format!(
@@ -386,6 +440,7 @@ pub(crate) fn stepped_from(
                     kind,
                     credential,
                     body,
+                    held: false,
                 }));
             }
         }

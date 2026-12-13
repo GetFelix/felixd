@@ -247,6 +247,7 @@ fn snap(input_offset: u64, output_tail: u64) -> Vec<u8> {
         SnapshotHeader {
             input_offset,
             output_tail,
+            outstanding: 0,
         },
         1,
         b"state",
@@ -292,7 +293,8 @@ fn a_snapshot_tail_past_the_stream_is_a_finding() {
             offset: 0,
             header: SnapshotHeader {
                 input_offset: 0,
-                output_tail: 2
+                output_tail: 2,
+                outstanding: 0,
             },
             from: 1,
             to: 1,
@@ -370,6 +372,7 @@ fn request(credential: Option<&str>) -> Produced {
         kind: "felixd:http/fetch@0.1.0".to_owned(),
         credential: credential.map(str::to_owned),
         body: b"GET /".to_vec(),
+        held: false,
     }
 }
 
@@ -484,6 +487,7 @@ fn manifests_are_checked_and_chunks_are_not_snapshots() {
                 header: SnapshotHeader {
                     input_offset: 0,
                     output_tail,
+                    outstanding: 0,
                 },
                 epoch: 1,
             },

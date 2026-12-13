@@ -14,7 +14,7 @@ On `wl.<id>.out`. The version is 4, followed by a kind byte.
 | Bytes | Field |
 |---|---|
 | 1 | version, 4 |
-| 1 | kind: 0 for an output, 1 for a claim, 2 for an unclassed failure, 3 for a rejection, 4 for a claim under a spec, 5 for a failure, 6 for needs operator, 7 for a trim, 8 for degraded, 9 for a divergence, 10 for an effect request, 11 for a host trap |
+| 1 | kind: 0 for an output, 1 for a claim, 2 for an unclassed failure, 3 for a rejection, 4 for a claim under a spec, 5 for a failure, 6 for needs operator, 7 for a trim, 8 for degraded, 9 for a divergence, 10 for an effect request, 11 for a host trap, 12 for a held effect request |
 | 8 | the writer's lease epoch |
 
 An output continues with:
@@ -279,6 +279,12 @@ fails the workload as a contract failure. No spec binds any yet, and no executor
 build writes none ([design.md](design.md#effects)). A build from before kind 10 refuses it, as it
 does any kind it does not know.
 
+A held request, kind 12, is a request asked for at the spec's bound on outstanding requests
+(`effects.max_outstanding`, #71). Its body is a request's, byte for byte. It is matched and compared
+like a request, and a step that asks for it again must hold it again. The executor never performs it:
+it answers it `held` with no start. A build from before kind 12 refuses it, so upgrade every node
+before you set a bound.
+
 A rejection is that input's only output. The resume fold, the skipped-output checks, reconcile and
 `felixd check` match it by `(input offset, index)` and compare it exactly like an output, so a
 stream with a rejection where a replay produces an output, or the other way round, diverges. Effect requests are matched and compared the same way. They
@@ -351,10 +357,14 @@ On `wl.<id>.snap`. A version 3 snapshot is chunk records followed by one manifes
 | Kind | Body |
 |---|---|
 | 0, chunk | sha256 of the bytes (32), the bytes |
-| 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it |
+| 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it, then the effect requests outstanding (8) when there are any |
 
 The input offset is the last input the state includes, and the output tail is the output stream's
-next offset when the snapshot was taken. Only a manifest is a snapshot: chunks without one are
+next offset when the snapshot was taken. The count of effect requests outstanding (#71), asked for,
+not held and not yet answered by a response the workload has stepped, is written only when it is
+not 0, so a manifest without it reads the same in a build from before it. A restore carries it on,
+so the bound on outstanding requests holds the same requests on every replay. A build from before it
+refuses a manifest that ends with it as trailing bytes. Only a manifest is a snapshot: chunks without one are
 ignored, and `felixd check` checks only manifests. A manifest may name chunk records written for an
 earlier snapshot. `snapshot::plan` takes the previous manifest and the new chunks and says which
 chunks to write; a chunk the previous manifest holds, or one already in this snapshot, is referenced
@@ -433,8 +443,10 @@ effect requests. Each record is `version (1) | kind (1) | epoch (8) | body`, ver
 
 The first three fields are the request's id: the header and epoch of the request record (kind 10 on
 `.out`). The outcomes are `ok` (0) with the result's bytes to the end of the record, `error` (1)
-with a code (4) and UTF-8 detail to the end, `timeout` (2), `unknown` (3) and `backpressure` (4),
-the last three with nothing after them. A reader refuses another version or kind, and an agent that
+with a code (4) and UTF-8 detail to the end, `timeout` (2), `unknown` (3), `backpressure` (4) and
+`held` (5), the last four with nothing after them. `held` answers a held request (kind 12 on `.out`)
+and is given to the workload as `backpressure`. Unlike every other outcome it answers no outstanding
+request, so it frees no place under the bound. A reader refuses another version or kind, and an agent that
 finds one records the workload as needing an operator (reason 7); an unknown outcome or detail that
 is not UTF-8 is poison.
 

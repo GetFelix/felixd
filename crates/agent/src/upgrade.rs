@@ -60,6 +60,7 @@ impl Upgrades {
             .load(&bytes, workload.limits())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         next.set_effects(workload.effects().clone());
+        next.set_outstanding(workload.outstanding());
         let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
         next.restore(&chunks)
             .with_context(|| format!("the module of input {from} could not restore the state"))?;

@@ -8,6 +8,7 @@ fn chunked(chunks: &[u64]) -> Snapshot {
             header: SnapshotHeader {
                 input_offset: 9,
                 output_tail: 10,
+                outstanding: 0,
             },
             epoch: 1,
         },
@@ -36,6 +37,7 @@ fn a_whole_snapshot_is_restorable_wherever_it_sits() {
         header: SnapshotHeader {
             input_offset: 1,
             output_tail: 2,
+            outstanding: 0,
         },
         epoch: 1,
     };
@@ -48,6 +50,7 @@ fn record(taken_step: u64, chunks: &[u64]) -> Bytes {
             header: SnapshotHeader {
                 input_offset: taken_step,
                 output_tail: 0,
+                outstanding: 0,
             },
             epoch: 1,
         },

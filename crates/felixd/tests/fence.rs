@@ -178,6 +178,7 @@ async fn a_resume_passes_over_claims_between_outputs() {
     let header = SnapshotHeader {
         input_offset: at[3],
         output_tail: fourth + 1,
+        outstanding: 0,
     };
     t.publish_all(SNAPSHOTS, [snapshot::encode(header, 1, &state[0])])
         .await;

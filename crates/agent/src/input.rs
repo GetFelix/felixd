@@ -328,6 +328,7 @@ pub(crate) fn produced(stepped: Stepped) -> Vec<Produced> {
                     kind: r.kind,
                     credential: r.credential,
                     body: r.body,
+                    held: r.held,
                 },
             })
             .collect(),
