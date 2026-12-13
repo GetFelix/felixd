@@ -236,12 +236,13 @@ those streams and ends when the lease does ([#74](https://github.com/GetFelix/fe
 1. Give every broker `FELIX_LEASE_TOKEN_KEY_FILE`: a file with one base64 32-byte Ed25519 seed per
    line, the same on every broker. See Felix's `docs/auth.md`, "Lease tokens".
 2. Run `felixd init` again, and mint new node tokens so they carry the templates.
-3. Run nodes with `--lease-ttl-ms` of 10000 or more. Felix's client looks for a newer token at most
-   every 5 s, so a holder asks for lease tokens only when a lease lives at least 10 s; with shorter
-   leases it writes with the node token, as before.
+3. Run nodes with `--lease-ttl-ms` of 3000 or more (the default is 10000). A token expires with
+   the lease, rounded down to the second, so below 3 s a holder could still be running after its
+   token expired; with such short leases it writes with the node token, as before.
 
-A node asks for a token only on the write that makes it the holder, and moves to a fresh one on each
-renewal. If the brokers mint none, or refuse (the node token lacks the templates), the node logs it
+A node asks for a token only on the write that makes it the holder, and gets a fresh one with each
+renewal. Before a write to its workload's streams, a holder whose streams were opened with a token
+that has 6 s or less left opens them again with the newest one. If the brokers mint none, or refuse (the node token lacks the templates), the node logs it
 once, writes with its own token and asks again after 10 minutes. `felixd_holds_total{token}` counts
 holds by which token they write with.
 
