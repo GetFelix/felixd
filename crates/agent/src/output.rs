@@ -534,12 +534,19 @@ impl<'a> OutputLog<'a> {
     /// owner got further than this batch, and fail on anything else.
     pub(crate) async fn append(&mut self, mut batch: Vec<Vec<u8>>) -> Result<()> {
         let mut failures = 0;
+        let mut first = true;
         while !batch.is_empty() {
             let mut refused = false;
             if !self.fence.held().await {
                 return Err(LostLease.into());
             }
-            faults::before_append();
+            // A retry of the same batch is not another append, so a test
+            // that freezes before the Nth append freezes before the same
+            // output whether or not a write before it was retried.
+            if first {
+                faults::before_append();
+                first = false;
+            }
             let sent = match faults::append_prefix(&batch) {
                 Some(prefix) => self
                     .felix
