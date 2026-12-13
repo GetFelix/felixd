@@ -7,6 +7,7 @@ use felixd_core::readers::{self as rule, Known};
 use felixd_core::{names, output, placement, trim::Trim};
 
 use super::Steps;
+use crate::executor;
 use crate::readers;
 use crate::retention::{self, Deletion, Kind};
 use crate::snapshots;
@@ -86,7 +87,10 @@ impl Steps<'_> {
         let Some(need) = self.output_need(trim).await else {
             return Deletion::Later;
         };
-        let floor = rule::output_floor(need, &self.spec.output, known);
+        let floor = unanswered_kept(
+            rule::output_floor(need, &self.spec.output, known),
+            self.answered.as_ref().map(executor::Answered::below),
+        );
         if floor <= self.deleted.out_floor {
             return Deletion::Done { landed: None };
         }
@@ -202,3 +206,14 @@ impl Steps<'_> {
         }
     }
 }
+
+/// `floor`, lowered to `answered`, the offset below which the executor has
+/// answered every request on `.out`, when the workload binds effects. A
+/// request deleted unanswered would wait for its answer for good: neither
+/// this holder's executor nor the next reads below the head.
+fn unanswered_kept(floor: u64, answered: Option<u64>) -> u64 {
+    answered.map_or(floor, |answered| floor.min(answered))
+}
+
+#[cfg(test)]
+mod tests;

@@ -899,3 +899,72 @@ async fn a_restore_that_runs_out_of_fuel_is_left_for_an_operator() {
     assert_eq!(spec.state, WorkloadState::Running);
     assert_eq!(t.recorded_failure().await, None);
 }
+
+/// The `.out` offsets of the effect requests written so far.
+async fn request_offsets(t: &TestFelix) -> Vec<(u64, EffectId)> {
+    t.read_all(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(offset, r)| match output::decode(&r) {
+            Ok(Record::Request(written, _)) => Some((
+                offset,
+                EffectId {
+                    header: written.header,
+                    epoch: written.epoch,
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The executor is stuck on the second request it would perform while its
+/// holder snapshots and trims well past it. `.out` is deleted, but not past
+/// that request, so the next holder's executor still finds it and answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "2",
+            "--keep-snapshots",
+            "1",
+            "--effect",
+            "felixd:http/fetch@0.1.0",
+        ],
+    )
+    .await;
+    let mut first = t.start_agent_with_faults("hold-effect=2,skip-shared-deletion=0");
+    t.publish_all(INPUT, inputs(&["request", "request"])).await;
+    let requests = eventually("both requests", Duration::from_secs(60), || async {
+        let found = request_offsets(&t).await;
+        (found.len() == 2).then_some(found)
+    })
+    .await;
+    let (stuck, request) = requests[1];
+    let rest: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    t.publish_all(INPUT, inputs(&rest)).await;
+    // The first request's answer and every other input's output.
+    produced(&t, OUTPUT, 15).await;
+    eventually("`.out` to be deleted", Duration::from_secs(60), || async {
+        (t.readable_from(OUTPUT).await > 0).then_some(())
+    })
+    .await;
+    assert!(
+        t.readable_from(OUTPUT).await <= stuck,
+        "`.out` was deleted past the request at {stuck} that is not answered"
+    );
+    assert!(!answered(&t).await.contains(&request));
+
+    first.kill();
+    let _second = t.start_agent_with_faults("skip-shared-deletion=0");
+    eventually(
+        "the next holder to answer it",
+        Duration::from_secs(60),
+        || async { answered(&t).await.contains(&request).then_some(()) },
+    )
+    .await;
+}

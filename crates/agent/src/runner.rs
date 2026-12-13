@@ -720,6 +720,7 @@ async fn run(
         deleted: Deleted::default(),
         deleted_inputs: Vec::new(),
         out_need: None,
+        answered: _executor.as_ref().map(executor::Executor::answered),
         metrics: workload_metrics,
         positions,
         progress,
@@ -1118,6 +1119,9 @@ struct Steps<'a> {
     /// The output tail of the oldest kept snapshot the last trim names, with
     /// that snapshot's `.snap` offset.
     out_need: Option<(u64, u64)>,
+    /// How far the executor has answered the requests on `.out`, when the
+    /// spec binds effects. `.out` is deleted no further.
+    answered: Option<executor::Answered>,
     metrics: Option<Arc<WorkloadMetrics>>,
     positions: Vec<Arc<InputMetrics>>,
     progress: &'a Progress,

@@ -1,0 +1,1 @@
+- A workload that binds effects and keeps a limited number of snapshots no longer loses an effect request its executor has not answered yet: the holder deletes the head of its output stream no further than the executor has answered. Before, a slow executor could find the request deleted, and the workload never got its answer.

@@ -43,3 +43,16 @@ fn a_kind_no_executor_performs_or_a_credential_now_takes_none_of_is_an_error() {
     ));
     assert_eq!(SERVED, [NOW]);
 }
+
+#[test]
+fn how_far_the_executor_has_answered_only_goes_up() {
+    let answered = Answered::default();
+    assert_eq!(answered.below(), 0);
+    answered.reach(7);
+    let seen = answered.clone();
+    // A restart reads `.out` again from its head and must not lower it.
+    answered.reach(3);
+    assert_eq!(seen.below(), 7);
+    answered.reach(9);
+    assert_eq!(seen.below(), 9);
+}
