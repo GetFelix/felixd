@@ -5,8 +5,8 @@ mod common;
 
 use common::{STREAM, input, outputs, payloads};
 use felixd_runtime::{
-    Effects, Emit, FailureKind, Input, Limits, LoadError, Output, Request, Runtime, Stepped,
-    Workload, WorkloadError,
+    Effects, Emit, FailureKind, Input, Limits, LoadError, Output, Request, RunsUnder, Runtime,
+    Stepped, Workload, WorkloadError,
 };
 
 fn load(limits: Limits) -> Workload {
@@ -154,6 +154,23 @@ fn a_request_outside_what_the_spec_binds_breaks_the_contract() {
             failed.message
         );
     }
+}
+
+#[test]
+fn a_spec_change_that_drops_a_binding_fails_the_next_request() {
+    let mut wl = load(Limits::default());
+    let fetch = b"request:felixd:http/fetch@0.1.0::GET /";
+    wl.run_under(&RunsUnder {
+        limits: Limits::default(),
+        effects: bound(&["felixd:http/fetch@0.1.0"], &[]),
+    });
+    assert!(matches!(wl.step(input(0, fetch)), Ok(Stepped::Outputs(_))));
+    wl.run_under(&RunsUnder::default());
+    assert!(wl.effects().is_empty());
+    assert_eq!(
+        failure(wl.step(input(1, fetch))).kind,
+        FailureKind::Contract
+    );
 }
 
 #[test]

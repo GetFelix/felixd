@@ -82,6 +82,63 @@ async fn a_rejection_is_recorded_and_the_workload_keeps_running() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_the_spec_binds_is_recorded_and_checked_after_a_takeover() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1000",
+            "--effect",
+            "felixd:http/fetch@0.1.0",
+            "--credential",
+            "gh-token",
+        ],
+    )
+    .await;
+    assert_eq!(
+        t.spec().await.effects.kinds.iter().collect::<Vec<_>>(),
+        ["felixd:http/fetch@0.1.0"]
+    );
+    let mut first = t.start_agent();
+    t.publish_all(
+        INPUT,
+        inputs(&["a", "request:felixd:http/fetch@0.1.0:gh-token:GET /", "b"]),
+    )
+    .await;
+    produced(&t, OUTPUT, 3).await;
+    // The next owner steps the request again under the same binding and
+    // checks it against the record.
+    first.kill();
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["c"])).await;
+    produced(&t, OUTPUT, 4).await;
+    let requests: Vec<_> = t
+        .outputs(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Request(_, requested)) => Some((
+                requested.kind.to_owned(),
+                requested.credential.map(str::to_owned),
+                requested.body.to_vec(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [(
+            "felixd:http/fetch@0.1.0".to_owned(),
+            Some("gh-token".to_owned()),
+            b"GET /".to_vec()
+        )]
+    );
+    assert_eq!(t.spec().await.state, WorkloadState::Running);
+    diff_passes(&t, ID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn poison_fails_the_workload() {
     let Some(t) = test_felix().await else { return };
     t.submit("faulty", &[]).await;
@@ -418,6 +475,7 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
         group: None,
         limits: Limits::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     })
     .await;
@@ -472,6 +530,7 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
         group: None,
         limits: Limits::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     t.put_spec(&spec).await;

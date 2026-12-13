@@ -596,6 +596,7 @@ fn a_refused_new_module_never_decides_what_a_check_runs() {
             ..Limits::default()
         },
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     let (a, b) = (spec("aa", 100), spec("bb", 1));
@@ -611,7 +612,7 @@ fn a_refused_new_module_never_decides_what_a_check_runs() {
     };
     let (lineage, limits) = judged_under(&cached, &claimed, records.iter().map(Vec::as_slice));
     assert_eq!(lineage.module, "aa");
-    assert_eq!(limits, [(0, a.limits)]);
+    assert_eq!(limits, [(0, a.runs_under())]);
 }
 
 /// A needs-operator record for r0 is the stream's first record, then r1
@@ -637,6 +638,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
             ..Limits::default()
         },
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     let (r1, r2) = (spec("in", 100), spec("other", 1));
@@ -652,7 +654,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
     };
     let (lineage, limits) = judged_under(&cached, &claimed, records.iter().map(Vec::as_slice));
     assert_eq!(lineage.inputs, ["in"]);
-    assert_eq!(limits, [(0, r1.limits)]);
+    assert_eq!(limits, [(0, r1.runs_under())]);
 }
 
 /// A degraded record is the stream's first record, because its holder never
@@ -674,6 +676,7 @@ fn a_degraded_record_before_the_first_claim_is_passed_over() {
         group: None,
         limits: Default::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
@@ -1028,6 +1031,7 @@ fn a_check_judges_a_cut_stream_under_the_spec_its_trim_carries() {
             ..Limits::default()
         },
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     let (written, refused) = (spec("aa", 100), spec("bb", 1));
@@ -1182,6 +1186,7 @@ fn a_divergence_record_before_the_first_claim_is_passed_over() {
         group: None,
         limits: Default::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
@@ -1250,6 +1255,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
         group: None,
         limits: Limits::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     let upgraded = spec(vec![Upgrade {

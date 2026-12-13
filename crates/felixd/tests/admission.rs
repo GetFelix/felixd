@@ -258,6 +258,7 @@ async fn a_spec_written_around_admission_never_runs() {
         group: None,
         limits: Limits::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     };
     write_around_admission(&t, SpecRecord::new(ID, spec.clone())).await;

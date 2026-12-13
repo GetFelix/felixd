@@ -10,8 +10,8 @@ mod bindings;
 mod runtime;
 mod workload;
 
-pub use felixd_core::spec::Limits;
+pub use felixd_core::spec::{Effects, Limits, RunsUnder};
 pub use runtime::{Compiled, LoadError, Runtime, WASMTIME_VERSION};
 pub use workload::{
-    Effects, Emit, Failure, FailureKind, Input, Output, Request, Stepped, Workload, WorkloadError,
+    Emit, Failure, FailureKind, Input, Output, Request, Stepped, Workload, WorkloadError,
 };

@@ -285,7 +285,11 @@ to an operator rather than failing it.
 fuel per step, memory, and fuel for a whole snapshot or restore. A snapshot that
 runs out of fuel is skipped and the workload resumes from the previous one; a restore that
 runs out is left to an operator, who can raise the limit. They are stored in
-its spec, so every node runs it under the same ones. Running `felixd run`
+its spec, so every node runs it under the same ones. `--effect <kind>` and
+`--credential <name>`, each repeatable, bind the effect kinds a step may
+request and the credential names it may give, in the spec the same way; a
+request outside them fails the workload, and admission allows only what its
+policy lists. Running `felixd run`
 again for the same id restarts the workload under the new spec, but a new
 module or input is refused once the workload has written anything; use a new
 id for new code, or `--upgrade-at` to switch the module at a later input.

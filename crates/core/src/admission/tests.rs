@@ -16,6 +16,7 @@ fn spec(id: &str) -> WorkloadSpec {
         group: None,
         limits: Limits::default(),
         failure: None,
+        effects: Default::default(),
         record: None,
     }
 }
@@ -364,4 +365,66 @@ fn a_group_is_checked_at_admission() {
     for request in [alone, stranger] {
         assert_eq!(rejected(&decided(&request)), Reason::InvalidSpec);
     }
+}
+
+fn binding(kinds: &[&str], credentials: &[&str]) -> Request {
+    let mut request = request("wl");
+    request.spec.effects = crate::spec::Effects {
+        kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+        credentials: credentials.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    request
+}
+
+const FETCH: &str = "felixd:http/fetch@0.1.0";
+
+#[test]
+fn the_default_policy_allows_no_effects() {
+    let decision = decided(&binding(&[FETCH], &[]));
+    assert_eq!(rejected(&decision), Reason::EffectNotAllowed);
+    assert_eq!(Reason::EffectNotAllowed.code(), 10);
+    assert_eq!(Reason::EffectNotAllowed.to_string(), "effect_not_allowed");
+    let decision = decided(&binding(&[], &["github"]));
+    assert_eq!(rejected(&decision), Reason::EffectNotAllowed);
+    // A spec that binds nothing is untouched by the lists.
+    assert!(decided(&request("wl")).accepted().is_some());
+}
+
+#[test]
+fn a_policy_allows_only_the_kinds_and_credentials_it_lists() {
+    let policy = Policy {
+        effect_kinds: &[FETCH],
+        credentials: &["github"],
+        ..Policy::default()
+    };
+    let decide_with = |request: &Request| decide(&policy, 7, Some(ALICE), &request.encode());
+    assert!(
+        decide_with(&binding(&[FETCH], &["github"]))
+            .accepted()
+            .is_some()
+    );
+    let other = decide_with(&binding(&[FETCH, "felixd:mail/send@0.1.0"], &[]));
+    assert_eq!(rejected(&other), Reason::EffectNotAllowed);
+    let other = decide_with(&binding(&[FETCH], &["github", "stripe"]));
+    assert_eq!(rejected(&other), Reason::EffectNotAllowed);
+    let invalid = decide_with(&binding(&["fetch"], &[]));
+    assert_eq!(rejected(&invalid), Reason::InvalidSpec);
+}
+
+#[test]
+fn a_decision_that_dropped_the_bindings_admits_no_spec_with_them() {
+    // An admission built before effects reads the request without them and
+    // accepts the spec it read; agents compare the whole spec, so the spec
+    // record with bindings is not run.
+    let policy = Policy {
+        effect_kinds: &[FETCH],
+        ..Policy::default()
+    };
+    let bound = binding(&[FETCH], &[]);
+    let mut json: serde_json::Value = serde_json::from_slice(&bound.encode()).unwrap();
+    json["spec"].as_object_mut().unwrap().remove("effects");
+    let old = decide(&policy, 7, Some(ALICE), &serde_json::to_vec(&json).unwrap());
+    assert!(admits(&on_stream(&old), "wl", &bound.spec).is_err());
+    let new = decide(&policy, 7, Some(ALICE), &bound.encode());
+    assert!(admits(&on_stream(&new), "wl", &bound.spec).is_ok());
 }

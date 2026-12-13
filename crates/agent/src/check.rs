@@ -13,7 +13,7 @@ use felixd_core::trim::Trim;
 use crate::input::{self, Feed};
 use felix_client::StreamRecord;
 use felixd_core::names;
-use felixd_core::spec::{Limits, WorkloadSpec};
+use felixd_core::spec::{RunsUnder, WorkloadSpec};
 use felixd_runtime::{Runtime, Workload};
 
 use crate::felix::{Felix, Trimmed};
@@ -162,6 +162,7 @@ async fn check_one(
     let mut workload = runtime
         .load(&bytes, spec.limits)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    workload.set_effects(spec.effects.clone());
     // From the trim's floor, or from the oldest snapshot Felix holds: the
     // snapshot stream's head is deleted below the last trim.
     let (snapshots, _) = felix
@@ -204,7 +205,7 @@ async fn check_one(
         let (page, after) = feed.page(next, input_tail).await?;
         for step in page {
             while let Some((_, applied)) = limits.next_if(|(from, _)| *from <= step.at) {
-                workload.set_limits(applied);
+                workload.run_under(&applied);
             }
             if upgrades.reach(&mut workload, step.at).is_err() {
                 break 'steps;
@@ -376,7 +377,7 @@ pub(crate) async fn judged(
     cached: &WorkloadSpec,
     records: &[StreamRecord],
     cut: bool,
-) -> Result<(WorkloadSpec, Vec<(u64, Limits)>)> {
+) -> Result<(WorkloadSpec, Vec<(u64, RunsUnder)>)> {
     let payloads = records.iter().map(|r| r.payload.as_ref());
     let lineage = check::lineage_of(payloads.clone(), cut);
     let mut named = check::specs_claimed(payloads.clone());
