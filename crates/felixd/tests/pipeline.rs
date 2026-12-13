@@ -57,6 +57,10 @@ fn stage(module: &[u8], inputs: &[Keyed]) -> Vec<Keyed> {
             out.extend(
                 outputs
                     .into_iter()
+                    .filter_map(|o| match o {
+                        felixd_runtime::Emit::Record(o) => Some(o),
+                        felixd_runtime::Emit::Request(_) => None,
+                    })
                     .filter(|o| o.name == DEFAULT_NAME)
                     .map(|o| (o.key, o.payload)),
             );

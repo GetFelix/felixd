@@ -32,7 +32,8 @@ Every node must reach the same result for the same input, including where a work
 - The Wasm stack, table size, and the counts of instances, tables and memories are fixed in this
   crate, not left to wasmtime's defaults, because they decide where a workload fails.
 - The host refuses a chunk over 4 MiB, more than 65,536 chunks, an invalid output name and an
-  effect request, each as a contract failure.
+  effect request of a kind or credential the caller has not bound with `Workload::set_effects`,
+  each as a contract failure. Nothing is bound unless the caller binds it, as the spec records it.
 - `Input` carries the record's `publisher`. A 0.3 workload sees it; a 0.2 workload runs unchanged
   and never does.
 - A component of the old contract, 0.1, is refused.

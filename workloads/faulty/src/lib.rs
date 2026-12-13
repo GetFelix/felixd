@@ -11,7 +11,11 @@
 //!   one step writes a batch of several.
 //! - `reject:<code>`: rejects the input with that code.
 //! - `poison`: returns `poison`.
-//! - `request`: returns an effect request.
+//! - `request`: returns an effect request of kind `felixd:http/fetch@0.1.0`
+//!   with no credential and an empty body.
+//! - `request:<kind>:<credential>:<body>`: returns an effect request of that
+//!   kind, naming that credential (none when it is empty). Neither is
+//!   checked here.
 //! - `named:<name>:<key>:<payload>`: one output with that name and key, no
 //!   key when it is empty. The name is not checked here.
 //! - `meta`: outputs the input's metadata as text: stream, incarnation,
@@ -126,6 +130,19 @@ impl step::Guest for Faulty {
                         code: number(code),
                         detail: "asked to reject".to_string(),
                     }));
+                } else if let Some(rest) = payload.strip_prefix(b"request:") {
+                    // A kind holds ':' once, so it is the first two parts.
+                    let mut parts = rest.splitn(4, |&b| b == b':');
+                    let namespace = String::from_utf8_lossy(parts.next().unwrap_or_default());
+                    let path = String::from_utf8_lossy(parts.next().unwrap_or_default());
+                    let credential = parts.next().unwrap_or_default();
+                    let body = parts.next().unwrap_or_default();
+                    vec![Output::Request(EffectRequest {
+                        kind: format!("{namespace}:{path}"),
+                        credential: (!credential.is_empty())
+                            .then(|| String::from_utf8_lossy(credential).into_owned()),
+                        body: body.to_vec(),
+                    })]
                 } else if let Some(rest) = payload.strip_prefix(b"named:") {
                     let mut parts = rest.splitn(3, |&b| b == b':');
                     let name = String::from_utf8_lossy(parts.next().unwrap_or_default());

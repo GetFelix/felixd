@@ -368,7 +368,7 @@ fn a_reader_of_another_stream_passes_over_a_marker_with_an_unknown_code() {
 #[test]
 fn a_reader_of_another_stream_refuses_an_unknown_version_or_kind() {
     let mut kind = encode_claim(1, "node");
-    kind[1] = 10;
+    kind[1] = 11;
     for record in [vec![9, 0], kind] {
         assert!(addressed_to(&record, "out").is_err(), "{record:?}");
         assert!(!passed_over(&record, "out"), "{record:?}");
@@ -382,10 +382,10 @@ fn an_unknown_version_or_kind_is_refused() {
     record[0] = 5;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(5)));
     record[0] = 4;
-    record[1] = 10;
-    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(10)));
-    // A trim, degraded or divergence record is version 4 only.
-    for kind in [7, 8, 9] {
+    record[1] = 11;
+    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(11)));
+    // A trim, degraded, divergence or request record is version 4 only.
+    for kind in [7, 8, 9, 10] {
         record[0] = 3;
         record[1] = kind;
         assert_eq!(decode(&record), Err(DecodeError::UnknownKind(kind)));
@@ -962,4 +962,138 @@ fn the_digest_covers_what_is_compared_and_not_the_epoch() {
     // Records that hold no output have none.
     assert_eq!(compared_digest(&encode_claim(1, "n")), None);
     assert_eq!(compared_digest(b"junk"), None);
+}
+
+fn fetch(credential: Option<&str>) -> Requested<'_> {
+    Requested {
+        kind: "felixd:http/fetch@0.1.0",
+        credential,
+        body: b"GET /",
+    }
+}
+
+#[test]
+fn a_request_round_trips_and_its_header_and_epoch_are_its_id() {
+    let requested = fetch(Some("gh-token"));
+    let record = encode_request(h(12, 2), 3, requested).unwrap();
+    let decoded = decode(&record).unwrap();
+    let written = Written {
+        header: h(12, 2),
+        epoch: 3,
+    };
+    assert_eq!(decoded, Record::Request(written, requested));
+    assert_eq!(decoded.epoch(), 3);
+    assert_eq!(decoded.written(), Some(written));
+    assert_eq!(decoded.output(), None);
+    assert_eq!(
+        decoded.request(),
+        Some((
+            EffectId {
+                header: h(12, 2),
+                epoch: 3
+            },
+            requested
+        ))
+    );
+    assert!(!is_marker(&record));
+    let none = encode_request(h(12, 2), 3, fetch(None)).unwrap();
+    assert_eq!(
+        decode(&none).unwrap(),
+        Record::Request(written, fetch(None))
+    );
+}
+
+#[test]
+fn a_request_has_a_fixed_layout() {
+    let record = encode_request(
+        h(7, 2),
+        5,
+        Requested {
+            kind: "a:b/c@1",
+            credential: Some("k"),
+            body: b"x",
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        record,
+        [
+            4, 10, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 2, 7, b'a', b':', b'b',
+            b'/', b'c', b'@', b'1', 1, b'k', b'x'
+        ]
+    );
+}
+
+#[test]
+fn a_request_is_compared_like_an_output() {
+    let record = encode_request(h(12, 0), 3, fetch(None)).unwrap();
+    assert!(same_output(
+        &record,
+        &encode_request(h(12, 0), 9, fetch(None)).unwrap()
+    ));
+    assert!(!same_output(
+        &record,
+        &encode_request(h(12, 0), 3, fetch(Some("k"))).unwrap()
+    ));
+    assert!(!same_output(
+        &record,
+        &encode_request(h(12, 1), 3, fetch(None)).unwrap()
+    ));
+    assert!(!same_output(&record, &encode(h(12, 0), 3, b"GET /")));
+    assert_eq!(
+        compared_digest(&record),
+        compared_digest(&encode_request(h(12, 0), 9, fetch(None)).unwrap())
+    );
+    assert_ne!(
+        compared_digest(&record),
+        compared_digest(&encode(h(12, 0), 3, b"GET /"))
+    );
+}
+
+#[test]
+fn a_reader_of_another_stream_passes_over_a_request() {
+    let record = encode_request(h(1, 0), 1, fetch(None)).unwrap();
+    assert_eq!(addressed_to(&record, "out"), Ok(None));
+    assert!(passed_over(&record, "out"));
+}
+
+#[test]
+fn effect_kinds_and_credentials_are_checked() {
+    for kind in [
+        "felixd:http/fetch@0.1.0",
+        "wasi:http/outgoing-handler@0.2.0-rc.1+build",
+        "a:b/c@1",
+    ] {
+        assert_eq!(validate_effect_kind(kind), Ok(()), "{kind}");
+    }
+    let long = format!("a:b/{}@1", "c".repeat(250));
+    for kind in [
+        "",
+        "felixd:http/fetch",
+        "felixd/fetch@0.1.0",
+        "felixd:http@0.1.0",
+        "Felixd:http/fetch@0.1.0",
+        "felixd:http/fetch@",
+        "felixd:http/fetch@0.1 .0",
+        "felixd:http/1fetch@0.1.0",
+        "felixd:http/fetch/more@0.1.0",
+        long.as_str(),
+    ] {
+        assert_eq!(
+            validate_effect_kind(kind),
+            Err(InvalidRequest::Kind),
+            "{kind}"
+        );
+    }
+    for credential in ["", "Gh", &"a".repeat(65)] {
+        let requested = fetch(Some(credential));
+        assert_eq!(
+            encode_request(h(0, 0), 1, requested),
+            Err(InvalidRequest::Credential),
+            "{credential:?}"
+        );
+    }
+    let mut record = encode_request(h(0, 0), 1, fetch(None)).unwrap();
+    record[23] = b'F';
+    assert_eq!(decode(&record), Err(DecodeError::InvalidRequest));
 }

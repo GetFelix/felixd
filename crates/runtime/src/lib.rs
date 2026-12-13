@@ -12,4 +12,6 @@ mod workload;
 
 pub use felixd_core::spec::Limits;
 pub use runtime::{Compiled, LoadError, Runtime, WASMTIME_VERSION};
-pub use workload::{Failure, FailureKind, Input, Output, Stepped, Workload, WorkloadError};
+pub use workload::{
+    Effects, Emit, Failure, FailureKind, Input, Output, Request, Stepped, Workload, WorkloadError,
+};

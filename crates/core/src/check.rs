@@ -36,6 +36,12 @@ pub enum Produced {
         code: u32,
         detail: Vec<u8>,
     },
+    /// An effect request (#71).
+    Request {
+        kind: String,
+        credential: Option<String>,
+        body: Vec<u8>,
+    },
 }
 
 impl Expected {
@@ -81,6 +87,11 @@ impl Produced {
                 code: found.code,
                 detail: found.detail.to_vec(),
             }),
+            Record::Request(_, found) => Some(Produced::Request {
+                kind: found.kind.to_owned(),
+                credential: found.credential.map(str::to_owned),
+                body: found.body.to_vec(),
+            }),
             Record::Claim { .. }
             | Record::Failure { .. }
             | Record::NeedsOperator { .. }
@@ -91,9 +102,9 @@ impl Produced {
     }
 
     /// The record an owner at `epoch` writes for this at `header`.
-    pub fn encode(&self, header: OutputHeader, epoch: u64) -> Result<Vec<u8>, output::InvalidName> {
+    pub fn encode(&self, header: OutputHeader, epoch: u64) -> Result<Vec<u8>, Unwritable> {
         match self {
-            Produced::Output { name, key, payload } => output::encode_addressed(
+            Produced::Output { name, key, payload } => Ok(output::encode_addressed(
                 header,
                 epoch,
                 output::Addressed {
@@ -101,7 +112,7 @@ impl Produced {
                     key: key.as_deref(),
                     payload,
                 },
-            ),
+            )?),
             Produced::Rejection { code, detail } => Ok(output::encode_rejection(
                 header.input_offset,
                 epoch,
@@ -110,6 +121,19 @@ impl Produced {
                     detail,
                 },
             )),
+            Produced::Request {
+                kind,
+                credential,
+                body,
+            } => Ok(output::encode_request(
+                header,
+                epoch,
+                output::Requested {
+                    kind,
+                    credential: credential.as_deref(),
+                    body,
+                },
+            )?),
         }
     }
 
@@ -124,9 +148,32 @@ impl Produced {
             (Produced::Rejection { code, detail }, Record::Rejection(_, found)) => {
                 found.code == *code && found.detail == detail.as_slice()
             }
+            (
+                Produced::Request {
+                    kind,
+                    credential,
+                    body,
+                },
+                Record::Request(_, found),
+            ) => {
+                found.kind == kind
+                    && found.credential == credential.as_deref()
+                    && found.body == body.as_slice()
+            }
             _ => false,
         }
     }
+}
+
+/// Why a step's output cannot be written: a name, or a request's kind or
+/// credential, that does not follow the rules. The runtime checks both before
+/// a step's outputs reach a writer.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Unwritable {
+    #[error(transparent)]
+    Name(#[from] output::InvalidName),
+    #[error(transparent)]
+    Request(#[from] output::InvalidRequest),
 }
 
 /// Something wrong with an output stream. `offset` is the record's offset on

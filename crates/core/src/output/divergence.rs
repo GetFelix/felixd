@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     DIVERGENCE, OutputHeader, Record, VERSION, decode, encode_addressed, encode_rejection,
+    encode_request,
 };
 use crate::codec::{DecodeError, Reader};
 
@@ -45,7 +46,7 @@ pub struct Diverged<'a> {
     pub detail: &'a [u8],
 }
 
-/// The sha256 of the bytes two outputs or two rejections are compared by:
+/// The sha256 of the bytes two outputs, rejections or requests are compared by:
 /// the record's header and content with the epoch set to 0, so that the
 /// same output written by two owners has one digest. `None` for a record
 /// that is neither, or does not decode.
@@ -57,6 +58,7 @@ pub fn compared_digest(record: &[u8]) -> Option<[u8; 32]> {
         Record::Rejection(written, rejected) => {
             encode_rejection(written.header.input_offset, 0, rejected)
         }
+        Record::Request(written, requested) => encode_request(written.header, 0, requested).ok()?,
         _ => return None,
     };
     Some(Sha256::digest(canonical).into())

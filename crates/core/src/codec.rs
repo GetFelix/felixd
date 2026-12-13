@@ -15,6 +15,8 @@ pub enum DecodeError {
     Json(String),
     #[error("output name is not 1 to 64 bytes of a-z, 0-9 and '-'")]
     InvalidName,
+    #[error("effect request's kind or credential name does not follow the rules")]
+    InvalidRequest,
     #[error("key flag is {0}, not 0 or 1")]
     InvalidKeyFlag(u8),
     #[error("rejection has index {0}, not 0")]

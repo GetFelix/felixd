@@ -655,6 +655,7 @@ pub(crate) fn expected(module: &[u8], inputs: &[felix_client::StreamRecord]) -> 
                         input_offset: offset,
                         index: index as u32,
                     };
+                    let out = out.record().expect("the test workloads ask for no effects");
                     let addressed = output::Addressed {
                         name: &out.name,
                         key: out.key.as_deref(),

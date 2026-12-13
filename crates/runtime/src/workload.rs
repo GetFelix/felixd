@@ -1,4 +1,6 @@
-use felixd_core::output::validate_name;
+use std::collections::BTreeSet;
+
+use felixd_core::output::{Requested, validate_name, validate_request};
 use felixd_core::snapshot::{MAX_CHUNK_BYTES, MAX_CHUNKS};
 use thiserror::Error;
 use wasmtime::{Store, StoreLimits, Trap};
@@ -11,7 +13,19 @@ pub struct Workload {
     store: Store<StoreLimits>,
     guest: Guest,
     limits: Limits,
+    effects: Effects,
     failure: Option<Failure>,
+}
+
+/// The effect kinds and credential names a workload's spec binds (#97). A
+/// step that asks for another kind, or names another credential, breaks the
+/// contract and fails the workload, so a replay under the same spec fails
+/// the same way. None are bound unless the caller says so.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Effects {
+    /// Versioned interfaces, such as `felixd:http/fetch@0.1.0`.
+    pub kinds: BTreeSet<String>,
+    pub credentials: BTreeSet<String>,
 }
 
 /// One input record and where it sits in the input. Every field comes from
@@ -55,11 +69,45 @@ impl Output {
     }
 }
 
+/// A request for an effect (#71), of a kind and naming a credential the
+/// spec binds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// A versioned interface, valid by
+    /// [`felixd_core::output::validate_effect_kind`].
+    pub kind: String,
+    pub credential: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// One of a step's outputs: a record, or a request for an effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Emit {
+    Record(Output),
+    Request(Request),
+}
+
+impl From<Output> for Emit {
+    fn from(output: Output) -> Emit {
+        Emit::Record(output)
+    }
+}
+
+impl Emit {
+    /// The record, unless this is a request.
+    pub fn record(&self) -> Option<&Output> {
+        match self {
+            Emit::Record(output) => Some(output),
+            Emit::Request(_) => None,
+        }
+    }
+}
+
 /// What one step produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stepped {
     /// The outputs, in order.
-    Outputs(Vec<Output>),
+    Outputs(Vec<Emit>),
     /// The workload rejected the input and carries on.
     Rejected { code: u32, detail: String },
 }
@@ -111,8 +159,15 @@ impl Workload {
             store,
             guest,
             limits,
+            effects: Effects::default(),
             failure: None,
         }
+    }
+
+    /// Binds the effect kinds and credentials later steps may ask for, as
+    /// the spec they run under records them.
+    pub fn set_effects(&mut self, effects: Effects) {
+        self.effects = effects;
     }
 
     /// Runs later calls under `limits`, for a replay that crosses a spec
@@ -137,7 +192,13 @@ impl Workload {
     /// contract fails it.
     pub fn step(&mut self, input: Input<'_>) -> Result<Stepped, WorkloadError> {
         let fuel = self.limits.fuel_per_call;
-        self.call(fuel, |guest, store| guest.step(store, &input))
+        // Taken for the call, which borrows the workload, and put back.
+        let effects = std::mem::take(&mut self.effects);
+        let result = self.attempt(fuel, |guest, store| {
+            Ok(stepped_from(guest.step(store, &input)?, &effects))
+        });
+        self.effects = effects;
+        result.map_err(|failure| self.fail(failure))
     }
 
     /// The state, as the chunks `snapshot` and `snapshot-chunk` return. The
@@ -250,6 +311,8 @@ pub(crate) enum Emitted {
     },
     Request {
         kind: String,
+        credential: Option<String>,
+        body: Vec<u8>,
     },
 }
 
@@ -258,7 +321,10 @@ pub(crate) enum Refused {
     Poison(String),
 }
 
-pub(crate) fn stepped_from(stepped: Result<Vec<Emitted>, Refused>) -> Called<Stepped> {
+pub(crate) fn stepped_from(
+    stepped: Result<Vec<Emitted>, Refused>,
+    effects: &Effects,
+) -> Called<Stepped> {
     let outputs = match stepped {
         Ok(outputs) => outputs,
         Err(Refused::Reject { code, detail }) => return Ok(Stepped::Rejected { code, detail }),
@@ -278,12 +344,40 @@ pub(crate) fn stepped_from(stepped: Result<Vec<Emitted>, Refused>) -> Called<Ste
                         "output {index} has the name {name:?}, which is not 1 to 64 characters of a-z, 0-9 and '-'"
                     )));
                 }
-                checked.push(Output { name, key, payload });
+                checked.push(Emit::Record(Output { name, key, payload }));
             }
-            Emitted::Request { kind } => {
-                return Err(broke(format!(
-                    "output {index} requests a {kind} effect, and this build has no effect executors"
-                )));
+            Emitted::Request {
+                kind,
+                credential,
+                body,
+            } => {
+                let requested = Requested {
+                    kind: &kind,
+                    credential: credential.as_deref(),
+                    body: &body,
+                };
+                if let Err(invalid) = validate_request(&requested) {
+                    return Err(broke(format!(
+                        "output {index} is an effect request: {invalid}"
+                    )));
+                }
+                if !effects.kinds.contains(&kind) {
+                    return Err(broke(format!(
+                        "output {index} requests a {kind} effect, which the spec does not bind"
+                    )));
+                }
+                if let Some(credential) = credential.as_deref()
+                    && !effects.credentials.contains(credential)
+                {
+                    return Err(broke(format!(
+                        "output {index} names the credential {credential}, which the spec does not bind"
+                    )));
+                }
+                checked.push(Emit::Request(Request {
+                    kind,
+                    credential,
+                    body,
+                }));
             }
         }
     }

@@ -117,8 +117,8 @@ pub struct Noted {
     pub build: String,
 }
 
-/// What a diff compares of an output or a rejection: its address and the
-/// digest of its bytes.
+/// What a diff compares of an output, a rejection or a request: its address
+/// and the digest of its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Summary {
     Output {
@@ -130,6 +130,12 @@ pub enum Summary {
     Rejection {
         code: u32,
         /// The sha256 of the detail.
+        sha256: String,
+    },
+    Request {
+        kind: String,
+        credential: Option<String>,
+        /// The sha256 of the body.
         sha256: String,
     },
 }
@@ -145,6 +151,15 @@ impl From<&Produced> for Summary {
             Produced::Rejection { code, detail } => Summary::Rejection {
                 code: *code,
                 sha256: digest(detail),
+            },
+            Produced::Request {
+                kind,
+                credential,
+                body,
+            } => Summary::Request {
+                kind: kind.clone(),
+                credential: credential.clone(),
+                sha256: digest(body),
             },
         }
     }
@@ -297,6 +312,18 @@ impl fmt::Display for Summary {
             }
             Summary::Rejection { code, sha256 } => {
                 write!(f, "a rejection with code {code} and detail sha256 {sha256}")
+            }
+            Summary::Request {
+                kind,
+                credential,
+                sha256,
+            } => {
+                write!(f, "a {kind} request, ")?;
+                match credential {
+                    Some(credential) => write!(f, "credential {credential}, ")?,
+                    None => f.write_str("no credential, ")?,
+                }
+                write!(f, "body sha256 {sha256}")
             }
         }
     }
