@@ -131,3 +131,15 @@ async fn a_floor_that_never_settles_is_an_error() {
     .await;
     assert!(Trimmed::of(&result.unwrap_err()).is_some());
 }
+
+#[test]
+fn a_holder_reopens_its_client_only_for_a_newer_token_close_to_expiry() {
+    // A newer token, and the held one has 6 s or less left: reopen.
+    assert!(reopen(1_006, 1_010, 1_000));
+    assert!(reopen(999, 1_002, 1_000));
+    // The held one has longer left: the client moves the stream itself.
+    assert!(!reopen(1_007, 1_010, 1_000));
+    // No newer token to reopen with.
+    assert!(!reopen(1_002, 1_002, 1_000));
+    assert!(!reopen(1_002, 1_001, 1_000));
+}

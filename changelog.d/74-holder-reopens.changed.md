@@ -1,0 +1,1 @@
+- A holder opens its lease-token streams again with the newest token before a write when the token they were opened with is within 6 s of expiring, so writes after an idle spell, and with short leases, do not fail on an expired token (#74). Holders now ask for lease tokens from a 3 s lease TTL, not 10 s.
