@@ -18,6 +18,7 @@ fn snap(input_offset: u64, output_tail: u64) -> SnapshotHeader {
     SnapshotHeader {
         input_offset,
         output_tail,
+        outstanding: 0,
     }
 }
 

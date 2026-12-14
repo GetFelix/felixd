@@ -36,11 +36,13 @@ pub enum Produced {
         code: u32,
         detail: Vec<u8>,
     },
-    /// An effect request (#71).
+    /// An effect request (#71), held when the step asked for it at the
+    /// spec's bound on outstanding requests.
     Request {
         kind: String,
         credential: Option<String>,
         body: Vec<u8>,
+        held: bool,
     },
 }
 
@@ -91,6 +93,7 @@ impl Produced {
                 kind: found.kind.to_owned(),
                 credential: found.credential.map(str::to_owned),
                 body: found.body.to_vec(),
+                held: found.held,
             }),
             Record::Claim { .. }
             | Record::Failure { .. }
@@ -126,6 +129,7 @@ impl Produced {
                 kind,
                 credential,
                 body,
+                held,
             } => Ok(output::encode_request(
                 header,
                 epoch,
@@ -133,6 +137,7 @@ impl Produced {
                     kind,
                     credential: credential.as_deref(),
                     body,
+                    held: *held,
                 },
             )?),
         }
@@ -154,12 +159,14 @@ impl Produced {
                     kind,
                     credential,
                     body,
+                    held,
                 },
                 Record::Request(_, found),
             ) => {
                 found.kind == kind
                     && found.credential == credential.as_deref()
                     && found.body == body.as_slice()
+                    && found.held == *held
             }
             _ => false,
         }

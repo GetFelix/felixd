@@ -2763,10 +2763,21 @@ from its start to its response, and reports each workload's executor queue
 as the records on its output stream the executor has not read
 ([metrics.md](metrics.md)). A kind this build does not serve is counted as
 `other`, so a spec cannot add series. The bound's queue depth per executor
-waits for the bound. Not built: dropping a second
+waits for an executor's own bound. Built (#71, the bound): a spec's
+`effects.max_outstanding`, set with `felixd run --max-outstanding`, bounds the
+requests a workload has outstanding: asked for and not yet answered by a
+response it has stepped. The runtime counts them in the fold, so every owner,
+`felixd check` and `replay` count the same, and a snapshot's manifest records
+the count so a restore carries it on. A request asked for at the bound is
+held: written as kind 12 on `.out` and compared like any request, never
+performed, and answered `held` at once by the executor, which the workload
+reads as `backpressure`. A held request takes no place, and its answer frees
+none; any other answer frees one. The guest has no call that returns an error
+when it asks, since a request is an output, so the answer is how it learns.
+Not built: dropping a second
 response to the same request, which a holder only writes when a
-`publish_if` refused for another reason lands later; the outstanding-request
-bound; advertising the kinds a node serves; resolving credentials; deleting
+`publish_if` refused for another reason lands later; each executor's own
+bound and its queue depth; advertising the kinds a node serves; resolving credentials; deleting
 the response stream's head; and reading all of `.out` and `.resp` at each
 takeover, which grows with them until the head is deleted.
 

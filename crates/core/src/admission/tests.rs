@@ -380,6 +380,7 @@ fn binding(kinds: &[&str], credentials: &[&str]) -> Request {
     request.spec.effects = crate::spec::Effects {
         kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
         credentials: credentials.iter().map(|c| (*c).to_owned()).collect(),
+        max_outstanding: None,
     };
     request
 }

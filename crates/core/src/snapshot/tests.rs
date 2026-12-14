@@ -3,6 +3,7 @@ use super::*;
 const HEADER: SnapshotHeader = SnapshotHeader {
     input_offset: 1,
     output_tail: 2,
+    outstanding: 0,
 };
 
 #[test]
@@ -10,6 +11,7 @@ fn a_version_2_record_round_trips() {
     let header = SnapshotHeader {
         input_offset: 41,
         output_tail: 1_000_000_000_000,
+        outstanding: 0,
     };
     let record = encode(header, 7, &[1, 2, 3]);
     assert_eq!(
@@ -246,4 +248,33 @@ fn an_upgrade_binds_only_specs_written_before_it() {
     assert!(pending.binds(Some(6)));
     assert!(pending.binds(None));
     assert!(!pending.binds(Some(7)));
+}
+
+#[test]
+fn a_manifest_ends_with_the_requests_outstanding_only_when_there_are_some() {
+    let none = manifest(6, &[(b"a", 3)]);
+    let mut some = none.clone();
+    some.taken.header.outstanding = 4;
+    let without = encode_manifest(&none);
+    let with = encode_manifest(&some);
+    // None outstanding writes what a build from before the count wrote.
+    assert_eq!(without.len(), 30 + 40);
+    assert_eq!(with[..without.len()], without[..]);
+    assert_eq!(with[without.len()..], 4u64.to_be_bytes());
+    assert_eq!(decode(&with), Ok(Record::Manifest(some)));
+    assert_eq!(
+        decode(&without)
+            .unwrap()
+            .taken()
+            .unwrap()
+            .header
+            .outstanding,
+        0
+    );
+    let mut short = with.clone();
+    short.pop();
+    assert_eq!(decode(&short), Err(DecodeError::TrailingBytes(7)));
+    let mut trailing = with;
+    trailing.push(0);
+    assert_eq!(decode(&trailing), Err(DecodeError::TrailingBytes(9)));
 }

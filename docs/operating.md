@@ -463,6 +463,12 @@ The holder of a workload that binds effects runs its executor (#71), which answe
 holds such a workload runs no executor, so its requests wait until a newer node holds it; upgrade
 every node first.
 
+`felixd run --max-outstanding <n>` bounds the effect requests a workload has outstanding (#71).
+A request asked for at the bound is held: recorded, never performed, and answered `backpressure`.
+A build from before the bound drops it from the spec, and refuses held requests, their `held`
+answers and a snapshot taken with requests outstanding, so upgrade every node and admission before
+you set one. `felixd_effects_total{outcome="held"}` counts the requests held.
+
 Nodes no longer write `failed` into a workload's spec (#238): the failure stays on its output
 stream, where every build finds it. An older node still writes `failed` there, and every build reads
 it, so a cluster mid-upgrade agrees on what failed. That write needs the node role's old grant on

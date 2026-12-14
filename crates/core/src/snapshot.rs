@@ -6,7 +6,10 @@
 //! bytes`. A manifest's is `input_offset (8) | output_tail (8) | count (4)`,
 //! then for each chunk its `sha256 (32) | offset (8)`, the offset on the
 //! snapshot stream of a chunk record holding it. Only a manifest is a
-//! snapshot, and it may name chunks written for an earlier one.
+//! snapshot, and it may name chunks written for an earlier one. A manifest
+//! taken while the workload had effect requests outstanding ends with
+//! `outstanding (8)`, their count (#71); one without it has none, so a
+//! manifest with none outstanding reads the same in a build from before it.
 //!
 //! An upgrade record, kind 2 with epoch 0, has the body `at (8) | specs_from
 //! (8)`: `felixd run --upgrade-at` writes it before the spec that names the
@@ -35,13 +38,19 @@ pub const MAX_CHUNK_BYTES: usize = 4 << 20;
 /// A chunk's sha256.
 pub type Hash = [u8; 32];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotHeader {
     /// Offset of the last input the state includes.
     pub input_offset: u64,
     /// The output stream's next offset when the snapshot was taken: every
     /// output of inputs up to `input_offset` lies below it.
     pub output_tail: u64,
+    /// The effect requests outstanding when the snapshot was taken: asked
+    /// for, not held, and not yet answered by a response the workload has
+    /// stepped (#71). A restore carries it on, so the bound on outstanding
+    /// requests holds the same requests on every replay. 0 in a whole
+    /// snapshot and in a manifest that does not end with it.
+    pub outstanding: u64,
 }
 
 /// A decoded snapshot header and the epoch of the owner that wrote it.
@@ -166,6 +175,9 @@ pub fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
         out.extend(chunk.sha256);
         out.extend(chunk.offset.to_be_bytes());
     }
+    if manifest.taken.header.outstanding > 0 {
+        out.extend(manifest.taken.header.outstanding.to_be_bytes());
+    }
     out
 }
 
@@ -215,7 +227,7 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                     bytes: r.rest(),
                 });
             }
-            let header = read_header(&mut r)?;
+            let mut header = read_header(&mut r)?;
             let count = r.u32()?;
             if count > MAX_CHUNKS {
                 return Err(DecodeError::TooManyChunks(count));
@@ -226,6 +238,9 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                     sha256: r.array()?,
                     offset: r.u64()?,
                 });
+            }
+            if r.remaining() == 8 {
+                header.outstanding = r.u64()?;
             }
             if r.remaining() > 0 {
                 return Err(DecodeError::TrailingBytes(r.remaining()));
@@ -243,6 +258,7 @@ fn read_header(r: &mut Reader<'_>) -> Result<SnapshotHeader, DecodeError> {
     Ok(SnapshotHeader {
         input_offset: r.u64()?,
         output_tail: r.u64()?,
+        outstanding: 0,
     })
 }
 

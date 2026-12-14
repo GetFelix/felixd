@@ -368,7 +368,7 @@ fn a_reader_of_another_stream_passes_over_a_marker_with_an_unknown_code() {
 #[test]
 fn a_reader_of_another_stream_refuses_an_unknown_version_or_kind() {
     let mut kind = encode_claim(1, "node");
-    kind[1] = 12;
+    kind[1] = 13;
     for record in [vec![9, 0], kind] {
         assert!(addressed_to(&record, "out").is_err(), "{record:?}");
         assert!(!passed_over(&record, "out"), "{record:?}");
@@ -382,10 +382,10 @@ fn an_unknown_version_or_kind_is_refused() {
     record[0] = 5;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(5)));
     record[0] = 4;
-    record[1] = 12;
-    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(12)));
-    // A trim, degraded, divergence, request or host trap record is version 4 only.
-    for kind in [7, 8, 9, 10, 11] {
+    record[1] = 13;
+    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(13)));
+    // A trim, degraded, divergence, request, host trap or held request record is version 4 only.
+    for kind in [7, 8, 9, 10, 11, 12] {
         record[0] = 3;
         record[1] = kind;
         assert_eq!(decode(&record), Err(DecodeError::UnknownKind(kind)));
@@ -969,6 +969,7 @@ fn fetch(credential: Option<&str>) -> Requested<'_> {
         kind: "felixd:http/fetch@0.1.0",
         credential,
         body: b"GET /",
+        held: false,
     }
 }
 
@@ -1004,6 +1005,24 @@ fn a_request_round_trips_and_its_header_and_epoch_are_its_id() {
 }
 
 #[test]
+fn a_held_request_round_trips_as_its_own_kind() {
+    let held = Requested {
+        held: true,
+        ..fetch(Some("gh-token"))
+    };
+    let record = encode_request(h(12, 2), 3, held).unwrap();
+    assert_eq!(record[..2], [4, 12]);
+    let asked = encode_request(h(12, 2), 3, fetch(Some("gh-token"))).unwrap();
+    assert_eq!(record[2..], asked[2..]);
+    let written = Written {
+        header: h(12, 2),
+        epoch: 3,
+    };
+    assert_eq!(decode(&record).unwrap(), Record::Request(written, held));
+    assert!(!is_marker(&record));
+}
+
+#[test]
 fn a_request_has_a_fixed_layout() {
     let record = encode_request(
         h(7, 2),
@@ -1012,6 +1031,7 @@ fn a_request_has_a_fixed_layout() {
             kind: "a:b/c@1",
             credential: Some("k"),
             body: b"x",
+            held: false,
         },
     )
     .unwrap();

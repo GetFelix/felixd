@@ -72,7 +72,7 @@ pub(crate) const OTHER_KIND: &str = "other";
 const EFFECT_KINDS: usize = executor::SERVED.len() + 1;
 
 /// Every outcome label, in the order its series are written.
-const OUTCOMES: [&str; 5] = ["ok", "error", "timeout", "unknown", "backpressure"];
+const OUTCOMES: [&str; 6] = ["ok", "error", "timeout", "unknown", "backpressure", "held"];
 
 fn outcome_index(outcome: &Outcome) -> usize {
     match outcome {
@@ -81,6 +81,7 @@ fn outcome_index(outcome: &Outcome) -> usize {
         Outcome::Timeout => 2,
         Outcome::Unknown => 3,
         Outcome::Backpressure => 4,
+        Outcome::Held => 5,
     }
 }
 

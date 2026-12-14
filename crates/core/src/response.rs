@@ -13,8 +13,10 @@
 //!   request epoch (8) | outcome (1) | outcome body`. The first three are
 //!   the [`EffectId`] of the request it answers. The outcomes are `ok` (0)
 //!   with the result's bytes, `error` (1) with `code (4) | detail`,
-//!   `timeout` (2), `unknown` (3) and `backpressure` (4), the last three
-//!   with nothing after them.
+//!   `timeout` (2), `unknown` (3), `backpressure` (4) and `held` (5), the
+//!   last four with nothing after them. `held` answers a request the step
+//!   asked for at the spec's bound on outstanding requests; the workload
+//!   reads it as `backpressure`.
 //! - A claim, kind 1: the node id. An executor appends one before it
 //!   answers anything, and every append after it is a `publish_if` at the
 //!   tail, so a stale holder's executor cannot add to the stream.
@@ -38,6 +40,7 @@ const ERROR: u8 = 1;
 const TIMEOUT: u8 = 2;
 const UNKNOWN: u8 = 3;
 const BACKPRESSURE: u8 = 4;
+const HELD: u8 = 5;
 
 /// How an effect ended, as the workload contract's `outcome` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +56,19 @@ pub enum Outcome {
     Unknown,
     /// The executor's queue was full; nothing was done.
     Backpressure,
+    /// The step asked for it while as many requests as the spec's bound
+    /// allows were unanswered, so nothing was done (#71). The workload reads
+    /// it as `backpressure`. Unlike any other outcome, it does not count as
+    /// an answer to an outstanding request, since a held one never was.
+    Held,
+}
+
+impl Outcome {
+    /// Whether this answers a request that counted as outstanding: every
+    /// outcome but [`Outcome::Held`].
+    pub fn answers_outstanding(&self) -> bool {
+        !matches!(self, Outcome::Held)
+    }
 }
 
 /// The answer to one effect request.
@@ -113,6 +129,7 @@ pub fn encode(epoch: u64, response: &Response) -> Vec<u8> {
         Outcome::Timeout => out.push(TIMEOUT),
         Outcome::Unknown => out.push(UNKNOWN),
         Outcome::Backpressure => out.push(BACKPRESSURE),
+        Outcome::Held => out.push(HELD),
     }
     out
 }
@@ -157,7 +174,7 @@ fn outcome_len(outcome: &Outcome) -> usize {
     match outcome {
         Outcome::Ok(result) => result.len(),
         Outcome::Error { detail, .. } => 4 + detail.len(),
-        Outcome::Timeout | Outcome::Unknown | Outcome::Backpressure => 0,
+        Outcome::Timeout | Outcome::Unknown | Outcome::Backpressure | Outcome::Held => 0,
     }
 }
 
@@ -200,6 +217,7 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
         TIMEOUT => Outcome::Timeout,
         UNKNOWN => Outcome::Unknown,
         BACKPRESSURE => Outcome::Backpressure,
+        HELD => Outcome::Held,
         _ => return Err(DecodeError::InvalidResponse),
     };
     if r.remaining() > 0 {

@@ -347,6 +347,13 @@ enum Command {
         /// executor resolves; never a secret itself. Repeat it for more.
         #[arg(long = "credential", value_name = "NAME")]
         credentials: Vec<String>,
+        /// The most effect requests the workload may have outstanding, asked
+        /// for and not yet answered. A request asked for at the bound is
+        /// answered `backpressure` and never performed, the same on every
+        /// replay. Needs `--effect`. Upgrade every node before setting it:
+        /// an older build drops the bound (#71).
+        #[arg(long, value_name = "N")]
+        max_outstanding: Option<u32>,
         /// Replicas of felixd's caches and the workload's output and snapshot
         /// streams. More than one makes them `Quorum`. Use 1 against a single
         /// broker. Caches that already exist keep their replicas.
@@ -629,6 +636,7 @@ async fn main() -> Result<()> {
             group,
             effects,
             credentials,
+            max_outstanding,
             replication_factor,
             wait_secs,
             upgrade_at,
@@ -660,9 +668,13 @@ async fn main() -> Result<()> {
                 group,
                 // Either flag names the whole set; an upgrade with neither
                 // keeps the spec's.
-                effects: (!effects.is_empty() || !credentials.is_empty()).then(|| Effects {
+                effects: (!effects.is_empty()
+                    || !credentials.is_empty()
+                    || max_outstanding.is_some())
+                .then(|| Effects {
                     kinds: effects.into_iter().collect(),
                     credentials: credentials.into_iter().collect(),
+                    max_outstanding,
                 }),
             };
             if let Some(effects) = &named.effects {

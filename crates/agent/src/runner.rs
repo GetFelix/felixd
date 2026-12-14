@@ -650,9 +650,12 @@ async fn run(
         let chunks = snapshots::chunks(felix, &snap_stream, snapshot)
             .await
             .map_err(read_error)?;
+        let outstanding = snapshot.taken().header.outstanding;
         blocking(&runtime.calls, &mut workload, move |w| {
             let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_ref()).collect();
-            w.restore(&chunks)
+            w.restore(&chunks)?;
+            w.set_outstanding(outstanding);
+            Ok(())
         })
         .await?
         .map_err(|error| match error {
@@ -1234,8 +1237,10 @@ impl Steps<'_> {
                 .instantiate(&compiled, self.spec.limits)
                 .map_err(poison)?,
         );
+        let outstanding = self.workload.as_ref().map_or(0, Workload::outstanding);
         if let Some(next) = &mut next {
             next.set_effects(self.spec.effects.clone());
+            next.set_outstanding(outstanding);
         }
         blocking(&self.modules.calls, &mut next, move |w| {
             let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
@@ -1286,6 +1291,7 @@ impl Steps<'_> {
             header: SnapshotHeader {
                 input_offset,
                 output_tail: self.log.tail(),
+                outstanding: self.workload.as_ref().map_or(0, Workload::outstanding),
             },
             epoch: self.fence.epoch(),
         };

@@ -8,6 +8,7 @@ fn requested<'a>(kind: &'a str, credential: Option<&'a str>) -> Requested<'a> {
         kind,
         credential,
         body: b"",
+        held: false,
     }
 }
 

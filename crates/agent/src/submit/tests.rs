@@ -26,6 +26,7 @@ fn kept() -> WorkloadSpec {
     spec.effects = Effects {
         kinds: ["felixd:http/fetch@0.1.0".to_owned()].into(),
         credentials: ["github".to_owned()].into(),
+        max_outstanding: None,
     };
     spec
 }
@@ -82,6 +83,7 @@ fn effects_named_on_an_upgrade_replace_the_whole_set() {
         effects: Some(Effects {
             kinds: ["felixd:mail/send@0.1.0".to_owned()].into(),
             credentials: Default::default(),
+            max_outstanding: None,
         }),
         ..Named::default()
     };

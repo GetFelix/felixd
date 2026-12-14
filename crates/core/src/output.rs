@@ -74,6 +74,7 @@ const DEGRADED: u8 = 8;
 const DIVERGENCE: u8 = 9;
 const REQUEST: u8 = 10;
 const HOST_TRAP: u8 = 11;
+const HELD_REQUEST: u8 = 12;
 
 mod divergence;
 
@@ -137,6 +138,11 @@ pub struct Requested<'a> {
     /// Valid by [`validate_name`].
     pub credential: Option<&'a str>,
     pub body: &'a [u8],
+    /// Held at the spec's bound on outstanding requests: the step asked for
+    /// it while as many requests as the bound allows were unanswered, so no
+    /// executor performs it and it is answered `held` (#71). Written as kind
+    /// 12, the same fields as kind 10.
+    pub held: bool,
 }
 
 /// An effect's id: the header and epoch of the request record that asked for
@@ -381,6 +387,10 @@ pub enum InvalidRequest {
     Kind,
     #[error("a credential name is 1 to 64 characters of a-z, 0-9 and '-'")]
     Credential,
+    #[error(
+        "a bound on outstanding requests is at least 1, and bounds a spec that binds an effect kind"
+    )]
+    Bound,
 }
 
 /// Checks an effect kind: a versioned WIT interface such as
@@ -470,7 +480,14 @@ pub fn encode_request(
     let credential = requested.credential.unwrap_or("");
     let mut out =
         Vec::with_capacity(24 + requested.kind.len() + credential.len() + requested.body.len());
-    out.extend([VERSION, REQUEST]);
+    out.extend([
+        VERSION,
+        if requested.held {
+            HELD_REQUEST
+        } else {
+            REQUEST
+        },
+    ]);
     out.extend(epoch.to_be_bytes());
     out.extend(header.input_offset.to_be_bytes());
     out.extend(header.index.to_be_bytes());
@@ -690,13 +707,13 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
             crate::trim::decode_body(body)?;
             Ok(Record::Trim { epoch, body })
         }
-        REQUEST => {
+        REQUEST | HELD_REQUEST => {
             let header = OutputHeader {
                 input_offset: r.u64()?,
                 index: r.u32()?,
             };
             let kind_len = r.u8()?;
-            let kind = std::str::from_utf8(r.bytes(kind_len.into())?)
+            let effect = std::str::from_utf8(r.bytes(kind_len.into())?)
                 .map_err(|_| DecodeError::InvalidRequest)?;
             let credential_len = r.u8()?;
             let credential = match credential_len {
@@ -707,9 +724,10 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                 ),
             };
             let requested = Requested {
-                kind,
+                kind: effect,
                 credential,
                 body: r.rest(),
+                held: kind == HELD_REQUEST,
             };
             validate_request(&requested).map_err(|_| DecodeError::InvalidRequest)?;
             Ok(Record::Request(Written { header, epoch }, requested))
@@ -787,6 +805,7 @@ fn kind_after(version: u8, r: &mut Reader<'_>) -> Result<u8, DecodeError> {
                 | DIVERGENCE
                 | REQUEST
                 | HOST_TRAP
+                | HELD_REQUEST
         ) && version == VERSION)
     {
         return Err(DecodeError::UnknownKind(kind));

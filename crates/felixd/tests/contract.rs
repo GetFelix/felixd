@@ -269,6 +269,91 @@ async fn the_executor_answers_now_once_through_a_takeover() {
     diff_passes(&t, ID);
 }
 
+/// A request asked for at the spec's bound on outstanding requests is
+/// written held, never performed, and answered `held`, which the workload
+/// reads as backpressure; a takeover holds the same requests again (#71).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_at_the_bound_is_held_and_answered_without_being_performed() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1000",
+            "--effect",
+            "felixd:http/fetch@0.1.0",
+            "--max-outstanding",
+            "1",
+        ],
+    )
+    .await;
+    assert_eq!(t.spec().await.effects.max_outstanding, Some(1));
+    // Published before the workload runs, so the requests are stepped
+    // before the first is answered.
+    t.publish_all(INPUT, inputs(&["request", "request", "request"]))
+        .await;
+    let mut first = t.start_agent();
+    // Three requests and three answers.
+    produced(&t, OUTPUT, 6).await;
+    first.kill();
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 7).await;
+    let written: Vec<(EffectId, bool)> = t
+        .outputs(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Request(written, requested)) => Some((
+                EffectId {
+                    header: written.header,
+                    epoch: written.epoch,
+                },
+                requested.held,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written.len(), 3, "{written:?}");
+    assert!(!written[0].1, "the first request is not held");
+    assert!(written.iter().any(|&(_, held)| held), "{written:?}");
+    let mut answers = answered(&t).await;
+    answers.sort_by_key(|r| (r.header.input_offset, r.header.index, r.epoch));
+    let requests: Vec<EffectId> = written.iter().map(|&(id, _)| id).collect();
+    assert_eq!(answers, requests, "each answered once");
+    // A held request is never started.
+    let started: Vec<EffectId> = t
+        .read_all(&names::response_stream(ID))
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match response::decode(&r) {
+            Ok(response::Record::Started { request, .. }) => Some(request),
+            _ => None,
+        })
+        .collect();
+    let performed: Vec<EffectId> = written
+        .iter()
+        .filter(|&&(_, held)| !held)
+        .map(|&(id, _)| id)
+        .collect();
+    assert_eq!(started, performed, "only requests not held are started");
+    let payloads = payloads(&t).await;
+    for (request, held) in &written {
+        let prefix = answer_prefix(request);
+        let answer = payloads
+            .iter()
+            .find(|p| p.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("{request:?} is answered in {payloads:?}"));
+        assert_eq!(
+            answer.ends_with(":backpressure"),
+            *held,
+            "{answer} answers a request held {held}"
+        );
+    }
+    assert_eq!(t.spec().await.state, WorkloadState::Running);
+    diff_passes(&t, ID);
+}
+
 /// The holder is lost after its executor started a request and before it
 /// answered. The next holder's executor does not perform it again: it
 /// answers it `unknown`, once.
@@ -507,6 +592,7 @@ async fn a_chunk_that_does_not_match_its_manifest_fails_the_workload() {
             header: SnapshotHeader {
                 input_offset,
                 output_tail: t.read_all(OUTPUT).await[0].0 + 1,
+                outstanding: 0,
             },
             epoch: 1,
         },

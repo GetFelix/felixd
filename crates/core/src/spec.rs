@@ -126,6 +126,13 @@ pub struct Effects {
     /// `a-z`, `0-9` and `-`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub credentials: BTreeSet<String>,
+    /// The most requests the workload may have outstanding: asked for and
+    /// not yet answered by a response it has stepped (#71). A request asked
+    /// for at the bound is held: written, never performed, and answered
+    /// `held`, which the workload reads as `backpressure`. A determinism
+    /// input, since it decides which requests are held. None for no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outstanding: Option<u32>,
 }
 
 impl Effects {
@@ -134,8 +141,13 @@ impl Effects {
         self.kinds.is_empty() && self.credentials.is_empty()
     }
 
-    /// Checks every kind and credential name.
+    /// Checks every kind and credential name, and the bound.
     pub fn validate(&self) -> Result<(), crate::output::InvalidRequest> {
+        if self.max_outstanding == Some(0)
+            || (self.max_outstanding.is_some() && self.kinds.is_empty())
+        {
+            return Err(crate::output::InvalidRequest::Bound);
+        }
         for kind in &self.kinds {
             crate::output::validate_effect_kind(kind)?;
         }

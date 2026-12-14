@@ -99,6 +99,7 @@ fn bound(kinds: &[&str], credentials: &[&str]) -> Effects {
     Effects {
         kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
         credentials: credentials.iter().map(|c| (*c).to_owned()).collect(),
+        max_outstanding: None,
     }
 }
 
@@ -115,6 +116,7 @@ fn a_bound_effect_request_is_an_output() {
             kind: "felixd:http/fetch@0.1.0".to_owned(),
             credential: Some("gh-token".to_owned()),
             body: b"GET /".to_vec(),
+            held: false,
         })])
     );
     let stepped = wl.step(input(1, b"request")).unwrap();
@@ -196,6 +198,8 @@ fn the_guest_is_given_each_outcome_of_a_response() {
         (Outcome::Timeout, "timeout"),
         (Outcome::Unknown, "unknown"),
         (Outcome::Backpressure, "backpressure"),
+        // A held request's answer is read as backpressure (#71).
+        (Outcome::Held, "backpressure"),
     ];
     for (offset, (outcome, want)) in cases.into_iter().enumerate() {
         let response = Response { request, outcome };
@@ -373,4 +377,67 @@ fn a_snapshot_that_runs_out_of_fuel_does_not_fail_the_workload() {
         Err(WorkloadError::SnapshotOutOfFuel)
     ));
     assert!(wl.failure().is_none());
+}
+
+/// The requests a workload asks for at its spec's bound on outstanding
+/// requests are held; a response to a request frees its place, and a held
+/// request's own answer frees none (#71).
+#[test]
+fn a_request_asked_for_at_the_bound_is_held() {
+    let mut wl = load(Limits::default());
+    wl.set_effects(Effects {
+        max_outstanding: Some(2),
+        ..bound(&["felixd:http/fetch@0.1.0"], &[])
+    });
+    let ask = b"request:felixd:http/fetch@0.1.0::GET /";
+    let held = |stepped: Stepped| match stepped {
+        Stepped::Outputs(outputs) => match &outputs[..] {
+            [Emit::Request(request)] => request.held,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert!(!held(wl.step(input(0, ask)).unwrap()));
+    assert!(!held(wl.step(input(1, ask)).unwrap()));
+    assert_eq!(wl.outstanding(), 2);
+    assert!(held(wl.step(input(2, ask)).unwrap()));
+    assert_eq!(wl.outstanding(), 2);
+    let answer = |outcome| Response {
+        request: EffectId {
+            header: OutputHeader {
+                input_offset: 0,
+                index: 0,
+            },
+            epoch: 1,
+        },
+        outcome,
+    };
+    let held_answer = answer(Outcome::Held);
+    wl.step(Input {
+        response: Some(&held_answer),
+        ..input(3, b"")
+    })
+    .unwrap();
+    assert_eq!(wl.outstanding(), 2);
+    let timeout = answer(Outcome::Timeout);
+    wl.step(Input {
+        response: Some(&timeout),
+        ..input(4, b"")
+    })
+    .unwrap();
+    assert_eq!(wl.outstanding(), 1);
+    assert!(!held(wl.step(input(5, ask)).unwrap()));
+    assert_eq!(wl.outstanding(), 2);
+    // A restore carries the count on, as a snapshot recorded it.
+    let mut restored = load(Limits::default());
+    restored.set_effects(wl.effects().clone());
+    let chunks = wl.snapshot().unwrap();
+    let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+    restored.restore(&chunks).unwrap();
+    restored.set_outstanding(wl.outstanding());
+    assert!(held(restored.step(input(6, ask)).unwrap()));
+    // With no bound, nothing is held.
+    wl.set_effects(bound(&["felixd:http/fetch@0.1.0"], &[]));
+    assert!(!held(wl.step(input(7, ask)).unwrap()));
+    assert_eq!(wl.outstanding(), 3);
 }

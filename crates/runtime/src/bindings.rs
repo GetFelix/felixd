@@ -71,7 +71,8 @@ macro_rules! contract {
                         }),
                         Outcome::Timeout => wit::Outcome::Timeout,
                         Outcome::Unknown => wit::Outcome::Unknown,
-                        Outcome::Backpressure => wit::Outcome::Backpressure,
+                        // A held request is the workload's own backpressure.
+                        Outcome::Backpressure | Outcome::Held => wit::Outcome::Backpressure,
                     },
                 }
             }

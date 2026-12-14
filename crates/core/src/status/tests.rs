@@ -104,6 +104,7 @@ fn the_next_step_is_past_the_later_of_the_last_output_and_the_snapshot() {
     let snap = |input_offset| SnapshotHeader {
         input_offset,
         output_tail: 0,
+        outstanding: 0,
     };
     assert_eq!(next_step(None, None), 0);
     assert_eq!(next_step(Some(written(4)), None), 5);

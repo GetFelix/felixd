@@ -372,6 +372,7 @@ pub(crate) async fn restore(
             anyhow!(e).context(format!("restore the snapshot of input {offset}"))
         }
     })?;
+    workload.set_outstanding(header.outstanding);
     Ok(header)
 }
 

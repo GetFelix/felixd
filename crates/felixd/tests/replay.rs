@@ -90,6 +90,7 @@ async fn a_replay_restores_the_nearest_snapshot_at_or_before_the_target() {
         let header = SnapshotHeader {
             input_offset: input + i,
             output_tail: output + i + 1,
+            outstanding: 0,
         };
         snapshot::encode(header, 1, &count(n))
     };
