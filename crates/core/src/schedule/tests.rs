@@ -8,6 +8,15 @@ fn spec_record(id: &str, state: WorkloadState) -> Vec<u8> {
 }
 
 fn grouped_record(id: &str, state: WorkloadState, group: Option<Group>) -> Vec<u8> {
+    pinned_record(id, state, group, None)
+}
+
+fn pinned_record(
+    id: &str,
+    state: WorkloadState,
+    group: Option<Group>,
+    abi: Option<&str>,
+) -> Vec<u8> {
     let spec = WorkloadSpec {
         module: "ab".repeat(32),
         inputs: vec!["in".into()],
@@ -23,6 +32,7 @@ fn grouped_record(id: &str, state: WorkloadState, group: Option<Group>) -> Vec<u
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: abi.map(str::to_owned),
         record: None,
     };
     SpecRecord::new(id, spec).encode()
@@ -30,6 +40,7 @@ fn grouped_record(id: &str, state: WorkloadState, group: Option<Group>) -> Vec<u
 
 fn fact(node: &str) -> NodeFact {
     NodeFact {
+        abi: None,
         node: node.into(),
         every_ms: 2000,
         max_workloads: 2,
@@ -103,6 +114,14 @@ impl Feed {
     fn run_in(&mut self, at: u64, id: &str, group: &Group) -> Vec<Record> {
         self.specs += 1;
         let record = grouped_record(id, WorkloadState::Running, Some(group.clone()));
+        self.s
+            .step(names::SPECS, self.specs - 1, at, &record)
+            .unwrap()
+    }
+
+    fn pin(&mut self, at: u64, id: &str, group: Option<&Group>, abi: Option<&str>) -> Vec<Record> {
+        self.specs += 1;
+        let record = pinned_record(id, WorkloadState::Running, group.cloned(), abi);
         self.s
             .step(names::SPECS, self.specs - 1, at, &record)
             .unwrap()
@@ -423,6 +442,7 @@ fn a_fact_never_exceeds_its_worst_case() {
         .map(|i| format!("{i:0>width$}", width = names::MAX_ID_LEN))
         .collect();
     let fact = NodeFact {
+        abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),
         every_ms: u64::MAX,
         max_workloads: 100,
@@ -1154,4 +1174,157 @@ fn a_fact_draining_to_come_back_reads_as_before_without_the_field() {
     assert!(!text.contains("returning"), "{text}");
     let back = NodeFact::decode(&leaving("a", &[]).encode()).unwrap();
     assert!(back.returning);
+}
+
+fn of_abi(node: &str, abi: &str) -> NodeFact {
+    NodeFact {
+        abi: Some(abi.to_owned()),
+        ..fact(node)
+    }
+}
+
+/// Nodes `a` and `b` of ABI X, `c` of ABI Y and `d` from a build that names
+/// none, all heard at time 0.
+fn mixed() -> Feed {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, of_abi("a", "X"));
+    f.fact(0, of_abi("b", "X"));
+    f.fact(0, of_abi("c", "Y"));
+    f.fact(0, fact("d"));
+    f
+}
+
+#[test]
+fn a_pinned_workload_goes_only_to_a_node_of_its_abi() {
+    let mut f = mixed();
+    let out = f.pin(1, "w1", None, Some("Y"));
+    assert_eq!(out, vec![f.assign("w1", Some("c"))]);
+    let out = f.pin(2, "w2", None, Some("Y"));
+    assert_eq!(out, vec![f.assign("w2", Some("c"))]);
+    // c is full, and no other node implements Y.
+    let out = f.pin(3, "w3", None, Some("Y"));
+    assert_eq!(out, vec![f.progress()]);
+    // Nobody implements Z, and a node that names no ABI is not counted.
+    let out = f.pin(4, "w4", None, Some("Z"));
+    assert_eq!(out, vec![f.progress()]);
+    // Unpinned goes to the least loaded node of any build.
+    let out = f.run(5, "w5");
+    assert_eq!(out, vec![f.assign("w5", Some("a"))]);
+    let out = f.pin(6, "w6", None, Some("X"));
+    assert_eq!(out, vec![f.assign("w6", Some("b"))]);
+}
+
+#[test]
+fn a_new_pin_moves_a_workload_off_a_node_of_another_abi() {
+    let mut f = mixed();
+    let out = f.run(1, "w");
+    assert_eq!(out, vec![f.assign("w", Some("a"))]);
+    // Pinned to the ABI it is on: it stays.
+    let out = f.pin(2, "w", None, Some("X"));
+    assert_eq!(out, vec![f.progress()]);
+    let out = f.pin(3, "w", None, Some("Y"));
+    assert_eq!(out, vec![f.assign("w", Some("c"))]);
+    // To an ABI no node implements: it is assigned nowhere rather than to a
+    // node that would never claim it.
+    let out = f.pin(4, "w", None, Some("Z"));
+    assert_eq!(out, vec![f.assign("w", None)]);
+    // A node of Z joins and gets it.
+    let out = f.fact(5, of_abi("e", "Z"));
+    assert_eq!(out, vec![f.assign("w", Some("e"))]);
+    // A pin dropped by a stop is forgotten.
+    f.spec(6, "w", WorkloadState::Stopped);
+    assert!(f.s.pinned.is_empty());
+}
+
+#[test]
+fn a_node_whose_abi_changes_loses_the_workloads_pinned_to_the_old_one() {
+    let mut f = mixed();
+    let out = f.pin(1, "w", None, Some("Y"));
+    assert_eq!(out, vec![f.assign("w", Some("c"))]);
+    // c comes back from another build.
+    let out = f.fact(2, of_abi("c", "X"));
+    assert_eq!(out, vec![f.assign("w", None)]);
+}
+
+#[test]
+fn a_pinned_group_member_is_placed_on_a_node_of_its_abi() {
+    let mut f = mixed();
+    let group = Group::new("g", ["m1".to_owned(), "m2".to_owned()]);
+    assert_eq!(f.pin(1, "m1", Some(&group), Some("Y")), vec![f.progress()]);
+    let out = f.pin(2, "m2", Some(&group), None);
+    assert_eq!(out, vec![f.group("g", &[("m1", "c"), ("m2", "a")])]);
+    // Both pinned to Y, which has room for both on c.
+    let mut f = mixed();
+    f.pin(1, "m1", Some(&group), Some("Y"));
+    let out = f.pin(2, "m2", Some(&group), Some("Y"));
+    assert_eq!(out, vec![f.group("g", &[("m1", "c"), ("m2", "c")])]);
+}
+
+#[test]
+fn a_scheduler_with_no_pins_snapshots_as_before() {
+    let mut f = mixed();
+    f.run(1, "w");
+    let json = String::from_utf8(f.s.encode()).unwrap();
+    assert!(!json.contains("pinned"), "{json}");
+    f.pin(2, "w", None, Some("X"));
+    let restored = Scheduler::decode(&f.s.encode()).unwrap();
+    assert_eq!(restored, f.s);
+}
+
+#[test]
+fn a_node_back_on_another_abi_gets_back_only_what_it_can_run() {
+    // a drains for an upgrade on ABI X holding w, pinned to X, and v,
+    // pinned to none, and comes back on a build of ABI Y (#62, #82).
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, of_abi("a", "X"));
+    f.fact(0, of_abi("b", "X"));
+    assert_eq!(
+        f.pin(1, "w", None, Some("X")),
+        vec![f.assign("w", Some("a"))]
+    );
+    assert_eq!(f.run(2, "v"), vec![f.assign("v", Some("b"))]);
+    f.fact(
+        3,
+        NodeFact {
+            holding: ["w".to_owned()].into(),
+            held: 1,
+            ..of_abi("a", "X")
+        },
+    );
+    f.fact(
+        3,
+        NodeFact {
+            holding: ["v".to_owned()].into(),
+            held: 1,
+            ..of_abi("b", "X")
+        },
+    );
+    // v is moved to a by hand, so a held both when it drained.
+    f.fact(
+        4,
+        NodeFact {
+            holding: ["v".to_owned(), "w".to_owned()].into(),
+            held: 2,
+            ..of_abi("a", "X")
+        },
+    );
+    let out = f.fact(
+        5,
+        NodeFact {
+            draining: true,
+            returning: true,
+            ..of_abi("a", "X")
+        },
+    );
+    assert!(out.contains(&f.assign("w", Some("b"))), "{out:?}");
+    f.fact(
+        6,
+        NodeFact {
+            holding: ["v".to_owned(), "w".to_owned()].into(),
+            held: 2,
+            ..of_abi("b", "X")
+        },
+    );
+    assert_eq!(f.fact(7, of_abi("a", "Y")), vec![f.back("v", "a")]);
+    assert_eq!(f.s.assignments()["w"], "b");
 }

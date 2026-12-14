@@ -162,3 +162,17 @@ fn the_abi_versions_match_what_the_build_pins() {
         "the workspace manifest pins another wasmtime"
     );
 }
+
+#[test]
+fn the_abi_names_the_revision_wasmtime_and_the_instruction_set() {
+    let abi = abi();
+    assert_eq!(
+        abi,
+        format!(
+            "felixd-{DETERMINISM_REVISION}/wasmtime-{WASMTIME_VERSION}/{}",
+            std::env::consts::ARCH
+        )
+    );
+    // A spec takes it as it is.
+    felixd_core::spec::validate_abi(&abi).expect("a spec takes this build's ABI");
+}

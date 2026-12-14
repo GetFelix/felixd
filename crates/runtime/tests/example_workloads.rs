@@ -148,6 +148,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
     use felixd_core::schedule::NodeFact;
     use felixd_core::spec::{Limits, SpecRecord, WorkloadSpec, WorkloadState};
     let fact = |node: &str, draining| NodeFact {
+        abi: None,
         node: node.into(),
         every_ms: 1000,
         max_workloads: 8,
@@ -176,6 +177,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
             failure: None,
             effects: Default::default(),
             skips: Default::default(),
+            abi: None,
             record: None,
         };
         SpecRecord::new(id, spec).encode()
@@ -291,4 +293,69 @@ fn scheduler_with_a_snapshot_it_cannot_read_fails_with_the_reason() {
             .contains("the scheduler snapshot does not decode"),
         "{error}"
     );
+}
+
+/// A `numeric` training sample of `features` and `target`.
+fn sample(features: [u32; 8], target: f32) -> Vec<u8> {
+    let mut payload = vec![0];
+    for bits in features {
+        payload.extend(bits.to_le_bytes());
+    }
+    payload.extend(target.to_le_bytes());
+    payload
+}
+
+#[test]
+fn numeric_gives_every_nan_it_computes_the_canonical_bits() {
+    // The host canonicalizes NaN results, so a NaN made from zeros and
+    // infinities, or from a NaN with its sign and payload bits set, comes out
+    // as 0x7fc00000 on every instruction set, not the host's own default NaN
+    // (#62).
+    const INF: u32 = 0x7f80_0000;
+    const ODD_NAN: u32 = 0xffc1_2345;
+    let mut wl = load("numeric");
+    let features = [0, 0, INF, ODD_NAN, INF, INF, INF, (-1.0f32).to_bits()];
+    let [payload] = common::payloads(&mut wl, &sample(features, 0.0))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let f32_at = |i: usize| u32::from_le_bytes(payload[4 * i..4 * i + 4].try_into().unwrap());
+    let f64_at = |i: usize| {
+        let at = 48 + 8 * i;
+        u64::from_le_bytes(payload[at..at + 8].try_into().unwrap())
+    };
+    // The prediction (0 * inf), its square root, 0 / 0, inf * 0, inf - inf.
+    for probe in [0, 3, 4, 10, 11] {
+        assert_eq!(f32_at(probe), 0x7fc0_0000, "f32 probe {probe}");
+    }
+    // inf * inf - NaN * inf, and the square root of -1.
+    for probe in [1, 2] {
+        assert_eq!(f64_at(probe), 0x7ff8_0000_0000_0000, "f64 probe {probe}");
+    }
+}
+
+#[test]
+fn numeric_carries_on_identically_from_a_restored_snapshot() {
+    let inputs: Vec<Vec<u8>> = (0..100u32)
+        .map(|i| {
+            let x = |k: u32| ((i * 7 + k * 13) % 17) as f32 / 8.0 - 1.0;
+            sample(std::array::from_fn(|k| x(k as u32).to_bits()), x(9))
+        })
+        .collect();
+    let whole = run_all("numeric", &inputs);
+    let mut first = load("numeric");
+    for (offset, i) in (0..).zip(&inputs[..50]) {
+        first.step(input(offset, i)).unwrap();
+    }
+    let chunks = first.snapshot().unwrap();
+    let mut wl = load("numeric");
+    let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+    wl.restore(&refs).unwrap();
+    let rest: Vec<Stepped> = (50..)
+        .zip(&inputs[50..])
+        .map(|(offset, i)| wl.step(input(offset, i)).unwrap())
+        .collect();
+    assert_eq!(rest, whole.stepped[50..]);
+    assert_eq!(wl.snapshot().unwrap(), whole.snapshot);
+    assert_eq!(wl.inspect().unwrap(), whole.inspect);
 }

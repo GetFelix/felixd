@@ -1,0 +1,136 @@
+//! The determinism ABI (#62): a spec pinned to one runs only on nodes whose
+//! build implements it, by first claim and by the scheduler, and a new spec
+//! record with another pin moves it. One build plays two ABIs through the
+//! `abi-revision` fault.
+//!
+//! Needs a Felix broker; see `common`.
+
+mod common;
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use common::{LEASE_TTL, TestFelix, eventually, test_felix};
+use felixd_agent::assignments;
+use felixd_core::names;
+
+const SOON: Duration = Duration::from_secs(90);
+
+/// The ABI a node started with `abi-revision=revision` implements.
+fn abi_of(revision: u32) -> String {
+    felixd_runtime::abi().replacen(
+        &format!("felixd-{}/", felixd_runtime::DETERMINISM_REVISION),
+        &format!("felixd-{revision}/"),
+        1,
+    )
+}
+
+/// The node holding `id`'s lease once it has its epoch.
+async fn holder(t: &TestFelix, id: &str) -> Option<String> {
+    t.lease(id)
+        .await
+        .filter(|(lease, _)| lease.epoch > 0)
+        .map(|(lease, _)| lease.owner)
+}
+
+async fn held_by(t: &TestFelix, id: &str, node: &str) {
+    eventually(&format!("{id} to be held by {node}"), SOON, || async {
+        (holder(t, id).await.as_deref() == Some(node)).then_some(())
+    })
+    .await;
+}
+
+/// Submits the counter as `id` reading the test input with `args`.
+async fn run_counter(t: &TestFelix, id: &str, args: &[&str]) {
+    t.submit_as(id, "counter", args).await;
+}
+
+/// Without a scheduler, the one node of the pinned ABI claims the workload
+/// and the other never does, and a new pin moves it to the other node.
+#[tokio::test]
+async fn first_claim_leaves_a_pinned_workload_to_a_node_of_its_abi() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let other = abi_of(felixd_runtime::DETERMINISM_REVISION + 1);
+    let _own = t.start_node("own", "");
+    let _other = t.start_node(
+        "other",
+        &format!("abi-revision={}", felixd_runtime::DETERMINISM_REVISION + 1),
+    );
+    run_counter(&t, "w", &["--abi", &other]).await;
+    held_by(&t, "w", "other").await;
+    // It keeps it: the node of the build's own ABI never claims it, though
+    // the lease is renewed under it every interval.
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, "w").await.as_deref(), Some("other"));
+    // Pinned to the build's own ABI, it moves.
+    run_counter(&t, "w", &["--abi", &felixd_runtime::abi()]).await;
+    held_by(&t, "w", "own").await;
+    // Pinned where no node is, nobody holds it.
+    run_counter(&t, "w", &["--abi", &abi_of(99)]).await;
+    eventually("w to be released", SOON, || async {
+        holder(&t, "w").await.is_none().then_some(())
+    })
+    .await;
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, "w").await, None);
+    let out = t
+        .felixd(&["ps", "--id", "w"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        printed.contains("which no node that is up implements"),
+        "{printed}"
+    );
+}
+
+/// The scheduler assigns a pinned workload only to a node of its ABI, and
+/// the other node does not claim it after the assignment bound either.
+#[tokio::test]
+async fn the_scheduler_assigns_a_pinned_workload_to_a_node_of_its_abi() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let revision = felixd_runtime::DETERMINISM_REVISION + 1;
+    let faults = format!("abi-revision={revision}");
+    let bound = "2000";
+    let args = [
+        "--assignment-bound-ms",
+        bound,
+        "--assignment-grace-ms",
+        bound,
+        "--facts-every-ms",
+        "1000",
+    ];
+    // "a" sorts first, so an unpinned workload would go to it.
+    let _a = t.start_node_with_args("a", "", LEASE_TTL, &args);
+    let _b = t.start_node_with_args("b", &faults, LEASE_TTL, &args);
+    let module = felixd_testkit::workload("scheduler");
+    assert!(
+        t.run_on(
+            names::SCHEDULER,
+            &module,
+            &[names::SPECS, names::FACTS],
+            &[]
+        )
+        .success()
+    );
+    eventually("the scheduler to be claimed", SOON, || {
+        holder(&t, names::SCHEDULER)
+    })
+    .await;
+    run_counter(&t, "w", &["--abi", &abi_of(revision)]).await;
+    let placed = eventually("an assignment for w", SOON, || async {
+        assignments::read(&t.felix).await.unwrap().table.remove("w")
+    })
+    .await;
+    assert_eq!(placed.node, "b");
+    held_by(&t, "w", "b").await;
+    // Well past the assignment bound, a still holds nothing of it.
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, "w").await.as_deref(), Some("b"));
+}

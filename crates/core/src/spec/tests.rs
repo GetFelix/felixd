@@ -21,6 +21,7 @@ fn spec() -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     }
 }
@@ -522,4 +523,41 @@ fn a_skip_is_history_and_is_written_only_when_there_is_one() {
         more.conflicts_with_history(&old).as_deref(),
         Some("it drops a skipped input")
     );
+}
+
+#[test]
+fn a_pinned_spec_runs_only_on_its_abi() {
+    let mut pinned = spec();
+    assert!(pinned.runs_on("felixd-1/wasmtime-50.0.0/x86_64"));
+    pinned.abi = Some("felixd-1/wasmtime-50.0.0/x86_64".to_owned());
+    assert!(pinned.runs_on("felixd-1/wasmtime-50.0.0/x86_64"));
+    assert!(!pinned.runs_on("felixd-1/wasmtime-50.0.0/aarch64"));
+    assert!(!pinned.runs_on("felixd-2/wasmtime-50.0.0/x86_64"));
+    let json = String::from_utf8(pinned.encode()).unwrap();
+    assert!(
+        json.contains(r#""abi":"felixd-1/wasmtime-50.0.0/x86_64""#),
+        "{json}"
+    );
+    assert_eq!(WorkloadSpec::decode(&pinned.encode()), Ok(pinned.clone()));
+    // Moving to another build is a spec change like a new limit.
+    let mut moved = pinned.clone();
+    moved.abi = Some("felixd-2/wasmtime-51.0.0/x86_64".to_owned());
+    assert_eq!(pinned.conflicts_with_history(&moved), None);
+    moved.abi = None;
+    assert_eq!(pinned.conflicts_with_history(&moved), None);
+}
+
+#[test]
+fn an_abi_is_short_printable_and_has_no_spaces() {
+    assert_eq!(validate_abi("felixd-1/wasmtime-50.0.0/x86_64"), Ok(()));
+    assert_eq!(validate_abi(""), Err(InvalidAbi::Length(0)));
+    assert_eq!(
+        validate_abi(&"a".repeat(MAX_ABI_LEN + 1)),
+        Err(InvalidAbi::Length(MAX_ABI_LEN + 1))
+    );
+    assert!(matches!(
+        validate_abi("a b"),
+        Err(InvalidAbi::Characters(_))
+    ));
+    assert!(matches!(validate_abi("é"), Err(InvalidAbi::Characters(_))));
 }

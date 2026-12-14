@@ -81,6 +81,11 @@ pub struct NodeFact {
     /// claim has not landed yet is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub held_at: BTreeMap<String, HeldClaim>,
+    /// The determinism ABI the node's build implements (#62). A fact from a
+    /// build before it names none, and that node is given no workload
+    /// pinned to an ABI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
 }
 
 /// What a node's claim on a workload names: the `sys.specs` offset of the
@@ -112,6 +117,7 @@ pub fn worst_fact_bytes(node: &str, max_workloads: usize) -> usize {
         relist: u64::MAX,
         assignments: Some(u64::MAX),
         held_at: BTreeMap::new(),
+        abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
     };
     let claim = HeldClaim {
         spec: u64::MAX,
@@ -261,10 +267,20 @@ pub struct Scheduler {
     declared: BTreeMap<String, Group>,
     /// The group placements in force, by group name: member to node.
     groups: BTreeMap<String, BTreeMap<String, String>>,
+    /// The determinism ABI each wanted workload is pinned to, for those
+    /// pinned to one (#62). Such a workload goes only to a node whose facts
+    /// say its build implements it. Left out of a snapshot when empty, so
+    /// a scheduler that has stepped no pin snapshots as it did before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pinned: BTreeMap<String, String>,
     /// By node, what it held when it drained meaning to come back, and has
-    /// not been given back yet (#82).
+    /// not been given back yet (#82). Left out of a snapshot when empty, as
+    /// `returning` is, so a scheduler with no return under way snapshots as
+    /// it did before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     give_back: BTreeMap<String, BTreeSet<String>>,
     /// The workloads whose assignment in force is a [`Change::Return`].
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     returning: BTreeSet<String>,
 }
 
@@ -277,13 +293,24 @@ struct Heard {
     holding: BTreeSet<String>,
     draining: bool,
     blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abi: Option<String>,
 }
 
-/// A node that takes work, how much, and what it holds already.
+/// A node that takes work, how much, what it holds already, and the
+/// determinism ABI it implements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Taker {
     max_workloads: usize,
     holding: BTreeSet<String>,
+    abi: Option<String>,
+}
+
+impl Taker {
+    /// Whether it may run a workload pinned to `pin`, or to none.
+    fn runs(&self, pin: Option<&String>) -> bool {
+        pin.is_none_or(|pin| self.abi.as_ref() == Some(pin))
+    }
 }
 
 impl Scheduler {
@@ -319,6 +346,12 @@ impl Scheduler {
                     };
                     let now = self.declared.get(&record.id);
                     wanted_changed = declared.as_ref() != now;
+                    let pin = record.spec.abi.clone().filter(|_| running);
+                    let pinned = match pin {
+                        Some(pin) => self.pinned.insert(record.id.clone(), pin),
+                        None => self.pinned.remove(&record.id),
+                    };
+                    wanted_changed |= pinned.as_ref() != self.pinned.get(&record.id);
                     wanted_changed |= if running {
                         self.wanted.insert(record.id)
                     } else {
@@ -346,6 +379,7 @@ impl Scheduler {
                     holding: fact.holding,
                     draining: fact.draining,
                     blocked: fact.blocked,
+                    abi: fact.abi,
                 };
                 self.nodes.insert(fact.node, heard);
                 self.forget_silent();
@@ -501,6 +535,7 @@ impl Scheduler {
                 let taker = Taker {
                     max_workloads: h.max_workloads,
                     holding: h.holding.clone(),
+                    abi: h.abi.clone(),
                 };
                 (node.clone(), taker)
             })
@@ -509,7 +544,9 @@ impl Scheduler {
 
     /// Drops the assignments of workloads that no longer run, and assigns each
     /// workload with none, or with a node that takes no work, to the least
-    /// loaded taker with room, the lowest id first. A node's load is every
+    /// loaded taker with room, the lowest id first. A workload pinned to a
+    /// determinism ABI counts only takers that implement it, and loses an
+    /// assignment to one that does not. A node's load is every
     /// workload assigned to it or held by it, so workloads it took by first
     /// claim wins count. A node over its room loses assignments it does not
     /// hold, the highest ids first, until it fits. Nothing else is moved off a
@@ -555,20 +592,27 @@ impl Scheduler {
             if self.declared.contains_key(workload) {
                 continue;
             }
-            if self
-                .assigned
-                .get(workload)
-                .is_some_and(|node| takers.contains_key(node))
-            {
+            let pin = self.pinned.get(workload);
+            let current = self.assigned.get(workload);
+            if current.is_some_and(|node| takers.get(node).is_some_and(|t| t.runs(pin))) {
                 continue;
+            }
+            // On a taker of another ABI, which never claims it.
+            let misplaced = current.is_some_and(|node| takers.contains_key(node));
+            if misplaced
+                && let Some(node) = self.assigned.remove(workload)
+                && let Some(l) = load.get_mut(node.as_str())
+                && !takers[&node].holding.contains(workload)
+            {
+                *l = l.saturating_sub(1);
             }
             let pick = load
                 .iter()
-                .filter(|&(&node, &l)| l < takers[node].max_workloads)
+                .filter(|&(&node, &l)| l < takers[node].max_workloads && takers[node].runs(pin))
                 .min_by_key(|&(&node, &l)| (l, node))
                 .map(|(&node, _)| node);
             let Some(node) = pick else {
-                if over.contains(workload) {
+                if misplaced || over.contains(workload) {
                     changed.push((workload.clone(), None));
                 }
                 continue;
@@ -613,7 +657,13 @@ impl Scheduler {
             let Some(taker) = takers.get(node) else {
                 continue;
             };
-            to.retain(|w| self.wanted.contains(w) && !self.declared.contains_key(w));
+            // A node back on a build of another ABI gets nothing pinned to
+            // the one it left (#62).
+            to.retain(|w| {
+                self.wanted.contains(w)
+                    && !self.declared.contains_key(w)
+                    && taker.runs(self.pinned.get(w))
+            });
             let back: Vec<String> = to
                 .iter()
                 .filter(|w| taker.holding.contains(*w))
@@ -761,7 +811,9 @@ impl Scheduler {
     /// [`Self::running`]). A group with a member running off its placement
     /// is split and is not placed again until no member runs. A placement
     /// whose members all run where it says or sit on takers is left alone.
-    /// The placement of a group no longer complete is withdrawn.
+    /// The placement of a group no longer complete is withdrawn. A member
+    /// pinned to a determinism ABI is placed only on a taker that implements
+    /// it.
     fn place_groups(
         &mut self,
         takers: &BTreeMap<String, Taker>,
@@ -804,9 +856,10 @@ impl Scheduler {
                 continue;
             }
             if let Some(current) = current
-                && current
-                    .iter()
-                    .all(|(m, n)| running.get(m) == Some(n) || takers.contains_key(n))
+                && current.iter().all(|(m, n)| {
+                    running.get(m) == Some(n)
+                        || takers.get(n).is_some_and(|t| t.runs(self.pinned.get(m)))
+                })
             {
                 continue;
             }
@@ -817,9 +870,10 @@ impl Scheduler {
             let mut placed = running.clone();
             let mut fits = true;
             for member in group.members.iter().filter(|m| !running.contains_key(*m)) {
+                let pin = self.pinned.get(member);
                 let pick = trial
                     .iter()
-                    .filter(|&(node, &l)| l < takers[node].max_workloads)
+                    .filter(|&(node, &l)| l < takers[node].max_workloads && takers[node].runs(pin))
                     .min_by_key(|&(node, &l)| (l, node))
                     .map(|(node, _)| node.clone());
                 let Some(node) = pick else {

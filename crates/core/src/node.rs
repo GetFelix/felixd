@@ -33,6 +33,10 @@ pub struct NodeInfo {
     /// has read the scheduler's output once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignments: Option<u64>,
+    /// The determinism ABI its build implements (#62). Left out by a build
+    /// before it, which waits on no workload pinned to an ABI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
 }
 
 impl NodeInfo {
@@ -41,6 +45,12 @@ impl NodeInfo {
     /// while this holds.
     pub fn takes_work(&self) -> bool {
         self.held < self.max_workloads && self.draining.is_none() && !self.blocked
+    }
+
+    /// Whether the node would claim one more workload now that is pinned to
+    /// `abi`, or to none: it takes work, and its build implements that ABI.
+    pub fn takes(&self, abi: Option<&str>) -> bool {
+        self.takes_work() && abi.is_none_or(|abi| self.abi.as_deref() == Some(abi))
     }
 
     pub fn encode(&self) -> Vec<u8> {

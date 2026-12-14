@@ -16,7 +16,9 @@ use felixd_core::status::State;
 /// the scheduler's output no longer holds it. The nodes table
 /// then has ASSIGNMENT: the offset of the newest assignment naming the node,
 /// READ_TO: the next scheduler offset its latest fact says it has not read,
-/// and READING: whether it has read that assignment, by its facts.
+/// and READING: whether it has read that assignment, by its facts. A workload
+/// pinned to a determinism ABI says so below the table, and whether any node
+/// that is up implements it.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -107,6 +109,23 @@ pub(crate) fn render(report: &Report) -> String {
                 "{}: running a stale spec: the claim names spec record {claim}, {in_force} is in force",
                 w.id
             ));
+        }
+        if let Some(abi) = &w.abi {
+            // A node up with another ABI never claims it.
+            let served = report.nodes.iter().any(|n| {
+                n.up && n
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.abi.as_ref() == Some(abi))
+            });
+            details.push(if served {
+                format!("{}: pinned to determinism ABI {abi}", w.id)
+            } else {
+                format!(
+                    "{}: pinned to determinism ABI {abi}, which no node that is up implements",
+                    w.id
+                )
+            });
         }
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));

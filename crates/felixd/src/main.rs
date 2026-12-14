@@ -200,6 +200,10 @@ enum Command {
         #[arg(long)]
         from_start: bool,
     },
+    /// Print the determinism ABI this build implements, for `felixd run
+    /// --abi`: what decides a workload's outputs besides its module, inputs
+    /// and spec.
+    Abi,
     /// Show each workload's state, holder, epoch, output stream tail and how
     /// far it is along each input, and each node: whether it is up, the
     /// leases it holds and whether it is draining. Reads the caches and
@@ -360,6 +364,15 @@ enum Command {
         /// an older build drops the bound (#71).
         #[arg(long, value_name = "N")]
         max_outstanding: Option<u32>,
+        /// Run the workload only on nodes whose build implements this
+        /// determinism ABI, as `felixd abi` prints it there, so every step
+        /// runs to the same outputs whichever node holds it. Nodes of
+        /// another build, or another instruction set, leave it alone. To
+        /// move it to another build, run it again with that build's ABI.
+        /// Upgrade every node and admission before pinning: an older build
+        /// drops the pin (#62). Unset runs on any node.
+        #[arg(long, value_name = "ABI")]
+        abi: Option<String>,
         /// Replicas of felixd's caches and the workload's output and snapshot
         /// streams. More than one makes them `Quorum`. Use 1 against a single
         /// broker. Caches that already exist keep their replicas.
@@ -529,6 +542,10 @@ async fn felixd() -> Result<()> {
             }
             Ok(())
         }
+        Command::Abi => {
+            println!("{}", felixd_runtime::abi());
+            Ok(())
+        }
         Command::Ps { connection, ids } => {
             let report = felixd_agent::ps::ps(&connection.settings()?, &ids).await?;
             print!("{}", ps::render(&report));
@@ -673,6 +690,7 @@ async fn felixd() -> Result<()> {
             effects,
             credentials,
             max_outstanding,
+            abi,
             replication_factor,
             wait_secs,
             upgrade_at,
@@ -712,9 +730,13 @@ async fn felixd() -> Result<()> {
                     credentials: credentials.into_iter().collect(),
                     max_outstanding,
                 }),
+                abi,
             };
             if let Some(effects) = &named.effects {
                 effects.validate()?;
+            }
+            if let Some(abi) = &named.abi {
+                felixd_core::spec::validate_abi(abi)?;
             }
             if !names::is_system(&id) && upgrade_at.is_none() && skips.is_empty() {
                 let felix = Felix::connect(&settings).await?;
@@ -733,6 +755,7 @@ async fn felixd() -> Result<()> {
                     spec.limits = settings.limits;
                     spec.group = settings.group;
                     spec.effects = settings.effects;
+                    spec.abi = settings.abi;
                     let within = Duration::from_secs(wait_secs);
                     let submitted =
                         admission::request(&felix, &id, bytes, spec, replication_factor, within)

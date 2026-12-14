@@ -798,6 +798,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     }
 }
