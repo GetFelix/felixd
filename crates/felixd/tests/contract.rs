@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -171,8 +172,9 @@ async fn payloads(t: &TestFelix) -> Vec<String> {
 }
 
 /// The requests the response stream answers, once for each response.
+/// The requests the responses Felix still holds answer, in stream order.
 async fn answered(t: &TestFelix) -> Vec<EffectId> {
-    t.read_all(&names::response_stream(ID))
+    t.read_readable(&names::response_stream(ID))
         .await
         .into_iter()
         .filter_map(|(_, r)| match response::decode(&r) {
@@ -945,12 +947,17 @@ async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
         Duration::from_secs(60),
         || async {
             let answers = answered(&t).await;
-            let waiting: Vec<_> = request_offsets(&t)
-                .await
+            let readable = request_offsets(&t).await;
+            let asked: HashSet<EffectId> = answers
+                .iter()
+                .chain(readable.iter().map(|(_, request)| request))
+                .copied()
+                .collect();
+            let waiting: Vec<_> = readable
                 .into_iter()
                 .filter(|(_, request)| !answers.contains(request))
                 .collect();
-            (answers.len() == 1 && waiting.len() == 1).then(|| waiting[0])
+            (asked.len() == 2 && waiting.len() == 1).then(|| waiting[0])
         },
     )
     .await;
@@ -984,4 +991,65 @@ async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
         || async { answered(&t).await.contains(&request).then_some(()) },
     )
     .await;
+}
+
+/// The holder deletes `.resp` from its head once `.out` no longer holds the
+/// requests its records are about. The next holder's executor reads both
+/// from their heads: it answers a new request and performs none again.
+#[tokio::test(flavor = "multi_thread")]
+async fn resp_is_deleted_below_the_requests_out_no_longer_holds() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "2",
+            "--keep-snapshots",
+            "1",
+            "--effect",
+            executor::NOW,
+        ],
+    )
+    .await;
+    let resp = names::response_stream(ID);
+    let request = format!("request:{}::", executor::NOW);
+    let mut first = t.start_agent_with_faults("skip-shared-deletion=0");
+    let mut batch = Vec::new();
+    for filler in ["a", "b", "c", "d", "e", "f"] {
+        batch.push(request.as_str());
+        batch.push(filler);
+    }
+    t.publish_all(INPUT, inputs(&batch)).await;
+    eventually(
+        "`.resp` deleted from its head",
+        Duration::from_secs(60),
+        || async { (t.readable_from(&resp).await > 0).then_some(()) },
+    )
+    .await;
+
+    first.kill();
+    let _second = t.start_agent_with_faults("skip-shared-deletion=0");
+    t.publish_all(INPUT, inputs(&[&request, "g"])).await;
+    // The new request's header is past every earlier one, and the second
+    // holder wrote it. Its executor claims `.resp` from the head, finds what
+    // is still answered there, and answers it.
+    eventually(
+        "the next holder to answer the new request",
+        Duration::from_secs(60),
+        || async { answered(&t).await.iter().any(|r| r.epoch > 1).then_some(()) },
+    )
+    .await;
+    let answers = answered(&t).await;
+    let distinct: HashSet<&EffectId> = answers.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        answers.len(),
+        "a request answered twice: {answers:?}"
+    );
+    assert_eq!(
+        answers.iter().filter(|r| r.epoch > 1).count(),
+        1,
+        "only the new request is the second holder's: {answers:?}"
+    );
+    assert!(t.readable_from(&resp).await > 0);
 }

@@ -297,7 +297,10 @@ and node tokens with `stream.trim`, which is off by default because it lets any 
 stream in the namespace: run `felixd init --grant-trim` to turn it on, then mint the nodes new
 tokens ([design.md](design.md#retention)). Finalizing `head_trim` is a one-way step. Without it the workload runs on and keeps its history. A workload that binds effects keeps its output from
 the first request its executor has not answered, so a stuck effect holds that history until it is
-answered.
+answered. Its holder then deletes the head of `wl.<id>.resp` below the answers to the requests
+deleted from its output. An executor from before this reads `.resp` from offset 0 and stops on that
+head, retrying every second, so upgrade every node before such a workload keeps a limited number of
+snapshots.
 
 **Modules.** A module can be up to 64 MiB; one over 8 MiB is stored in chunks
 ([design.md](design.md#modules)).

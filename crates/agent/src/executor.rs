@@ -20,7 +20,10 @@
 //!
 //! The holder deletes the head of `.out` no further than the executor has
 //! answered ([`Answered`]): a request deleted before it is answered would
-//! never be answered, by this holder or the next.
+//! never be answered, by this holder or the next. It deletes the head of the
+//! response stream after it, and only below the starts and responses of
+//! requests `.out` no longer holds, so an executor that reads both from their
+//! heads neither performs a request again nor misses a start.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -301,7 +304,10 @@ impl<'a> Writer<'a> {
                 lost: HashSet::new(),
                 workload,
             };
-            let last = writer.read(0, tail).await?;
+            // The holder deletes the head only below records about requests
+            // `.out` no longer holds, which this executor never reads.
+            let head = felix.oldest_held(stream).await?;
+            let last = writer.read(head, tail).await?;
             if last.is_some_and(|epoch| epoch == fence.epoch()) {
                 writer.lost().await?;
                 return Ok(writer);
