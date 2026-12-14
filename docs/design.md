@@ -2007,8 +2007,16 @@ failovers. Three rules hold that:
   `--degraded-backoff-ms`, so another node usually claims first; a cluster of
   one node tries again itself after the wait. The holder that traps at the same
   step again finds the record and fails the workload as poison, naming the
-  node that trapped first. A host resource failure (memory the host cannot
-  give, a broken compile cache) is not told apart from a guest trap yet.
+  node that trapped first. Built: a host resource failure, memory the caps
+  allow that the host cannot give, is told apart from a guest trap. wasmtime
+  answers such a `memory.grow` `-1` as it does one the caps refuse, so a guest
+  that aborts on `-1` would trap as poison at an input another node gets past.
+  The store's limiter instead stops the call with a host resource error. It is
+  not the input's fault, so it is transient, not a host trap: the holder
+  retries from the last snapshot and, stuck for `--stuck-after-ms`, records it
+  as degraded and lets the workload go. A growth past the caps or the module's
+  maximum is still answered `-1`, the same on every node. A broken compile
+  cache is not told apart yet.
 
 ## State size
 

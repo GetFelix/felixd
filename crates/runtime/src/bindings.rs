@@ -3,12 +3,12 @@
 //! else is written once and expanded in each.
 
 use wasmtime::Store;
-use wasmtime::StoreLimits;
 use wasmtime::component::{Component, Linker};
 
 use felixd_core::response::{Outcome, Response};
 
 use crate::Input;
+use crate::limiter::HostLimits;
 use crate::workload::{Emitted, Refused};
 
 macro_rules! contract {
@@ -24,16 +24,16 @@ macro_rules! contract {
             use exports::felixd::workload::step as wit;
 
             pub(super) fn instantiate(
-                store: &mut Store<StoreLimits>,
+                store: &mut Store<HostLimits>,
                 component: &Component,
-                linker: &Linker<StoreLimits>,
+                linker: &Linker<HostLimits>,
             ) -> wasmtime::Result<Workload> {
                 Workload::instantiate(store, component, linker)
             }
 
             pub(super) fn step(
                 guest: &Workload,
-                store: &mut Store<StoreLimits>,
+                store: &mut Store<HostLimits>,
                 input: &Input<'_>,
             ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
                 let record_in: fn(&Input<'_>) -> wit::RecordIn = $record_in;
@@ -104,14 +104,14 @@ macro_rules! contract {
 
             pub(super) fn snapshot(
                 guest: &Workload,
-                store: &mut Store<StoreLimits>,
+                store: &mut Store<HostLimits>,
             ) -> wasmtime::Result<u32> {
                 guest.felixd_workload_state().call_snapshot(store)
             }
 
             pub(super) fn snapshot_chunk(
                 guest: &Workload,
-                store: &mut Store<StoreLimits>,
+                store: &mut Store<HostLimits>,
                 index: u32,
             ) -> wasmtime::Result<Vec<u8>> {
                 guest.felixd_workload_state().call_snapshot_chunk(store, index)
@@ -119,7 +119,7 @@ macro_rules! contract {
 
             pub(super) fn restore(
                 guest: &Workload,
-                store: &mut Store<StoreLimits>,
+                store: &mut Store<HostLimits>,
                 chunks: u32,
             ) -> wasmtime::Result<()> {
                 guest.felixd_workload_state().call_restore(store, chunks)
@@ -127,7 +127,7 @@ macro_rules! contract {
 
             pub(super) fn restore_chunk(
                 guest: &Workload,
-                store: &mut Store<StoreLimits>,
+                store: &mut Store<HostLimits>,
                 index: u32,
                 chunk: &[u8],
             ) -> wasmtime::Result<()> {
@@ -138,7 +138,7 @@ macro_rules! contract {
 
             pub(super) fn inspect(
                 guest: &Workload,
-                store: &mut Store<StoreLimits>,
+                store: &mut Store<HostLimits>,
             ) -> wasmtime::Result<String> {
                 guest.felixd_workload_state().call_inspect(store)
             }
@@ -191,9 +191,9 @@ pub(crate) enum Guest {
 impl Guest {
     pub(crate) fn instantiate(
         version: Version,
-        store: &mut Store<StoreLimits>,
+        store: &mut Store<HostLimits>,
         component: &Component,
-        linker: &Linker<StoreLimits>,
+        linker: &Linker<HostLimits>,
     ) -> wasmtime::Result<Guest> {
         Ok(match version {
             Version::V02 => Guest::V02(v02::instantiate(store, component, linker)?),
@@ -203,7 +203,7 @@ impl Guest {
 
     pub(crate) fn step(
         &self,
-        store: &mut Store<StoreLimits>,
+        store: &mut Store<HostLimits>,
         input: &Input<'_>,
     ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
         match self {
@@ -212,7 +212,7 @@ impl Guest {
         }
     }
 
-    pub(crate) fn snapshot(&self, store: &mut Store<StoreLimits>) -> wasmtime::Result<u32> {
+    pub(crate) fn snapshot(&self, store: &mut Store<HostLimits>) -> wasmtime::Result<u32> {
         match self {
             Guest::V02(guest) => v02::snapshot(guest, store),
             Guest::V03(guest) => v03::snapshot(guest, store),
@@ -221,7 +221,7 @@ impl Guest {
 
     pub(crate) fn snapshot_chunk(
         &self,
-        store: &mut Store<StoreLimits>,
+        store: &mut Store<HostLimits>,
         index: u32,
     ) -> wasmtime::Result<Vec<u8>> {
         match self {
@@ -232,7 +232,7 @@ impl Guest {
 
     pub(crate) fn restore(
         &self,
-        store: &mut Store<StoreLimits>,
+        store: &mut Store<HostLimits>,
         chunks: u32,
     ) -> wasmtime::Result<()> {
         match self {
@@ -243,7 +243,7 @@ impl Guest {
 
     pub(crate) fn restore_chunk(
         &self,
-        store: &mut Store<StoreLimits>,
+        store: &mut Store<HostLimits>,
         index: u32,
         chunk: &[u8],
     ) -> wasmtime::Result<()> {
@@ -253,7 +253,7 @@ impl Guest {
         }
     }
 
-    pub(crate) fn inspect(&self, store: &mut Store<StoreLimits>) -> wasmtime::Result<String> {
+    pub(crate) fn inspect(&self, store: &mut Store<HostLimits>) -> wasmtime::Result<String> {
         match self {
             Guest::V02(guest) => v02::inspect(guest, store),
             Guest::V03(guest) => v03::inspect(guest, store),

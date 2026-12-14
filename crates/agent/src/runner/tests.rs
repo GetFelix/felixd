@@ -138,3 +138,34 @@ fn a_merge_entry_below_the_last_trim_is_not_an_error() {
     let reset = anyhow::anyhow!("connection reset");
     assert!(below_the_trim(Err(reset), Some(&last)).is_err());
 }
+
+fn failure(kind: FailureKind) -> WorkloadError {
+    WorkloadError::Failed(Failure {
+        kind,
+        message: "m".to_owned(),
+    })
+}
+
+#[test]
+fn a_host_resource_failure_is_retried_not_poison() {
+    for error in [
+        step_failed(3, failure(FailureKind::Host)),
+        failed(failure(FailureKind::Host)),
+    ] {
+        assert!(!error.is::<Poison>(), "{error:#}");
+        assert!(!error.is::<HostTrap>(), "{error:#}");
+    }
+}
+
+#[test]
+fn a_stack_overflow_is_a_host_trap_and_a_guest_trap_poison() {
+    assert!(step_failed(3, failure(FailureKind::StackOverflow)).is::<HostTrap>());
+    for kind in [
+        FailureKind::Trap,
+        FailureKind::OutOfFuel,
+        FailureKind::Contract,
+    ] {
+        assert!(step_failed(3, failure(kind)).is::<Poison>(), "{kind:?}");
+        assert!(failed(failure(kind)).is::<Poison>(), "{kind:?}");
+    }
+}

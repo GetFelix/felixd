@@ -4,6 +4,7 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::Limits;
 use crate::bindings::{Guest, Version};
+use crate::limiter::HostLimits;
 use crate::workload::Workload;
 
 /// The Wasm stack a call may use. It is fixed here, not left to wasmtime's
@@ -180,14 +181,18 @@ impl Runtime {
         Ok(Workload::new(store, guest, limits))
     }
 
-    pub(crate) fn store(&self, limits: Limits) -> Store<StoreLimits> {
+    pub(crate) fn store(&self, limits: Limits) -> Store<HostLimits> {
         let mut store = Store::new(&self.engine, store_limits(limits));
         store.limiter(|limits| limits);
         store
     }
 }
 
-pub(crate) fn store_limits(limits: Limits) -> StoreLimits {
+pub(crate) fn store_limits(limits: Limits) -> HostLimits {
+    HostLimits::new(store_caps(limits))
+}
+
+fn store_caps(limits: Limits) -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(usize::try_from(limits.max_memory_bytes).unwrap_or(usize::MAX))
         .table_elements(MAX_TABLE_ELEMENTS)

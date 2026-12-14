@@ -2,14 +2,15 @@ use felixd_core::output::{Requested, validate_name, validate_request};
 use felixd_core::response::Response;
 use felixd_core::snapshot::{MAX_CHUNK_BYTES, MAX_CHUNKS};
 use thiserror::Error;
-use wasmtime::{Store, StoreLimits, Trap};
+use wasmtime::{Store, Trap};
 
 use crate::bindings::Guest;
+use crate::limiter::{HostLimits, HostResource};
 use crate::{Effects, Limits, RunsUnder};
 
 /// A loaded workload. Calls take `&mut self`, so they never overlap.
 pub struct Workload {
-    store: Store<StoreLimits>,
+    store: Store<HostLimits>,
     guest: Guest,
     limits: Limits,
     effects: Effects,
@@ -132,12 +133,17 @@ pub enum FailureKind {
     /// The workload returned something the contract does not allow, such
     /// as an invalid output name, an effect request or a chunk too large.
     Contract,
+    /// The host could not give memory the caps allowed ([`HostResource`]).
+    /// It says nothing about the input: this node later, or another node,
+    /// may get past the same call. The instance cannot be entered again.
+    Host,
 }
 
 #[derive(Debug, Error)]
 pub enum WorkloadError {
     /// This call failed the workload, or an earlier one did. The failure is
-    /// deterministic, so running it again elsewhere would fail the same way.
+    /// deterministic, so running it again elsewhere would fail the same way,
+    /// except a [`FailureKind::StackOverflow`] or [`FailureKind::Host`].
     #[error("workload failed: {}", .0.message)]
     Failed(Failure),
     /// A snapshot ran out of `limits.snapshot_fuel`. The workload has not
@@ -158,7 +164,7 @@ fn broke(message: impl Into<String>) -> Failure {
 }
 
 impl Workload {
-    pub(crate) fn new(store: Store<StoreLimits>, guest: Guest, limits: Limits) -> Workload {
+    pub(crate) fn new(store: Store<HostLimits>, guest: Guest, limits: Limits) -> Workload {
         Workload {
             store,
             guest,
@@ -319,7 +325,7 @@ impl Workload {
     fn call<T>(
         &mut self,
         fuel: u64,
-        f: impl FnOnce(&Guest, &mut Store<StoreLimits>) -> wasmtime::Result<Called<T>>,
+        f: impl FnOnce(&Guest, &mut Store<HostLimits>) -> wasmtime::Result<Called<T>>,
     ) -> Result<T, WorkloadError> {
         self.attempt(fuel, f).map_err(|failure| self.fail(failure))
     }
@@ -328,7 +334,7 @@ impl Workload {
     fn attempt<T>(
         &mut self,
         fuel: u64,
-        f: impl FnOnce(&Guest, &mut Store<StoreLimits>) -> wasmtime::Result<Called<T>>,
+        f: impl FnOnce(&Guest, &mut Store<HostLimits>) -> wasmtime::Result<Called<T>>,
     ) -> Called<T> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
@@ -342,6 +348,7 @@ impl Workload {
                 let kind = match trap {
                     Some(Trap::OutOfFuel) => FailureKind::OutOfFuel,
                     Some(Trap::StackOverflow) => FailureKind::StackOverflow,
+                    _ if error.is::<HostResource>() => FailureKind::Host,
                     _ => FailureKind::Trap,
                 };
                 // A trap's own text is one line; the full error adds a backtrace.
