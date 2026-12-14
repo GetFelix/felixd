@@ -102,7 +102,7 @@ fn kind_label(at: usize) -> &'static str {
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
 /// Every operator reason, in the order its series are written.
-const REASONS: [OperatorReason; 11] = [
+const REASONS: [OperatorReason; 12] = [
     OperatorReason::ModuleRefused,
     OperatorReason::ModuleMissing,
     OperatorReason::SpecUnrecorded,
@@ -114,6 +114,7 @@ const REASONS: [OperatorReason; 11] = [
     OperatorReason::HistoryTrimmed,
     OperatorReason::SpecUnadmitted,
     OperatorReason::RestartIntensity,
+    OperatorReason::SnapshotAbi,
 ];
 
 fn reason_label(reason: OperatorReason) -> &'static str {
@@ -129,6 +130,7 @@ fn reason_label(reason: OperatorReason) -> &'static str {
         OperatorReason::HistoryTrimmed => "history_trimmed",
         OperatorReason::SpecUnadmitted => "spec_unadmitted",
         OperatorReason::RestartIntensity => "restart_intensity",
+        OperatorReason::SnapshotAbi => "snapshot_abi",
     }
 }
 

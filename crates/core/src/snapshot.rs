@@ -10,6 +10,10 @@
 //! taken while the workload had effect requests outstanding ends with
 //! `outstanding (8)`, their count (#71); one without it has none, so a
 //! manifest with none outstanding reads the same in a build from before it.
+//! A pinned workload's manifest also names the determinism ABI it ran under
+//! (#62): `outstanding (8) | abi_len (1) | abi`, the count written even when
+//! it is 0. An unpinned workload's manifest has no ABI and reads the same in
+//! a build from before it.
 //!
 //! An upgrade record, kind 2 with epoch 0, has the body `at (8) | specs_from
 //! (8)`: `felixd run --upgrade-at` writes it before the spec that names the
@@ -22,6 +26,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::codec::{DecodeError, Reader};
+use crate::spec::validate_abi;
 
 const VERSION: u8 = 3;
 const WHOLE: u8 = 2;
@@ -73,6 +78,10 @@ pub struct ChunkRef {
 pub struct Manifest {
     pub taken: Taken,
     pub chunks: Vec<ChunkRef>,
+    /// The determinism ABI the workload ran under, for a workload pinned to
+    /// one (#62). `None` for an unpinned workload and for a manifest from a
+    /// build before it, which restores as before.
+    pub abi: Option<String>,
 }
 
 /// A decoded record of a snapshot stream.
@@ -175,8 +184,12 @@ pub fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
         out.extend(chunk.sha256);
         out.extend(chunk.offset.to_be_bytes());
     }
-    if manifest.taken.header.outstanding > 0 {
+    if manifest.taken.header.outstanding > 0 || manifest.abi.is_some() {
         out.extend(manifest.taken.header.outstanding.to_be_bytes());
+    }
+    if let Some(abi) = &manifest.abi {
+        out.push(u8::try_from(abi.len()).expect("a pinned ABI is at most 64 bytes"));
+        out.extend(abi.as_bytes());
     }
     out
 }
@@ -239,8 +252,19 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                     offset: r.u64()?,
                 });
             }
-            if r.remaining() == 8 {
+            let mut abi = None;
+            let trailer = r.remaining();
+            if trailer == 8 || trailer > 9 {
                 header.outstanding = r.u64()?;
+            }
+            if trailer > 9 {
+                let len = r.u8()?;
+                let bytes = r.bytes(usize::from(len))?;
+                let named = std::str::from_utf8(bytes)
+                    .ok()
+                    .filter(|a| validate_abi(a).is_ok())
+                    .ok_or(DecodeError::BadAbi)?;
+                abi = Some(named.to_owned());
             }
             if r.remaining() > 0 {
                 return Err(DecodeError::TrailingBytes(r.remaining()));
@@ -248,6 +272,7 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
             Ok(Record::Manifest(Manifest {
                 taken: Taken { header, epoch },
                 chunks,
+                abi,
             }))
         }
         other => Err(DecodeError::UnknownVersion(other)),
@@ -344,7 +369,12 @@ impl Plan {
     /// The manifest, once the chunk records in [`Plan::write`] are on the
     /// stream at `written_at`, in the same order. `None` if `written_at` does
     /// not have one offset per record written.
-    pub fn manifest(&self, taken: Taken, written_at: &[u64]) -> Option<Manifest> {
+    pub fn manifest(
+        &self,
+        taken: Taken,
+        abi: Option<&str>,
+        written_at: &[u64],
+    ) -> Option<Manifest> {
         if written_at.len() != self.write.len() {
             return None;
         }
@@ -360,7 +390,11 @@ impl Plan {
                 },
             })
             .collect();
-        Some(Manifest { taken, chunks })
+        Some(Manifest {
+            taken,
+            chunks,
+            abi: abi.map(str::to_owned),
+        })
     }
 }
 

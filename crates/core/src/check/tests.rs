@@ -492,6 +492,7 @@ fn manifests_are_checked_and_chunks_are_not_snapshots() {
                 epoch: 1,
             },
             chunks: vec![],
+            abi: None,
         })
     };
     let good = manifest(1);

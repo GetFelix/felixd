@@ -87,6 +87,10 @@ pub enum OperatorReason {
     /// More takeovers in a row without progress than the spec's restart
     /// intensity allows ([`crate::intensity`]).
     RestartIntensity,
+    /// The latest snapshot was taken under another determinism ABI than this
+    /// node's, and the workload has written outputs past it, which this node
+    /// would replay under its own ABI (#62).
+    SnapshotAbi,
 }
 
 impl OperatorReason {
@@ -103,6 +107,7 @@ impl OperatorReason {
             OperatorReason::HistoryTrimmed => 9,
             OperatorReason::SpecUnadmitted => 10,
             OperatorReason::RestartIntensity => 11,
+            OperatorReason::SnapshotAbi => 12,
         }
     }
 
@@ -119,6 +124,7 @@ impl OperatorReason {
             9 => OperatorReason::HistoryTrimmed,
             10 => OperatorReason::SpecUnadmitted,
             11 => OperatorReason::RestartIntensity,
+            12 => OperatorReason::SnapshotAbi,
             other => return Err(DecodeError::UnknownReason(other)),
         })
     }
@@ -138,6 +144,7 @@ impl fmt::Display for OperatorReason {
             OperatorReason::HistoryTrimmed => "a record the workload needs was trimmed",
             OperatorReason::SpecUnadmitted => "spec not admitted",
             OperatorReason::RestartIntensity => "restart intensity exceeded",
+            OperatorReason::SnapshotAbi => "snapshot of another determinism ABI",
         })
     }
 }

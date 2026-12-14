@@ -82,6 +82,7 @@ fn manifest(epoch: u64, chunks: &[(&[u8], u64)]) -> Manifest {
                 offset,
             })
             .collect(),
+        abi: None,
     }
 }
 
@@ -182,9 +183,9 @@ fn a_first_snapshot_writes_every_distinct_chunk() {
         header: HEADER,
         epoch: 2,
     };
-    assert_eq!(plan.manifest(taken, &[10]), None);
+    assert_eq!(plan.manifest(taken, None, &[10]), None);
     assert_eq!(
-        plan.manifest(taken, &[10, 11]),
+        plan.manifest(taken, None, &[10, 11]),
         Some(manifest(2, &[(b"a", 10), (b"b", 11), (b"a", 10)]))
     );
 }
@@ -200,7 +201,7 @@ fn a_later_snapshot_reuses_unchanged_chunks() {
         epoch: 2,
     };
     assert_eq!(
-        plan.manifest(taken, &[20, 21]),
+        plan.manifest(taken, None, &[20, 21]),
         Some(manifest(
             2,
             &[(b"a", 10), (b"B", 20), (b"c", 12), (b"d", 21)]
@@ -208,7 +209,10 @@ fn a_later_snapshot_reuses_unchanged_chunks() {
     );
     let same = super::plan(Some(&previous), &[b"a", b"b", b"c"]);
     assert!(same.write.is_empty());
-    assert_eq!(same.manifest(taken, &[]).unwrap().chunks, previous.chunks);
+    assert_eq!(
+        same.manifest(taken, None, &[]).unwrap().chunks,
+        previous.chunks
+    );
 }
 
 #[test]
@@ -277,4 +281,49 @@ fn a_manifest_ends_with_the_requests_outstanding_only_when_there_are_some() {
     let mut trailing = with;
     trailing.push(0);
     assert_eq!(decode(&trailing), Err(DecodeError::TrailingBytes(9)));
+}
+
+#[test]
+fn a_pinned_workload_s_manifest_names_its_abi_after_the_count() {
+    let plain = manifest(6, &[(b"a", 3)]);
+    let mut pinned = plain.clone();
+    pinned.abi = Some("felixd-1/wasmtime".to_owned());
+    let without = encode_manifest(&plain);
+    let with = encode_manifest(&pinned);
+    // The count goes first even when it is 0, then the ABI's length and bytes.
+    assert_eq!(with[..without.len()], without[..]);
+    let trailer = &with[without.len()..];
+    assert_eq!(trailer[..8], 0u64.to_be_bytes());
+    assert_eq!(trailer[8], 17);
+    assert_eq!(&trailer[9..], b"felixd-1/wasmtime");
+    assert_eq!(decode(&with), Ok(Record::Manifest(pinned.clone())));
+    // With requests outstanding as well.
+    pinned.taken.header.outstanding = 2;
+    assert_eq!(
+        decode(&encode_manifest(&pinned)),
+        Ok(Record::Manifest(pinned))
+    );
+    // An unpinned manifest is written as before and reads with no ABI.
+    assert_eq!(without.len(), 30 + 40);
+    let Ok(Record::Manifest(read)) = decode(&without) else {
+        panic!("not a manifest");
+    };
+    assert_eq!(read.abi, None);
+}
+
+#[test]
+fn a_manifest_whose_abi_is_cut_or_not_printable_is_refused() {
+    let mut pinned = manifest(6, &[(b"a", 3)]);
+    pinned.abi = Some("abc".to_owned());
+    let with = encode_manifest(&pinned);
+    let mut cut = with.clone();
+    cut.pop();
+    assert!(matches!(decode(&cut), Err(DecodeError::Truncated { .. })));
+    let mut longer = with.clone();
+    longer.push(b'd');
+    assert_eq!(decode(&longer), Err(DecodeError::TrailingBytes(1)));
+    let mut spaced = with;
+    let last = spaced.len() - 1;
+    spaced[last] = b' ';
+    assert_eq!(decode(&spaced), Err(DecodeError::BadAbi));
 }

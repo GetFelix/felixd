@@ -19,6 +19,7 @@ fn chunked(chunks: &[u64]) -> Snapshot {
                 offset,
             })
             .collect(),
+        abi: None,
     })
 }
 
@@ -61,6 +62,7 @@ fn record(taken_step: u64, chunks: &[u64]) -> Bytes {
                 offset,
             })
             .collect(),
+        abi: None,
     };
     Bytes::from(snapshot::encode_manifest(&manifest))
 }

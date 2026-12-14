@@ -67,7 +67,7 @@ continues with:
 | Bytes | Field |
 |---|---|
 | 8 | the `sys.specs` offset of the spec record |
-| 2 | the reason: 1 module refused, 2 module missing, 3 spec not recorded, 4 spec conflicts with the output, 5 spec stale, 6 restore out of fuel, 7 input record unreadable by this build, 8 input stream behind the workload, 9 a record the workload needs was trimmed, 10 spec not admitted, 11 restart intensity exceeded |
+| 2 | the reason: 1 module refused, 2 module missing, 3 spec not recorded, 4 spec conflicts with the output, 5 spec stale, 6 restore out of fuel, 7 input record unreadable by this build, 8 input stream behind the workload, 9 a record the workload needs was trimmed, 10 spec not admitted, 11 restart intensity exceeded, 12 snapshot of another determinism ABI |
 | rest | detail for people, UTF-8 |
 
 A holder appends it the way it appends a failure, behind everything of earlier epochs, and then
@@ -357,14 +357,19 @@ On `wl.<id>.snap`. A version 3 snapshot is chunk records followed by one manifes
 | Kind | Body |
 |---|---|
 | 0, chunk | sha256 of the bytes (32), the bytes |
-| 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it, then the effect requests outstanding (8) when there are any |
+| 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it, then the effect requests outstanding (8) when there are any or an ABI follows, then for a pinned workload the determinism ABI's length (1) and bytes |
 
 The input offset is the last input the state includes, and the output tail is the output stream's
 next offset when the snapshot was taken. The count of effect requests outstanding (#71), asked for,
 not held and not yet answered by a response the workload has stepped, is written only when it is
 not 0, so a manifest without it reads the same in a build from before it. A restore carries it on,
 so the bound on outstanding requests holds the same requests on every replay. A build from before it
-refuses a manifest that ends with it as trailing bytes. Only a manifest is a snapshot: chunks without one are
+refuses a manifest that ends with it as trailing bytes. A pinned workload's manifest also names
+the determinism ABI it ran under (#62), 1 to 64 printable ASCII bytes after the count, which is then
+written even when it is 0. An unpinned workload's manifest has none and reads the same in a build
+from before it; a build from before it refuses a pinned workload's manifest, which only a node of
+the pinned ABI, and so of a build with the pin, writes or restores. A node does not restore a
+manifest of another ABI with outputs past it, see [design](design.md#determinism). Only a manifest is a snapshot: chunks without one are
 ignored, and `felixd check` checks only manifests. A manifest may name chunk records written for an
 earlier snapshot. `snapshot::plan` takes the previous manifest and the new chunks and says which
 chunks to write; a chunk the previous manifest holds, or one already in this snapshot, is referenced
