@@ -2798,12 +2798,17 @@ Built (#71, retention): the holder deletes the head of `.out` no further than
 its executor has answered every request, since no executor reads below the
 head and a request deleted unanswered would wait for its answer for good.
 Until the executor's claim on the response stream lands, it keeps `.out`
-whole. Not built: dropping a second
+whole. Then it deletes the head of `.resp`, below the trim's floor for it
+and below the first start or response about a request `.out` still keeps,
+found by the header of the first output `.out` keeps: a request before it
+is gone from `.out`, and was answered before it went. The next holder's
+executor reads `.resp` and then `.out` from their heads, and the holder
+deletes `.out` before `.resp`, so it never finds a request whose answer is
+deleted, and never misses a start. Not built: dropping a second
 response to the same request, which a holder only writes when a
 `publish_if` refused for another reason lands later; each executor's own
-bound and its queue depth; advertising the kinds a node serves; resolving credentials; deleting
-the response stream's head; and reading all of `.out` and `.resp` at each
-takeover, which grows with them until the head is deleted.
+bound and its queue depth; advertising the kinds a node serves; and
+resolving credentials.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P

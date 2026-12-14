@@ -1,10 +1,12 @@
 //! Deleting what other workloads share with this one: its `.out` and the
 //! inputs it reads. Each goes only as far as the lowest floor of every
 //! workload that reads it ([`felixd_core::readers`]). `.placed` follows
-//! `.out`, to the oldest claim it keeps.
+//! `.out`, to the oldest claim it keeps, and so does `.resp`, to the first
+//! record about a request `.out` keeps ([`response::floor`]).
 
+use felixd_core::output::OutputHeader;
 use felixd_core::readers::{self as rule, Known};
-use felixd_core::{names, output, placement, trim::Trim};
+use felixd_core::{names, output, placement, response, trim::Trim};
 
 use super::Steps;
 use crate::executor;
@@ -20,6 +22,14 @@ const PLACED_PAGE: u64 = 1024;
 /// How many offsets after the `.out` floor are read to find its first record.
 /// Offsets that hold no record, like a new leader's first, are few.
 const OUT_LOOK: u64 = 16;
+
+/// How many `.resp` offsets one trim of `.out` reads to trim `.resp`; the
+/// rest waits for the next trim.
+const RESP_PAGE: u64 = 1024;
+
+/// How many offsets after the `.out` floor are read to find the first
+/// output kept there. Trim records and claims between outputs carry none.
+const KEPT_LOOK: u64 = 64;
 
 impl Steps<'_> {
     /// Whether `.out` is up for deleting ([`Trim::cuts_output`]).
@@ -56,8 +66,11 @@ impl Steps<'_> {
                 return;
             }
         };
-        if output && self.delete_output(trim, id, &known).await == Deletion::Unavailable {
-            return;
+        if output {
+            if self.delete_output(trim, id, &known).await == Deletion::Unavailable {
+                return;
+            }
+            self.delete_responses(trim, id).await;
         }
         if shared.is_empty() || !retention::may_delete_shared() {
             return;
@@ -152,6 +165,87 @@ impl Steps<'_> {
         let deletion = retention::trim_stream(self.felix, &stream, floor, tail, Kind::Owned).await;
         if let Deletion::Done { .. } = deletion {
             self.deleted.placed_floor = floor;
+        }
+    }
+
+    /// Trims `wl.<id>.resp` of a workload that binds effects, below the
+    /// trim's floor for it, which its resume needs, and below the first
+    /// start or response about a request `.out` still keeps
+    /// ([`response::floor`]). The next holder's executor reads both streams
+    /// from their heads, and `.out` goes first, so it never finds a request
+    /// whose answer is deleted. What does not land waits for the next trim.
+    async fn delete_responses(&mut self, trim: &Trim, id: &str) {
+        if self.spec.effects.is_empty() || self.deleted.out_floor == 0 {
+            return;
+        }
+        let Some(&need) = trim.input_floors.get(self.spec.inputs.len()) else {
+            return;
+        };
+        let stream = names::response_stream(id);
+        if self.deleted.resp_floor == 0 {
+            // A holder that took over finds what an earlier one deleted.
+            match self.felix.oldest_held(&stream).await {
+                Ok(oldest) => self.deleted.resp_floor = oldest,
+                Err(error) => {
+                    tracing::warn!(stream, %error, "finding the head of .resp failed, keeping it");
+                    return;
+                }
+            }
+        }
+        let from = self.deleted.resp_floor;
+        if need <= from {
+            return;
+        }
+        let Some(kept) = self.first_kept_header(self.deleted.out_floor).await else {
+            return;
+        };
+        let end = need.min(from.saturating_add(RESP_PAGE));
+        let records = match self.felix.read_back(&stream, from, end).await {
+            Ok((records, _)) => records,
+            Err(error) => {
+                tracing::warn!(stream, %error, "reading .resp failed, keeping it");
+                return;
+            }
+        };
+        let read = records.iter().map(|r| (r.offset, &r.payload[..]));
+        let floor = response::floor(read, kept, end);
+        if floor <= from {
+            return;
+        }
+        if let Deletion::Done { .. } = self.trim_at_tail(&stream, floor, Kind::Owned).await {
+            self.deleted.resp_floor = floor;
+        }
+    }
+
+    /// The header of the first output `.out` keeps at or after `out_floor`.
+    /// When `.out` holds none from there to its tail, every request is
+    /// before the tail, so the greatest header stands for it. `None` when
+    /// none is found close after the floor, or `.out` cannot be read.
+    async fn first_kept_header(&self, out_floor: u64) -> Option<OutputHeader> {
+        let tail = self.log.tail();
+        let end = tail.min(out_floor.saturating_add(KEPT_LOOK));
+        let records = match self
+            .felix
+            .read_range(&self.spec.output, out_floor, end)
+            .await
+        {
+            Ok(records) => records,
+            Err(error) => {
+                tracing::warn!(%error, "reading the first output .out keeps failed, keeping .resp");
+                return None;
+            }
+        };
+        let found = records
+            .iter()
+            .find_map(|r| output::decode(&r.payload).ok().and_then(|r| r.written()))
+            .map(|written| written.header);
+        match found {
+            Some(header) => Some(header),
+            None if end == tail => Some(OutputHeader {
+                input_offset: u64::MAX,
+                index: u32::MAX,
+            }),
+            None => None,
         }
     }
 
