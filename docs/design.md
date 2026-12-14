@@ -3010,8 +3010,8 @@ Payloads stay opaque bytes. The system's own records do not (#73):
   `check` and `replay` pass over a skipped step unread, before an upgrade at
   it, so an input that does not even decode can be skipped. Skips are
   history: a later spec that drops one conflicts with the output, and
-  admission rejects a request naming any, as it does upgrades. Not built: the
-  retry of a host-dependent trap on another node.
+  admission rejects a request naming any, as it does upgrades. The retry of a
+  host-dependent trap on another node is built too ([Trap classes](#determinism)).
 - **Failure modes are versioned.** The set of outcomes an effect kind can
   return is part of that kind's WIT version and is negotiated like any record
   format. Adding an outcome is a new version. Contract 0.2 already treats
