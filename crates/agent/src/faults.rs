@@ -28,6 +28,9 @@
 //!   record has landed, before it performs the request.
 //! - `hold-effect=N`: the executor never starts the Nth request it would
 //!   perform, as one stuck on a slow effect would not finish it.
+//! - `abi-revision=N`: the node implements, and says it implements, the
+//!   determinism ABI a build at revision N would, so a test can run nodes of
+//!   two ABIs from one build (#62).
 //! - `crash-after-append-sent=N`: abort once the Nth output append has been
 //!   sent, before its answer is acted on. The write may have landed.
 //! - `append-prefix=N`: send only the first half (at least one record) of the
@@ -295,6 +298,20 @@ pub(crate) fn after_projection_sent() {
     let n = PROJECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
     if fault("crash-after-projection-sent") == Some(n) {
         crash("crash-after-projection-sent");
+    }
+}
+
+/// The determinism ABI this node implements: its build's, or with
+/// `abi-revision=N` the one a build at revision N would.
+pub(crate) fn abi() -> String {
+    let own = felixd_runtime::abi();
+    match fault("abi-revision") {
+        Some(revision) => own.replacen(
+            &format!("felixd-{}/", felixd_runtime::DETERMINISM_REVISION),
+            &format!("felixd-{revision}/"),
+            1,
+        ),
+        None => own,
     }
 }
 

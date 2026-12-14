@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn node_info_round_trips() {
     let info = NodeInfo {
+        abi: None,
         version: "0.0.0".into(),
         max_workloads: 4,
         held: 1,
@@ -31,6 +32,7 @@ fn node_info_round_trips() {
 #[test]
 fn only_an_acknowledgement_of_this_mark_counts() {
     let info = |draining| NodeInfo {
+        abi: None,
         version: "0.0.0".into(),
         max_workloads: 4,
         held: 0,
@@ -65,6 +67,7 @@ fn a_drain_mark_round_trips_and_refuses_another_format() {
 #[test]
 fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
     let info = NodeInfo {
+        abi: None,
         version: "0.0.0".into(),
         max_workloads: 2,
         held: 1,
@@ -93,4 +96,33 @@ fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
     };
     assert!(!blocked.takes_work());
     assert_eq!(NodeInfo::decode(&blocked.encode()), Ok(blocked));
+}
+
+#[test]
+fn a_node_takes_a_pinned_workload_only_of_its_abi() {
+    let info = NodeInfo {
+        abi: Some("felixd-1/wasmtime-50.0.0/x86_64".into()),
+        version: "0.0.0".into(),
+        max_workloads: 4,
+        held: 1,
+        draining: None,
+        blocked: false,
+        assignments: None,
+    };
+    let bytes = info.encode();
+    assert!(String::from_utf8_lossy(&bytes).contains(r#""abi":"felixd-1/wasmtime-50.0.0/x86_64""#));
+    assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
+    assert!(info.takes(None));
+    assert!(info.takes(Some("felixd-1/wasmtime-50.0.0/x86_64")));
+    assert!(!info.takes(Some("felixd-1/wasmtime-50.0.0/aarch64")));
+    // A build before the field takes no pinned workload.
+    let older = NodeInfo {
+        abi: None,
+        ..info.clone()
+    };
+    assert!(older.takes(None));
+    assert!(!older.takes(Some("felixd-1/wasmtime-50.0.0/x86_64")));
+    // Full, it takes nothing.
+    let full = NodeInfo { held: 4, ..info };
+    assert!(!full.takes(None));
 }

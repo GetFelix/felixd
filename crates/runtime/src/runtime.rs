@@ -69,6 +69,27 @@ pub enum LoadError {
 /// so a divergence record names it.
 pub const WASMTIME_VERSION: &str = "50.0.0";
 
+/// The revision of everything else in this crate that decides what a step
+/// produces: the engine settings in [`Runtime::new`], how fuel and memory
+/// are limited, how a trap is classed and what the host gives the guest.
+/// Raise it in the change that alters any of them, so a workload pinned to
+/// the old [`abi`] is never run by a build that would produce other
+/// outputs (#62). A release that changes none of them keeps it, so a pin
+/// outlives the upgrade.
+pub const DETERMINISM_REVISION: u32 = 1;
+
+/// The determinism ABI this build implements: [`DETERMINISM_REVISION`],
+/// the wasmtime version and the instruction set, which still decides how
+/// deep the stack goes before it overflows. Two builds with the same ABI run
+/// any workload to the same outputs. A spec can pin a workload to one, and
+/// only a node whose build implements it claims the workload.
+pub fn abi() -> String {
+    format!(
+        "felixd-{DETERMINISM_REVISION}/wasmtime-{WASMTIME_VERSION}/{}",
+        std::env::consts::ARCH
+    )
+}
+
 /// The top-level functions a 0.1 workload exports.
 const CONTRACT_01: [&str; 4] = ["step", "snapshot", "restore", "inspect"];
 

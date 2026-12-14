@@ -76,6 +76,13 @@ pub struct WorkloadSpec {
     /// history: once recorded it is never dropped.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub skips: BTreeSet<u64>,
+    /// The determinism ABI the workload is pinned to (#62), as a build names
+    /// its own: only a node whose build implements it claims the workload,
+    /// and the scheduler assigns it only to such a node. Unset runs on any
+    /// node, as every spec did before the field. A new spec record may
+    /// change it, which is how a workload moves to a build with another ABI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
     /// Why the workload failed. Set with [`WorkloadState::Failed`], which
     /// only builds before #238 write: a failure now stays on the output
     /// stream.
@@ -223,6 +230,12 @@ impl WorkloadSpec {
         }
     }
 
+    /// Whether a build that implements the determinism ABI `abi` may run
+    /// the workload: it is pinned to none, or to that one (#62).
+    pub fn runs_on(&self, abi: &str) -> bool {
+        self.abi.as_deref().is_none_or(|pinned| pinned == abi)
+    }
+
     /// Whether the workload steps more than one stream, and so has a merge
     /// log: several inputs, or effects whose responses it reads.
     pub fn merged(&self) -> bool {
@@ -360,6 +373,30 @@ pub fn validate_inputs(workload: &str, inputs: &[String]) -> Result<(), InvalidI
         return Err(InvalidInputs::System(input.clone()));
     }
     Ok(())
+}
+
+/// The longest determinism ABI a spec may name.
+pub const MAX_ABI_LEN: usize = 64;
+
+/// Checks a determinism ABI a spec pins: 1 to [`MAX_ABI_LEN`] bytes of
+/// printable ASCII with no spaces, which every name a build gives its own
+/// ABI is.
+pub fn validate_abi(abi: &str) -> Result<(), InvalidAbi> {
+    if abi.is_empty() || abi.len() > MAX_ABI_LEN {
+        return Err(InvalidAbi::Length(abi.len()));
+    }
+    if !abi.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(InvalidAbi::Characters(abi.to_owned()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidAbi {
+    #[error("a determinism ABI is 1 to {MAX_ABI_LEN} bytes, not {0}")]
+    Length(usize),
+    #[error("a determinism ABI is printable ASCII with no spaces, not {0:?}")]
+    Characters(String),
 }
 
 /// The part of [`validate_inputs`] that needs no workload id, which a spec

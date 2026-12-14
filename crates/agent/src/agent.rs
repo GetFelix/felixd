@@ -177,6 +177,9 @@ struct Node {
     degraded_backoff: Duration,
     /// What this node last read of each assignee's `nodes` entry.
     entries: std::sync::Mutex<HashMap<String, Entry>>,
+    /// The determinism ABI this node implements (#62). It runs no workload
+    /// pinned to another.
+    abi: String,
 }
 
 /// What this node says about itself in its facts and `nodes` entry.
@@ -360,6 +363,7 @@ impl Standing {
             relist,
             assignments: None,
             held_at,
+            abi: Some(faults::abi()),
         }
     }
 }
@@ -519,8 +523,9 @@ pub async fn run(
         stuck_after: config.stuck_after,
         degraded_backoff: config.degraded_backoff,
         entries: std::sync::Mutex::new(HashMap::new()),
+        abi: faults::abi(),
     });
-    tracing::info!(node = %node.node_id, "agent started");
+    tracing::info!(node = %node.node_id, abi = %node.abi, "agent started");
     let presence = tokio::spawn({
         let node = node.clone();
         async move {
@@ -714,6 +719,7 @@ async fn announce(node: Arc<Node>) {
                 .flatten(),
             blocked: node.standing.blocked.load(Ordering::SeqCst),
             assignments: node.assignments.read_to(),
+            abi: Some(node.abi.clone()),
         };
         let put = node
             .felix
@@ -952,6 +958,21 @@ fn apply(
     });
     node.assignments
         .set_declared(&id, wanted.as_ref().and_then(|s| s.group.clone()));
+    // After the group is declared: a member pinned to another determinism
+    // ABI still counts toward its group, though this node never runs it
+    // (#62).
+    let wanted = wanted.filter(|spec| {
+        let runs = spec.runs_on(&node.abi);
+        if !runs {
+            tracing::info!(
+                workload = %id,
+                pinned = spec.abi.as_deref().unwrap_or_default(),
+                abi = %node.abi,
+                "leaving a workload pinned to another determinism ABI to nodes that implement it"
+            );
+        }
+        runs
+    });
     if let Some(task) = tasks.get(&id) {
         // A changed spec restarts the task, which resumes under it.
         if !task.handle.is_finished() && wanted.as_ref() == Some(&task.spec) {
@@ -1002,7 +1023,14 @@ async fn own(
             }
         }
         let Some((authority, decided)) = node
-            .wait_for_chance(&id, spec.record, spec.group.as_ref(), &mut lease, &mut stop)
+            .wait_for_chance(
+                &id,
+                spec.record,
+                spec.group.as_ref(),
+                spec.abi.as_deref(),
+                &mut lease,
+                &mut stop,
+            )
             .await
         else {
             return;
@@ -1428,6 +1456,7 @@ impl Node {
         id: &str,
         record: Option<u64>,
         group: Option<&Group>,
+        abi: Option<&str>,
         lease: &mut watch::Receiver<Seen>,
         stop: &mut watch::Receiver<bool>,
     ) -> Option<(Authority, u64)> {
@@ -1492,7 +1521,7 @@ impl Node {
                 group_since.unwrap_or(since).elapsed()
             });
             let decided = self.standing.drain_changes();
-            let assigned = self.assigned(id, record, group.zip(held), since).await;
+            let assigned = self.assigned(id, record, group.zip(held), abi, since).await;
             match self.placement.turn(id, &assigned, self.random()) {
                 Turn::Claim(delay, authority) => {
                     match wait_or_change(delay, lease, &mut assignments, stop).await {
@@ -1519,13 +1548,14 @@ impl Node {
     }
 
     /// What this node knows of the free workload `id`'s assignment. `record`
-    /// is the `sys.specs` offset of its spec, and `since` when this node
-    /// first saw it free.
+    /// is the `sys.specs` offset of its spec, `abi` the determinism ABI it
+    /// is pinned to, and `since` when this node first saw it free.
     async fn assigned(
         &self,
         id: &str,
         record: Option<u64>,
         group: Option<(&Group, Duration)>,
+        abi: Option<&str>,
         since: tokio::time::Instant,
     ) -> Assigned {
         // A group member follows its group's record whatever the scheduler's
@@ -1550,7 +1580,7 @@ impl Node {
                 scheduler_epoch: p.epoch,
             },
             Some(p) => AssignedTo::Elsewhere {
-                assignee: self.assignee(&p.node).await,
+                assignee: self.assignee(&p.node, abi).await,
             },
         };
         Assigned {
@@ -1569,13 +1599,15 @@ impl Node {
     }
 
     /// Whether `node`'s entry in `nodes` says it would claim one more
-    /// workload, and was rewritten lately. A read does not give the entry's
+    /// workload pinned to `abi`, or to none, and was rewritten lately: one
+    /// whose build implements another ABI never claims it (#62), so nothing
+    /// waits on it. A read does not give the entry's
     /// expiry, so freshness comes from its version: a node rewrites its
     /// entry every renewal interval, and one whose version has not changed
     /// for [`LeaseTiming::renewed_within`] since this node first read it
     /// counts as gone, well before its entry expires. Anything but
     /// [`Assignee::Coming`] means nothing waits on a node that may not come.
-    async fn assignee(&self, node: &str) -> Assignee {
+    async fn assignee(&self, node: &str, abi: Option<&str>) -> Assignee {
         let read = self.felix.cache_get_versioned(names::NODES, node);
         let found = tokio::time::timeout(CHECK_ASSIGNEE_EVERY, read).await;
         let now = tokio::time::Instant::now();
@@ -1604,7 +1636,7 @@ impl Node {
             return Assignee::Unavailable;
         }
         match NodeInfo::decode(&found.value) {
-            Ok(info) if info.takes_work() => Assignee::Coming,
+            Ok(info) if info.takes(abi) => Assignee::Coming,
             Ok(_) => Assignee::Unavailable,
             Err(_) => Assignee::Unreadable,
         }

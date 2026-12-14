@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::spec::{WorkloadSpec, WorkloadState, validate_group, validate_inputs};
+use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
 use crate::{DecodeError, module, names};
 
 /// The request format this build writes and reads.
@@ -318,6 +318,11 @@ fn check(
     }
     if let Some(group) = &spec.group {
         validate_group(&request.id, group).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+    }
+    // A pin only narrows where the workload runs, so any well-formed one is
+    // allowed. One that no node implements leaves the workload unclaimed.
+    if let Some(abi) = &spec.abi {
+        validate_abi(abi).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     }
     if !spec.upgrades.is_empty() {
         return invalid("a request names no module upgrades; an operator upgrades a module");
