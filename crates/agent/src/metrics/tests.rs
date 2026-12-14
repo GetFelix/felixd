@@ -155,6 +155,7 @@ fn node_series_have_a_fixed_label_set_and_escape_the_node_name() {
     m.claims[Claim::Contended as usize].fetch_add(1, Ordering::Relaxed);
     m.handoffs[Handoff::Drained as usize].fetch_add(1, Ordering::Relaxed);
     m.handoffs[Handoff::Degraded as usize].fetch_add(2, Ordering::Relaxed);
+    m.handoffs[Handoff::Returned as usize].fetch_add(1, Ordering::Relaxed);
     m.holds[HolderToken::Lease as usize].fetch_add(3, Ordering::Relaxed);
     m.needs_operator[2].fetch_add(1, Ordering::Relaxed);
     m.degraded[0].fetch_add(3, Ordering::Relaxed);
@@ -169,6 +170,7 @@ fn node_series_have_a_fixed_label_set_and_escape_the_node_name() {
         "felixd_lease_claims_total{result=\"contended\"} 1",
         "felixd_lease_handoffs_total{reason=\"drained\"} 1",
         "felixd_lease_handoffs_total{reason=\"degraded\"} 2",
+        "felixd_lease_handoffs_total{reason=\"returned\"} 1",
         "felixd_holds_total{token=\"lease\"} 3",
         "felixd_holds_total{token=\"node\"} 0",
         "felixd_needs_operator_total{reason=\"spec_unrecorded\"} 1",

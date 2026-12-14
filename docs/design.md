@@ -2107,10 +2107,26 @@ pools, which pin an instance to a NUMA node over local shared memory, never
 over Felix. A GPU or DPU host is an effect executor that advertises its effect
 kinds like any other.
 
-A planned upgrade records a drain with a return intent as an asserted node
-fact. When the node rejoins, the scheduler sends its workloads back instead of
-leaving them where first claim put them. This is a scheduler input, not lease
-machinery (#82).
+A planned upgrade drains the node with a return intent (`felixd drain
+--return`). The node's mark says so, and its facts say `returning` while it
+drains. The scheduler records, from those facts, what the node held, and when
+a fact says the node takes work again it sends those workloads back with a
+`return` record on `wl.scheduler.out` instead of leaving them where first
+claim put them. The node now holding one releases it once that node shows
+the scheduler answering its facts (`Coming`), so the move happens once and
+only to a node ready to claim, and the returning node claims it as its
+assignee. The return set lives in the scheduler's state, not the agent's, so
+it survives the agent restarting for the upgrade. This is a scheduler input,
+not lease machinery (#82).
+
+- Group members and the scheduler are never sent back. A group moves as a
+  whole by its own record, and the scheduler is placed by first claim wins.
+- A workload that stopped, or that the node holds again by then, is not sent
+  back. A node back with less room gets back what fits, in id order.
+- A plain drain, or a node forgotten as silent, cancels the return, and a node
+  that drains again before claiming has its returns withdrawn and sent later.
+- A return counts as a takeover for the workload's restart intensity, as a
+  drain does. The TLA model does not cover returns.
 
 ## Several inputs
 
@@ -2194,7 +2210,8 @@ never whether output is correct. A scheduler outside felixd is not planned.
   scheduler included, count. A node over its room loses the assignments it
   does not hold, highest ids first, to nodes with room or to none. Nothing
   else is moved off a node that still takes work, and a returning node gets
-  nothing back. A stopped workload's assignment is dropped. The scheduler
+  nothing back, unless it drained with `--return`
+  ([One machine, one failure domain](#one-machine-one-failure-domain)). A stopped workload's assignment is dropped. The scheduler
   never assigns itself; it is always placed by first claim wins.
 - **Output.** An assignment per change, keyed by workload. Each output also
   says how far the scheduler has read `sys.specs`, and a spec record that

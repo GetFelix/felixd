@@ -532,8 +532,8 @@ Every request gets exactly one decision. A reader refuses another format.
 Node facts are on `sys.facts`, one shard, and are the scheduler's second input. Each is
 `{"format": 1, "value": ...}` with `node`, the node's id, `every_ms`, how often it appends one when
 nothing changes, `max_workloads`, `held`, how many workloads it holds, `holding`, their ids (at most
-`max_workloads`, left out when empty), and the booleans `draining` and `blocked` (it cannot read
-its drain mark), and `relist`, a nonce the node sends after it starts and after each lift of its
+`max_workloads`, left out when empty), and the booleans `draining`, `blocked` (it cannot read
+its drain mark) and `returning` (it drains with `--return`, left out when false), and `relist`, a nonce the node sends after it starts and after each lift of its
 drain, while not draining, until it has read the scheduler's answer (left out when 0),
 `assignments`, the next `wl.scheduler.out` offset the node has not read (left out until it has
 read the scheduler's output once; it never goes down within one agent process), and `held_at`, an
@@ -563,13 +563,17 @@ stepped, and `kind`:
   node. It places every member in one record; an empty `members` withdraws the group's placement.
   A group's members are never in `assign` records or in `table`'s `assignments`. An older agent
   cannot decode it and passes over it.
+- `return`, keyed by the workload id, with `workload` and `node`: the workload goes back to a
+  node drained with `--return` (#82). It assigns like `assign`, and the node holding the workload
+  releases it once `node` is ready to claim. An older agent cannot decode it and passes over it.
 - `progress`, with no key: a spec record that changed no assignment.
 - `relisted`, with no key, with `node` and `relist`: the scheduler stepped that node's fact
   carrying that nonce, which did not say draining. It is the last output of that step, so a reader
   that has it has every output of every step up to that fact. An older agent cannot decode it and
   passes over it.
 
-`table` also carries `groups`, an object from group name to its `members` object, left out when
+`table` also carries `returning`, the ids of the workloads whose return is under way, left out
+when empty, and `groups`, an object from group name to its `members` object, left out when
 empty; like `assignments` it replaces every group record before it.
 
 A reader starts at the latest table and folds what follows; the last word on a workload is in
@@ -633,8 +637,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
 - A node has `version`, `max_workloads` and `held`, and `draining`, the nonce of the drain mark
   it has read, once it also has no claim under way. `draining` is left out when there is none.
   `assignments` is as in the node's facts, left out until it has read the scheduler's output.
-- A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, under a
-  node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
+- A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
+  `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
   `felixd undrain` deletes it. While it is there the node gives up its leases and claims nothing.
   A mark in a format this build does not know still counts as a drain.
 

@@ -38,6 +38,9 @@ pub struct Placed {
     pub node: String,
     pub offset: u64,
     pub epoch: u64,
+    /// The record sends the workload back to `node`, which drained meaning
+    /// to come back (#82), so a node holding it elsewhere lets it go.
+    pub returning: bool,
 }
 
 /// One `group` record: the node of each member, the scheduler output
@@ -91,6 +94,18 @@ impl Followed {
                         node,
                         offset,
                         epoch,
+                        returning: false,
+                    },
+                );
+            }
+            Change::Return { workload, node } => {
+                self.table.insert(
+                    workload,
+                    Placed {
+                        node,
+                        offset,
+                        epoch,
+                        returning: true,
                     },
                 );
             }
@@ -113,6 +128,7 @@ impl Followed {
             }
             Change::Table {
                 assignments,
+                returning,
                 groups,
             } => {
                 self.groups = groups
@@ -130,6 +146,7 @@ impl Followed {
                     .into_iter()
                     .map(|(workload, node)| {
                         let placed = Placed {
+                            returning: returning.contains(&workload),
                             node,
                             offset,
                             epoch,
@@ -168,6 +185,7 @@ impl Followed {
             node: placement.members.get(member)?.clone(),
             offset: placement.offset,
             epoch: placement.epoch,
+            returning: false,
         })
     }
 }

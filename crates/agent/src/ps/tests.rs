@@ -107,6 +107,7 @@ fn an_assignment_claim_is_behind_by_the_records_since() {
         node: "n".into(),
         offset,
         epoch: 1,
+        returning: false,
     };
     let held = HeldAt::of(
         2,
@@ -157,6 +158,7 @@ fn an_assignment_below_the_oldest_scheduler_record_is_trimmed() {
         node: "n".into(),
         offset: 25,
         epoch: 1,
+        returning: false,
     };
     let held = HeldAt::of(
         2,
@@ -248,6 +250,7 @@ fn each_node_is_named_by_its_newest_assignment_in_the_table_or_a_group() {
                 node: node.into(),
                 offset,
                 epoch: 1,
+                returning: false,
             },
         );
     }
@@ -299,6 +302,7 @@ fn node_fact(node: &str, assignments: Option<u64>, held_at: &[(&str, u64, u64)])
                 )
             })
             .collect(),
+        returning: false,
     }
     .encode()
 }

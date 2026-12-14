@@ -177,6 +177,11 @@ struct Node {
     degraded_backoff: Duration,
     /// What this node last read of each assignee's `nodes` entry.
     entries: std::sync::Mutex<HashMap<String, Entry>>,
+    /// For each workload this node let go for a return, the
+    /// `wl.scheduler.out` offset of the record it let go for. It lets go once
+    /// per record, so a node that is sent a workload back and does not claim
+    /// it costs one move, not a move every time another node claims it.
+    let_go: std::sync::Mutex<HashMap<String, u64>>,
     /// The determinism ABI this node implements (#62). It runs no workload
     /// pinned to another.
     abi: String,
@@ -186,6 +191,9 @@ struct Node {
 struct Standing {
     /// Whether this node is marked in `drains`, as last read.
     draining: watch::Sender<bool>,
+    /// Whether that mark means the node to come back (#82). Set before
+    /// `draining`, so the first draining fact says so.
+    returning: AtomicBool,
     /// Tasks between their read of the drain mark and the end of their
     /// lease claim. A claim that read the mark before it was written can
     /// still land, so the node says it is draining only when this is 0.
@@ -232,6 +240,7 @@ impl Standing {
             | 1;
         Standing {
             draining: watch::channel(false).0,
+            returning: AtomicBool::new(false),
             claiming: AtomicUsize::new(0),
             holding: std::sync::Mutex::new(BTreeSet::new()),
             held_at: std::sync::Mutex::new(BTreeMap::new()),
@@ -363,6 +372,7 @@ impl Standing {
             relist,
             assignments: None,
             held_at,
+            returning: draining && self.returning.load(Ordering::SeqCst),
             abi: Some(faults::abi()),
         }
     }
@@ -523,6 +533,7 @@ pub async fn run(
         stuck_after: config.stuck_after,
         degraded_backoff: config.degraded_backoff,
         entries: std::sync::Mutex::new(HashMap::new()),
+        let_go: std::sync::Mutex::new(HashMap::new()),
         abi: faults::abi(),
     });
     tracing::info!(node = %node.node_id, abi = %node.abi, "agent started");
@@ -749,6 +760,8 @@ async fn follow_drain(node: Arc<Node>) {
         match node.mark_reads.marked(&node.felix, &node.node_id).await {
             Ok(marked) => {
                 failing = false;
+                let returning = marked && node.mark_reads.returning();
+                node.standing.returning.store(returning, Ordering::SeqCst);
                 note_drain(&node, marked && !faults::miss_drain_marks());
             }
             // Keeps what it last read. Logged once per run of failures.
@@ -1206,6 +1219,18 @@ async fn own(
                         lease::release(&node.felix, &held).await;
                         tracing::info!(workload = %id, "released for the drain");
                     }
+                    // The node it goes back to claims it at once, and this
+                    // node leaves it to that node as to any assignee that
+                    // takes work.
+                    Ended::Returned { offset } => {
+                        metrics::handoff(Handoff::Returned);
+                        lease::release(&node.felix, &held).await;
+                        node.let_go
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id.clone(), offset);
+                        tracing::info!(workload = %id, "released: the scheduler sent it back to the node it was drained from");
+                    }
                     Ended::Fenced => {
                         metrics::handoff(Handoff::Lost);
                         lease::release(&node.felix, &held).await;
@@ -1642,6 +1667,45 @@ impl Node {
         }
     }
 
+    /// Waits until the scheduler sends `id`, which this node holds, back to
+    /// another node that drained meaning to come back (#82), and returns the
+    /// offset of the record that does. Only while the scheduler is healthy,
+    /// that node's `nodes` entry says it takes work, of the workload's ABI
+    /// where it is pinned to one (#62), and this node has not
+    /// let the workload go for that record already. A group member is never
+    /// sent back: a group moves only whole.
+    async fn sent_back(&self, id: &str, abi: Option<&str>) -> u64 {
+        let mut changes = self.assignments.changes();
+        loop {
+            if self.assignments.healthy(&self.timing, now_millis()) {
+                let (placed, _) = self.assignments.get(id);
+                let to = placed.filter(|p| {
+                    p.returning
+                        && p.node != self.node_id
+                        && self
+                            .let_go
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(id)
+                            != Some(&p.offset)
+                });
+                if let Some(to) = to
+                    && self.assignee(&to.node, abi).await == Assignee::Coming
+                {
+                    return to.offset;
+                }
+            }
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        tokio::time::sleep(CHECK_ASSIGNEE_EVERY).await;
+                    }
+                }
+                () = tokio::time::sleep(CHECK_ASSIGNEE_EVERY) => {}
+            }
+        }
+    }
+
     /// Waits for renewals that are not slow, or a renewal interval of
     /// waiting on them. A node keeps the leases it holds before it takes on
     /// more.
@@ -1769,6 +1833,12 @@ enum Ended {
     /// be released, and the node leaves the workload alone for a while.
     Degraded {
         class: ErrorClass,
+    },
+    /// The scheduler sent the workload back to a node that drained meaning
+    /// to come back, by its output at `offset`, and that node takes work.
+    /// The workload stopped and the lease is to be released.
+    Returned {
+        offset: u64,
     },
 }
 
@@ -1975,6 +2045,7 @@ async fn run_held(
         _ = stop.wait_for(|stop| *stop) => Ended::Stopped,
         _ = draining.wait_for(|draining| *draining) => Ended::Drained,
         _ = fenced.wait_for(|fenced| *fenced), if spec.group.is_some() => Ended::Fenced,
+        offset = node.sent_back(id, spec.abi.as_deref()), if spec.group.is_none() => Ended::Returned { offset },
     };
     let _ = end_renewals.send(());
     if let Ok((renewed, _)) = (&mut renewals.0).await {

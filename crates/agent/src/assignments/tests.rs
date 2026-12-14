@@ -43,6 +43,7 @@ fn table(specs: u64, pairs: &[(&str, &str)]) -> Record {
         change: Change::Table {
             assignments,
             groups: Default::default(),
+            returning: Default::default(),
         },
     }
 }
@@ -52,6 +53,7 @@ fn placed(node: &str, offset: u64) -> Placed {
         node: node.into(),
         offset,
         epoch: 1,
+        returning: false,
     }
 }
 
@@ -417,6 +419,7 @@ fn a_fact_is_written_when_it_changes_or_the_interval_passes() {
         relist: 0,
         assignments: None,
         held_at: Default::default(),
+        returning: false,
     };
     let every = Duration::from_secs(60);
     assert!(due(None, &fact, every));
@@ -534,4 +537,33 @@ fn a_node_holding_a_group_member_writes_facts_through_a_scheduler_stop() {
     assert!(writes_facts(true, 0));
     assert!(writes_facts(false, 1));
     assert!(!writes_facts(false, 0));
+}
+
+#[test]
+fn a_return_is_followed_until_a_later_record_about_the_workload() {
+    let mut f = Followed::default();
+    let back = Record {
+        specs: 1,
+        change: Change::Return {
+            workload: "w".into(),
+            node: "n-1".into(),
+        },
+    };
+    f.fold(10, &out(0, &back));
+    let returning = Placed {
+        returning: true,
+        ..placed("n-1", 10)
+    };
+    assert_eq!(f.table["w"], returning);
+    // Once n-1 holds it, a plain assignment ends the return.
+    f.fold(11, &out(1, &assign(1, "w", Some("n-1"))));
+    assert_eq!(f.table["w"], placed("n-1", 11));
+    // A table names the returns still under way.
+    let mut with_return = table(2, &[("w", "n-1"), ("v", "n-2")]);
+    if let Change::Table { returning, .. } = &mut with_return.change {
+        returning.insert("w".into());
+    }
+    f.fold(12, &out(2, &with_return));
+    assert!(f.table["w"].returning);
+    assert!(!f.table["v"].returning);
 }

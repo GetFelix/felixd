@@ -48,7 +48,10 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
             assignments: None,
         }),
         draining,
-        mark: draining.then_some(Drain { nonce: 1 }),
+        mark: draining.then_some(Drain {
+            nonce: 1,
+            returning: false,
+        }),
         leases,
         newest_assignment: None,
         reported: None,
@@ -286,6 +289,7 @@ fn with_a_scheduler_each_workload_shows_its_assignment() {
         node: "n-2".into(),
         offset: 912,
         epoch: 4,
+        returning: false,
     });
     placed.placed = Some(PlacedBy::Recorded(Authority::Assigned {
         assignment: 912,
@@ -426,6 +430,7 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
         node: "n-2".into(),
         offset: 920,
         epoch: 4,
+        returning: false,
     });
     behind.held_at = Some(HeldAt {
         epoch: 3,
@@ -445,6 +450,7 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
         node: "n-2".into(),
         offset: 25,
         epoch: 4,
+        returning: false,
     });
     ahead.held_at = Some(HeldAt {
         epoch: 5,
@@ -457,6 +463,7 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
         node: "n-2".into(),
         offset: 40,
         epoch: 5,
+        returning: false,
     });
     other.held_at = Some(HeldAt {
         epoch: 6,
@@ -470,6 +477,7 @@ fn a_scheduled_report_shows_where_each_claim_is_held_and_how_far_behind() {
         node: "n-2".into(),
         offset: 920,
         epoch: 4,
+        returning: false,
     });
     gone.held_at = Some(HeldAt {
         epoch: 8,
