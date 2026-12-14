@@ -900,9 +900,9 @@ async fn a_restore_that_runs_out_of_fuel_is_left_for_an_operator() {
     assert_eq!(t.recorded_failure().await, None);
 }
 
-/// The `.out` offsets of the effect requests written so far.
+/// The `.out` offsets of the effect requests Felix still holds.
 async fn request_offsets(t: &TestFelix) -> Vec<(u64, EffectId)> {
-    t.read_all(OUTPUT)
+    t.read_readable(OUTPUT)
         .await
         .into_iter()
         .filter_map(|(offset, r)| match output::decode(&r) {
@@ -947,11 +947,18 @@ async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
     let rest: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
     t.publish_all(INPUT, inputs(&rest)).await;
-    // The first request's answer and every other input's output.
-    produced(&t, OUTPUT, 15).await;
-    eventually("`.out` to be deleted", Duration::from_secs(60), || async {
-        (t.readable_from(OUTPUT).await > 0).then_some(())
-    })
+    // Every input stepped, and `.out` deleted from its head. It is read only
+    // from where Felix still holds it.
+    eventually(
+        "the last output, with `.out` deleted",
+        Duration::from_secs(60),
+        || async {
+            let last = t.read_readable(OUTPUT).await.iter().any(|(_, r)| {
+                matches!(output::decode(r), Ok(Record::Output(_, a)) if a.payload == b"b11")
+            });
+            (last && t.readable_from(OUTPUT).await > 0).then_some(())
+        },
+    )
     .await;
     assert!(
         t.readable_from(OUTPUT).await <= stuck,
