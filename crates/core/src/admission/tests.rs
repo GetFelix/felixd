@@ -9,6 +9,7 @@ fn spec(id: &str) -> WorkloadSpec {
         output: names::output_stream(id),
         snapshot_every: 10,
         snapshot_every_ms: None,
+        snapshot_every_fuel: None,
         keep_snapshots: None,
         restart_intensity: None,
         upgrades: Vec::new(),
@@ -137,7 +138,9 @@ fn a_spec_a_submitter_may_not_write_is_rejected() {
     module.spec.module = "../etc".to_owned();
     let mut zero = request("wl");
     zero.spec.snapshot_every = 0;
-    for request in [output, failed, recorded, module, zero] {
+    let mut no_fuel = request("wl");
+    no_fuel.spec.snapshot_every_fuel = Some(0);
+    for request in [output, failed, recorded, module, zero, no_fuel] {
         assert_eq!(rejected(&decided(&request)), Reason::InvalidSpec);
     }
 }

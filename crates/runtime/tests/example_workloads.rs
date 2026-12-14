@@ -166,6 +166,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
             output: names::output_stream(id),
             snapshot_every: 10,
             snapshot_every_ms: None,
+            snapshot_every_fuel: None,
             keep_snapshots: None,
             restart_intensity: None,
             upgrades: Vec::new(),
@@ -290,4 +291,35 @@ fn scheduler_with_a_snapshot_it_cannot_read_fails_with_the_reason() {
             .contains("the scheduler snapshot does not decode"),
         "{error}"
     );
+}
+
+#[test]
+fn a_step_spends_the_same_fuel_on_a_restored_instance() {
+    let inputs = window_inputs();
+    let mut wl = load("window");
+    let mut spent = Vec::new();
+    for (offset, i) in (0..).zip(&inputs[..250]) {
+        wl.step(input(offset, i)).unwrap();
+        spent.push(wl.step_fuel());
+    }
+    let chunks = wl.snapshot().unwrap();
+    let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+    let mut restored = load("window");
+    restored.restore(&refs).unwrap();
+    let mut fresh = load("window");
+    let mut whole = Vec::new();
+    for (offset, i) in (0..).zip(&inputs) {
+        fresh.step(input(offset, i)).unwrap();
+        whole.push(fresh.step_fuel());
+    }
+    for (offset, i) in (250..).zip(&inputs[250..]) {
+        restored.step(input(offset, i)).unwrap();
+        spent.push(restored.step_fuel());
+    }
+    assert_eq!(spent, whole);
+    assert!(whole.iter().all(|&fuel| fuel > 0));
+    // A step that closes a window and formats its summary costs more than
+    // one that only adds to it, and the rejection at the end costs its own.
+    let distinct: std::collections::BTreeSet<u64> = whole.iter().copied().collect();
+    assert!(distinct.len() > 2, "{distinct:?}");
 }

@@ -1,0 +1,1 @@
+- `felixd run --snapshot-every-fuel F` also takes a snapshot once a workload's steps have spent `F` fuel since the last one, bounding the computation a resume replays for workloads whose steps vary widely in cost. Fuel is metered per Wasm instruction, so every node snapshots at the same inputs (#63).

@@ -67,6 +67,7 @@ impl Submission {
 pub struct Named {
     pub snapshot_every: Option<u64>,
     pub snapshot_every_ms: Option<u64>,
+    pub snapshot_every_fuel: Option<u64>,
     pub keep_snapshots: Option<u32>,
     /// How many takeovers in a row without progress the spec allows.
     pub restart_intensity: Option<RestartIntensity>,
@@ -86,6 +87,7 @@ pub struct Named {
 pub struct Resolved {
     pub snapshot_every: u64,
     pub snapshot_every_ms: Option<u64>,
+    pub snapshot_every_fuel: Option<u64>,
     pub keep_snapshots: Option<u32>,
     pub restart_intensity: Option<RestartIntensity>,
     pub limits: Limits,
@@ -106,6 +108,9 @@ impl Named {
             snapshot_every_ms: self
                 .snapshot_every_ms
                 .or(kept.and_then(|k| k.snapshot_every_ms)),
+            snapshot_every_fuel: self
+                .snapshot_every_fuel
+                .or(kept.and_then(|k| k.snapshot_every_fuel)),
             keep_snapshots: self.keep_snapshots.or(kept.and_then(|k| k.keep_snapshots)),
             restart_intensity: self
                 .restart_intensity
@@ -156,6 +161,9 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     }
     if named.snapshot_every_ms == Some(0) {
         bail!("snapshot_every_ms must be at least 1");
+    }
+    if named.snapshot_every_fuel == Some(0) {
+        bail!("snapshot_every_fuel must be at least 1");
     }
     if named.restart_intensity.is_some_and(|r| r.window_ms == 0) {
         bail!("the restart intensity window must be at least 1 ms");
@@ -218,6 +226,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         output,
         snapshot_every: resolved.snapshot_every,
         snapshot_every_ms: resolved.snapshot_every_ms,
+        snapshot_every_fuel: resolved.snapshot_every_fuel,
         keep_snapshots: resolved.keep_snapshots,
         restart_intensity: resolved.restart_intensity,
         upgrades,

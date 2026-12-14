@@ -33,6 +33,13 @@ pub struct WorkloadSpec {
     /// still gets snapshots. Either trigger restarts the count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_every_ms: Option<u64>,
+    /// A snapshot is also written after the input at which the fuel spent
+    /// stepping since the last snapshot reaches this much, so a resume
+    /// replays at most about this much computation: the workload's recovery
+    /// budget (#63). Fuel is metered per Wasm instruction, so every node
+    /// takes the same snapshots. Any trigger restarts every count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_every_fuel: Option<u64>,
     /// How many snapshots to keep. With it set, history before the oldest of
     /// the last this many is recorded as trimmable ([`crate::trim`]). Unset
     /// keeps everything.

@@ -251,6 +251,7 @@ async fn a_spec_written_around_admission_never_runs() {
         output: OUTPUT.to_owned(),
         snapshot_every: 10,
         snapshot_every_ms: None,
+        snapshot_every_fuel: None,
         keep_snapshots: None,
         restart_intensity: None,
         upgrades: Vec::new(),

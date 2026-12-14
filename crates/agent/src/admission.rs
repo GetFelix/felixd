@@ -789,6 +789,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         output: names::output_stream(id),
         snapshot_every: felixd_core::spec::DEFAULT_SNAPSHOT_EVERY,
         snapshot_every_ms: None,
+        snapshot_every_fuel: None,
         keep_snapshots: None,
         restart_intensity: None,
         upgrades: Vec::new(),

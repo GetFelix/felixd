@@ -333,6 +333,7 @@ fn check(
     }
     if spec.snapshot_every == 0
         || spec.snapshot_every_ms == Some(0)
+        || spec.snapshot_every_fuel == Some(0)
         || spec.keep_snapshots == Some(0)
     {
         return invalid("snapshot intervals and counts are at least 1");
