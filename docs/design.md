@@ -211,7 +211,20 @@ that apply to felixd are these.
 - **Heterogeneity is a CI result.** The multikernel paper was evaluated only
   on x86, and its authors say reviewers caught that. Mixed-ISA boot stayed
   "in principle". Cross-ISA replay is checked in CI, not claimed
-  ([Determinism](#determinism), #62).
+  ([Determinism](#determinism), #62). Built: the `cross-isa` CI jobs build
+  the example workloads once, replay a fixed set of inputs through them on an
+  x86_64 and an aarch64 runner, and fail unless the two digests match line
+  for line. A digest line is the sha256 of one step's outputs or rejection,
+  of a snapshot taken every 64 inputs (the replay carries on from a fresh
+  instance restored from it, as a node does), of the final `inspect`, or the
+  class of a failure, including where fuel and memory run out under small
+  limits. The `numeric` fixture trains a tiny model in `f32` and `f64` on
+  inputs that include signed zeros, infinities, subnormals and NaNs of every
+  sign and payload, and outputs the raw bits of its results, so the NaN
+  canonicalization the engine is configured with is part of what is checked
+  (`cargo run -p felixd-runtime --example determinism` runs it). Stack depth
+  is left out, since where a guest overflows still depends on the
+  instruction set, so the identifier keeps naming it.
 - **Don't build a distributed capability system.** Barrelfish's capability
   operations needed a blocking two-phase protocol, about 8,000 lines, and one
   of its authors calls the capability model "by far the biggest distraction".

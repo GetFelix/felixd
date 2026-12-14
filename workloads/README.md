@@ -39,4 +39,8 @@ return an effect request, output under a given name and key, output its input's 
 state in many snapshot chunks and change one of them, or return a chunk over the 4 MiB limit. The
 list is at the top of `faulty/src/lib.rs`. Anything else it echoes under `out`.
 
+`numeric` is a test fixture on 0.2 for the cross instruction set replay (#62): it trains a tiny model
+in floating point and outputs the raw bits of its results, NaNs included. See
+[numeric/README.md](numeric/README.md).
+
 `felixd-testkit` also has a small component of the old contract, 0.1, which the host must refuse.
