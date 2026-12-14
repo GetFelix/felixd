@@ -138,6 +138,8 @@ pub struct Workload {
     /// The `sys.specs` offset of the spec record in force, from the
     /// `workloads` cache.
     pub spec_record: Option<u64>,
+    /// The determinism ABI the spec pins the workload to, if any (#62).
+    pub abi: Option<String>,
     /// The spec record the holder's claim names, as the holder's latest fact
     /// reports it for the lease's epoch. `None` when no such fact was read,
     /// as from a node of an older build.
@@ -449,6 +451,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
             holder,
             holder_draining,
             spec_record: None,
+            abi: None,
             claim_spec: None,
             outputs: 0,
             last_epoch: None,
@@ -460,6 +463,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
         match WorkloadSpec::decode(&value) {
             Ok(spec) => {
                 workload.spec_record = spec.record;
+                workload.abi = spec.abi.clone();
                 if let Err(error) = read_streams(&felix, &spec, &mut workload).await {
                     workload.unread = Some(format!("{error:#}"));
                 }

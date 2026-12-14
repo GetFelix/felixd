@@ -728,6 +728,7 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     })
     .await;
@@ -784,6 +785,7 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     };
     t.put_spec(&spec).await;
