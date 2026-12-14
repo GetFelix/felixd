@@ -681,7 +681,7 @@ pub async fn request(
     let started = Instant::now();
     let asked = loop {
         match felix
-            .publish_if(names::INTAKE, vec![payload.clone()], tail)
+            .publish_if_ready(names::INTAKE, vec![payload.clone()], tail)
             .await?
         {
             ConditionalWrite::Written { offset } => break offset,

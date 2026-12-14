@@ -20,7 +20,7 @@ pub(crate) async fn append(felix: &Felix, record: &SpecRecord) -> Result<u64> {
     let mut tail = felix.tail(names::SPECS).await?;
     loop {
         match felix
-            .publish_if(names::SPECS, vec![payload.clone()], tail)
+            .publish_if_ready(names::SPECS, vec![payload.clone()], tail)
             .await?
         {
             ConditionalWrite::Written { offset } => return Ok(offset),

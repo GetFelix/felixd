@@ -465,6 +465,21 @@ impl Felix {
             .await
     }
 
+    /// As [`Self::publish_if`], waiting out a stream the brokers do not serve
+    /// yet. A writer that asked the tail with a read ([`Self::tail`]) can
+    /// find the shard still opening for writes, as on a stream the control
+    /// plane has just created: the read is answered and the write refused
+    /// with "still opening the shard". That refusal, like "not found", says
+    /// nothing was written, so sending the same write again is safe.
+    pub async fn publish_if_ready(
+        &self,
+        stream: &str,
+        payloads: Vec<Vec<u8>>,
+        expected: u64,
+    ) -> Result<ConditionalWrite> {
+        until_ready(|| self.publish_if(stream, payloads.clone(), expected)).await
+    }
+
     /// Hides the records of `stream` below `before`, if its next offset is
     /// exactly `expected`. The trim is a record of its own at `expected`.
     ///
@@ -508,7 +523,9 @@ impl Felix {
     /// The stream's next offset from a refused conditional write. See
     /// [`Self::tail`].
     async fn probe_tail(&self, stream: &str) -> Result<u64> {
-        let probe = until_ready(|| self.publish_if(stream, vec![vec![0]], u64::MAX)).await?;
+        let probe = self
+            .publish_if_ready(stream, vec![vec![0]], u64::MAX)
+            .await?;
         match probe {
             ConditionalWrite::Refused { tail } => Ok(tail),
             ConditionalWrite::Written { offset } => {
