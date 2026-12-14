@@ -162,8 +162,8 @@ and the digests of both sides. It continues with:
 
 The three versions are the determinism ABI: what a replay depends on besides the module and its
 inputs. A replay that differs on a build whose versions differ from the ones that wrote the stream
-is a different finding from one that differs on the same build. Only the three strings are
-recorded for now; a single identifier for the ABI is not built
+is a different finding from one that differs on the same build. The record keeps the three strings;
+the single identifier a spec pins, which `felixd abi` prints, is not in it yet
 ([#62](https://github.com/GetFelix/felixd/issues/62)).
 
 Both digests are of the bytes the comparison looks at: the record's header and content, with the

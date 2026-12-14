@@ -19,6 +19,7 @@ fn spec(id: &str) -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     }
 }
@@ -375,6 +376,22 @@ fn a_group_is_checked_at_admission() {
     ));
     for request in [alone, stranger] {
         assert_eq!(rejected(&decided(&request)), Reason::InvalidSpec);
+    }
+}
+
+#[test]
+fn a_pinned_abi_is_kept_and_checked_at_admission() {
+    let mut pinned = request("wl");
+    pinned.spec.abi = Some("felixd-1/wasmtime-50.0.0/x86_64".to_owned());
+    let accepted = decided(&pinned);
+    assert_eq!(
+        accepted.accepted().map(|spec| spec.abi.clone()),
+        Some(pinned.spec.abi.clone())
+    );
+    for bad in ["", "two words", &"a".repeat(crate::spec::MAX_ABI_LEN + 1)] {
+        let mut asked = request("wl");
+        asked.spec.abi = Some(bad.to_owned());
+        assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec, "{bad:?}");
     }
 }
 

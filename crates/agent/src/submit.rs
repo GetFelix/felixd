@@ -8,7 +8,7 @@ use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
     DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SpecRecord, Upgrade,
-    WorkloadSpec, WorkloadState, validate_group, validate_inputs,
+    WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
 };
 use felixd_core::{module, names};
 use felixd_runtime::Runtime;
@@ -80,6 +80,8 @@ pub struct Named {
     /// requests. Named means the whole set: an upgrade that names it
     /// replaces the spec's, one that does not keeps it.
     pub effects: Option<Effects>,
+    /// The determinism ABI the workload is pinned to (#62).
+    pub abi: Option<String>,
 }
 
 /// The settings a spec gets from a submission.
@@ -93,6 +95,7 @@ pub struct Resolved {
     pub limits: Limits,
     pub group: Option<Group>,
     pub effects: Effects,
+    pub abi: Option<String>,
 }
 
 impl Named {
@@ -129,6 +132,10 @@ impl Named {
                 .clone()
                 .or_else(|| kept.map(|k| k.effects.clone()))
                 .unwrap_or_default(),
+            abi: self
+                .abi
+                .clone()
+                .or_else(|| kept.and_then(|k| k.abi.clone())),
         }
     }
 }
@@ -142,6 +149,9 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     validate_inputs(&submission.id, &submission.inputs)?;
     if let Some(group) = &submission.named.group {
         validate_group(&submission.id, group)?;
+    }
+    if let Some(abi) = &submission.named.abi {
+        validate_abi(abi)?;
     }
     if let Some(why) =
         module::size_problem(submission.module.len() as u64, module::MAX_MODULE_BYTES)
@@ -236,6 +246,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         failure: None,
         effects: resolved.effects,
         skips,
+        abi: resolved.abi,
         record: None,
     };
     // A new workload has nothing to conflict with, and its streams, just

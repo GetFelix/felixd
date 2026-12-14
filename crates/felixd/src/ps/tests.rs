@@ -19,6 +19,7 @@ fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
         placed: None,
         held_at: None,
         spec_record: None,
+        abi: None,
         claim_spec: None,
         outputs: 0,
         last_epoch: None,
@@ -38,6 +39,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
         id: id.into(),
         up,
         info: up.then(|| NodeInfo {
+            abi: None,
             version: "0.1.0".into(),
             max_workloads: 64,
             held: leases,
@@ -216,6 +218,37 @@ fn waiting_with_every_node_draining_says_so() {
         printed.contains("no node is up and not draining"),
         "{printed}"
     );
+}
+
+#[test]
+fn a_pinned_workload_says_whether_a_node_up_implements_its_abi() {
+    let mut served = workload("served", State::Running, Some(Lease::held("n", 1)));
+    served.abi = Some("felixd-1/wasmtime-50.0.0/x86_64".into());
+    let mut stranded = workload("stranded", State::Waiting, None);
+    stranded.abi = Some("felixd-1/wasmtime-50.0.0/aarch64".into());
+    let mut n = node("n", true, false, 1);
+    if let Some(info) = &mut n.info {
+        info.abi = Some("felixd-1/wasmtime-50.0.0/x86_64".into());
+    }
+    let report = Report {
+        workloads: vec![served, stranded, workload("free", State::Waiting, None)],
+        nodes: vec![n],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains("served: pinned to determinism ABI felixd-1/wasmtime-50.0.0/x86_64\n"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "stranded: pinned to determinism ABI felixd-1/wasmtime-50.0.0/aarch64, which no \
+             node that is up implements\n"
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains("free: pinned"), "{printed}");
 }
 
 #[test]

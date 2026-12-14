@@ -603,6 +603,7 @@ fn a_refused_new_module_never_decides_what_a_check_runs() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     };
     let (a, b) = (spec("aa", 100), spec("bb", 1));
@@ -647,6 +648,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     };
     let (r1, r2) = (spec("in", 100), spec("other", 1));
@@ -687,6 +689,7 @@ fn a_degraded_record_before_the_first_claim_is_passed_over() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
@@ -1044,6 +1047,7 @@ fn a_check_judges_a_cut_stream_under_the_spec_its_trim_carries() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     };
     let (written, refused) = (spec("aa", 100), spec("bb", 1));
@@ -1201,6 +1205,7 @@ fn a_divergence_record_before_the_first_claim_is_passed_over() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
@@ -1272,6 +1277,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     };
     let upgraded = spec(vec![Upgrade {
@@ -1314,6 +1320,7 @@ fn the_latest_spec_that_ran_decides_the_skips() {
         failure: None,
         effects: Default::default(),
         skips: skips.iter().copied().collect(),
+        abi: None,
         record: None,
     };
     let claimed = HashMap::from([(0, spec(&[])), (1, spec(&[1]))]);

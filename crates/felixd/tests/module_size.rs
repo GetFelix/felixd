@@ -285,6 +285,7 @@ async fn spec_for(t: &common::TestFelix, module: &[u8]) -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        abi: None,
         record: None,
     }
 }

@@ -211,7 +211,20 @@ that apply to felixd are these.
 - **Heterogeneity is a CI result.** The multikernel paper was evaluated only
   on x86, and its authors say reviewers caught that. Mixed-ISA boot stayed
   "in principle". Cross-ISA replay is checked in CI, not claimed
-  ([Determinism](#determinism), #62).
+  ([Determinism](#determinism), #62). Built: the `cross-isa` CI jobs build
+  the example workloads once, replay a fixed set of inputs through them on an
+  x86_64 and an aarch64 runner, and fail unless the two digests match line
+  for line. A digest line is the sha256 of one step's outputs or rejection,
+  of a snapshot taken every 64 inputs (the replay carries on from a fresh
+  instance restored from it, as a node does), of the final `inspect`, or the
+  class of a failure, including where fuel and memory run out under small
+  limits. The `numeric` fixture trains a tiny model in `f32` and `f64` on
+  inputs that include signed zeros, infinities, subnormals and NaNs of every
+  sign and payload, and outputs the raw bits of its results, so the NaN
+  canonicalization the engine is configured with is part of what is checked
+  (`cargo run -p felixd-runtime --example determinism` runs it). Stack depth
+  is left out, since where a guest overflows still depends on the
+  instruction set, so the identifier keeps naming it.
 - **Don't build a distributed capability system.** Barrelfish's capability
   operations needed a blocking two-phase protocol, about 8,000 lines, and one
   of its authors calls the capability model "by far the biggest distraction".
@@ -1961,6 +1974,26 @@ failovers. Three rules hold that:
   comes off only when CI replays the same recorded inputs on x86_64 and aarch64
   and the output and snapshot digests match; native workloads stay pinned
   regardless.
+
+  Built (#62, first part): the identifier and the pin. A build names its ABI
+  as `felixd-<revision>/wasmtime-<version>/<instruction set>`, which `felixd
+  abi` prints. The revision is a number in the runtime crate, raised by hand
+  in any change to the engine settings, how fuel and memory are limited, how
+  traps are classed or what the host gives the guest; a release that changes
+  none of them keeps it, so a pin outlives the upgrade. Limits are in the spec
+  already and the workload contract version is the module's, so neither is in
+  the identifier. A spec's `abi`, set with `felixd run --abi`, pins the
+  workload. A node whose build implements another ABI leaves it alone, waits
+  on no assignee that implements another, and says which ABI it implements in
+  its facts and its `nodes` entry; the scheduler counts only the nodes whose
+  facts name the pinned ABI, and takes the workload off one that does not.
+  Moving a workload to a new ABI is a spec record with the new pin, like a
+  new limit, so the record says from where it ran under which. A pin is the
+  operator's choice and unset runs anywhere, as before. Not built: the ABI in
+  each snapshot header, a node refusing to restore a snapshot of another ABI,
+  pinning by default, and CI that replays the same inputs on x86_64 and
+  aarch64 to take the instruction set out of the identifier. A divergence
+  record still names the three versions it did.
 - **Trap classes**
   ([#98](https://github.com/GetFelix/felixd/issues/98)). A trap that depends only on the inputs (a guest panic,
   running out of fuel) is a poison input and fails the workload. A trap that

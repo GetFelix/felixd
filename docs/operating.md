@@ -478,6 +478,19 @@ A build from before the bound drops it from the spec, and refuses held requests,
 answers and a snapshot taken with requests outstanding, so upgrade every node and admission before
 you set one. `felixd_effects_total{outcome="held"}` counts the requests held.
 
+`felixd run --abi "$(felixd abi)"` pins a workload to the determinism ABI of the build that
+prints it (#62): its determinism revision, wasmtime version and instruction set, which together
+decide every output a module gives for its inputs. Only a node whose build implements that ABI
+claims the workload, and the scheduler assigns it only to such a node, so a cluster that mixes
+x86_64 and aarch64 machines, or two builds of felixd, never moves it to one that would run it to
+other outputs. `felixd ps` says when no node that is up implements a workload's ABI; it waits
+until one does. A release that raises the determinism revision or the wasmtime version is a new
+ABI: before you retire the last node of the old one, check each pinned workload under the new build
+(`felixd replay --diff` there) and run it again with `--abi` of the new build, which moves it
+like any spec change. Upgrade every node and admission before you pin: an older node ignores the
+pin and claims the workload anyway, and an older admission drops it. Unpinned workloads run on
+any node, as before.
+
 Nodes no longer write `failed` into a workload's spec (#238): the failure stays on its output
 stream, where every build finds it. An older node still writes `failed` there, and every build reads
 it, so a cluster mid-upgrade agrees on what failed. That write needs the node role's old grant on

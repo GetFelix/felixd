@@ -271,6 +271,73 @@ jobs:
           name: tla-assignments-${{ matrix.name }}
           path: tla-traces/
 
+  # The determinism ABI names the instruction set until the same inputs give
+  # the same outputs and snapshots on x86_64 and aarch64 (#62, design.md
+  # Determinism). The workloads are built once, so both hosts run the same
+  # bytes, and each host replays them; the digests must match line for line.
+  cross-isa-components:
+    name: cross-isa components
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo run --locked -p felixd-runtime --example determinism -- components components
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross-isa-components
+          path: components/
+          if-no-files-found: error
+
+  cross-isa:
+    name: cross-isa (${{ matrix.arch }})
+    needs: cross-isa-components
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rust-toolchain.toml pins 1.97.1; the exact version here must match it.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cross-isa-components
+          path: components
+      - run: cargo run --locked -p felixd-runtime --example determinism -- digest components > digest-${{ matrix.arch }}.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross-isa-digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  cross-isa-compare:
+    name: cross-isa compare
+    needs: cross-isa
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: cross-isa-digest-*
+          merge-multiple: true
+      - run: |
+          set -euo pipefail
+          if diff -u digest-x86_64.txt digest-aarch64.txt > diff.txt; then
+            echo "x86_64 and aarch64 match: $(tail -n 1 digest-x86_64.txt)"
+          else
+            echo "::error::x86_64 and aarch64 replayed the same inputs differently"
+            head -n 60 diff.txt
+            exit 1
+          fi
+
   # Cheap: python only. Catches a misnamed or empty fragment before the release does.
   changelog:
     name: changelog fragments
