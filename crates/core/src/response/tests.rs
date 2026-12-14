@@ -163,3 +163,67 @@ fn a_held_answer_is_one_byte_and_answers_no_outstanding_request() {
         assert_eq!(outcome.answers_outstanding(), outcome != Outcome::Held);
     }
 }
+
+fn request_at(input_offset: u64) -> EffectId {
+    EffectId {
+        header: OutputHeader {
+            input_offset,
+            index: 0,
+        },
+        epoch: 1,
+    }
+}
+
+fn answer(input_offset: u64) -> Vec<u8> {
+    encode(
+        1,
+        &Response {
+            request: request_at(input_offset),
+            outcome: Outcome::Unknown,
+        },
+    )
+}
+
+#[test]
+fn the_head_goes_up_to_the_first_record_about_a_request_out_still_keeps() {
+    let kept = OutputHeader {
+        input_offset: 5,
+        index: 0,
+    };
+    let records = [
+        (10, encode_claim(1, "node-a")),
+        (11, encode_started(1, &request_at(2))),
+        (12, answer(2)),
+        (13, encode_started(1, &request_at(5))),
+        (14, answer(3)),
+        (15, answer(5)),
+    ];
+    let read = || records.iter().map(|(o, r)| (*o, &r[..]));
+    assert_eq!(
+        floor(read(), kept, 16),
+        13,
+        "the start of a kept request stays"
+    );
+    let all_gone = OutputHeader {
+        input_offset: 6,
+        index: 0,
+    };
+    assert_eq!(
+        floor(read(), all_gone, 16),
+        16,
+        "every request is gone from .out"
+    );
+    assert_eq!(floor(read().take(3), kept, 13), 13, "the page ends first");
+}
+
+#[test]
+fn a_record_this_build_cannot_read_stays_with_all_after_it() {
+    let kept = OutputHeader {
+        input_offset: 9,
+        index: 0,
+    };
+    let unknown = vec![VERSION + 1, 0];
+    let records = [(0, answer(1)), (1, unknown), (2, answer(2))];
+    let read = records.iter().map(|(o, r)| (*o, &r[..]));
+    assert_eq!(floor(read, kept, 3), 1);
+}

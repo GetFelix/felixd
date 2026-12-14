@@ -25,6 +25,11 @@
 //!   request, so the next holder's executor answers a request started and
 //!   not answered `unknown` and does not perform it again.
 //!
+//! The holder deletes the stream's head ([`floor`]) only below records
+//! about requests `.out` no longer holds, so the next executor, which reads
+//! both streams from their heads, neither performs a request again nor
+//! misses a start.
+//!
 //! [`names::response_stream`]: crate::names::response_stream
 
 use crate::codec::{DecodeError, Reader};
@@ -227,6 +232,31 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
         epoch,
         response: Response { request, outcome },
     })
+}
+
+/// Where `wl.<id>.resp` may be trimmed to once `.out` keeps no request
+/// written before `kept`, the header of the first output `.out` keeps: the
+/// offset of the first of `records` (offset and record, in offset order)
+/// that starts or answers a request at or after `kept`, or `end` when none
+/// does. A claim answers nothing, so it goes. A record about a request
+/// before `kept` goes too: that request is no longer on `.out`, so no
+/// executor reads it again, and `.out` was only deleted past requests the
+/// executor had answered. A record this build cannot decode stays, with all
+/// after it: a newer build may need it.
+pub fn floor<'a>(
+    records: impl IntoIterator<Item = (u64, &'a [u8])>,
+    kept: OutputHeader,
+    end: u64,
+) -> u64 {
+    records
+        .into_iter()
+        .find(|&(_, record)| match decode(record) {
+            Ok(Record::Response { response, .. }) => response.request.header >= kept,
+            Ok(Record::Started { request, .. }) => request.header >= kept,
+            Ok(Record::Claim { .. }) => false,
+            Err(_) => true,
+        })
+        .map_or(end, |(offset, _)| offset)
 }
 
 #[cfg(test)]
