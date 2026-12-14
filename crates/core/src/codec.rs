@@ -39,6 +39,8 @@ pub enum DecodeError {
     UnknownReason(u16),
     #[error("manifest names {0} chunks, more than {max}", max = crate::snapshot::MAX_CHUNKS)]
     TooManyChunks(u32),
+    #[error("snapshot manifest names a determinism ABI that is not 1 to 64 printable ASCII bytes")]
+    BadAbi,
 }
 
 /// The most bytes felixd writes to Felix at once: one step's output records,

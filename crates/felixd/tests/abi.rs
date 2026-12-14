@@ -10,9 +10,11 @@ mod common;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{LEASE_TTL, TestFelix, eventually, test_felix};
+use common::{ID, INPUT, LEASE_TTL, OUTPUT, SNAPSHOTS, TestFelix, eventually, test_felix};
 use felixd_agent::assignments;
+use felixd_core::class::OperatorReason;
 use felixd_core::names;
+use felixd_core::snapshot::{self, Manifest, Record};
 
 const SOON: Duration = Duration::from_secs(90);
 
@@ -133,4 +135,74 @@ async fn the_scheduler_assigns_a_pinned_workload_to_a_node_of_its_abi() {
     // Well past the assignment bound, a still holds nothing of it.
     tokio::time::sleep(LEASE_TTL * 3).await;
     assert_eq!(holder(&t, "w").await.as_deref(), Some("b"));
+}
+
+fn count(i: u64) -> Vec<u8> {
+    i.to_be_bytes().to_vec()
+}
+
+/// The newest manifest on the snapshot stream.
+async fn latest_manifest(t: &TestFelix) -> Option<Manifest> {
+    t.read_all(SNAPSHOTS)
+        .await
+        .iter()
+        .rev()
+        .find_map(|(_, r)| match snapshot::decode(r) {
+            Ok(Record::Manifest(m)) => Some(m),
+            _ => None,
+        })
+}
+
+/// A pinned workload's snapshots name its ABI. Pinned to another with
+/// outputs past the latest snapshot, a node of the new ABI does not replay
+/// them under its own: it records that the workload needs an operator, and
+/// pinning it back runs it again (#62).
+#[tokio::test]
+async fn a_snapshot_of_another_abi_is_not_replayed_under_this_one() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let revision = felixd_runtime::DETERMINISM_REVISION + 1;
+    let other = abi_of(revision);
+    let own = felixd_runtime::abi();
+    let _own = t.start_node("own", "");
+    let _other = t.start_node("other", &format!("abi-revision={revision}"));
+    let pinned = |abi: &str| {
+        [
+            "--abi".to_owned(),
+            abi.to_owned(),
+            "--snapshot-every".into(),
+            "2".into(),
+        ]
+    };
+    let args = pinned(&other);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    t.submit_as(ID, "counter", &args).await;
+    held_by(&t, ID, "other").await;
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    eventually("the outputs", SOON, || async {
+        (t.outputs(OUTPUT).await.len() >= 5).then_some(())
+    })
+    .await;
+    let manifest = latest_manifest(&t).await.expect("a snapshot");
+    assert_eq!(manifest.abi.as_deref(), Some(other.as_str()));
+
+    let args = pinned(&own);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    t.submit_as(ID, "counter", &args).await;
+    assert_eq!(
+        t.needs_operator_recorded().await,
+        OperatorReason::SnapshotAbi
+    );
+    assert_eq!(t.outputs(OUTPUT).await.len(), 5, "it ran under {own}");
+
+    let args = pinned(&other);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    t.submit_as(ID, "counter", &args).await;
+    t.publish_all(INPUT, (5..7).map(count)).await;
+    eventually("the outputs after pinning it back", SOON, || async {
+        (t.outputs(OUTPUT).await.len() >= 7).then_some(())
+    })
+    .await;
+    assert_eq!(holder(&t, ID).await.as_deref(), Some("other"));
 }

@@ -169,3 +169,57 @@ fn a_stack_overflow_is_a_host_trap_and_a_guest_trap_poison() {
         assert!(failed(failure(kind)).is::<Poison>(), "{kind:?}");
     }
 }
+
+fn pinned_snapshot(abi: Option<&str>) -> Snapshot {
+    Snapshot::Chunked(snapshot::Manifest {
+        taken: Taken {
+            header: SnapshotHeader {
+                input_offset: 9,
+                output_tail: 4,
+                outstanding: 0,
+            },
+            epoch: 1,
+        },
+        chunks: Vec::new(),
+        abi: abi.map(str::to_owned),
+    })
+}
+
+/// How a holder resumes from `pinned_snapshot` with the last output, at
+/// offset 6, of input `last`, or none past the snapshot.
+fn resuming(last: Option<u64>) -> Resume {
+    resume::fold(Found {
+        snapshot: Some(pinned_snapshot(None).taken().header),
+        last_output: last.map(|input_offset| LastOutput {
+            offset: 6,
+            header: OutputHeader {
+                input_offset,
+                index: 0,
+            },
+        }),
+        output_tail: 7,
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_snapshot_of_another_abi_is_restored_only_with_no_output_after_it() {
+    let past = resuming(Some(12));
+    // Of this node's ABI, or naming none: restored as before.
+    assert!(other_abi(&pinned_snapshot(Some("B")), "B", &past).is_none());
+    assert!(other_abi(&pinned_snapshot(None), "B", &past).is_none());
+    // Another ABI with no output past it (claims aside): nothing to
+    // diverge from.
+    assert!(other_abi(&pinned_snapshot(Some("A")), "B", &resuming(None)).is_none());
+    // Another ABI with outputs past it would replay them under B.
+    let refused = other_abi(&pinned_snapshot(Some("A")), "B", &past).unwrap();
+    assert_eq!(refused.reason, OperatorReason::SnapshotAbi);
+    let message = refused.to_string();
+    assert!(
+        message.contains("ABI A") && message.contains("ABI B"),
+        "{message}"
+    );
+    // A whole snapshot has no ABI.
+    let whole = Snapshot::Whole(pinned_snapshot(None).taken(), Bytes::new());
+    assert!(other_abi(&whole, "B", &past).is_none());
+}

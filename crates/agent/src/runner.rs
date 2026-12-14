@@ -620,6 +620,13 @@ async fn run(
         output_tail,
     })
     .map_err(poison)?;
+    if let Some(refused) = snapshot
+        .as_ref()
+        .filter(|_| resume.restore)
+        .and_then(|s| other_abi(s, &faults::abi(), &resume))
+    {
+        return Err(refused.into());
+    }
     // The snapshot was written by the module that ran its input, and the
     // upgrades after that input are still to come.
     let taken = snapshot
@@ -1092,6 +1099,29 @@ async fn merge_next_at(felix: &Felix, spec: &WorkloadSpec, step: u64) -> Result<
 }
 
 /// Runs inputs through the workload in order, writing what they produce.
+/// Why this node, of ABI `own`, may not restore `snapshot` and replay the
+/// outputs after it, if it may not: the snapshot was taken under another
+/// determinism ABI, and the outputs of inputs after it, which `resume` would
+/// replay and check, were written under that ABI, so replaying them here can trip a limit at another input or
+/// compute another NaN and fail as a divergence (#62). With no output past it
+/// there is nothing to diverge from, so it restores. A snapshot that
+/// names no ABI restores as before.
+fn other_abi(snapshot: &Snapshot, own: &str, resume: &Resume) -> Option<NeedsOperator> {
+    let taken = snapshot.manifest()?.abi.as_deref()?;
+    let header = snapshot.taken().header;
+    (taken != own && resume.replaying(header.input_offset)).then(|| {
+        NeedsOperator::new(
+            OperatorReason::SnapshotAbi,
+            format!(
+                "the snapshot at input {} was taken under determinism ABI {taken} and outputs \
+                 follow it, which this node, of ABI {own}, would replay under its own; pin the \
+                 workload back to {taken} with felixd run --abi",
+                header.input_offset
+            ),
+        )
+    })
+}
+
 struct Steps<'a> {
     felix: &'a Felix,
     modules: &'a Modules,
@@ -1555,7 +1585,7 @@ impl Steps<'_> {
                     .chain((0..batch.len() as u64).map(|i| self.snap_tail + i))
                     .collect();
                 let m = plan
-                    .manifest(taken, &at)
+                    .manifest(taken, self.spec.abi.as_deref(), &at)
                     .expect("one offset per chunk written");
                 let record = snapshot::encode_manifest(&m);
                 if batch.is_empty() || bytes + record.len() <= MAX_WRITE_BYTES {
