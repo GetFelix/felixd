@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.1.1 - unreleased
+
+0.1.0 with patched dependencies and nothing else. It uses Felix 0.7.2, as 0.1.0 does.
+
+- wasmtime 50.0.4 in place of 50.0.0, which fixes 26 RustSec advisories in the host that runs
+  workloads. Among them, a component's instantiation can corrupt host memory (RUSTSEC-2026-0633), a
+  guest can crash the host (RUSTSEC-2026-0641), fuel can be stretched past its limit
+  (RUSTSEC-2026-0638), and Spectre guards were missing (RUSTSEC-2026-0639). Two make builds without
+  the threads or gc features abort (RUSTSEC-2026-0567, RUSTSEC-2026-0570), and felixd builds without
+  both.
+- serde 1.0.230 in place of 1.0.229, which was yanked, so felixd builds without its own lockfile.
+- serde_json 1.0.157 in place of 1.0.154, which fixes RUSTSEC-2026-0649, -0650 and -0659.
+- `felixd-runtime` reports wasmtime 50.0.4 in a divergence report.
+
 ## 0.1.0 - 2026-11-14
 
 The first full release (#231). It uses Felix 0.7.2 and needs a Felix 0.7 broker and control plane. The
