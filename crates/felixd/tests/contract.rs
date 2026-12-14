@@ -938,12 +938,22 @@ async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
     .await;
     let mut first = t.start_agent_with_faults("hold-effect=2,skip-shared-deletion=0");
     t.publish_all(INPUT, inputs(&["request", "request"])).await;
-    let requests = eventually("both requests", Duration::from_secs(60), || async {
-        let found = request_offsets(&t).await;
-        (found.len() == 2).then_some(found)
-    })
+    // The first is answered, and `.out` may already be deleted past it. The
+    // second is never answered by this holder.
+    let (stuck, request) = eventually(
+        "one request answered and the other held",
+        Duration::from_secs(60),
+        || async {
+            let answers = answered(&t).await;
+            let waiting: Vec<_> = request_offsets(&t)
+                .await
+                .into_iter()
+                .filter(|(_, request)| !answers.contains(request))
+                .collect();
+            (answers.len() == 1 && waiting.len() == 1).then(|| waiting[0])
+        },
+    )
     .await;
-    let (stuck, request) = requests[1];
     let rest: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
     t.publish_all(INPUT, inputs(&rest)).await;
