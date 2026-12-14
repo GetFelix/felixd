@@ -21,6 +21,22 @@ fn refused(code: ErrorCode, retry: RetryClass) -> anyhow::Error {
     BrokerError::new(code, retry, "refused").into()
 }
 
+#[tokio::test]
+async fn a_write_refused_while_the_shard_opens_is_sent_again() {
+    // What a conditional write on a stream just created meets: the read for
+    // its tail is answered, the write is not served yet (#300).
+    let sent = std::sync::atomic::AtomicU32::new(0);
+    let written = until_ready(|| async {
+        match sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => Err(refused(ErrorCode::ShardUnavailable, RetryClass::Retry)),
+            n => Ok(n),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(written, 1);
+}
+
 #[test]
 fn a_set_or_delete_is_resent_unless_the_broker_says_it_cannot_succeed() {
     for retry in [
