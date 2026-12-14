@@ -714,6 +714,7 @@ async fn run(
             snapshot: restored,
         },
         since_snapshot: 0,
+        fuel_since_snapshot: 0,
         previous_stamp,
         hold,
         last_trim,
@@ -1105,6 +1106,9 @@ struct Steps<'a> {
     previous: Option<Manifest>,
     written: Written<'a>,
     since_snapshot: u64,
+    /// The fuel stepping has spent since the last snapshot point, for
+    /// `snapshot_every_fuel`.
+    fuel_since_snapshot: u64,
     /// The append time of the last input stepped, for time-based snapshots.
     previous_stamp: Option<u64>,
     /// No snapshot is taken at an input below this.
@@ -1212,10 +1216,18 @@ impl Steps<'_> {
         }
 
         self.since_snapshot += 1;
-        let due = interval || self.since_snapshot >= self.spec.snapshot_every;
+        let fuel = self.workload.as_ref().map_or(0, Workload::step_fuel);
+        self.fuel_since_snapshot = self.fuel_since_snapshot.saturating_add(fuel);
+        let due = interval
+            || self.since_snapshot >= self.spec.snapshot_every
+            || self
+                .spec
+                .snapshot_every_fuel
+                .is_some_and(|budget| self.fuel_since_snapshot >= budget);
         if due && offset >= *self.hold && !self.resume.replaying(offset) {
             self.snapshot(offset).await?;
             self.since_snapshot = 0;
+            self.fuel_since_snapshot = 0;
         }
         Ok(())
     }

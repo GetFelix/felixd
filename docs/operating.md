@@ -291,7 +291,11 @@ CONTRIBUTING.md's "Running the scale test" lists the figures.
 default is 3; 1 is for a single broker.
 
 **Snapshots.** `run --snapshot-every` (1000 inputs by default) and `--snapshot-every-ms` bound
-how much a new owner replays after a failover. `--keep-snapshots K` lets the history before the
+how much a new owner replays after a failover. For a workload whose steps vary widely in cost,
+such as one that runs a model on some inputs and only counts others, `--snapshot-every-fuel F`
+also takes a snapshot once its steps have spent `F` fuel since the last one, which bounds the
+computation a resume replays rather than the number of inputs. `--fuel` is one step's allowance
+in the same units, and `felixd_step_duration_seconds` shows what a step costs in time. `--keep-snapshots K` lets the history before the
 oldest of K snapshots be deleted. Deleting needs a Felix fleet that has finalized `head_trim`
 and node tokens with `stream.trim`, which is off by default because it lets any node erase any
 stream in the namespace: run `felixd init --grant-trim` to turn it on, then mint the nodes new

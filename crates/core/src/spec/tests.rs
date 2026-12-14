@@ -8,6 +8,7 @@ fn spec() -> WorkloadSpec {
         output: "wl.temp.out".into(),
         snapshot_every: 50,
         snapshot_every_ms: None,
+        snapshot_every_fuel: None,
         keep_snapshots: None,
         restart_intensity: None,
         upgrades: Vec::new(),
@@ -336,6 +337,17 @@ fn a_spec_without_upgrades_is_written_as_before() {
     assert!(!json.contains("upgrades"), "{json}");
     let spec = upgraded(&[10, 20]);
     assert_eq!(WorkloadSpec::decode(&spec.encode()), Ok(spec));
+}
+
+#[test]
+fn a_spec_without_a_fuel_trigger_is_written_as_before() {
+    let json = String::from_utf8(spec().encode()).unwrap();
+    assert!(!json.contains("snapshot_every_fuel"), "{json}");
+    let fuel = WorkloadSpec {
+        snapshot_every_fuel: Some(5_000_000),
+        ..spec()
+    };
+    assert_eq!(WorkloadSpec::decode(&fuel.encode()), Ok(fuel));
 }
 
 #[test]

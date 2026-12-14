@@ -301,6 +301,13 @@ enum Command {
         /// many milliseconds long, by the inputs' append times.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         snapshot_every_ms: Option<u64>,
+        /// Also write a snapshot after the input at which the fuel spent
+        /// stepping since the last snapshot reaches this much: a bound on how
+        /// much computation a resume replays, for workloads whose steps vary
+        /// widely in cost. `--fuel` gives one step's allowance in the same
+        /// units.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        snapshot_every_fuel: Option<u64>,
         /// Keep this many snapshots and delete the history before the oldest
         /// of them: from the workload's own streams, and from streams other
         /// workloads read, as far as all of them allow. Needs `felixd init
@@ -662,6 +669,7 @@ async fn felixd() -> Result<()> {
             inputs,
             snapshot_every,
             snapshot_every_ms,
+            snapshot_every_fuel,
             keep_snapshots,
             max_takeovers,
             takeover_window_ms,
@@ -696,6 +704,7 @@ async fn felixd() -> Result<()> {
             let named = Named {
                 snapshot_every,
                 snapshot_every_ms,
+                snapshot_every_fuel,
                 keep_snapshots,
                 restart_intensity,
                 fuel_per_call: fuel,
@@ -732,6 +741,7 @@ async fn felixd() -> Result<()> {
                     let settings = named.over(None);
                     spec.snapshot_every = settings.snapshot_every;
                     spec.snapshot_every_ms = settings.snapshot_every_ms;
+                    spec.snapshot_every_fuel = settings.snapshot_every_fuel;
                     spec.keep_snapshots = settings.keep_snapshots;
                     spec.restart_intensity = settings.restart_intensity;
                     spec.limits = settings.limits;

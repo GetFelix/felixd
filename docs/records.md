@@ -613,7 +613,7 @@ fields at the top, refuses it instead of reading what it can. A value with no `f
 a build and still reads.
 
 - A workload spec has `module` (hex sha256), `input` or `inputs`, `output`, `snapshot_every` (default 1000),
-  `snapshot_every_ms` (absent unless set), `keep_snapshots` (absent unless set: keep every snapshot), `state` (`running`, `stopped` or `failed`) and `limits`, with `fuel_per_call` (default 50,000,000),
+  `snapshot_every_ms` (absent unless set), `snapshot_every_fuel` (absent unless set), `keep_snapshots` (absent unless set: keep every snapshot), `state` (`running`, `stopped` or `failed`) and `limits`, with `fuel_per_call` (default 50,000,000),
   `max_memory_bytes` (default 64 MiB) and `snapshot_fuel` (default 500,000,000, for a whole
   snapshot or restore; a snapshot that runs out is skipped, a restore that runs out
 needs an operator). A spec without `limits` gets the defaults. A spec that binds effects has

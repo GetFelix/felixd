@@ -1061,7 +1061,9 @@ Snapshots are written every N inputs (default 1000) and, with
 counted from the Unix epoch: an input whose append time falls in a later
 interval than the previous input's. The append time is the broker's stamp on
 the input record, so every node picks the same inputs, and a slow input still
-gets snapshots. Either trigger restarts the count. Each carries the
+gets snapshots. With `snapshot_every_fuel`, a snapshot is also written after
+the input at which the fuel the steps spent since the last one reaches that
+much ([State size](#state-size)). Any trigger restarts every count. Each carries the
 writer's epoch and is appended with `publish_if` at the snapshot stream's
 tail as the owner last saw it, so a stale owner cannot write a snapshot after
 a later owner's. A refused write rereads the records past that tail: a
@@ -2017,7 +2019,15 @@ separate fuel from `step`. A module is stored the same way, in chunks
 `keep_snapshots` deletes old snapshots, the merge log, the workload's `.out`
 and its inputs, as far as every reader allows
 ([Retention](#retention)), and each workload has a
-recovery time budget that bounds how far a resume may replay.
+recovery time budget that bounds how far a resume may replay. Built (#63): the
+budget is in fuel, not time, since time is not the same on every node and
+snapshot points must be. With `snapshot_every_fuel` (`felixd run
+--snapshot-every-fuel`), the owner also takes a snapshot after the input at
+which the fuel its steps spent since the last snapshot point reaches the
+budget. Fuel is metered per Wasm instruction, so every node counts the same.
+It is the trigger for
+workloads whose steps vary widely in cost, where a count of inputs bounds the
+replay's length but not its work.
 
 ## The workload contract, version 0.2
 

@@ -16,6 +16,8 @@ pub struct Workload {
     /// Effect requests asked for, not held, and not yet answered by a
     /// response this workload has stepped (#71).
     outstanding: u64,
+    /// The fuel the last step that returned spent.
+    step_fuel: u64,
     failure: Option<Failure>,
 }
 
@@ -163,6 +165,7 @@ impl Workload {
             limits,
             effects: Effects::default(),
             outstanding: 0,
+            step_fuel: 0,
             failure: None,
         }
     }
@@ -216,6 +219,13 @@ impl Workload {
         self.failure.as_ref()
     }
 
+    /// The fuel the last [`Workload::step`] that returned spent, rejected or
+    /// not. Fuel is counted per Wasm instruction, so the same input spends
+    /// the same fuel on every node and every instruction set (#63).
+    pub fn step_fuel(&self) -> u64 {
+        self.step_fuel
+    }
+
     /// Handles one input record. A rejection leaves the workload running;
     /// `poison`, a trap, running out of fuel or a result that breaks the
     /// contract fails it.
@@ -233,6 +243,7 @@ impl Workload {
         let bound = effects.max_outstanding;
         self.effects = effects;
         let mut stepped = result.map_err(|failure| self.fail(failure))?;
+        self.step_fuel = fuel - self.store.get_fuel().expect("fuel is enabled");
         if input
             .response
             .is_some_and(|response| response.outcome.answers_outstanding())

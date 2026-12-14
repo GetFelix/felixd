@@ -1,6 +1,7 @@
-//! Snapshots by count and by time: two nodes running the same workload over
-//! the same input, one starting late, snapshot at the same inputs, and those
-//! are the ones the input's append times and the count name.
+//! Snapshots by count, by time and by fuel: two nodes running the same
+//! workload over the same input, one starting late, snapshot at the same
+//! inputs, and those are the ones the input's append times, the count and the
+//! fuel the steps spend name.
 //!
 //! Needs a Felix broker; see `common`.
 
@@ -8,9 +9,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{INPUT, LEASE_TTL, assert_uninterrupted_on, eventually, test_felix};
+use common::{INPUT, LEASE_TTL, TestFelix, assert_uninterrupted_on, eventually, test_felix};
 use felixd_core::names;
 use felixd_core::snapshot;
+use felixd_runtime::{Input, Limits, Runtime};
 
 const EVERY: u64 = 8;
 const EVERY_MS: u64 = 300;
@@ -35,6 +37,23 @@ fn points(stamps: &[(u64, u64)]) -> Vec<(u64, bool)> {
         }
     }
     points
+}
+
+/// Waits until the snapshot stream of `id` holds snapshots at exactly the
+/// inputs `want`.
+async fn assert_snapshots_at(t: &TestFelix, id: &str, want: &[u64]) {
+    let stream = names::snapshot_stream(id);
+    eventually("every snapshot", Duration::from_secs(30), || async {
+        let got: Vec<u64> = t
+            .read_all(&stream)
+            .await
+            .iter()
+            .filter_map(|(_, r)| snapshot::decode(r).unwrap().taken())
+            .map(|taken| taken.header.input_offset)
+            .collect();
+        (got == want).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -86,17 +105,75 @@ async fn time_snapshots_land_at_the_same_inputs_on_two_nodes() {
     );
     let want: Vec<u64> = want.into_iter().map(|(offset, _)| offset).collect();
     for id in ["a", "b"] {
-        let stream = names::snapshot_stream(id);
-        eventually("every snapshot", Duration::from_secs(30), || async {
-            let got: Vec<u64> = t
-                .read_all(&stream)
-                .await
-                .iter()
-                .filter_map(|(_, r)| snapshot::decode(r).unwrap().taken())
-                .map(|taken| taken.header.input_offset)
-                .collect();
-            (got == want).then_some(())
+        assert_snapshots_at(&t, id, &want).await;
+    }
+}
+
+/// A `window` input: a timestamp in milliseconds and a value.
+fn reading(ms: u64, value: i64) -> Vec<u8> {
+    let mut r = ms.to_le_bytes().to_vec();
+    r.extend(value.to_le_bytes());
+    r
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fuel_snapshots_land_at_the_same_inputs_on_two_nodes() {
+    let Some(t) = test_felix().await else { return };
+    // Far more fuel than a step spends, far fewer than the count: every
+    // snapshot here is the fuel trigger's.
+    const BUDGET: u64 = 12_000;
+    let budget = BUDGET.to_string();
+    let args = ["--snapshot-every", "1000", "--snapshot-every-fuel", &budget];
+    let module = t.submit_as("a", "window", &args).await;
+    t.submit_as("b", "window", &args).await;
+    let one_each = ["--max-workloads", "1", "--claim-delay-ms", "0"];
+    let _one = t.start_node_with_args("one", "", LEASE_TTL, &one_each);
+    // A step that closes a window, or rejects a malformed input, costs more
+    // than one that only adds to the open window.
+    let inputs = |range: std::ops::Range<u64>| {
+        range.map(|i| match i % 7 {
+            6 => vec![1, 2, 3],
+            _ => reading(i * 4_000, i as i64 - 20),
         })
-        .await;
+    };
+    t.publish_all(INPUT, inputs(0..30)).await;
+    // The second node starts late and runs its workload's history at once.
+    let _two = t.start_node_with_args("two", "", LEASE_TTL, &one_each);
+    t.publish_all(INPUT, inputs(30..60)).await;
+    for id in ["a", "b"] {
+        assert_uninterrupted_on(&t, &module, 60, &names::output_stream(id)).await;
+    }
+    let owners = (t.lease("a").await.unwrap().0, t.lease("b").await.unwrap().0);
+    assert_ne!(owners.0.owner, owners.1.owner);
+
+    // Where an uninterrupted run reaches the budget.
+    let tail = t.felix.tail(INPUT).await.unwrap();
+    let records = t.felix.read_range(INPUT, 0, tail).await.unwrap();
+    let mut workload = Runtime::new()
+        .unwrap()
+        .load(&module, Limits::default())
+        .unwrap();
+    let mut want = Vec::new();
+    let mut spent = 0;
+    for record in &records {
+        let given = Input {
+            publisher: record.publisher.as_deref(),
+            ..common::input(record.offset, record.timestamp_micros, &record.payload)
+        };
+        workload.step(given).unwrap();
+        spent += workload.step_fuel();
+        if spent >= BUDGET {
+            want.push(record.offset);
+            spent = 0;
+        }
+    }
+    assert!(want.len() >= 5, "too few fuel snapshots: {want:?}");
+    let gaps: std::collections::BTreeSet<u64> = want.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        gaps.len() > 1,
+        "the fuel trigger fell at a fixed count: {want:?}"
+    );
+    for id in ["a", "b"] {
+        assert_snapshots_at(&t, id, &want).await;
     }
 }

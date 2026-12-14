@@ -9,6 +9,7 @@ fn kept() -> WorkloadSpec {
     let mut spec = admission::running("counter", "abc", vec!["in".to_owned()]);
     spec.snapshot_every = 5;
     spec.snapshot_every_ms = Some(60_000);
+    spec.snapshot_every_fuel = Some(1_000_000);
     spec.keep_snapshots = Some(3);
     spec.restart_intensity = Some(RestartIntensity {
         max_takeovers: 4,
@@ -36,6 +37,7 @@ fn a_run_with_nothing_to_keep_takes_the_defaults_for_what_it_leaves_out() {
     let settings = Named::default().over(None);
     assert_eq!(settings.snapshot_every, DEFAULT_SNAPSHOT_EVERY);
     assert_eq!(settings.snapshot_every_ms, None);
+    assert_eq!(settings.snapshot_every_fuel, None);
     assert_eq!(settings.keep_snapshots, None);
     assert_eq!(settings.restart_intensity, None);
     assert_eq!(settings.limits, Limits::default());
@@ -49,6 +51,7 @@ fn an_upgrade_that_names_nothing_keeps_every_setting_of_the_spec_it_replaces() {
     let settings = Named::default().over(Some(&kept));
     assert_eq!(settings.snapshot_every, 5);
     assert_eq!(settings.snapshot_every_ms, Some(60_000));
+    assert_eq!(settings.snapshot_every_fuel, Some(1_000_000));
     assert_eq!(settings.keep_snapshots, Some(3));
     assert_eq!(settings.restart_intensity, kept.restart_intensity);
     assert_eq!(settings.limits, kept.limits);

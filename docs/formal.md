@@ -191,8 +191,8 @@ they are several reads after the claim has won.
   of its payload.
 - **Snapshot chunks** are not modelled. A snapshot is its manifest record; the chunk records written
   before it are read only through a manifest that names them.
-- **Snapshots** are taken whenever an owner chooses, which covers `snapshot_every` and
-  `snapshot_every_ms`.
+- **Snapshots** are taken whenever an owner chooses, which covers `snapshot_every`,
+  `snapshot_every_ms` and `snapshot_every_fuel`.
 - **Cache calls** are atomic and answered. Only stream appends are delayed, reordered, or left
   unanswered.
 
