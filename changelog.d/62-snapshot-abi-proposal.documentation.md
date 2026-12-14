@@ -1,0 +1,1 @@
+- A proposal for recording the determinism ABI in each snapshot and moving a workload to a new ABI at a recorded input, like a module upgrade, instead of refusing every snapshot of another ABI (#62). See `docs/proposals/62-snapshot-abi.md`.
