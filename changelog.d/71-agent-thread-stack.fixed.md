@@ -1,0 +1,1 @@
+- An unoptimized `felixd agent` no longer aborts on a stack overflow when a workload that binds effects trims its output stream. Its runtime threads now have 8 MiB stacks instead of tokio's 2 MiB default.

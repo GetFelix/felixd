@@ -389,8 +389,26 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// The stack of each runtime thread. A held workload's task polls a deep
+/// chain of futures: the agent's hold, the runner, a merged workload's step,
+/// its snapshot, the trim's deletion of `.out` and `.placed`, and a Felix
+/// read that opens a connection. Unoptimized, each of those frames keeps room
+/// for the futures it awaits, and together they passed tokio's 2 MiB default,
+/// so the agent aborted on a stack overflow. 8 MiB, the usual size of a main
+/// thread's stack, leaves room for that chain with margin; it is reserved,
+/// not used, until a thread needs it.
+const THREAD_STACK: usize = 8 * 1024 * 1024;
+
+fn main() -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()
+        .context("starting the runtime")?
+        .block_on(felixd())
+}
+
+async fn felixd() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
