@@ -2774,7 +2774,11 @@ performed, and answered `held` at once by the executor, which the workload
 reads as `backpressure`. A held request takes no place, and its answer frees
 none; any other answer frees one. The guest has no call that returns an error
 when it asks, since a request is an output, so the answer is how it learns.
-Not built: dropping a second
+Built (#71, retention): the holder deletes the head of `.out` no further than
+its executor has answered every request, since no executor reads below the
+head and a request deleted unanswered would wait for its answer for good.
+Until the executor's claim on the response stream lands, it keeps `.out`
+whole. Not built: dropping a second
 response to the same request, which a holder only writes when a
 `publish_if` refused for another reason lands later; each executor's own
 bound and its queue depth; advertising the kinds a node serves; resolving credentials; deleting

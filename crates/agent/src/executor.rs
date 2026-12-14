@@ -17,9 +17,14 @@
 //! and performs every request with no start, in the order they were
 //! written. So each request is performed at most once, and one whose
 //! executor was lost is answered `unknown`.
+//!
+//! The holder deletes the head of `.out` no further than the executor has
+//! answered ([`Answered`]): a request deleted before it is answered would
+//! never be answered, by this holder or the next.
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -54,9 +59,36 @@ pub const NO_CREDENTIAL: u32 = 2;
 /// How long the executor waits before it starts again after an error.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// The executor of workload `id`, running until dropped, and the task that
-/// reads its queue for the metrics, if they are on.
-pub(crate) struct Executor(JoinHandle<()>, Option<JoinHandle<()>>);
+/// The executor of workload `id`, running until dropped, the task that
+/// reads its queue for the metrics, if they are on, and how far it has
+/// answered.
+pub(crate) struct Executor(JoinHandle<()>, Option<JoinHandle<()>>, Answered);
+
+impl Executor {
+    /// How far on `.out` this executor has answered every request.
+    pub(crate) fn answered(&self) -> Answered {
+        self.2.clone()
+    }
+}
+
+/// The `.out` offset below which every request is answered, as far as this
+/// holder's executor knows: it has read each record there and appended the
+/// answer to each request. 0 until its claim on the response stream lands.
+/// It only goes up, also over a restart of the executor after an error.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Answered(Arc<AtomicU64>);
+
+impl Answered {
+    /// The offset below which every request is answered.
+    pub(crate) fn below(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Notes that every request below `offset` is answered.
+    fn reach(&self, offset: u64) {
+        self.0.fetch_max(offset, Ordering::AcqRel);
+    }
+}
 
 impl Drop for Executor {
     fn drop(&mut self) {
@@ -80,9 +112,11 @@ pub(crate) fn start(
     let sampler = workload
         .clone()
         .map(|w| tokio::spawn(sample_queue(felix.clone(), names::output_stream(&id), w)));
+    let answered = Answered::default();
+    let reached = answered.clone();
     let serving = tokio::spawn(async move {
         loop {
-            match serve(&felix, &id, &fence, workload.as_deref()).await {
+            match serve(&felix, &id, &fence, workload.as_deref(), &reached).await {
                 Ok(()) => return,
                 Err(error) if error.is::<LostLease>() || error.is::<Superseded>() => {
                     tracing::info!(workload = id, %error, "the executor stopped");
@@ -99,7 +133,7 @@ pub(crate) fn start(
             }
         }
     });
-    Executor(serving, sampler)
+    Executor(serving, sampler, answered)
 }
 
 /// Reads the tail of the output stream now and then, for the executor's
@@ -128,6 +162,7 @@ async fn serve(
     id: &str,
     fence: &Fence,
     workload: Option<&WorkloadMetrics>,
+    answered: &Answered,
 ) -> Result<()> {
     let stream = names::response_stream(id);
     let mut writer = Writer::claim(felix, &stream, fence, workload).await?;
@@ -136,6 +171,9 @@ async fn serve(
     if let Some(w) = workload {
         w.effect_read(from);
     }
+    // Nothing below the oldest record Felix holds can be read, so nothing
+    // there waits for an answer from this executor.
+    answered.reach(from);
     let mut events = felix.subscribe_from(&output, from).await?;
     loop {
         let event = events
@@ -145,7 +183,17 @@ async fn serve(
         if let (Some(w), Some(offset)) = (workload, event.offset) {
             w.effect_read(offset + 1);
         }
+        // Once the record is dealt with, every request up to it is
+        // answered: they are read in order and each is answered before the
+        // next is read.
+        let done = event.offset.map(|offset| offset + 1);
+        let reach = || {
+            if let Some(next) = done {
+                answered.reach(next);
+            }
+        };
         let Ok(Record::Request(written, requested)) = output::decode(&event.payload) else {
+            reach();
             continue;
         };
         let request = EffectId {
@@ -158,6 +206,7 @@ async fn serve(
             if writer.lost.remove(&request) {
                 metrics::effect(requested.kind, &Outcome::Unknown, None);
             }
+            reach();
             continue;
         }
         // A request held at the spec's bound is never performed: it is
@@ -171,8 +220,10 @@ async fn serve(
                 .append(response::encode(fence.epoch(), &response), request)
                 .await?;
             metrics::effect(requested.kind, &response.outcome, None);
+            reach();
             continue;
         }
+        faults::before_effect().await;
         writer
             .append(response::encode_started(fence.epoch(), &request), request)
             .await?;
@@ -184,6 +235,7 @@ async fn serve(
             .append(response::encode(fence.epoch(), &response), request)
             .await?;
         metrics::effect(requested.kind, &response.outcome, Some(began.elapsed()));
+        reach();
     }
 }
 

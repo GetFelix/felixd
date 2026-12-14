@@ -26,6 +26,8 @@
 //!   and before `workloads` names it. The record may have landed.
 //! - `crash-after-effect-started=N`: abort once the executor's Nth start
 //!   record has landed, before it performs the request.
+//! - `hold-effect=N`: the executor never starts the Nth request it would
+//!   perform, as one stuck on a slow effect would not finish it.
 //! - `crash-after-append-sent=N`: abort once the Nth output append has been
 //!   sent, before its answer is acted on. The write may have landed.
 //! - `append-prefix=N`: send only the first half (at least one record) of the
@@ -137,6 +139,7 @@ static MERGE_CLAIMS: AtomicU64 = AtomicU64::new(0);
 static TRIMS: AtomicU64 = AtomicU64::new(0);
 static PROJECTIONS: AtomicU64 = AtomicU64::new(0);
 static EFFECTS_STARTED: AtomicU64 = AtomicU64::new(0);
+static EFFECTS: AtomicU64 = AtomicU64::new(0);
 
 /// A conditional write the answer faults count.
 #[derive(Clone, Copy, Debug)]
@@ -292,6 +295,13 @@ pub(crate) fn after_projection_sent() {
     let n = PROJECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
     if fault("crash-after-projection-sent") == Some(n) {
         crash("crash-after-projection-sent");
+    }
+}
+
+pub(crate) async fn before_effect() {
+    let n = EFFECTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if fault("hold-effect").is_some_and(|at| n >= at) {
+        std::future::pending::<()>().await;
     }
 }
 

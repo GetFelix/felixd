@@ -899,3 +899,89 @@ async fn a_restore_that_runs_out_of_fuel_is_left_for_an_operator() {
     assert_eq!(spec.state, WorkloadState::Running);
     assert_eq!(t.recorded_failure().await, None);
 }
+
+/// The `.out` offsets of the effect requests Felix still holds.
+async fn request_offsets(t: &TestFelix) -> Vec<(u64, EffectId)> {
+    t.read_readable(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(offset, r)| match output::decode(&r) {
+            Ok(Record::Request(written, _)) => Some((
+                offset,
+                EffectId {
+                    header: written.header,
+                    epoch: written.epoch,
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The executor is stuck on the second request it would perform while its
+/// holder snapshots and trims well past it. `.out` is deleted, but not past
+/// that request, so the next holder's executor still finds it and answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "2",
+            "--keep-snapshots",
+            "1",
+            "--effect",
+            "felixd:http/fetch@0.1.0",
+        ],
+    )
+    .await;
+    let mut first = t.start_agent_with_faults("hold-effect=2,skip-shared-deletion=0");
+    t.publish_all(INPUT, inputs(&["request", "request"])).await;
+    // The first is answered, and `.out` may already be deleted past it. The
+    // second is never answered by this holder.
+    let (stuck, request) = eventually(
+        "one request answered and the other held",
+        Duration::from_secs(60),
+        || async {
+            let answers = answered(&t).await;
+            let waiting: Vec<_> = request_offsets(&t)
+                .await
+                .into_iter()
+                .filter(|(_, request)| !answers.contains(request))
+                .collect();
+            (answers.len() == 1 && waiting.len() == 1).then(|| waiting[0])
+        },
+    )
+    .await;
+    let rest: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    t.publish_all(INPUT, inputs(&rest)).await;
+    // Every input stepped, and `.out` deleted from its head. It is read only
+    // from where Felix still holds it.
+    eventually(
+        "the last output, with `.out` deleted",
+        Duration::from_secs(60),
+        || async {
+            let last = t.read_readable(OUTPUT).await.iter().any(|(_, r)| {
+                matches!(output::decode(r), Ok(Record::Output(_, a)) if a.payload == b"b11")
+            });
+            (last && t.readable_from(OUTPUT).await > 0).then_some(())
+        },
+    )
+    .await;
+    assert!(
+        t.readable_from(OUTPUT).await <= stuck,
+        "`.out` was deleted past the request at {stuck} that is not answered"
+    );
+    assert!(!answered(&t).await.contains(&request));
+
+    first.kill();
+    let _second = t.start_agent_with_faults("skip-shared-deletion=0");
+    eventually(
+        "the next holder to answer it",
+        Duration::from_secs(60),
+        || async { answered(&t).await.contains(&request).then_some(()) },
+    )
+    .await;
+}
