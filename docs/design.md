@@ -2073,6 +2073,16 @@ workload; it never marks it failed. New record formats are written only after
 every node advertises that it reads them. Nodes advertise their versions and
 labels (failure domain, instruction set) in `nodes`.
 
+Built (#65, first part): record levels. A build reads records up to a level,
+raised by hand in any change an earlier build would misread, refuse or
+ignore, and says it in its `nodes` entry. `felixd run`, the one writer of
+specs, refuses a spec that needs a level some node that is up reads below,
+and `felixd ps` names such nodes ([records.md](records.md#record-levels)).
+Level 1 covers what so far said "upgrade every node first": groups, ABI pins,
+effect bindings and skipped inputs. Not built: holding back the records the
+agent itself writes (a host trap record, a held request) by level, labels,
+and checking admission's own module.
+
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every
 agent watching every workload lease.

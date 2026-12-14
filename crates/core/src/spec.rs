@@ -251,6 +251,22 @@ impl WorkloadSpec {
         self.effects.kinds.is_subset(serves)
     }
 
+    /// The record level a node needs to run the workload as its spec says
+    /// (#65), with the first field that needs it: a build below it would
+    /// ignore or refuse that field ([`crate::node::READS`]). `None` when a
+    /// build from before levels runs it as well.
+    pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
+        let needs = [
+            (self.group.is_some(), "a group"),
+            (self.abi.is_some(), "an ABI pin"),
+            (!self.effects.is_empty(), "effect bindings"),
+            (!self.skips.is_empty(), "skipped inputs"),
+        ];
+        needs
+            .into_iter()
+            .find_map(|(needed, field)| needed.then_some((1, field)))
+    }
+
     /// Whether the workload steps more than one stream, and so has a merge
     /// log: several inputs, or effects whose responses it reads.
     pub fn merged(&self) -> bool {

@@ -18,7 +18,7 @@ use bytes::Bytes;
 use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
 use felixd_core::lease::{LeaseTiming, MIN_TTL};
-use felixd_core::node::NodeInfo;
+use felixd_core::node::{self, NodeInfo};
 use felixd_core::output::Abi;
 use felixd_core::placement::{
     Assigned, AssignedTo, Assignee, Authority, FirstClaimWins, GroupHold, GroupPlaced, Placement,
@@ -763,6 +763,7 @@ async fn announce(node: Arc<Node>) {
             assignments: node.assignments.read_to(),
             abi: Some(node.abi.clone()),
             serves: node.serves.clone(),
+            reads: node::READS,
         };
         let put = node
             .felix

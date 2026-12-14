@@ -12,6 +12,15 @@ const FORMAT: u32 = 1;
 /// The `drains` value format.
 const DRAIN_FORMAT: u32 = 1;
 
+/// The record level this build reads (#65): raised by hand in any change
+/// that writes a record, a record kind, a spec field or a stream an earlier
+/// build would misread, refuse or ignore. A build reads everything a build
+/// at its level or below writes. Level 0 is every build from before levels;
+/// level 1 adds host trap records, held requests, groups, ABI pins, effect
+/// bindings and skipped inputs, the head trim of `.resp` and the `serves`
+/// fact (records.md, Record levels).
+pub const READS: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeInfo {
     /// The felixd build the node runs.
@@ -44,6 +53,34 @@ pub struct NodeInfo {
     /// workload that binds an effect kind.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub serves: BTreeSet<String>,
+    /// The record level its build reads ([`READS`]). Left out by a build
+    /// from before levels, which reads level 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reads: u32,
+}
+
+fn is_zero(level: &u32) -> bool {
+    *level == 0
+}
+
+/// The nodes among `entries`, a `nodes` cache read as id and value, whose
+/// build reads below `level`, in id order with what each runs. An entry
+/// this build cannot decode is from a newer build when its format is
+/// unknown, so it is not behind; one that does not decode at all is.
+pub fn behind<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    level: u32,
+) -> Vec<(String, String)> {
+    let mut behind: Vec<(String, String)> = entries
+        .into_iter()
+        .filter_map(|(id, value)| match NodeInfo::decode(value) {
+            Ok(info) if info.reads < level => Some((id.to_owned(), info.version)),
+            Ok(_) | Err(DecodeError::UnknownVersion(_)) => None,
+            Err(_) => Some((id.to_owned(), "an unreadable entry".to_owned())),
+        })
+        .collect();
+    behind.sort();
+    behind
 }
 
 impl NodeInfo {

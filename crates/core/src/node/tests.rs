@@ -11,6 +11,7 @@ fn node_info_round_trips() {
         blocked: false,
         assignments: None,
         serves: BTreeSet::new(),
+        reads: 0,
     };
     assert_eq!(NodeInfo::decode(&info.encode()), Ok(info.clone()));
     // Not draining is written as before the field.
@@ -41,6 +42,7 @@ fn only_an_acknowledgement_of_this_mark_counts() {
         blocked: false,
         assignments: None,
         serves: BTreeSet::new(),
+        reads: 0,
     };
     let mark = Drain {
         nonce: 9,
@@ -89,6 +91,7 @@ fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
         blocked: false,
         assignments: None,
         serves: BTreeSet::new(),
+        reads: 0,
     };
     assert!(info.takes_work());
     assert!(
@@ -125,6 +128,7 @@ fn a_node_takes_a_pinned_workload_only_of_its_abi() {
         blocked: false,
         assignments: None,
         serves: BTreeSet::new(),
+        reads: 0,
     };
     let bytes = info.encode();
     assert!(String::from_utf8_lossy(&bytes).contains(r#""abi":"felixd-1/wasmtime-50.0.0/x86_64""#));
@@ -150,6 +154,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     let fetch = "felixd:http/fetch@0.1.0".to_owned();
     let info = NodeInfo {
         serves: BTreeSet::from([now.clone()]),
+        reads: 0,
         version: "0.0.0".into(),
         max_workloads: 4,
         held: 1,
@@ -168,6 +173,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     // and takes no workload that binds a kind.
     let older = NodeInfo {
         serves: BTreeSet::new(),
+        reads: 0,
         ..info.clone()
     };
     assert!(!String::from_utf8_lossy(&older.encode()).contains("serves"));
@@ -176,4 +182,42 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     // Full, it takes nothing.
     let full = NodeInfo { held: 4, ..info };
     assert!(!full.takes(None, &BTreeSet::from([now])));
+}
+
+#[test]
+fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
+    let at = |reads| {
+        NodeInfo {
+            abi: None,
+            version: format!("0.{reads}.0"),
+            max_workloads: 4,
+            held: 0,
+            draining: None,
+            blocked: false,
+            assignments: None,
+            serves: BTreeSet::new(),
+            reads,
+        }
+        .encode()
+    };
+    let (old, new) = (at(0), at(READS));
+    // A level is written only when not 0, so an older entry reads as 0.
+    assert!(!String::from_utf8_lossy(&old).contains("reads"));
+    assert!(String::from_utf8_lossy(&new).contains(r#""reads":1"#));
+    let newer_format = br#"{"format":2,"value":{}}"#.to_vec();
+    let garbage = b"not json".to_vec();
+    let entries = [
+        ("c", new.as_slice()),
+        ("b", old.as_slice()),
+        ("a", garbage.as_slice()),
+        ("d", newer_format.as_slice()),
+    ];
+    assert_eq!(
+        behind(entries, 1),
+        [
+            ("a".to_owned(), "an unreadable entry".to_owned()),
+            ("b".to_owned(), "0.0.0".to_owned()),
+        ]
+    );
+    assert_eq!(behind([("b", old.as_slice())], 0), []);
 }

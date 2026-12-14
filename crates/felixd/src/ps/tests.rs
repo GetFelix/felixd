@@ -42,6 +42,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
         info: up.then(|| NodeInfo {
             abi: None,
             serves: Default::default(),
+            reads: felixd_core::node::READS,
             version: "0.1.0".into(),
             max_workloads: 64,
             held: leases,
@@ -272,6 +273,7 @@ fn a_workload_names_an_effect_kind_no_node_up_performs() {
     let mut down = node("down", false, false, 0);
     down.info = Some(NodeInfo {
         serves: ["felixd:http/fetch@0.1.0".to_owned()].into(),
+        reads: felixd_core::node::READS,
         ..n.info.clone().unwrap()
     });
     let report = Report {
@@ -649,4 +651,31 @@ fn a_claim_on_an_older_spec_record_prints_as_a_stale_spec() {
         "{printed}"
     );
     assert!(!printed.contains("ok: running a stale spec"), "{printed}");
+}
+
+#[test]
+fn a_node_up_on_an_older_record_level_is_named() {
+    let mut old = node("old", true, false, 0);
+    old.info.as_mut().unwrap().reads = 0;
+    // Down, it reads the spec only once it is back, so it is not named.
+    let mut gone = node("gone", true, false, 0);
+    gone.up = false;
+    gone.info.as_mut().unwrap().reads = 0;
+    let report = Report {
+        workloads: Vec::new(),
+        nodes: vec![old, gone, node("new", true, false, 0)],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains(&format!(
+            "old: reads records up to level 0, below this build's {}: a spec with a group, an \
+             ABI pin, effects or skipped inputs is refused until it is upgraded\n",
+            felixd_core::node::READS
+        )),
+        "{printed}"
+    );
+    assert!(!printed.contains("gone: reads"), "{printed}");
+    assert!(!printed.contains("new: reads"), "{printed}");
 }

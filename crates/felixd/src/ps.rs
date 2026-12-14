@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use felixd_agent::ps::{AssignmentLag, HeldAt, Node, PlacedBy, Reading, Report};
+use felixd_core::node;
 use felixd_core::placement::Authority;
 use felixd_core::status::State;
 
@@ -255,6 +256,20 @@ pub(crate) fn render(report: &Report) -> String {
             "pending: the node has not said it read its drain mark; a node of an older build, \
              or one without read on the drains cache, never does"
         );
+    }
+    // A spec that needs a newer level is refused while such a node is up
+    // (#65).
+    for n in &report.nodes {
+        if let Some(info) = n.info.as_ref().filter(|i| n.up && i.reads < node::READS) {
+            let _ = writeln!(
+                out,
+                "{}: reads records up to level {}, below this build's {}: a spec with a group, \
+                 an ABI pin, effects or skipped inputs is refused until it is upgraded",
+                n.id,
+                info.reads,
+                node::READS
+            );
+        }
     }
     out
 }

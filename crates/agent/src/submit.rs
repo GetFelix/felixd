@@ -10,7 +10,7 @@ use felixd_core::spec::{
     DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SpecRecord, Upgrade,
     WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
 };
-use felixd_core::{module, names};
+use felixd_core::{module, names, node};
 use felixd_runtime::Runtime;
 
 use crate::admin::{self, StreamKind};
@@ -249,6 +249,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         abi: resolved.abi,
         record: None,
     };
+    ready_for(&felix, &submission.id, &spec).await?;
     // A new workload has nothing to conflict with, and its streams, just
     // created, may refuse reads until their leader has committed.
     let written = match previous {
@@ -294,6 +295,40 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         );
     }
     Ok(hash)
+}
+
+/// Refuses a spec that needs a record level some node that is up does not
+/// read (#65): that node would ignore or refuse what the spec asks for, so
+/// the spec waits until it is upgraded. A node that is down is not counted;
+/// it reads the spec when it comes back, so upgrade it before it does.
+async fn ready_for(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
+    let Some((level, field)) = spec.reads_needed() else {
+        return Ok(());
+    };
+    let entries = felix.entries(names::NODES).await?;
+    let behind = node::behind(
+        entries
+            .iter()
+            .map(|(id, value)| (id.as_str(), value.as_ref())),
+        level,
+    );
+    if behind.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = behind
+        .iter()
+        .map(|(node, version)| format!("{node} ({version})"))
+        .collect();
+    bail!(
+        "workload {id}'s spec has {field}, which needs record level {level}, and {} below it: \
+         upgrade {} first",
+        if named.len() == 1 {
+            format!("node {} reads", named[0])
+        } else {
+            format!("nodes {} read", named.join(", "))
+        },
+        if named.len() == 1 { "it" } else { "them" }
+    )
 }
 
 /// The module a submission starts with and the upgrades after it. An upgrade
