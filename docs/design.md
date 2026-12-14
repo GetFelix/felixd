@@ -1989,9 +1989,16 @@ failovers. Three rules hold that:
   facts name the pinned ABI, and takes the workload off one that does not.
   Moving a workload to a new ABI is a spec record with the new pin, like a
   new limit, so the record says from where it ran under which. A pin is the
-  operator's choice and unset runs anywhere, as before. Not built: the ABI in
-  each snapshot header, a node refusing to restore a snapshot of another ABI,
-  pinning by default, and CI that replays the same inputs on x86_64 and
+  operator's choice and unset runs anywhere, as before. A pinned workload's
+  snapshots name its ABI. A node does not restore a snapshot of another ABI
+  when outputs follow it, since it would replay them under its own ABI and
+  could trip a limit at another input; it records that the workload needs an
+  operator (`snapshot of another determinism ABI`) instead, and pinning the
+  workload back runs it again. With no output past the snapshot it restores,
+  as there is nothing to diverge from. Moving a live workload to a new ABI at
+  a recorded input is proposed in
+  [docs/proposals/62-snapshot-abi.md](proposals/62-snapshot-abi.md). Not built:
+  that switch, pinning by default, and CI that replays the same inputs on x86_64 and
   aarch64 to take the instruction set out of the identifier. A divergence
   record still names the three versions it did.
 - **Trap classes**

@@ -602,6 +602,7 @@ async fn a_chunk_that_does_not_match_its_manifest_fails_the_workload() {
             sha256: snapshot::sha256(b"something else"),
             offset: at,
         }],
+        abi: None,
     };
     t.publish_if(
         SNAPSHOTS,
