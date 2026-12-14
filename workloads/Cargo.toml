@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["counter", "window", "faulty", "scheduler", "admission", "admission-strict", "admission-requesters"]
+members = ["counter", "window", "faulty", "scheduler", "admission", "admission-strict", "admission-requesters", "numeric"]
 
 [workspace.package]
 version = "0.0.0"
