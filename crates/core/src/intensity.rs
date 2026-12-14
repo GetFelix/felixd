@@ -106,6 +106,7 @@ fn is_note(record: &Result<Record<'_>, crate::DecodeError>) -> bool {
         Ok(Record::Failure { .. }
             | Record::NeedsOperator { .. }
             | Record::Degraded { .. }
+            | Record::HostTrap { .. }
             | Record::Divergence { .. })
     )
 }

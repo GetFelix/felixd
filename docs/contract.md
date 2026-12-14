@@ -198,8 +198,8 @@ The guest returns its outputs in order, or an error:
   failure: the workload keeps its lease and stays `running`.
 - **`poison`**, a trap or running out of fuel: the workload fails, with a
   failure record and `failed` in the spec as today, error class poison
-  (design.md, Trap classes). A trap that can depend on the host is retried
-  once on a fresh instance first, when that lands.
+  (design.md, Trap classes). A stack overflow, a trap that can depend on the
+  host, is retried once first, on a fresh instance and usually another node.
 
 A step whose result breaks the contract is poison too, since it would break
 the same way on any node: an output name that is not valid, a request (until

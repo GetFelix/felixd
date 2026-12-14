@@ -115,6 +115,10 @@ pub struct Failure {
 pub enum FailureKind {
     OutOfFuel,
     Trap,
+    /// The guest overflowed its stack. How deep a stack goes depends on the
+    /// build and the instruction set, so it is the one trap that can depend
+    /// on the host (design.md, Trap classes).
+    StackOverflow,
     /// The workload returned `poison`.
     Poison,
     /// The workload returned something the contract does not allow, such
@@ -292,6 +296,7 @@ impl Workload {
                 let trap = error.downcast_ref::<Trap>();
                 let kind = match trap {
                     Some(Trap::OutOfFuel) => FailureKind::OutOfFuel,
+                    Some(Trap::StackOverflow) => FailureKind::StackOverflow,
                     _ => FailureKind::Trap,
                 };
                 // A trap's own text is one line; the full error adds a backtrace.

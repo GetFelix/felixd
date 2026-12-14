@@ -84,6 +84,15 @@ async fn a_degraded_record_does_not_count_toward_the_floor() {
     assert_eq!(floor_of(vec![degraded]).await, None);
 }
 
+/// A host trap record ran nothing the claim before it did not.
+#[tokio::test]
+async fn a_host_trap_record_does_not_count_toward_the_floor() {
+    let trap = output::encode_host_trap(1, 9, 4, "node-a", "x");
+    let claim = output::encode_claim_under(1, 2, 2, "a");
+    assert_eq!(floor_of(vec![claim, trap.clone()]).await, Some(2));
+    assert_eq!(floor_of(vec![trap]).await, None);
+}
+
 fn output_at(input: u64) -> Vec<u8> {
     output::encode(
         output::OutputHeader {

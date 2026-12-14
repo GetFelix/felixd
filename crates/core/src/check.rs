@@ -97,6 +97,7 @@ impl Produced {
             | Record::NeedsOperator { .. }
             | Record::Trim { .. }
             | Record::Degraded { .. }
+            | Record::HostTrap { .. }
             | Record::Divergence { .. } => None,
         }
     }

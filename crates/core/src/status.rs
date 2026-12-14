@@ -190,8 +190,21 @@ pub fn parked(last: &[u8], record: u64) -> Option<Parked> {
 
 /// What `last` says if it is a degraded record naming spec record `record`.
 /// A newer build may record a class this one cannot read, which still shows.
+/// A host trap record shows the same way: its holder let go of the workload
+/// so another node tries the step again, with the class saying so.
 pub fn degraded(last: &[u8], record: u64) -> Option<Degraded> {
     match output::decode(last) {
+        Ok(output::Record::HostTrap {
+            spec,
+            step,
+            node,
+            detail,
+            ..
+        }) if spec == record => Some(Degraded {
+            class: format!("host trap at step {step}, retried once"),
+            node: String::from_utf8_lossy(node).into_owned(),
+            detail: String::from_utf8_lossy(detail).into_owned(),
+        }),
         Ok(output::Record::Degraded {
             spec,
             class,

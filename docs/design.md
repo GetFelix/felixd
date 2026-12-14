@@ -1959,14 +1959,21 @@ failovers. Three rules hold that:
   comes off only when CI replays the same recorded inputs on x86_64 and aarch64
   and the output and snapshot digests match; native workloads stay pinned
   regardless.
-- **Trap classes** (not built yet,
-  [#98](https://github.com/GetFelix/felixd/issues/98)). A trap that depends only on the inputs (a guest panic,
+- **Trap classes**
+  ([#98](https://github.com/GetFelix/felixd/issues/98)). A trap that depends only on the inputs (a guest panic,
   running out of fuel) is a poison input and fails the workload. A trap that
-  can depend on the host (stack overflow, a host resource failure) is retried
-  once, on another node. The agent releases the lease and records the trap
-  class, so the second try runs in a different environment and the count is on
-  the log rather than in one node's memory. A poison input is never retried
-  (#98).
+  can depend on the host is retried once, on another node. The agent releases
+  the lease and records the trap, so the second try runs in a different
+  environment and the count is on the log rather than in one node's memory. A
+  poison input is never retried (#98). Built: a stack overflow, the one trap
+  whose outcome the build and the instruction set decide, is such a trap. The
+  holder appends a host trap record naming the step
+  ([records.md](records.md)), releases the lease and backs off for
+  `--degraded-backoff-ms`, so another node usually claims first; a cluster of
+  one node tries again itself after the wait. The holder that traps at the same
+  step again finds the record and fails the workload as poison, naming the
+  node that trapped first. A host resource failure (memory the host cannot
+  give, a broken compile cache) is not told apart from a guest trap yet.
 
 ## State size
 

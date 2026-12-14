@@ -17,6 +17,53 @@ async fn success_is_returned_at_once() {
     assert_eq!(until_ready(|| async { Ok(7) }).await.unwrap(), 7);
 }
 
+fn refused(code: ErrorCode, retry: RetryClass) -> anyhow::Error {
+    BrokerError::new(code, retry, "refused").into()
+}
+
+#[test]
+fn a_set_or_delete_is_resent_unless_the_broker_says_it_cannot_succeed() {
+    for retry in [
+        RetryClass::Retry,
+        RetryClass::RetryAfter,
+        RetryClass::Redirect,
+        RetryClass::OutcomeUnknown,
+    ] {
+        assert!(
+            resendable(&refused(ErrorCode::LeadershipLost, retry)),
+            "{retry:?}"
+        );
+    }
+    assert!(resendable(&refused(ErrorCode::NotFound, RetryClass::Fatal)));
+    assert!(!resendable(&refused(
+        ErrorCode::Forbidden,
+        RetryClass::Fatal
+    )));
+    assert!(!resendable(&anyhow::anyhow!("leadership lost")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_put_whose_leader_moved_before_a_quorum_is_sent_again() {
+    let mut calls = 0;
+    let result = until(resendable, || {
+        calls += 1;
+        let first = calls == 1;
+        async move {
+            if first {
+                Err(refused(
+                    ErrorCode::LeadershipLost,
+                    RetryClass::OutcomeUnknown,
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await;
+    assert!(result.is_ok());
+    assert_eq!(calls, 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_page_short_of_the_commit_point_is_read_again() {
     let mut calls = 0;

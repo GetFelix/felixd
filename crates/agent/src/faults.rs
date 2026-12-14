@@ -84,6 +84,9 @@
 //! - `fail-after-first-step=1`: the first time each input is stepped, the
 //!   attempt fails with an error that is retried, whether or not the step
 //!   wrote anything. Later attempts replay it and go one input further.
+//! - `host-trap-at=K`: the first time this process steps input offset `K`,
+//!   the step traps as a stack overflow would, a trap that can depend on the
+//!   host, before the module runs it.
 //! - `fail-transient=1`: every attempt to run a workload on this node fails
 //!   with an error that is retried, as when Felix cannot be reached, so the
 //!   workload is stuck here and only here.
@@ -121,7 +124,7 @@
 
 #[cfg(feature = "faults")]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 static APPENDS: AtomicU64 = AtomicU64::new(0);
@@ -447,6 +450,13 @@ pub(crate) fn fail_after_first_step(offset: u64) -> bool {
     static FAILED_THROUGH: AtomicU64 = AtomicU64::new(0);
     fault("fail-after-first-step") == Some(1)
         && FAILED_THROUGH.fetch_max(offset + 1, Ordering::Relaxed) <= offset
+}
+
+/// Whether the step at `offset` traps as if its stack overflowed on this
+/// node, which it does the first time this process steps it.
+pub(crate) fn host_trap_at(offset: u64) -> bool {
+    static TRAPPED: AtomicBool = AtomicBool::new(false);
+    fault("host-trap-at") == Some(offset) && !TRAPPED.swap(true, Ordering::Relaxed)
 }
 
 pub(crate) fn fail_after_append() -> bool {

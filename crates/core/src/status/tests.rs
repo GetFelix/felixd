@@ -335,3 +335,26 @@ fn a_failure_under_the_spec_version_or_a_later_one_fails_a_running_spec() {
     assert_eq!(failure_version(&output::encode_claim(1, "n")), None);
     assert_eq!(failed(&output::encode_claim(1, "n"), 0), None);
 }
+
+#[test]
+fn a_host_trap_record_for_this_spec_record_shows_as_degraded_until_the_next_claim() {
+    let running = spec(WorkloadState::Running, Some(3));
+    let trap = output::encode_host_trap(2, 3, 17, "node-a", "wasm trap: call stack exhausted");
+    let held = Lease::held("b", 3);
+    let found = |last| Found {
+        spec: &running,
+        lease: Some(&held),
+        last_record: Some(last),
+        spec_version: None,
+    };
+    let shown = State::Degraded(Degraded {
+        class: "host trap at step 17, retried once".into(),
+        node: "node-a".into(),
+        detail: "wasm trap: call stack exhausted".into(),
+    });
+    assert_eq!(state(found(&trap)), shown);
+    let claim = output::encode_claim_under(3, 3, 3, "b");
+    assert_eq!(state(found(&claim)), State::Running);
+    let older = output::encode_host_trap(2, 1, 17, "node-a", "x");
+    assert_eq!(state(found(&older)), State::Running);
+}

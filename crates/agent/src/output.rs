@@ -207,6 +207,98 @@ fn degraded_found(found: &Record<'_>, (spec_version, spec): (u64, u64)) -> Optio
     }
 }
 
+/// Appends a record saying this holder trapped at step `step` of spec record
+/// `spec` in a way that can depend on the host, fenced like
+/// [`record_failure`], so the next holder tries that step once more (#98).
+/// One already last for the same step is not written again, and a failure
+/// or needs-operator record last ends the run instead, as for
+/// [`record_degraded`].
+pub(crate) async fn record_host_trap(
+    felix: &Felix,
+    stream: &str,
+    fence: &Fence,
+    (spec_version, spec): (u64, u64),
+    (step, detail): (u64, &str),
+) -> Result<Recorded> {
+    let record = output::encode_host_trap(fence.epoch(), spec, step, fence.node(), detail);
+    append_last(
+        felix,
+        stream,
+        fence,
+        fence.epoch(),
+        record,
+        Recorded::Degraded,
+        |found| host_trap_found(found, (spec_version, spec), step),
+    )
+    .await
+}
+
+/// What [`record_host_trap`] makes of `found`, the last record: the same
+/// trap means it is already written, and a failure or needs-operator record
+/// ends the run as for [`record_degraded`]. A degraded record does not stand
+/// in for the trap, which the next holder must find.
+fn host_trap_found(
+    found: &Record<'_>,
+    (spec_version, spec): (u64, u64),
+    step: u64,
+) -> Option<Recorded> {
+    match found.host_trap_at(spec, step) {
+        Some(_) => Some(Recorded::Degraded),
+        None => degraded_found(found, (spec_version, spec))
+            .filter(|recorded| *recorded != Recorded::Degraded),
+    }
+}
+
+/// The node that trapped at step `step` of spec record `spec` before, from
+/// the output stream's records at `..end`, if a host trap record says so
+/// among those after the last record a step produced. A step's records come
+/// before any trap at a later step, so the walk stops at the first.
+pub(crate) async fn earlier_host_trap(
+    felix: &Felix,
+    stream: &str,
+    end: u64,
+    (spec, step): (u64, u64),
+) -> Result<Option<String>> {
+    let mut end = end;
+    let mut window = 16;
+    while end > 0 {
+        let from = end.saturating_sub(window);
+        let (records, ended) = felix.read_back(stream, from, end).await?;
+        let newest_first = records.iter().rev().map(|r| r.payload.as_ref());
+        if let Some(found) = host_trap_among(newest_first, (spec, step)) {
+            return Ok(found);
+        }
+        if ended || records.is_empty() && from == 0 {
+            return Ok(None);
+        }
+        end = records.first().map_or(from, |r| r.offset);
+        window = (window * 4).min(4096);
+    }
+    Ok(None)
+}
+
+/// [`earlier_host_trap`] over `records`, newest first: `Some(Some(node))`
+/// for a host trap at `step` of `spec`, `Some(None)` once a record a step
+/// produced ends the walk, and `None` to read further back. A record this
+/// build cannot read is passed over.
+pub(crate) fn host_trap_among<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    (spec, step): (u64, u64),
+) -> Option<Option<String>> {
+    for record in records {
+        let Ok(found) = output::decode(record) else {
+            continue;
+        };
+        if found.written().is_some() {
+            return Some(None);
+        }
+        if let Some(node) = found.host_trap_at(spec, step) {
+            return Some(Some(String::from_utf8_lossy(node).into_owned()));
+        }
+    }
+    None
+}
+
 /// Appends a record at `epoch` saying that this holder's replay of spec
 /// record `spec` differs from the stream at `found.header`, fenced like
 /// [`record_failure`]. The same finding already last is not written again.

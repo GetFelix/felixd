@@ -217,3 +217,57 @@ fn an_undecodable_record_past_the_batch_is_named_after_its_last_output() {
     assert_eq!(found.expected, None);
     assert_eq!(found.actual, None);
 }
+
+#[test]
+fn a_host_trap_record_is_written_once_per_step_and_never_behind_a_failure() {
+    let trap = output::encode_host_trap(1, 7, 12, "node-a", "stack");
+    let found = decoded(&trap);
+    assert_eq!(
+        host_trap_found(&found, (3, 7), 12),
+        Some(Recorded::Degraded)
+    );
+    assert_eq!(host_trap_found(&found, (3, 7), 13), None);
+    assert_eq!(host_trap_found(&found, (3, 8), 12), None);
+    // A degraded record for the spec is no trap, so the trap still lands.
+    let degraded = output::encode_degraded(1, 7, ErrorClass::Transient, "node-a", "gone");
+    assert_eq!(host_trap_found(&decoded(&degraded), (3, 7), 12), None);
+    let failure = output::encode_failure(1, 3, ErrorClass::Poison, "trap");
+    assert!(matches!(
+        host_trap_found(&decoded(&failure), (3, 7), 12),
+        Some(Recorded::Failed { .. })
+    ));
+    let parked = output::encode_needs_operator(1, 7, OperatorReason::ModuleMissing, "gone");
+    assert_eq!(
+        host_trap_found(&decoded(&parked), (3, 7), 12),
+        Some(Recorded::NeedsOperator)
+    );
+}
+
+#[test]
+fn an_earlier_host_trap_is_found_only_among_the_records_after_the_last_step() {
+    let among =
+        |records: &[Vec<u8>], at| host_trap_among(records.iter().rev().map(Vec::as_slice), (7, at));
+    let trap = output::encode_host_trap(1, 7, 12, "node-a", "stack");
+    let claim = output::encode_claim_under(2, 7, 7, "node-b");
+    let degraded = output::encode_degraded(2, 7, ErrorClass::Transient, "node-b", "gone");
+    let unreadable = vec![4, 200];
+    let step = out(11, 1, b"x");
+    // Claims, degraded records and records this build cannot read are
+    // passed over on the way back.
+    let records = [
+        step.clone(),
+        trap.clone(),
+        claim.clone(),
+        degraded,
+        unreadable,
+    ];
+    assert_eq!(among(&records, 12), Some(Some("node-a".into())));
+    // A trap at another step, or under another spec record, is not this one.
+    assert_eq!(among(&records, 13), Some(None));
+    let other_spec = output::encode_host_trap(1, 8, 12, "node-a", "stack");
+    assert_eq!(among(&[step.clone(), other_spec], 12), Some(None));
+    // A record a step produced ends the walk: a trap behind it was passed.
+    assert_eq!(among(&[trap, step, claim.clone()], 12), Some(None));
+    // With neither, the walk reads further back.
+    assert_eq!(among(&[claim], 12), None);
+}

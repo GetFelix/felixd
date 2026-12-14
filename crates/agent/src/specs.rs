@@ -267,23 +267,24 @@ where
     Ok((None, cut))
 }
 
-/// Whether `record` is anything but a needs-operator, degraded or divergence
-/// record. Judged from its header alone, so a reason, class or field this
+/// Whether `record` is anything but a needs-operator, degraded, host trap or
+/// divergence record. Judged from its header alone, so a reason, class or field this
 /// build does not know still counts as one.
 fn ran_something(record: &[u8]) -> bool {
     !is_system_note(record)
 }
 
-/// Whether `record` is a needs-operator, degraded or divergence record, by
-/// its header.
+/// Whether `record` is a needs-operator, degraded, host trap or divergence
+/// record, by its header.
 fn is_system_note(record: &[u8]) -> bool {
     output::needs_operator_spec_of(record).is_some()
         || output::degraded_spec_of(record).is_some()
+        || output::host_trap_spec_of(record).is_some()
         || output::divergence_spec_of(record).is_some()
 }
 
-/// Whether `record` is a needs-operator, degraded or divergence record that
-/// this build cannot read, as a newer build writes one with a reason, class
+/// Whether `record` is a needs-operator, degraded, host trap or divergence
+/// record that this build cannot read, as a newer build writes one with a reason, class
 /// or field this build has no name for.
 fn unreadable_park(record: &[u8]) -> bool {
     output::decode(record).is_err() && is_system_note(record)
