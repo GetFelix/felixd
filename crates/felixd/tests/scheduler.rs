@@ -166,6 +166,7 @@ async fn fake_fact(t: &TestFelix, node: &str) {
         relist: 0,
         assignments: None,
         held_at: Default::default(),
+        returning: false,
     };
     t.felix.publish(names::FACTS, fact.encode()).await.unwrap();
     facts_from(t, &[node]).await;
@@ -1015,7 +1016,7 @@ async fn a_group_record_survives_a_scheduler_crash_and_replays() {
 
 /// Marks `node` as draining and waits until it holds nothing.
 async fn drained(t: &TestFelix, node: &str) {
-    drain::mark(&t.settings, node, replication_factor())
+    drain::mark(&t.settings, node, false, replication_factor())
         .await
         .unwrap();
     eventually(&format!("{node} to drain"), SOON, || async {
@@ -1214,6 +1215,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
         relist: 0,
         assignments: None,
         held_at: Default::default(),
+        returning: false,
     };
     let forget = FACTS_EVERY * schedule::FORGET_INTERVALS as u32;
     let until = Instant::now() + forget + 5 * FACTS_EVERY;
@@ -1261,4 +1263,82 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
         record.iter().all(|(_, n)| held.contains(n)),
         "the scheduler moved spair to {record:?} off its live holders {held:?}"
     );
+}
+
+/// A node drained to come back, as for an upgrade, gets back what it held
+/// once it is undrained: the node holding each workload lets it go and it
+/// claims it at once (#82). What it did not hold stays where it is, and the
+/// scheduler, placed by first claim wins, is never sent back.
+#[tokio::test]
+async fn a_node_drained_to_come_back_gets_its_workloads_back() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let nodes = ["r1-a", "r1-b"];
+    // A long bound: nothing comes back by falling back to first claim.
+    let _agents: Vec<Agent> = nodes
+        .iter()
+        .map(|n| start(&t, n, Duration::from_secs(300)))
+        .collect();
+    let scheduler = scheduler_on(&t, &nodes).await;
+    let ids = ["r1w", "r1v", "r1u"];
+    for id in ids {
+        assert!(run_counter(&t, id).await.success());
+    }
+    let mut before = HashMap::new();
+    for id in ids {
+        before.insert(id, held_by_assignee(&t, id).await);
+    }
+    // The node holding r1w goes, meaning to come back.
+    let back = before["r1w"].clone();
+    let other = nodes.iter().find(|n| **n != back).unwrap().to_string();
+    drain::mark(&t.settings, &back, true, replication_factor())
+        .await
+        .unwrap();
+    eventually(&format!("{back} to drain"), SOON, || async {
+        let progress = drain::progress(&t.felix, &back).await.ok()?;
+        progress.done().then_some(())
+    })
+    .await;
+    for id in ids {
+        let on = eventually(&format!("{id} to run on {other}"), SOON, || async {
+            holder(&t, id).await.filter(|h| *h == other)
+        })
+        .await;
+        assert_eq!(on, other);
+    }
+    let lifted = Instant::now();
+    assert!(drain::lift(&t.settings, &back).await.unwrap());
+    for id in ids {
+        let to = if before[id] == back { &back } else { &other };
+        eventually(&format!("{id} back on {to}"), SOON, || async {
+            holder(&t, id).await.filter(|h| h == to)
+        })
+        .await;
+    }
+    // Well inside the bound, so by the return and not by first claim.
+    assert!(
+        lifted.elapsed() < Duration::from_secs(120),
+        "the workloads took {:?} to come back",
+        lifted.elapsed()
+    );
+    // Those it never held stay put, and nothing moves again.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for id in ids {
+        let to = if before[id] == back { &back } else { &other };
+        assert_eq!(holder(&t, id).await.as_ref(), Some(to), "{id} moved again");
+    }
+    if scheduler == back {
+        assert_eq!(holder(&t, names::SCHEDULER).await, Some(other.clone()));
+    }
+    // The returns ended in plain assignments.
+    let table = assigned(&t).await;
+    assert!(
+        ids.iter().all(|id| !table[*id].returning),
+        "a return is still under way: {table:?}"
+    );
+    let (ok, report) = t.check(&["--id", names::SCHEDULER]);
+    assert!(ok, "felixd check found problems:\n{report}");
+    let (ok, diffed) = t.replay(&["--id", names::SCHEDULER, "--diff"]);
+    assert!(ok, "felixd replay --diff: {diffed}");
 }

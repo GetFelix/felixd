@@ -430,6 +430,14 @@ also what happens for a node of an older build, since it never acknowledges the 
 replace the binary, start it and `felixd undrain node-1`. Do the nodes one at a time, and let
 `ps` show every workload running before you move to the next.
 
+To have the node take back what it held, drain it with `felixd drain node-1 --return --wait`
+(#82). When it is undrained and the scheduler answers one of its facts, each workload it held that
+still runs moves back to it, once, and `felixd_lease_handoffs_total{reason="returned"}` counts the
+releases on the nodes that held them meanwhile. Group members and the scheduler stay where they
+are. This needs the scheduler, and every node on this build: `drain --return` warns when no
+scheduler runs, and an older node neither marks its facts nor lets a workload go back. A plain
+`felixd drain` of the node cancels the return.
+
 An undrained or restarted node claims a group member placed on it only once the scheduler has
 answered a fact of it that does not say draining. A scheduler module older than the agents never
 answers, so those members wait for `--group-bound-ms`. Upgrade the scheduler with

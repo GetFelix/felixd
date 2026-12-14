@@ -15,7 +15,13 @@ fn a_mark_this_build_cannot_read_still_drains() {
     let newer = Bytes::from_static(br#"{"format": 9, "value": {}}"#);
     assert!(reads.decide(Lookup::Value(Some(newer.clone()))).unwrap());
     assert!(reads.decide(Lookup::Value(Some(newer))).unwrap());
-    let ours = Bytes::from(Drain { nonce: 5 }.encode());
+    let ours = Bytes::from(
+        Drain {
+            nonce: 5,
+            returning: false,
+        }
+        .encode(),
+    );
     assert!(reads.decide(Lookup::Value(Some(ours))).unwrap());
     assert!(reads.decide(Lookup::NoCache).is_err());
 }
@@ -38,7 +44,15 @@ fn a_drain_is_done_once_the_node_holds_nothing_and_has_said_so_or_is_down() {
 #[test]
 fn the_nonce_of_the_last_mark_read_is_kept_until_the_mark_goes() {
     let reads = MarkReads::default();
-    let mark = |nonce| Lookup::Value(Some(Bytes::from(Drain { nonce }.encode())));
+    let mark = |nonce| {
+        Lookup::Value(Some(Bytes::from(
+            Drain {
+                nonce,
+                returning: false,
+            }
+            .encode(),
+        )))
+    };
     reads.decide(mark(5)).unwrap();
     assert_eq!(reads.nonce(), Some(5));
     reads.decide(mark(6)).unwrap();

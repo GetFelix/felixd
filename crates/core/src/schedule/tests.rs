@@ -40,6 +40,7 @@ fn fact(node: &str) -> NodeFact {
         relist: 0,
         assignments: None,
         held_at: BTreeMap::new(),
+        returning: false,
     }
 }
 
@@ -151,7 +152,8 @@ fn the_first_step_writes_a_table() {
             specs: 0,
             change: Change::Table {
                 groups: BTreeMap::new(),
-                assignments: BTreeMap::new()
+                assignments: BTreeMap::new(),
+                returning: Default::default(),
             }
         }])
     );
@@ -334,7 +336,8 @@ fn the_whole_table_is_written_again_by_input_time() {
             specs: 1,
             change: Change::Table {
                 groups: BTreeMap::new(),
-                assignments: BTreeMap::from([("w".into(), "a".into())])
+                assignments: BTreeMap::from([("w".into(), "a".into())]),
+                returning: Default::default(),
             }
         }]
     );
@@ -439,6 +442,7 @@ fn a_fact_never_exceeds_its_worst_case() {
         blocked: true,
         relist: u64::MAX,
         assignments: Some(u64::MAX),
+        returning: false,
     };
     let worst = worst_fact_bytes("node-with-a-long-name", 100);
     assert!(fact.encode().len() <= worst);
@@ -478,6 +482,7 @@ fn table(specs: u64, assignments: &[(&str, &str)]) -> Record {
                 .iter()
                 .map(|(w, n)| (w.to_string(), n.to_string()))
                 .collect(),
+            returning: Default::default(),
         },
     }
 }
@@ -965,4 +970,188 @@ fn a_fact_carries_what_the_node_read_and_the_claims_it_holds() {
         !text.contains("assignments") && !text.contains("held_at"),
         "{text}"
     );
+}
+
+impl Feed {
+    fn back(&self, workload: &str, node: &str) -> Record {
+        Record {
+            specs: self.specs,
+            change: Change::Return {
+                workload: workload.into(),
+                node: node.into(),
+            },
+        }
+    }
+}
+
+/// A draining fact of `node` holding `ids`, meaning to come back.
+fn leaving(node: &str, ids: &[&str]) -> NodeFact {
+    NodeFact {
+        draining: true,
+        returning: true,
+        ..holding(node, ids)
+    }
+}
+
+#[test]
+fn a_node_drained_to_come_back_is_sent_back_what_it_held() {
+    let mut f = Feed::hearing(&["a", "b", "c"]);
+    assert_eq!(f.run(1, "w"), vec![f.assign("w", Some("a"))]);
+    assert_eq!(f.run(2, "v"), vec![f.assign("v", Some("b"))]);
+    assert_eq!(f.fact(3, holding("a", &["w"])), vec![]);
+    // It held w when it began to drain. Its draining fact says nothing of
+    // w, which it let go of first, and the fact before it covers that.
+    assert_eq!(f.fact(4, leaving("a", &[])), vec![f.assign("w", Some("c"))]);
+    assert_eq!(f.s.to_give_back()["a"], BTreeSet::from(["w".to_owned()]));
+    assert_eq!(f.fact(5, holding("c", &["w"])), vec![]);
+    // Back from its upgrade: w goes back to it, and v, which it never
+    // held, stays where it is.
+    assert_eq!(f.fact(6, fact("a")), vec![f.back("w", "a")]);
+    assert_eq!(f.s.assignments()["w"], "a");
+    assert_eq!(f.s.assignments()["v"], "b");
+    assert!(f.s.returning().contains("w"));
+    // c lets it go; nothing changes until a holds it.
+    assert_eq!(f.fact(7, fact("c")), vec![]);
+    // Once a holds it, a plain assignment ends the return, so no node lets
+    // it go again.
+    assert_eq!(
+        f.fact(8, holding("a", &["w"])),
+        vec![f.assign("w", Some("a"))]
+    );
+    assert!(f.s.returning().is_empty());
+    assert!(f.s.to_give_back().is_empty());
+}
+
+#[test]
+fn a_plain_drain_cancels_a_return() {
+    let mut f = Feed::hearing(&["a", "b"]);
+    f.run(1, "w");
+    f.fact(2, holding("a", &["w"]));
+    assert_eq!(
+        f.fact(3, leaving("a", &["w"])),
+        vec![f.assign("w", Some("b"))]
+    );
+    let plain = NodeFact {
+        draining: true,
+        ..fact("a")
+    };
+    assert_eq!(f.fact(4, plain), vec![]);
+    assert!(f.s.to_give_back().is_empty());
+    assert_eq!(f.fact(5, fact("a")), vec![]);
+    assert_eq!(f.s.assignments()["w"], "b");
+}
+
+#[test]
+fn a_return_to_a_node_that_drains_again_is_withdrawn_and_comes_later() {
+    let mut f = Feed::hearing(&["a", "b"]);
+    f.run(1, "w");
+    f.fact(2, holding("a", &["w"]));
+    f.fact(3, leaving("a", &["w"]));
+    f.fact(4, holding("b", &["w"]));
+    assert_eq!(f.fact(5, fact("a")), vec![f.back("w", "a")]);
+    // It drains again before it claims w: the return is off, and w stays
+    // with b, which still holds it.
+    assert_eq!(f.fact(6, leaving("a", &[])), vec![f.assign("w", Some("b"))]);
+    assert!(f.s.returning().is_empty());
+    // Still meant to come back, so w goes back once it does.
+    assert_eq!(f.fact(7, fact("a")), vec![f.back("w", "a")]);
+}
+
+#[test]
+fn group_members_the_scheduler_and_stopped_workloads_are_not_sent_back() {
+    let mut f = Feed::hearing(&["a", "b"]);
+    let g = pair("g", "x", "y");
+    f.run_in(1, "x", &g);
+    f.run_in(2, "y", &g);
+    f.run(3, "w");
+    f.fact(4, holding("a", &["x", "w", names::SCHEDULER]));
+    f.fact(5, leaving("a", &["x", "w", names::SCHEDULER]));
+    assert_eq!(
+        f.s.to_give_back()["a"],
+        BTreeSet::from(["w".to_owned(), "x".to_owned()])
+    );
+    f.spec(6, "w", WorkloadState::Stopped);
+    let out = f.fact(7, fact("a"));
+    assert!(
+        out.iter()
+            .all(|r| !matches!(r.change, Change::Return { .. })),
+        "{out:?}"
+    );
+    assert!(f.s.to_give_back().is_empty());
+}
+
+#[test]
+fn a_node_back_with_less_room_is_sent_back_what_fits() {
+    let mut f = Feed::hearing(&["a", "b"]);
+    let big = |node: &str, ids: &[&str]| NodeFact {
+        max_workloads: 4,
+        ..holding(node, ids)
+    };
+    f.fact(1, big("b", &[]));
+    for (at, id) in [(2, "u"), (3, "v"), (4, "w")] {
+        f.run(at, id);
+    }
+    f.fact(5, holding("a", &["u", "v"]));
+    f.fact(6, leaving("a", &["u", "v"]));
+    f.fact(7, big("b", &["u", "v", "w"]));
+    // a comes back with room for one.
+    let small = NodeFact {
+        max_workloads: 1,
+        ..fact("a")
+    };
+    assert_eq!(f.fact(8, small.clone()), vec![f.back("u", "a")]);
+    assert_eq!(
+        f.s.to_give_back()["a"],
+        BTreeSet::from(["u".to_owned(), "v".to_owned()])
+    );
+    // Room for one more, and v follows.
+    let more = NodeFact {
+        max_workloads: 2,
+        ..holding("a", &["u"])
+    };
+    assert_eq!(
+        f.fact(9, more),
+        vec![f.assign("u", Some("a")), f.back("v", "a")]
+    );
+}
+
+#[test]
+fn a_table_carries_the_returns_under_way_and_a_forgotten_node_gets_nothing() {
+    let mut f = Feed::hearing(&["a", "b"]);
+    f.run(1, "w");
+    f.fact(2, holding("a", &["w"]));
+    f.fact(3, leaving("a", &["w"]));
+    f.fact(4, holding("b", &["w"]));
+    f.fact(5, fact("a"));
+    // a has not claimed w yet when the table is due.
+    let out = f.fact(TABLE_EVERY_MICROS, fact("a"));
+    assert_eq!(
+        out,
+        vec![Record {
+            specs: f.specs,
+            change: Change::Table {
+                assignments: BTreeMap::from([("w".into(), "a".into())]),
+                returning: BTreeSet::from(["w".into()]),
+                groups: BTreeMap::new(),
+            }
+        }]
+    );
+    // a drains to come back and is never heard from again.
+    f.fact(TABLE_EVERY_MICROS + 1, leaving("a", &[]));
+    let forget = TABLE_EVERY_MICROS + 2 * FORGET_INTERVALS * SECOND + 2 * SECOND;
+    f.flow(TABLE_EVERY_MICROS + 2, forget, holding("b", &["w"]));
+    assert!(!f.s.knows("a"));
+    assert!(f.s.to_give_back().is_empty());
+}
+
+#[test]
+fn a_fact_draining_to_come_back_reads_as_before_without_the_field() {
+    let plain = NodeFact {
+        draining: true,
+        ..fact("a")
+    };
+    let text = String::from_utf8(plain.encode()).unwrap();
+    assert!(!text.contains("returning"), "{text}");
+    let back = NodeFact::decode(&leaving("a", &[]).encode()).unwrap();
+    assert!(back.returning);
 }

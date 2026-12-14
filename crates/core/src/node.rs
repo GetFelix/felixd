@@ -61,6 +61,13 @@ pub struct Drain {
     /// not taken for this one.
     #[serde(default)]
     pub nonce: u64,
+    /// The operator means the node to come back, as for an upgrade: once
+    /// it takes work again, the scheduler sends back the workloads it held
+    /// when it drained (#82). Left out when false, so a plain mark reads the
+    /// same as before the field, and a build from before it drains all the
+    /// same and sends nothing back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returning: bool,
 }
 
 /// Whether `info` acknowledges `mark`: the node has read that very mark and

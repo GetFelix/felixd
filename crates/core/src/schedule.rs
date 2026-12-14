@@ -54,6 +54,11 @@ pub struct NodeFact {
     /// It is draining and takes no work.
     #[serde(default)]
     pub draining: bool,
+    /// It is draining under a mark that means it to come back (#82): once
+    /// it takes work again, the scheduler sends back what it held. Only
+    /// with `draining`; left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returning: bool,
     /// It cannot claim now, such as when it cannot read its drain mark.
     #[serde(default)]
     pub blocked: bool,
@@ -102,6 +107,7 @@ pub fn worst_fact_bytes(node: &str, max_workloads: usize) -> usize {
         held: max_workloads,
         holding: BTreeSet::new(),
         draining: true,
+        returning: true,
         blocked: true,
         relist: u64::MAX,
         assignments: Some(u64::MAX),
@@ -170,6 +176,10 @@ pub enum Change {
     /// Every assignment in force. It replaces everything before it.
     Table {
         assignments: BTreeMap<String, String>,
+        /// The workloads in `assignments` being sent back to a node that
+        /// drained to come back, as [`Change::Return`] says.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        returning: BTreeSet<String>,
         /// Every group placement in force, by group name.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         groups: BTreeMap<String, BTreeMap<String, String>>,
@@ -182,6 +192,13 @@ pub enum Change {
         #[serde(default)]
         members: BTreeMap<String, String>,
     },
+    /// `workload` should run on `node`, which drained meaning to come back
+    /// and held it then (#82). Unlike an assignment, it asks whoever holds
+    /// the workload elsewhere to let it go, once `node` takes work. It stands
+    /// until a later record about the workload replaces it, an assignment to
+    /// the same node once `node` holds it. An older agent cannot decode it
+    /// and passes over it, so it neither follows nor lets go.
+    Return { workload: String, node: String },
     /// A spec record that changed no assignment.
     Progress,
     /// `node`'s fact carrying `relist` has been stepped. It is the last
@@ -195,7 +212,7 @@ impl Record {
     /// The key the record is written under: the workload, for an assignment.
     pub fn key(&self) -> Option<&str> {
         match &self.change {
-            Change::Assign { workload, .. } => Some(workload),
+            Change::Assign { workload, .. } | Change::Return { workload, .. } => Some(workload),
             _ => None,
         }
     }
@@ -244,6 +261,11 @@ pub struct Scheduler {
     declared: BTreeMap<String, Group>,
     /// The group placements in force, by group name: member to node.
     groups: BTreeMap<String, BTreeMap<String, String>>,
+    /// By node, what it held when it drained meaning to come back, and has
+    /// not been given back yet (#82).
+    give_back: BTreeMap<String, BTreeSet<String>>,
+    /// The workloads whose assignment in force is a [`Change::Return`].
+    returning: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +338,7 @@ impl Scheduler {
                 self.pause_over_gap(timestamp_micros);
                 self.facts_seen = true;
                 self.facts_micros = self.facts_micros.max(timestamp_micros);
+                self.note_return(&fact);
                 let heard = Heard {
                     at_micros: timestamp_micros,
                     every_ms: fact.every_ms,
@@ -342,8 +365,10 @@ impl Scheduler {
             // The table holds every change of this step too.
             let assignments = self.assigned.clone();
             let groups = self.groups.clone();
+            let returning = self.returning.clone();
             vec![record(Change::Table {
                 assignments,
+                returning,
                 groups,
             })]
         } else if changes.is_empty() && spec_step {
@@ -376,6 +401,47 @@ impl Scheduler {
         &self.groups
     }
 
+    /// The workloads whose assignment in force sends them back to a node
+    /// that drained meaning to come back.
+    pub fn returning(&self) -> &BTreeSet<String> {
+        &self.returning
+    }
+
+    /// What each node that drained meaning to come back is still to be
+    /// given back.
+    pub fn to_give_back(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.give_back
+    }
+
+    /// Notes what `fact`'s node is to be given back, before the fact
+    /// replaces the node's last one. A draining fact meaning to come back
+    /// adds what the node held in its last fact and holds in this one: an
+    /// agent appends a fact soon after any change, and says it is draining
+    /// only once no claim is under way, so the two cover what it held when
+    /// it began to drain, even when some is released before it says so. A
+    /// draining fact that does not mean to come back drops the lot: the
+    /// operator's latest mark wins.
+    fn note_return(&mut self, fact: &NodeFact) {
+        if !fact.draining {
+            return;
+        }
+        if !fact.returning {
+            self.give_back.remove(&fact.node);
+            return;
+        }
+        let before = self
+            .nodes
+            .get(&fact.node)
+            .map(|h| h.holding.iter())
+            .into_iter()
+            .flatten();
+        let held: Vec<String> = before.chain(&fact.holding).cloned().collect();
+        let to = self.give_back.entry(fact.node.clone()).or_default();
+        to.extend(held);
+        // The scheduler is placed by first claim wins, never by itself.
+        to.remove(names::SCHEDULER);
+    }
+
     /// Whether the scheduler still remembers `node`.
     pub fn knows(&self, node: &str) -> bool {
         self.nodes.contains_key(node)
@@ -392,6 +458,9 @@ impl Scheduler {
         self.nodes.retain(|_, h| {
             now.saturating_sub(h.at_micros) <= Self::after(h.every_ms, FORGET_INTERVALS)
         });
+        // A node forgotten does not come back to anything.
+        let nodes = &self.nodes;
+        self.give_back.retain(|node, _| nodes.contains_key(node));
     }
 
     /// After a gap in which no fact of any node landed for longer than a
@@ -481,6 +550,7 @@ impl Scheduler {
         for workload in &over {
             self.assigned.remove(workload);
         }
+        let returned = self.give_back(takers, &mut load);
         for workload in &self.wanted {
             if self.declared.contains_key(workload) {
                 continue;
@@ -509,13 +579,89 @@ impl Scheduler {
             self.assigned.insert(workload.clone(), node.to_owned());
             changed.push((workload.clone(), Some(node.to_owned())));
         }
+        // Whatever changed an assignment here ended a return under way;
+        // the record that changed it says so to agents.
+        for (workload, _) in &changed {
+            self.returning.remove(workload);
+        }
         let mut changes: Vec<Change> = changed
             .into_iter()
             .map(|(workload, node)| Change::Assign { workload, node })
             .collect();
+        changes.extend(returned);
         let mut load: BTreeMap<String, usize> =
             load.into_iter().map(|(n, l)| (n.to_owned(), l)).collect();
         changes.extend(self.place_groups(takers, &mut load));
+        changes
+    }
+
+    /// Sends back what each node that drained meaning to come back held
+    /// then, once it takes work again and has room, by a
+    /// [`Change::Return`] for each workload, the lowest ids first. A
+    /// workload it holds again is given back: its return ends with an
+    /// assignment to it, so agents stop letting it go. A workload that no
+    /// longer runs, or is a group member, is not sent back: a group moves
+    /// only whole ([`Self::place_groups`]). One the node has no room for
+    /// waits until it has.
+    fn give_back(
+        &mut self,
+        takers: &BTreeMap<String, Taker>,
+        load: &mut BTreeMap<&str, usize>,
+    ) -> Vec<Change> {
+        let mut changes = Vec::new();
+        for (node, to) in &mut self.give_back {
+            let Some(taker) = takers.get(node) else {
+                continue;
+            };
+            to.retain(|w| self.wanted.contains(w) && !self.declared.contains_key(w));
+            let back: Vec<String> = to
+                .iter()
+                .filter(|w| taker.holding.contains(*w))
+                .cloned()
+                .collect();
+            for workload in back {
+                to.remove(&workload);
+                if self.returning.remove(&workload) {
+                    self.assigned.insert(workload.clone(), node.clone());
+                    changes.push(Change::Assign {
+                        workload,
+                        node: Some(node.clone()),
+                    });
+                }
+            }
+            for workload in to.iter() {
+                if self.returning.contains(workload) {
+                    continue;
+                }
+                let Some((name, l)) = load.get_key_value(node.as_str()).map(|(n, l)| (*n, *l))
+                else {
+                    continue;
+                };
+                if l >= taker.max_workloads {
+                    break;
+                }
+                // Load counts what a node is assigned and does not hold.
+                if self.assigned.get(workload) != Some(node) {
+                    *load.get_mut(name).expect("found above") += 1;
+                }
+                // Off the node it was assigned to, whose load counted it.
+                if let Some(from) = self.assigned.insert(workload.clone(), node.clone())
+                    && from != *node
+                    && let Some(l) = load.get_mut(from.as_str())
+                    && !takers
+                        .get(&from)
+                        .is_some_and(|t| t.holding.contains(workload))
+                {
+                    *l = l.saturating_sub(1);
+                }
+                self.returning.insert(workload.clone());
+                changes.push(Change::Return {
+                    workload: workload.clone(),
+                    node: node.clone(),
+                });
+            }
+        }
+        self.give_back.retain(|_, to| !to.is_empty());
         changes
     }
 

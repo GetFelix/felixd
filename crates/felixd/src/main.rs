@@ -220,6 +220,12 @@ enum Command {
         connection: Connection,
         /// The node, by the id it runs with (`felixd agent --node-id`).
         node: String,
+        /// The node is to come back, as for an upgrade: once it is undrained
+        /// and takes work, the scheduler sends back the workloads it held,
+        /// and the nodes holding them let them go. Needs the `scheduler`
+        /// workload; without one this is a plain drain.
+        #[arg(long = "return")]
+        returning: bool,
         /// Wait until no live lease names the node and it has said it will
         /// claim nothing, or it is not up.
         #[arg(long)]
@@ -531,14 +537,26 @@ async fn felixd() -> Result<()> {
         Command::Drain {
             connection,
             node,
+            returning,
             wait,
             timeout_secs,
             replication_factor,
         } => {
             let settings = connection.settings()?;
-            drain::mark(&settings, &node, replication_factor).await?;
-            println!("node {node} is draining");
+            drain::mark(&settings, &node, returning, replication_factor).await?;
+            match returning {
+                true => println!(
+                    "node {node} is draining, and gets its workloads back once it is undrained"
+                ),
+                false => println!("node {node} is draining"),
+            }
             let report = felixd_agent::ps::ps(&settings, &[]).await?;
+            if returning && !report.scheduled {
+                eprintln!(
+                    "no scheduler runs, so nothing sends its workloads back; submit the \
+                     scheduler workload for --return to do more than a drain"
+                );
+            }
             if !report
                 .nodes
                 .iter()

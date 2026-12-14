@@ -38,7 +38,10 @@ fn only_an_acknowledgement_of_this_mark_counts() {
         blocked: false,
         assignments: None,
     };
-    let mark = Drain { nonce: 9 };
+    let mark = Drain {
+        nonce: 9,
+        returning: false,
+    };
     assert!(acknowledges(Some(&info(Some(9))), Some(&mark)));
     // Left from an earlier drain.
     assert!(!acknowledges(Some(&info(Some(8))), Some(&mark)));
@@ -47,17 +50,26 @@ fn only_an_acknowledgement_of_this_mark_counts() {
     assert!(!acknowledges(Some(&info(Some(9))), None));
     assert!(!acknowledges(
         Some(&info(Some(0))),
-        Some(&Drain { nonce: 0 })
+        Some(&Drain {
+            nonce: 0,
+            returning: false
+        })
     ));
 }
 
 #[test]
 fn a_drain_mark_round_trips_and_refuses_another_format() {
-    let mark = Drain { nonce: 3 };
+    let mark = Drain {
+        nonce: 3,
+        returning: false,
+    };
     assert_eq!(Drain::decode(&mark.encode()), Ok(mark));
     assert_eq!(
         Drain::decode(br#"{"format": 1, "value": {}}"#),
-        Ok(Drain { nonce: 0 })
+        Ok(Drain {
+            nonce: 0,
+            returning: false
+        })
     );
     assert!(Drain::decode(br#"{"format": 2, "value": {}}"#).is_err());
 }

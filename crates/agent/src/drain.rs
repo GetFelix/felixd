@@ -16,9 +16,15 @@ use crate::faults;
 use crate::felix::{Felix, Lookup};
 use crate::settings::Settings;
 
-/// Marks `node` as draining, with a new nonce. Creates the `drains` cache
-/// with `replication_factor` replicas if it does not exist.
-pub async fn mark(settings: &Settings, node: &str, replication_factor: u32) -> Result<()> {
+/// Marks `node` as draining, with a new nonce, and meaning it to come back
+/// if `returning` (#82). Creates the `drains` cache with
+/// `replication_factor` replicas if it does not exist.
+pub async fn mark(
+    settings: &Settings,
+    node: &str,
+    returning: bool,
+    replication_factor: u32,
+) -> Result<()> {
     let kind = StreamKind { replication_factor };
     admin::ensure_cache(settings, names::DRAINS, kind).await?;
     let felix = Felix::connect(settings).await?;
@@ -28,6 +34,7 @@ pub async fn mark(settings: &Settings, node: &str, replication_factor: u32) -> R
         .as_nanos() as u64;
     let mark = Drain {
         nonce: (nanos ^ (u64::from(std::process::id()) << 32)) | 1,
+        returning,
     };
     felix
         .cache_put(names::DRAINS, node, Bytes::from(mark.encode()))
@@ -62,6 +69,8 @@ pub(crate) struct MarkReads {
     /// The nonce of the mark last read, 0 for none or one this build
     /// cannot read.
     nonce: AtomicU64,
+    /// Whether the mark last read means the node to come back (#82).
+    returning: AtomicBool,
 }
 
 impl MarkReads {
@@ -74,6 +83,12 @@ impl MarkReads {
         }
         let found = felix.cache_lookup(names::DRAINS, node).await?;
         self.decide(faults::drain_lookup(found))
+    }
+
+    /// Whether the mark last read means the node to come back. False for
+    /// none or one this build cannot read.
+    pub(crate) fn returning(&self) -> bool {
+        self.returning.load(Ordering::SeqCst)
     }
 
     /// The nonce of the mark last read, if there is one this build reads.
@@ -92,18 +107,24 @@ impl MarkReads {
             ),
             Lookup::NoCache => {
                 self.nonce.store(0, Ordering::SeqCst);
+                self.returning.store(false, Ordering::SeqCst);
                 Ok(false)
             }
             Lookup::Value(value) => {
                 self.found_cache.store(true, Ordering::SeqCst);
                 let Some(value) = value else {
                     self.nonce.store(0, Ordering::SeqCst);
+                    self.returning.store(false, Ordering::SeqCst);
                     return Ok(false);
                 };
                 match Drain::decode(&value) {
-                    Ok(mark) => self.nonce.store(mark.nonce, Ordering::SeqCst),
+                    Ok(mark) => {
+                        self.nonce.store(mark.nonce, Ordering::SeqCst);
+                        self.returning.store(mark.returning, Ordering::SeqCst);
+                    }
                     Err(error) => {
                         self.nonce.store(0, Ordering::SeqCst);
+                        self.returning.store(false, Ordering::SeqCst);
                         if !self.warned.swap(true, Ordering::SeqCst) {
                             tracing::warn!(%error, "a drain mark this build cannot read, draining anyway");
                         }

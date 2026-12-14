@@ -166,6 +166,9 @@ pub(crate) enum Handoff {
     Lost,
     /// The workload stayed stuck on an error, so the node let it go.
     Degraded,
+    /// The scheduler sent the workload back to a node that drained meaning
+    /// to come back (#82).
+    Returned,
 }
 
 /// The token a holder wrote its workload's streams with (#74).
@@ -388,7 +391,7 @@ pub(crate) struct Metrics {
     draining: AtomicBool,
     leases_held: AtomicI64,
     claims: [AtomicU64; 3],
-    handoffs: [AtomicU64; 3],
+    handoffs: [AtomicU64; 4],
     holds: [AtomicU64; 2],
     needs_operator: [AtomicU64; REASONS.len()],
     degraded: [AtomicU64; CLASSES.len()],
