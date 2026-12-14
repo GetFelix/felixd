@@ -31,6 +31,13 @@
 //! - `abi-revision=N`: the node implements, and says it implements, the
 //!   determinism ABI a build at revision N would, so a test can run nodes of
 //!   two ABIs from one build (#62).
+//! - `serve-no-effects=1`: the node says its executor performs no effect
+//!   kind, so it claims no workload that binds one and no other node waits
+//!   on it for one (#71).
+//! - `claim-any-effects=1`: the node claims a workload whatever effect kinds
+//!   it binds, as a build from before nodes said what they perform did, and
+//!   its executor answers a request of a kind it does not perform as not
+//!   served.
 //! - `crash-after-append-sent=N`: abort once the Nth output append has been
 //!   sent, before its answer is acted on. The write may have landed.
 //! - `append-prefix=N`: send only the first half (at least one record) of the
@@ -127,6 +134,7 @@
 //! crate turns it on for its own tests through a dev-dependency, so a binary
 //! built with `cargo build` or `cargo install` ignores `FELIXD_FAULTS`.
 
+use std::collections::BTreeSet;
 #[cfg(feature = "faults")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -313,6 +321,24 @@ pub(crate) fn abi() -> String {
         ),
         None => own,
     }
+}
+
+/// The effect kinds this node says its executor performs: its build's, or
+/// none with `serve-no-effects=1`.
+pub(crate) fn serves() -> BTreeSet<String> {
+    if fault("serve-no-effects").is_some_and(|on| on != 0) {
+        return BTreeSet::new();
+    }
+    crate::executor::SERVED
+        .iter()
+        .map(|kind| (*kind).to_owned())
+        .collect()
+}
+
+/// Whether the node claims a workload whatever effect kinds it binds
+/// (`claim-any-effects=1`).
+pub(crate) fn claims_any_effects() -> bool {
+    fault("claim-any-effects").is_some_and(|on| on != 0)
 }
 
 pub(crate) async fn before_effect() {

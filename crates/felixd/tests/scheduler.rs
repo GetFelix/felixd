@@ -157,6 +157,7 @@ async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
 async fn fake_fact(t: &TestFelix, node: &str) {
     let fact = NodeFact {
         abi: None,
+        serves: Default::default(),
         node: node.into(),
         every_ms: 3_600_000,
         max_workloads: 64,
@@ -186,6 +187,7 @@ impl Drop for FakeEntry {
 async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
     let info = NodeInfo {
         abi: None,
+        serves: Default::default(),
         version: "0.0.0".into(),
         max_workloads: 64,
         held,
@@ -1208,6 +1210,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     // Past the forget window, with the stale node's facts landing all along.
     let stale = NodeFact {
         abi: None,
+        serves: Default::default(),
         node: "g11-0stale".into(),
         every_ms: u64::try_from(FACTS_EVERY.as_millis()).unwrap(),
         max_workloads: 64,

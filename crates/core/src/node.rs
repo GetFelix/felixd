@@ -1,6 +1,8 @@
 //! The values in the `nodes` cache, a live agent, and the `drains` cache, a
 //! node an operator is draining.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::DecodeError;
@@ -37,6 +39,11 @@ pub struct NodeInfo {
     /// before it, which waits on no workload pinned to an ABI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<String>,
+    /// The effect kinds its executor performs (#71). Left out by a build
+    /// before it, and when there are none; such a node is waited on for no
+    /// workload that binds an effect kind.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub serves: BTreeSet<String>,
 }
 
 impl NodeInfo {
@@ -48,9 +55,12 @@ impl NodeInfo {
     }
 
     /// Whether the node would claim one more workload now that is pinned to
-    /// `abi`, or to none: it takes work, and its build implements that ABI.
-    pub fn takes(&self, abi: Option<&str>) -> bool {
-        self.takes_work() && abi.is_none_or(|abi| self.abi.as_deref() == Some(abi))
+    /// `abi`, or to none, and binds the effect kinds `bound`: it takes work,
+    /// its build implements that ABI and its executor performs every kind.
+    pub fn takes(&self, abi: Option<&str>, bound: &BTreeSet<String>) -> bool {
+        self.takes_work()
+            && abi.is_none_or(|abi| self.abi.as_deref() == Some(abi))
+            && bound.is_subset(&self.serves)
     }
 
     pub fn encode(&self) -> Vec<u8> {

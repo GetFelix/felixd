@@ -18,7 +18,8 @@ use felixd_core::status::State;
 /// READ_TO: the next scheduler offset its latest fact says it has not read,
 /// and READING: whether it has read that assignment, by its facts. A workload
 /// pinned to a determinism ABI says so below the table, and whether any node
-/// that is up implements it.
+/// that is up implements it, and one that binds an effect kind no node that
+/// is up performs names the kind.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -126,6 +127,27 @@ pub(crate) fn render(report: &Report) -> String {
                     w.id
                 )
             });
+        }
+        // A node up whose executor lacks a kind never claims it (#71).
+        let unserved: Vec<&str> = w
+            .bound
+            .iter()
+            .filter(|kind| {
+                !report.nodes.iter().any(|n| {
+                    n.up && n
+                        .info
+                        .as_ref()
+                        .is_some_and(|info| info.serves.contains(*kind))
+                })
+            })
+            .map(String::as_str)
+            .collect();
+        if !unserved.is_empty() {
+            details.push(format!(
+                "{}: binds effect kind {}, which no node that is up performs",
+                w.id,
+                unserved.join(", ")
+            ));
         }
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));

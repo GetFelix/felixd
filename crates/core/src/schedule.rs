@@ -86,6 +86,11 @@ pub struct NodeFact {
     /// pinned to an ABI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<String>,
+    /// The effect kinds the node's executor performs (#71). A fact from a
+    /// build before it names none, and that node, like one whose executor
+    /// performs none, is given no workload that binds an effect kind.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub serves: BTreeSet<String>,
 }
 
 /// What a node's claim on a workload names: the `sys.specs` offset of the
@@ -104,7 +109,8 @@ fn is_zero(n: &u64) -> bool {
 /// `max_workloads` workloads with the longest ids. Ids are `a-z`, `0-9` and
 /// `-`, so each costs its length, two quotes and a comma in `holding`, and
 /// as much again with a colon and the largest [`HeldClaim`] in `held_at`.
-pub fn worst_fact_bytes(node: &str, max_workloads: usize) -> usize {
+/// `serves` is the effect kinds the node's executor performs.
+pub fn worst_fact_bytes(node: &str, max_workloads: usize, serves: &BTreeSet<String>) -> usize {
     let bare = NodeFact {
         node: node.to_owned(),
         every_ms: u64::MAX,
@@ -118,6 +124,7 @@ pub fn worst_fact_bytes(node: &str, max_workloads: usize) -> usize {
         assignments: Some(u64::MAX),
         held_at: BTreeMap::new(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
+        serves: serves.clone(),
     };
     let claim = HeldClaim {
         spec: u64::MAX,
@@ -131,8 +138,12 @@ pub fn worst_fact_bytes(node: &str, max_workloads: usize) -> usize {
 
 /// Checks that a node's fact always fits in one record, so a node is never
 /// left unheard because of what it holds.
-pub fn check_fact_fits(node: &str, max_workloads: usize) -> Result<(), FactTooLarge> {
-    let worst = worst_fact_bytes(node, max_workloads);
+pub fn check_fact_fits(
+    node: &str,
+    max_workloads: usize,
+    serves: &BTreeSet<String>,
+) -> Result<(), FactTooLarge> {
+    let worst = worst_fact_bytes(node, max_workloads, serves);
     if worst > crate::MAX_WRITE_BYTES {
         return Err(FactTooLarge { worst });
     }
@@ -273,6 +284,12 @@ pub struct Scheduler {
     /// a scheduler that has stepped no pin snapshots as it did before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pinned: BTreeMap<String, String>,
+    /// The effect kinds each wanted workload binds, for those that bind
+    /// any (#71). Such a workload goes only to a node whose facts say its
+    /// executor performs every one. Left out of a snapshot when empty, as
+    /// `pinned` is.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    bound: BTreeMap<String, BTreeSet<String>>,
     /// By node, what it held when it drained meaning to come back, and has
     /// not been given back yet (#82). Left out of a snapshot when empty, as
     /// `returning` is, so a scheduler with no return under way snapshots as
@@ -295,21 +312,27 @@ struct Heard {
     blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     abi: Option<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    serves: BTreeSet<String>,
 }
 
-/// A node that takes work, how much, what it holds already, and the
-/// determinism ABI it implements.
+/// A node that takes work, how much, what it holds already, the
+/// determinism ABI it implements and the effect kinds it performs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Taker {
     max_workloads: usize,
     holding: BTreeSet<String>,
     abi: Option<String>,
+    serves: BTreeSet<String>,
 }
 
 impl Taker {
-    /// Whether it may run a workload pinned to `pin`, or to none.
-    fn runs(&self, pin: Option<&String>) -> bool {
+    /// Whether it may run a workload pinned to `pin`, or to none, that
+    /// binds the effect kinds `bound`, or none: its build implements the
+    /// pin and its executor performs every kind.
+    fn runs(&self, pin: Option<&String>, bound: Option<&BTreeSet<String>>) -> bool {
         pin.is_none_or(|pin| self.abi.as_ref() == Some(pin))
+            && bound.is_none_or(|kinds| kinds.is_subset(&self.serves))
     }
 }
 
@@ -352,6 +375,13 @@ impl Scheduler {
                         None => self.pinned.remove(&record.id),
                     };
                     wanted_changed |= pinned.as_ref() != self.pinned.get(&record.id);
+                    let kinds = Some(record.spec.effects.kinds)
+                        .filter(|kinds| running && !kinds.is_empty());
+                    let bound = match kinds {
+                        Some(kinds) => self.bound.insert(record.id.clone(), kinds),
+                        None => self.bound.remove(&record.id),
+                    };
+                    wanted_changed |= bound.as_ref() != self.bound.get(&record.id);
                     wanted_changed |= if running {
                         self.wanted.insert(record.id)
                     } else {
@@ -380,6 +410,7 @@ impl Scheduler {
                     draining: fact.draining,
                     blocked: fact.blocked,
                     abi: fact.abi,
+                    serves: fact.serves,
                 };
                 self.nodes.insert(fact.node, heard);
                 self.forget_silent();
@@ -536,6 +567,7 @@ impl Scheduler {
                     max_workloads: h.max_workloads,
                     holding: h.holding.clone(),
                     abi: h.abi.clone(),
+                    serves: h.serves.clone(),
                 };
                 (node.clone(), taker)
             })
@@ -545,8 +577,9 @@ impl Scheduler {
     /// Drops the assignments of workloads that no longer run, and assigns each
     /// workload with none, or with a node that takes no work, to the least
     /// loaded taker with room, the lowest id first. A workload pinned to a
-    /// determinism ABI counts only takers that implement it, and loses an
-    /// assignment to one that does not. A node's load is every
+    /// determinism ABI counts only takers that implement it, and one that
+    /// binds effect kinds only takers that perform every one; each loses an
+    /// assignment to a taker that does not. A node's load is every
     /// workload assigned to it or held by it, so workloads it took by first
     /// claim wins count. A node over its room loses assignments it does not
     /// hold, the highest ids first, until it fits. Nothing else is moved off a
@@ -593,11 +626,13 @@ impl Scheduler {
                 continue;
             }
             let pin = self.pinned.get(workload);
+            let bound = self.bound.get(workload);
             let current = self.assigned.get(workload);
-            if current.is_some_and(|node| takers.get(node).is_some_and(|t| t.runs(pin))) {
+            if current.is_some_and(|node| takers.get(node).is_some_and(|t| t.runs(pin, bound))) {
                 continue;
             }
-            // On a taker of another ABI, which never claims it.
+            // On a taker of another ABI, or whose executor lacks a kind it
+            // binds, which never claims it.
             let misplaced = current.is_some_and(|node| takers.contains_key(node));
             if misplaced
                 && let Some(node) = self.assigned.remove(workload)
@@ -608,7 +643,9 @@ impl Scheduler {
             }
             let pick = load
                 .iter()
-                .filter(|&(&node, &l)| l < takers[node].max_workloads && takers[node].runs(pin))
+                .filter(|&(&node, &l)| {
+                    l < takers[node].max_workloads && takers[node].runs(pin, bound)
+                })
                 .min_by_key(|&(&node, &l)| (l, node))
                 .map(|(&node, _)| node);
             let Some(node) = pick else {
@@ -658,11 +695,12 @@ impl Scheduler {
                 continue;
             };
             // A node back on a build of another ABI gets nothing pinned to
-            // the one it left (#62).
+            // the one it left (#62), nor one back on a build whose executor
+            // lacks a kind a workload binds (#71).
             to.retain(|w| {
                 self.wanted.contains(w)
                     && !self.declared.contains_key(w)
-                    && taker.runs(self.pinned.get(w))
+                    && taker.runs(self.pinned.get(w), self.bound.get(w))
             });
             let back: Vec<String> = to
                 .iter()
@@ -813,7 +851,8 @@ impl Scheduler {
     /// whose members all run where it says or sit on takers is left alone.
     /// The placement of a group no longer complete is withdrawn. A member
     /// pinned to a determinism ABI is placed only on a taker that implements
-    /// it.
+    /// it, and one that binds effect kinds only on a taker that performs
+    /// them.
     fn place_groups(
         &mut self,
         takers: &BTreeMap<String, Taker>,
@@ -858,7 +897,9 @@ impl Scheduler {
             if let Some(current) = current
                 && current.iter().all(|(m, n)| {
                     running.get(m) == Some(n)
-                        || takers.get(n).is_some_and(|t| t.runs(self.pinned.get(m)))
+                        || takers
+                            .get(n)
+                            .is_some_and(|t| t.runs(self.pinned.get(m), self.bound.get(m)))
                 })
             {
                 continue;
@@ -871,9 +912,12 @@ impl Scheduler {
             let mut fits = true;
             for member in group.members.iter().filter(|m| !running.contains_key(*m)) {
                 let pin = self.pinned.get(member);
+                let bound = self.bound.get(member);
                 let pick = trial
                     .iter()
-                    .filter(|&(node, &l)| l < takers[node].max_workloads && takers[node].runs(pin))
+                    .filter(|&(node, &l)| {
+                        l < takers[node].max_workloads && takers[node].runs(pin, bound)
+                    })
                     .min_by_key(|&(node, &l)| (l, node))
                     .map(|(node, _)| node.clone());
                 let Some(node) = pick else {
