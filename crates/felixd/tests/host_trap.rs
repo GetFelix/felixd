@@ -1,6 +1,7 @@
 //! A step that traps in a way that can depend on the host, a stack overflow,
 //! is tried once more after another node has had the chance to take it (#98).
-//! A second trap at the same step fails the workload as poison.
+//! A second trap at the same step fails the workload as poison, and so does
+//! the first while a node that is up reads records below level 1 (#65).
 //!
 //! Needs a Felix broker; see `common`.
 
@@ -8,9 +9,12 @@ mod common;
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use common::{ID, INPUT, LEASE_TTL, OUTPUT, assert_uninterrupted, eventually, test_felix};
 use felixd_agent::ps::ps;
 use felixd_core::class::ErrorClass;
+use felixd_core::names;
+use felixd_core::node::NodeInfo;
 use felixd_core::output::{self, Record};
 use felixd_core::status::State;
 
@@ -130,5 +134,59 @@ async fn a_second_host_trap_at_the_same_step_fails_the_workload() {
     assert_eq!(traps.len(), 1, "{traps:?}");
     assert_eq!((traps[0].1, traps[0].2.as_str()), (step, "first"));
     assert_eq!(t.outputs(OUTPUT).await.len(), 1);
+    drop(first);
+}
+
+/// While a node that is up reads records below level 1, as one from before
+/// levels would, a host trap is not recorded: that node may refuse the
+/// record. The workload fails as poison at the first trap, naming the node,
+/// as it did before the retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_trap_is_not_retried_while_a_node_reads_below_its_level() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("counter", &[]).await;
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    let step = t.read_all(INPUT).await[2].0;
+    let record = t.spec().await.record.expect("a spec record");
+    // A node from before levels, as its entry reads, in before the one that
+    // traps starts.
+    let old = NodeInfo {
+        version: "0.0.9".into(),
+        max_workloads: 0,
+        held: 0,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        abi: None,
+        serves: Default::default(),
+        labels: Default::default(),
+        reads: 0,
+    };
+    t.felix
+        .cache_put(names::NODES, "old", Bytes::from(old.encode()))
+        .await
+        .unwrap();
+    let first = t.start_node_with_args(
+        "first",
+        &format!("host-trap-at={step}"),
+        LEASE_TTL,
+        &["--degraded-backoff-ms", "600000"],
+    );
+
+    let detail = t.failure().await;
+    assert!(detail.contains(&format!("step {step} trapped")), "{detail}");
+    assert!(
+        detail.contains(
+            "not tried on another node while node old (0.0.9) reads below record level 1"
+        ),
+        "{detail}"
+    );
+    let failure = t.recorded_failure().await.expect("a failure");
+    assert_eq!(failure.class, ErrorClass::Poison);
+    assert!(
+        host_traps(&t, record).await.is_empty(),
+        "no host trap record"
+    );
+    t.felix.cache_delete(names::NODES, "old").await.unwrap();
     drop(first);
 }

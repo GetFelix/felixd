@@ -2089,9 +2089,12 @@ and `felixd ps` names such nodes ([records.md](records.md#record-levels)).
 Level 1 covers what so far said "upgrade every node first": groups, ABI pins,
 effect bindings and skipped inputs. Level 2 adds node labels (#100). Built
 too: admission's module says its level in each decision, and `felixd run`
-refuses a spec that needs more before it asks. Not built: holding back the
-records the agent itself writes (a host trap record, a held request) by
-level.
+refuses a spec that needs more before it asks. Built too: a holder writes
+a host trap record only while every node that is up reads level 1, since a
+node from before levels may refuse it; while one is up, the trap fails the
+workload as poison, as it did before the retry. A held request needs no
+check of its own: only a spec that binds effects writes one, and that spec
+needs level 1 already.
 
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every

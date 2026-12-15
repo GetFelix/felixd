@@ -249,7 +249,9 @@ How readers treat it:
   record, until the next holder's claim. `felixd_degraded_total{class="poison"}` counts the release.
 - A build from before kind 11 refuses it. A node of that build that claims the workload while the
   record is last fails it as poison, which is what that build does with the trap anyway. A workload
-  reading the stream needs an operator. There is no switch to stop the record being written.
+  reading the stream needs an operator. So a holder writes it only while every node that is up reads
+  record level 1 or more (#65). While one reads below, as a build from before levels does, the
+  holder fails the workload as poison at the first trap and names that node.
 
 A rejection says the workload's `step` returned `reject` for an input and carried on. It continues with:
 
