@@ -1444,3 +1444,219 @@ fn a_scheduler_that_has_stepped_no_binding_snapshots_as_before() {
     let state = serde_json::to_string(&f.s).unwrap();
     assert!(state.contains("bound"), "{state}");
 }
+
+/// A fact of `node` with room for `room`, holding `ids`. It appends a fact
+/// every tick period, so it is not silent between ticks.
+fn sized(node: &str, room: usize, ids: &[&str]) -> NodeFact {
+    NodeFact {
+        max_workloads: room,
+        every_ms: TABLE_EVERY_MICROS / 1000,
+        ..holding(node, ids)
+    }
+}
+
+/// A table with `returning` among its assignments.
+fn table_moving(specs: u64, assignments: &[(&str, &str)], returning: &[&str]) -> Record {
+    let mut t = table(specs, assignments);
+    if let Change::Table { returning: r, .. } = &mut t.change {
+        r.extend(returning.iter().map(|w| w.to_string()));
+    }
+    t
+}
+
+impl Feed {
+    /// Steps `facts` just before the next tick, so no node is silent at it,
+    /// then `at_tick` at the tick, and returns what the tick wrote.
+    fn tick(&mut self, n: u64, facts: &[NodeFact], at_tick: NodeFact) -> Vec<Record> {
+        for fact in facts {
+            assert_eq!(self.fact(n * TABLE_EVERY_MICROS - 1, fact.clone()), vec![]);
+        }
+        self.fact(n * TABLE_EVERY_MICROS, at_tick)
+    }
+}
+
+#[test]
+fn a_tick_moves_running_workloads_to_an_empty_node() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, sized("a", 4, &[]));
+    for w in ["w1", "w2", "w3", "w4"] {
+        assert_eq!(f.run(1, w), vec![f.assign(w, Some("a"))]);
+    }
+    // a holds three; w4 it has not claimed yet. b joins with room.
+    f.fact(2, sized("a", 4, &["w1", "w2", "w3"]));
+    assert_eq!(f.fact(3, sized("b", 4, &[])), vec![]);
+    // At the tick the highest ids move: w4, not held, by a plain
+    // assignment, and w3, held, by a return that asks a to let it go.
+    let out = f.tick(1, &[sized("b", 4, &[])], sized("a", 4, &["w1", "w2", "w3"]));
+    let after = [("w1", "a"), ("w2", "a"), ("w3", "b"), ("w4", "b")];
+    assert_eq!(out, vec![table_moving(4, &after, &["w3"])]);
+    // Two each: nothing more moves at the next tick.
+    let out = f.tick(
+        2,
+        &[sized("b", 4, &["w4"])],
+        sized("a", 4, &["w1", "w2", "w3"]),
+    );
+    assert_eq!(out, vec![table_moving(4, &after, &["w3"])]);
+    // Once b holds w3, a plain assignment ends the move.
+    assert_eq!(
+        f.fact(2 * TABLE_EVERY_MICROS + 1, sized("b", 4, &["w3", "w4"])),
+        vec![f.assign("w3", Some("b"))]
+    );
+    assert!(f.s.returning().is_empty());
+}
+
+#[test]
+fn nodes_one_apart_are_left_alone() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, sized("a", 4, &[]));
+    for w in ["w1", "w2", "w3"] {
+        f.run(1, w);
+    }
+    f.fact(2, sized("a", 4, &["w1", "w2", "w3"]));
+    f.fact(3, sized("b", 4, &[]));
+    let out = f.tick(1, &[sized("b", 4, &[])], sized("a", 4, &["w1", "w2", "w3"]));
+    let after = [("w1", "a"), ("w2", "a"), ("w3", "b")];
+    assert_eq!(out, vec![table_moving(3, &after, &["w3"])]);
+    // a two, b one: a move would only swap them.
+    f.fact(TABLE_EVERY_MICROS + 1, sized("b", 4, &["w3"]));
+    let out = f.tick(2, &[sized("b", 4, &["w3"])], sized("a", 4, &["w1", "w2"]));
+    assert_eq!(out, vec![table(3, &after)]);
+}
+
+#[test]
+fn a_tick_moves_at_most_its_share_and_counts_moves_under_way() {
+    let ids: Vec<String> = (1..=10).map(|i| format!("w{i:02}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, sized("a", 16, &[]));
+    for w in &ids {
+        f.run(1, w);
+    }
+    f.fact(2, sized("a", 16, &ids));
+    f.fact(3, sized("b", 16, &[]));
+    f.tick(1, &[sized("b", 16, &[])], sized("a", 16, &ids));
+    let moving: BTreeSet<&str> = ["w07", "w08", "w09", "w10"].into();
+    assert_eq!(MOVES_PER_TICK, moving.len());
+    assert_eq!(
+        f.s.returning()
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        moving
+    );
+    // a has not let go of any yet. They count as b's, so the next tick
+    // moves one more to make five each, not four more.
+    f.tick(2, &[sized("b", 16, &[])], sized("a", 16, &ids));
+    assert_eq!(f.s.returning().len(), 5);
+    assert_eq!(f.s.assignments()["w06"], "b");
+    assert_eq!(f.s.assignments()["w05"], "a");
+}
+
+#[test]
+fn a_move_goes_only_where_the_workload_may_run() {
+    let mut f = Feed::hearing(&[]);
+    let of_x = |ids: &[&str]| NodeFact {
+        abi: Some("x".into()),
+        ..sized("a", 4, ids)
+    };
+    f.fact(0, of_x(&[]));
+    f.run(1, "w1");
+    f.run(1, "w2");
+    f.pin(1, "w3", None, Some("x"));
+    f.fact(2, of_x(&["w1", "w2", "w3"]));
+    f.fact(3, sized("b", 4, &[]));
+    // b's build implements no ABI, so w3 stays and w2 moves instead.
+    f.tick(1, &[sized("b", 4, &[])], of_x(&["w1", "w2", "w3"]));
+    assert_eq!(f.s.assignments()["w3"], "a");
+    assert_eq!(f.s.assignments()["w2"], "b");
+    assert_eq!(f.s.returning().len(), 1);
+}
+
+#[test]
+fn nodes_of_different_room_are_evened_out_for_their_room() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, sized("a", 2, &[]));
+    f.fact(0, sized("b", 8, &[]));
+    for w in ["w1", "w2", "w3", "w4"] {
+        f.run(1, w);
+    }
+    assert_eq!(f.s.assignments()["w1"], "a");
+    assert_eq!(f.s.assignments()["w2"], "b");
+    assert_eq!(f.s.assignments()["w3"], "a");
+    assert_eq!(f.s.assignments()["w4"], "b");
+    f.fact(2, sized("a", 2, &["w1", "w3"]));
+    f.fact(2, sized("b", 8, &["w2", "w4"]));
+    // a is full and b a quarter full: one moves, leaving a half full and b
+    // three eighths full.
+    f.tick(
+        1,
+        &[sized("b", 8, &["w2", "w4"])],
+        sized("a", 2, &["w1", "w3"]),
+    );
+    assert_eq!(f.s.assignments()["w3"], "b");
+    assert_eq!(f.s.assignments()["w1"], "a");
+    assert_eq!(f.s.returning().len(), 1);
+}
+
+#[test]
+fn group_members_are_not_moved_by_a_tick() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, sized("a", 4, &[]));
+    let g = pair("g", "m1", "m2");
+    f.run_in(1, "m1", &g);
+    f.run_in(1, "m2", &g);
+    f.run(1, "w1");
+    f.fact(2, sized("a", 4, &["m1", "m2", "w1"]));
+    f.fact(3, sized("b", 4, &[]));
+    f.tick(1, &[sized("b", 4, &[])], sized("a", 4, &["m1", "m2", "w1"]));
+    // Only w1 may move, and it does: a has two, b one.
+    assert_eq!(f.s.assignments()["w1"], "b");
+    assert_eq!(f.s.groups()["g"]["m1"], "a");
+    assert_eq!(f.s.groups()["g"]["m2"], "a");
+}
+
+#[test]
+fn a_workload_waiting_to_go_back_is_not_moved_by_a_tick() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, sized("a", 4, &[]));
+    f.fact(0, sized("c", 4, &[]));
+    f.run(1, "w1");
+    f.run(1, "w9");
+    f.run(1, "w3");
+    // c held w9; it drains meaning to come back, and w9 goes to a.
+    f.fact(2, sized("a", 4, &["w1", "w3"]));
+    f.fact(2, sized("c", 4, &["w9"]));
+    f.fact(
+        3,
+        NodeFact {
+            every_ms: TABLE_EVERY_MICROS / 1000,
+            ..leaving("c", &[])
+        },
+    );
+    assert_eq!(f.s.assignments()["w9"], "a");
+    f.fact(4, sized("a", 4, &["w1", "w9", "w3"]));
+    f.fact(5, sized("b", 4, &[]));
+    f.fact(
+        5,
+        NodeFact {
+            every_ms: TABLE_EVERY_MICROS / 1000,
+            ..leaving("c", &[])
+        },
+    );
+    // a has three and b none: w9, the highest id, stays for c, and
+    // w3 moves.
+    f.tick(
+        1,
+        &[
+            sized("b", 4, &[]),
+            NodeFact {
+                every_ms: TABLE_EVERY_MICROS / 1000,
+                ..leaving("c", &[])
+            },
+        ],
+        sized("a", 4, &["w1", "w9", "w3"]),
+    );
+    assert_eq!(f.s.assignments()["w3"], "b");
+    assert_eq!(f.s.assignments()["w9"], "a");
+    assert_eq!(f.s.assignments()["w1"], "a");
+}
