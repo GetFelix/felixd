@@ -469,7 +469,9 @@ it performs it, and the response after. On a claim it reads the stream for the r
 answered and those started and not answered, and answers each of the second `unknown`: its executor
 was lost and may have acted. Then it reads the output stream from the oldest record Felix holds and
 performs every request with no start, in the order they were written, so a request is performed at
-most once.
+most once. A kind safe to perform again, `felixd:time/now@0.1.0`, gets no start: one whose executor
+was lost before its response has neither, and the next executor performs it again and answers it as
+usual. A start an older build wrote for one is still answered `unknown`.
 
 ## Dead letters
 

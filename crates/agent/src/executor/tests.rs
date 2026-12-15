@@ -56,3 +56,10 @@ fn how_far_the_executor_has_answered_only_goes_up() {
     answered.reach(9);
     assert_eq!(seen.below(), 9);
 }
+
+#[test]
+fn now_is_safe_to_perform_again_and_nothing_else_is() {
+    assert!(retry_safe(NOW));
+    assert!(!retry_safe("felixd:http/fetch@0.1.0"));
+    assert!(RETRY_SAFE.iter().all(|kind| SERVED.contains(kind)));
+}
