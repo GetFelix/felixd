@@ -2087,9 +2087,11 @@ ignore, and says it in its `nodes` entry. `felixd run`, the one writer of
 specs, refuses a spec that needs a level some node that is up reads below,
 and `felixd ps` names such nodes ([records.md](records.md#record-levels)).
 Level 1 covers what so far said "upgrade every node first": groups, ABI pins,
-effect bindings and skipped inputs. Level 2 adds node labels (#100). Not
-built: holding back the records the agent itself writes (a host trap record,
-a held request) by level, and checking admission's own module.
+effect bindings and skipped inputs. Level 2 adds node labels (#100). Built
+too: admission's module says its level in each decision, and `felixd run`
+refuses a spec that needs more before it asks. Not built: holding back the
+records the agent itself writes (a host trap record, a held request) by
+level.
 
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every

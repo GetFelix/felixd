@@ -474,8 +474,12 @@ From record level 1 (#65), `felixd run` checks this for the features below: it r
 with node labels, a group, an ABI pin, effect bindings or skipped inputs while a node that is up
 reads a lower record level than the spec needs, and names those nodes. A node from before levels reads level 0.
 `felixd ps` names each such node under the nodes table. A node that is down is not counted, so
-upgrade it before it comes back. Admission's module is a workload, not a node, so upgrade it by
-hand as before ([records.md](records.md#record-levels)).
+upgrade it before it comes back. Admission's module is a workload, not a node: it says its level in
+each decision, and `felixd run` refuses a spec that needs more than admission's latest decision
+says, before it asks. Upgrade admission's module with `felixd run --id admission --upgrade-at`; the
+check counts it once it has decided a request, so the first one after the upgrade is checked only
+against the spec admission accepts ([records.md](records.md#record-levels)). A module from before
+levels said none and is taken to read level 1.
 
 Upgrade every node before you skip an input with `felixd run --skip` (#98). An older node reads
 the spec without its `skips`, steps the poison input again and fails the workload again under the
