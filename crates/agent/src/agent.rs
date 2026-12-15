@@ -17,8 +17,9 @@ use anyhow::Result;
 use bytes::Bytes;
 use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
+use felixd_core::labels::{self, Labels};
 use felixd_core::lease::{LeaseTiming, MIN_TTL};
-use felixd_core::node::{self, NodeInfo};
+use felixd_core::node::{self, Needs, NodeInfo};
 use felixd_core::output::Abi;
 use felixd_core::placement::{
     Assigned, AssignedTo, Assignee, Authority, FirstClaimWins, GroupHold, GroupPlaced, Placement,
@@ -139,6 +140,9 @@ pub struct AgentConfig {
     /// projector writes `sys.specs` with. The node's own token when left
     /// out. A node runs admission only with a control plane token too.
     pub admission_token: Option<TokenSource>,
+    /// The labels an operator gives this node, such as its failure domain
+    /// (#100). The node adds its instruction set as `arch`.
+    pub labels: Labels,
 }
 
 /// Admission's credential on a node that holds it: what admission's
@@ -188,23 +192,9 @@ struct Node {
     /// The effect kinds its executor performs (#71). It runs no workload
     /// that binds another.
     serves: BTreeSet<String>,
-}
-
-/// What a workload needs of the node that runs it: the determinism ABI it
-/// is pinned to, if any (#62), and the effect kinds it binds (#71).
-#[derive(Clone, Copy)]
-struct Needs<'a> {
-    abi: Option<&'a str>,
-    bound: &'a BTreeSet<String>,
-}
-
-impl<'a> Needs<'a> {
-    fn of(spec: &'a WorkloadSpec) -> Self {
-        Needs {
-            abi: spec.abi.as_deref(),
-            bound: &spec.effects.kinds,
-        }
-    }
+    /// Its labels, its instruction set among them (#100). It runs no
+    /// workload whose spec lists a label it lacks.
+    labels: Labels,
 }
 
 /// What this node says about itself in its facts and `nodes` entry.
@@ -395,6 +385,8 @@ impl Standing {
             returning: draining && self.returning.load(Ordering::SeqCst),
             abi: Some(faults::abi()),
             serves: faults::serves(),
+            // Set by the caller, which knows the node's labels.
+            labels: Labels::new(),
         }
     }
 }
@@ -481,10 +473,12 @@ struct Task {
 
 /// Refuses a configuration the node cannot run with.
 fn check(config: &AgentConfig) -> Result<()> {
+    labels::validate_given(&config.labels)?;
     felixd_core::schedule::check_fact_fits(
         &config.node_id,
         config.placement.max_workloads,
         &faults::serves(),
+        &labels::of_node(&config.labels),
     )?;
     anyhow::ensure!(
         config.lease.ttl >= MIN_TTL,
@@ -561,11 +555,13 @@ pub async fn run(
         let_go: std::sync::Mutex::new(HashMap::new()),
         abi: faults::abi(),
         serves: faults::serves(),
+        labels: labels::of_node(&config.labels),
     });
     tracing::info!(
         node = %node.node_id,
         abi = %node.abi,
         serves = ?node.serves,
+        labels = ?node.labels,
         "agent started"
     );
     let presence = tokio::spawn({
@@ -763,6 +759,7 @@ async fn announce(node: Arc<Node>) {
             assignments: node.assignments.read_to(),
             abi: Some(node.abi.clone()),
             serves: node.serves.clone(),
+            labels: node.labels.clone(),
             reads: node::READS,
         };
         let put = node
@@ -826,6 +823,7 @@ async fn write_facts(node: Arc<Node>) {
             &node.held,
         );
         fact.assignments = node.assignments.read_to();
+        fact.labels = node.labels.clone();
         fact
     };
     let landed = || node.standing.facts_due_from(tokio::time::Instant::now());
@@ -1034,6 +1032,20 @@ fn apply(
             );
         }
         served
+    });
+    // Nor one whose spec lists a label this node lacks: the operator placed
+    // it on nodes that have them (#100).
+    let wanted = wanted.filter(|spec| {
+        let placed = spec.placed_on(&node.labels);
+        if !placed {
+            tracing::info!(
+                workload = %id,
+                on = ?spec.on,
+                labels = ?node.labels,
+                "leaving a workload placed on labels this node lacks to nodes that have them"
+            );
+        }
+        placed
     });
     if let Some(task) = tasks.get(&id) {
         // A changed spec restarts the task, which resumes under it.
@@ -1713,7 +1725,7 @@ impl Node {
             return Assignee::Unavailable;
         }
         match NodeInfo::decode(&found.value) {
-            Ok(info) if info.takes(needs.abi, needs.bound) => Assignee::Coming,
+            Ok(info) if info.takes(needs) => Assignee::Coming,
             Ok(_) => Assignee::Unavailable,
             Err(_) => Assignee::Unreadable,
         }
@@ -1724,8 +1736,8 @@ impl Node {
     /// another node at a tick to even out load (#100), and returns the
     /// offset of the record that does. Only while the scheduler is healthy,
     /// that node's `nodes` entry says it takes work, of the workload's ABI
-    /// where it is pinned to one (#62) and performing the effect kinds it
-    /// binds (#71), and this node has not
+    /// where it is pinned to one (#62), performing the effect kinds it
+    /// binds (#71) and with every label its spec lists (#100), and this node has not
     /// let the workload go for that record already. A group member is never
     /// sent back: a group moves only whole.
     async fn sent_back(&self, id: &str, needs: Needs<'_>) -> u64 {

@@ -800,6 +800,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         effects: Default::default(),
         skips: Default::default(),
         abi: None,
+        on: Default::default(),
         record: None,
     }
 }

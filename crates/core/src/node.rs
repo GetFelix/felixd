@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::DecodeError;
+use crate::labels::Labels;
+use crate::spec::WorkloadSpec;
 
 /// The `nodes` value format this build writes and reads.
 const FORMAT: u32 = 1;
@@ -18,8 +20,29 @@ const DRAIN_FORMAT: u32 = 1;
 /// at its level or below writes. Level 0 is every build from before levels;
 /// level 1 adds host trap records, held requests, groups, ABI pins, effect
 /// bindings and skipped inputs, the head trim of `.resp` and the `serves`
-/// fact (records.md, Record levels).
-pub const READS: u32 = 1;
+/// fact; level 2 adds node labels and a spec's `on` (records.md, Record
+/// levels).
+pub const READS: u32 = 2;
+
+/// What a workload needs of the node that runs it: the determinism ABI it
+/// is pinned to, if any (#62), the effect kinds it binds (#71) and the
+/// labels its spec lists (#100).
+#[derive(Clone, Copy, Debug)]
+pub struct Needs<'a> {
+    pub abi: Option<&'a str>,
+    pub bound: &'a BTreeSet<String>,
+    pub on: &'a Labels,
+}
+
+impl<'a> Needs<'a> {
+    pub fn of(spec: &'a WorkloadSpec) -> Self {
+        Needs {
+            abi: spec.abi.as_deref(),
+            bound: &spec.effects.kinds,
+            on: &spec.on,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeInfo {
@@ -53,6 +76,11 @@ pub struct NodeInfo {
     /// workload that binds an effect kind.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub serves: BTreeSet<String>,
+    /// Its labels, its instruction set among them (#100). Left out by a
+    /// build before them; such a node is waited on for no workload whose
+    /// spec lists labels.
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    pub labels: Labels,
     /// The record level its build reads ([`READS`]). Left out by a build
     /// from before levels, which reads level 0.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -91,13 +119,15 @@ impl NodeInfo {
         self.held < self.max_workloads && self.draining.is_none() && !self.blocked
     }
 
-    /// Whether the node would claim one more workload now that is pinned to
-    /// `abi`, or to none, and binds the effect kinds `bound`: it takes work,
-    /// its build implements that ABI and its executor performs every kind.
-    pub fn takes(&self, abi: Option<&str>, bound: &BTreeSet<String>) -> bool {
+    /// Whether the node would claim one more workload now that needs
+    /// `needs`: it takes work, its build implements the ABI the workload is
+    /// pinned to, its executor performs every kind it binds and it has
+    /// every label its spec lists.
+    pub fn takes(&self, needs: Needs<'_>) -> bool {
         self.takes_work()
-            && abi.is_none_or(|abi| self.abi.as_deref() == Some(abi))
-            && bound.is_subset(&self.serves)
+            && needs.abi.is_none_or(|abi| self.abi.as_deref() == Some(abi))
+            && needs.bound.is_subset(&self.serves)
+            && crate::labels::matches(&self.labels, needs.on)
     }
 
     pub fn encode(&self) -> Vec<u8> {

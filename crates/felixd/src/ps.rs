@@ -3,9 +3,10 @@
 use std::fmt::Write;
 
 use felixd_agent::ps::{AssignmentLag, HeldAt, Node, PlacedBy, Reading, Report};
-use felixd_core::node;
 use felixd_core::placement::Authority;
+use felixd_core::spec::LEVELLED;
 use felixd_core::status::State;
+use felixd_core::{labels, node};
 
 /// The report as two tables, workloads then nodes, each followed by the
 /// details that do not fit in a column. While a scheduler runs, the
@@ -150,6 +151,24 @@ pub(crate) fn render(report: &Report) -> String {
                 unserved.join(", ")
             ));
         }
+        if !w.on.is_empty() {
+            // A node up without one of the labels never claims it (#100).
+            let placed = report.nodes.iter().any(|n| {
+                n.up && n
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| labels::matches(&info.labels, &w.on))
+            });
+            let on = labels::show(&w.on);
+            details.push(if placed {
+                format!("{}: placed on nodes labelled {on}", w.id)
+            } else {
+                format!(
+                    "{}: placed on nodes labelled {on}, which no node that is up has",
+                    w.id
+                )
+            });
+        }
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));
         }
@@ -261,13 +280,19 @@ pub(crate) fn render(report: &Report) -> String {
     // (#65).
     for n in &report.nodes {
         if let Some(info) = n.info.as_ref().filter(|i| n.up && i.reads < node::READS) {
+            let fields: Vec<&str> = LEVELLED
+                .iter()
+                .filter(|(level, _)| *level > info.reads)
+                .map(|(_, field)| *field)
+                .collect();
             let _ = writeln!(
                 out,
-                "{}: reads records up to level {}, below this build's {}: a spec with a group, \
-                 an ABI pin, effects or skipped inputs is refused until it is upgraded",
+                "{}: reads records up to level {}, below this build's {}: a spec with {} is \
+                 refused until it is upgraded",
                 n.id,
                 info.reads,
-                node::READS
+                node::READS,
+                either(&fields)
             );
         }
     }
@@ -364,3 +389,12 @@ fn table(out: &mut String, rows: &[Vec<String>]) {
 
 #[cfg(test)]
 mod tests;
+
+/// `a, b or c`.
+fn either(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}

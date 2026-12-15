@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::labels::Labels;
 use crate::spec::{Group, SpecRecord, WorkloadState};
 use crate::{DecodeError, codec, names};
 
@@ -96,6 +97,11 @@ pub struct NodeFact {
     /// performs none, is given no workload that binds an effect kind.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub serves: BTreeSet<String>,
+    /// The node's labels, its instruction set among them (#100). A fact
+    /// from a build before them names none, and that node is given no
+    /// workload whose spec lists labels.
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    pub labels: Labels,
 }
 
 /// What a node's claim on a workload names: the `sys.specs` offset of the
@@ -114,8 +120,14 @@ fn is_zero(n: &u64) -> bool {
 /// `max_workloads` workloads with the longest ids. Ids are `a-z`, `0-9` and
 /// `-`, so each costs its length, two quotes and a comma in `holding`, and
 /// as much again with a colon and the largest [`HeldClaim`] in `held_at`.
-/// `serves` is the effect kinds the node's executor performs.
-pub fn worst_fact_bytes(node: &str, max_workloads: usize, serves: &BTreeSet<String>) -> usize {
+/// `serves` is the effect kinds the node's executor performs and `labels`
+/// its labels.
+pub fn worst_fact_bytes(
+    node: &str,
+    max_workloads: usize,
+    serves: &BTreeSet<String>,
+    labels: &Labels,
+) -> usize {
     let bare = NodeFact {
         node: node.to_owned(),
         every_ms: u64::MAX,
@@ -130,6 +142,7 @@ pub fn worst_fact_bytes(node: &str, max_workloads: usize, serves: &BTreeSet<Stri
         held_at: BTreeMap::new(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         serves: serves.clone(),
+        labels: labels.clone(),
     };
     let claim = HeldClaim {
         spec: u64::MAX,
@@ -147,8 +160,9 @@ pub fn check_fact_fits(
     node: &str,
     max_workloads: usize,
     serves: &BTreeSet<String>,
+    labels: &Labels,
 ) -> Result<(), FactTooLarge> {
-    let worst = worst_fact_bytes(node, max_workloads, serves);
+    let worst = worst_fact_bytes(node, max_workloads, serves, labels);
     if worst > crate::MAX_WRITE_BYTES {
         return Err(FactTooLarge { worst });
     }
@@ -297,6 +311,11 @@ pub struct Scheduler {
     /// `pinned` is.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     bound: BTreeMap<String, BTreeSet<String>>,
+    /// The labels each wanted workload's spec lists, for those that list
+    /// any (#100). Such a workload goes only to a node whose facts carry
+    /// every one. Left out of a snapshot when empty, as `pinned` is.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    on: BTreeMap<String, Labels>,
     /// By node, what it held when it drained meaning to come back, and has
     /// not been given back yet (#82). Left out of a snapshot when empty, as
     /// `returning` is, so a scheduler with no return under way snapshots as
@@ -321,25 +340,36 @@ struct Heard {
     abi: Option<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     serves: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Labels::is_empty")]
+    labels: Labels,
 }
 
 /// A node that takes work, how much, what it holds already, the
-/// determinism ABI it implements and the effect kinds it performs.
+/// determinism ABI it implements, the effect kinds it performs and its
+/// labels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Taker {
     max_workloads: usize,
     holding: BTreeSet<String>,
     abi: Option<String>,
     serves: BTreeSet<String>,
+    labels: Labels,
 }
 
 impl Taker {
     /// Whether it may run a workload pinned to `pin`, or to none, that
-    /// binds the effect kinds `bound`, or none: its build implements the
-    /// pin and its executor performs every kind.
-    fn runs(&self, pin: Option<&String>, bound: Option<&BTreeSet<String>>) -> bool {
+    /// binds the effect kinds `bound`, or none, and lists the labels `on`,
+    /// or none: its build implements the pin, its executor performs every
+    /// kind and it has every label.
+    fn runs(
+        &self,
+        pin: Option<&String>,
+        bound: Option<&BTreeSet<String>>,
+        on: Option<&Labels>,
+    ) -> bool {
         pin.is_none_or(|pin| self.abi.as_ref() == Some(pin))
             && bound.is_none_or(|kinds| kinds.is_subset(&self.serves))
+            && on.is_none_or(|on| crate::labels::matches(&self.labels, on))
     }
 }
 
@@ -389,6 +419,12 @@ impl Scheduler {
                         None => self.bound.remove(&record.id),
                     };
                     wanted_changed |= bound.as_ref() != self.bound.get(&record.id);
+                    let on = Some(record.spec.on).filter(|on| running && !on.is_empty());
+                    let placed = match on {
+                        Some(on) => self.on.insert(record.id.clone(), on),
+                        None => self.on.remove(&record.id),
+                    };
+                    wanted_changed |= placed.as_ref() != self.on.get(&record.id);
                     wanted_changed |= if running {
                         self.wanted.insert(record.id)
                     } else {
@@ -418,6 +454,7 @@ impl Scheduler {
                     blocked: fact.blocked,
                     abi: fact.abi,
                     serves: fact.serves,
+                    labels: fact.labels,
                 };
                 self.nodes.insert(fact.node, heard);
                 self.forget_silent();
@@ -578,6 +615,7 @@ impl Scheduler {
                     holding: h.holding.clone(),
                     abi: h.abi.clone(),
                     serves: h.serves.clone(),
+                    labels: h.labels.clone(),
                 };
                 (node.clone(), taker)
             })
@@ -588,7 +626,8 @@ impl Scheduler {
     /// workload with none, or with a node that takes no work, to the least
     /// loaded taker with room, the lowest id first. A workload pinned to a
     /// determinism ABI counts only takers that implement it, and one that
-    /// binds effect kinds only takers that perform every one; each loses an
+    /// binds effect kinds only takers that perform every one, and one whose
+    /// spec lists labels only takers that have every one; each loses an
     /// assignment to a taker that does not. A node's load is every
     /// workload assigned to it or held by it, so workloads it took by first
     /// claim wins count. A node over its room loses assignments it does not
@@ -652,8 +691,10 @@ impl Scheduler {
             }
             let pin = self.pinned.get(workload);
             let bound = self.bound.get(workload);
+            let on = self.on.get(workload);
             let current = self.assigned.get(workload);
-            if current.is_some_and(|node| takers.get(node).is_some_and(|t| t.runs(pin, bound))) {
+            if current.is_some_and(|node| takers.get(node).is_some_and(|t| t.runs(pin, bound, on)))
+            {
                 continue;
             }
             // On a taker of another ABI, or whose executor lacks a kind it
@@ -669,7 +710,7 @@ impl Scheduler {
             let pick = load
                 .iter()
                 .filter(|&(&node, &l)| {
-                    l < takers[node].max_workloads && takers[node].runs(pin, bound)
+                    l < takers[node].max_workloads && takers[node].runs(pin, bound, on)
                 })
                 .min_by_key(|&(&node, &l)| (l, node))
                 .map(|(&node, _)| node);
@@ -725,7 +766,7 @@ impl Scheduler {
             to.retain(|w| {
                 self.wanted.contains(w)
                     && !self.declared.contains_key(w)
-                    && taker.runs(self.pinned.get(w), self.bound.get(w))
+                    && taker.runs(self.pinned.get(w), self.bound.get(w), self.on.get(w))
             });
             let back: Vec<String> = to
                 .iter()
@@ -870,6 +911,7 @@ impl Scheduler {
             for workload in movable {
                 let pin = self.pinned.get(workload);
                 let bound = self.bound.get(workload);
+                let on = self.on.get(workload);
                 let to = at
                     .keys()
                     .copied()
@@ -878,7 +920,7 @@ impl Scheduler {
                         to != from
                             && t < room_t
                             && (s - 1) * room_t >= (t + 1) * room_s
-                            && takers[to].runs(pin, bound)
+                            && takers[to].runs(pin, bound, on)
                     })
                     .min_by(|a, b| {
                         let (ta, tb) = (
@@ -1039,9 +1081,9 @@ impl Scheduler {
             if let Some(current) = current
                 && current.iter().all(|(m, n)| {
                     running.get(m) == Some(n)
-                        || takers
-                            .get(n)
-                            .is_some_and(|t| t.runs(self.pinned.get(m), self.bound.get(m)))
+                        || takers.get(n).is_some_and(|t| {
+                            t.runs(self.pinned.get(m), self.bound.get(m), self.on.get(m))
+                        })
                 })
             {
                 continue;
@@ -1055,10 +1097,11 @@ impl Scheduler {
             for member in group.members.iter().filter(|m| !running.contains_key(*m)) {
                 let pin = self.pinned.get(member);
                 let bound = self.bound.get(member);
+                let on = self.on.get(member);
                 let pick = trial
                     .iter()
                     .filter(|&(node, &l)| {
-                        l < takers[node].max_workloads && takers[node].runs(pin, bound)
+                        l < takers[node].max_workloads && takers[node].runs(pin, bound, on)
                     })
                     .min_by_key(|&(node, &l)| (l, node))
                     .map(|(node, _)| node.clone());

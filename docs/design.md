@@ -2087,9 +2087,9 @@ ignore, and says it in its `nodes` entry. `felixd run`, the one writer of
 specs, refuses a spec that needs a level some node that is up reads below,
 and `felixd ps` names such nodes ([records.md](records.md#record-levels)).
 Level 1 covers what so far said "upgrade every node first": groups, ABI pins,
-effect bindings and skipped inputs. Not built: holding back the records the
-agent itself writes (a host trap record, a held request) by level, labels,
-and checking admission's own module.
+effect bindings and skipped inputs. Level 2 adds node labels (#100). Not
+built: holding back the records the agent itself writes (a host trap record,
+a held request) by level, and checking admission's own module.
 
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every
@@ -2319,8 +2319,8 @@ claims by first claim wins. That only takes work an assignment meant for
 another node; the lease still picks one owner. It writes no facts, so the
 scheduler never assigns to it.
 
-What is not built yet: labels and the other node facts below, and
-replacing per-workload lease watching with assignments ([Upgrading felixd
+What is not built yet: the node facts below beyond labels ([Node
+labels](#node-labels)), and replacing per-workload lease watching with assignments ([Upgrading felixd
 and scale](#upgrading-felixd-and-scale)). The scheduler moves running
 workloads only at a tick, to even out load ([Rebalancing at a
 tick](#rebalancing-at-a-tick)).
@@ -2661,7 +2661,7 @@ and one assigned but not yet held is assigned again.
   calls for the move back, and takers of one size end at most one apart.
 - Which. The fullest taker gives first, its highest id first, as a taker over
   its room loses the highest ids, to the emptiest taker that may run it (its
-  ABI pin and its effect kinds), the lowest node id on a tie.
+  ABI pin, its effect kinds and its labels), the lowest node id on a tie.
 - What stays. Group members, as a group moves only whole; a workload with no
   assignment, which the scheduler did not place; one already on its way; one
   waiting to go back to a node drained with `--return`; and the scheduler.
@@ -2675,6 +2675,40 @@ workload moves at most once a tick. An agent from before #82 cannot decode a
 `return` and keeps the workload; the scheduler counts it at its target and
 the move never ends, which costs only that count. The TLA model does not
 cover moves.
+
+#### Node labels
+
+Built (#100). An operator labels a node with `felixd agent --label key=value`,
+repeated, such as its failure domain (`zone=b`) or its disk (`disk=ssd`), and
+the node adds its instruction set as `arch`. A spec's `on`, from `felixd run
+--on key=value`, places the workload on nodes that have every label it lists.
+The node says its labels in its facts and its `nodes` entry, so the
+scheduler's view of them replays.
+
+- Matching. Equality on every listed label, nothing more: no sets, no
+  negation and no preference. A spec with no `on` runs anywhere, as before.
+  Spreading a group across failure domains, the use that asks for more, is
+  left for when groups are spread at all.
+- Who decides. Both ways of placing filter on it, as on the ABI pin and the
+  effect kinds: the scheduler assigns the workload only to a taker with the
+  labels, and an agent never claims one whose labels it lacks, by first claim
+  or past the assignment bound. A node waits on no assignee whose entry lacks
+  them.
+- Changing them. A node's labels are its flags, so changing one is a
+  restart. The scheduler reads the new set from the next fact and, at once,
+  not at a tick, takes a workload off a node that no longer has its labels
+  and places it where they are. A new spec record with other labels moves the
+  workload like any spec change.
+- Limits. At most 16 labels a node, `arch` among them, so its fact keeps a
+  bound size. A key is 1 to 63 bytes of `a-z`, `0-9`, `-`, `.` and `/`,
+  starting and ending with a letter or digit; a value is 1 to 63 bytes of
+  letters, digits, `-`, `.` and `_`. `arch` is the node's own and an operator
+  cannot set it.
+- Mixed versions. The spec field needs record level 2, so `felixd run`
+  refuses `--on` while a node that is up reads level 1 or below. A node of an
+  older build that comes back says no labels and is given no labelled
+  workload, and the scheduler, which reads facts, places nothing on it that
+  lists one.
 
 #### Status names what it acts on
 

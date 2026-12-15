@@ -11,6 +11,7 @@ use super::render;
 
 fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
     Workload {
+        on: Default::default(),
         id: id.into(),
         state: Some(state),
         holder,
@@ -40,6 +41,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
         id: id.into(),
         up,
         info: up.then(|| NodeInfo {
+            labels: Default::default(),
             abi: None,
             serves: Default::default(),
             reads: felixd_core::node::READS,
@@ -661,21 +663,65 @@ fn a_node_up_on_an_older_record_level_is_named() {
     let mut gone = node("gone", true, false, 0);
     gone.up = false;
     gone.info.as_mut().unwrap().reads = 0;
+    // One level behind, only what the newest level added is named.
+    let mut last = node("last", true, false, 0);
+    last.info.as_mut().unwrap().reads = 1;
     let report = Report {
         workloads: Vec::new(),
-        nodes: vec![old, gone, node("new", true, false, 0)],
+        nodes: vec![old, gone, last, node("new", true, false, 0)],
         scheduled: false,
         groups: Vec::new(),
     };
     let printed = render(&report);
     assert!(
         printed.contains(&format!(
-            "old: reads records up to level 0, below this build's {}: a spec with a group, an \
-             ABI pin, effects or skipped inputs is refused until it is upgraded\n",
+            "old: reads records up to level 0, below this build's {}: a spec with node labels, \
+             a group, an ABI pin, effect bindings or skipped inputs is refused until it is \
+             upgraded\n",
             felixd_core::node::READS
         )),
         "{printed}"
     );
+    assert!(
+        printed.contains(
+            "last: reads records up to level 1, below this build's 2: a spec with node labels is \
+             refused until it is upgraded\n"
+        ),
+        "{printed}"
+    );
     assert!(!printed.contains("gone: reads"), "{printed}");
     assert!(!printed.contains("new: reads"), "{printed}");
+}
+
+#[test]
+fn a_workload_placed_on_labels_says_whether_a_node_up_has_them() {
+    let zone_a: felixd_core::labels::Labels = [("zone".to_owned(), "a".to_owned())].into();
+    let zone_b: felixd_core::labels::Labels = [("zone".to_owned(), "b".to_owned())].into();
+    let mut placed = workload("placed", State::Running, Some(Lease::held("n", 1)));
+    placed.on = zone_a.clone();
+    let mut stranded = workload("stranded", State::Waiting, None);
+    stranded.on = zone_b.clone();
+    let mut n = node("n", true, false, 1);
+    n.info.as_mut().unwrap().labels = zone_a;
+    // A node that is down counts for nothing, whatever its labels.
+    let mut down = node("down", true, false, 0);
+    down.up = false;
+    down.info.as_mut().unwrap().labels = zone_b;
+    let report = Report {
+        workloads: vec![placed, stranded, workload("free", State::Waiting, None)],
+        nodes: vec![n, down],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains("placed: placed on nodes labelled zone=a\n"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("stranded: placed on nodes labelled zone=b, which no node that is up has\n"),
+        "{printed}"
+    );
+    assert!(!printed.contains("free: placed"), "{printed}");
 }

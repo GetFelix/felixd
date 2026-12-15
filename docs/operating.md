@@ -471,8 +471,8 @@ Builds after 0.1.0-preview.1 leave a workload alone when they meet a record from
 instead of failing it. Upgrade every node before you rely on a feature of the new build.
 
 From record level 1 (#65), `felixd run` checks this for the features below: it refuses a spec
-with a group, an ABI pin, effect bindings or skipped inputs while a node that is up reads a lower
-record level than the spec needs, and names those nodes. A node from before levels reads level 0.
+with node labels, a group, an ABI pin, effect bindings or skipped inputs while a node that is up
+reads a lower record level than the spec needs, and names those nodes. A node from before levels reads level 0.
 `felixd ps` names each such node under the nodes table. A node that is down is not counted, so
 upgrade it before it comes back. Admission's module is a workload, not a node, so upgrade it by
 hand as before ([records.md](records.md#record-levels)).
@@ -513,6 +513,17 @@ ABI: before you retire the last node of the old one, check each pinned workload 
 like any spec change. Upgrade every node and admission before you pin: an older node ignores the
 pin and claims the workload anyway, and an older admission drops it. Unpinned workloads run on
 any node, as before.
+
+`felixd agent --label zone=b` labels a node (#100); repeat it for more, up to 15. The node adds its
+instruction set as `arch` and refuses to start with `arch` given or a label it cannot take.
+`felixd run --on zone=b` runs a workload only on nodes with that label; repeat it to need more,
+such as `--on arch=aarch64`. Only such a node claims it and the scheduler assigns it only to one.
+`felixd ps` says when no node that is up has a workload's labels; it waits until one does. To
+change a node's labels, restart it with the new ones: the scheduler moves off it what no longer
+fits. An upgrade keeps a workload's labels unless it names `--on` again, which replaces them all.
+Labels need record level 2, so `felixd run` refuses `--on` until every node that is up runs this
+build; upgrade admission too, or it drops the labels and `felixd run` exits with an error saying
+the accepted spec differs.
 
 A workload that binds effect kinds with `--effect` runs only on a node whose executor performs
 every one (#71). Each node says what its executor performs in its facts and `nodes` entry, and the
