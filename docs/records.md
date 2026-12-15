@@ -572,15 +572,16 @@ stepped, and `kind`:
   A group's members are never in `assign` records or in `table`'s `assignments`. An older agent
   cannot decode it and passes over it.
 - `return`, keyed by the workload id, with `workload` and `node`: the workload goes back to a
-  node drained with `--return` (#82). It assigns like `assign`, and the node holding the workload
-  releases it once `node` is ready to claim. An older agent cannot decode it and passes over it.
+  node drained with `--return` (#82), or moves there at a tick to even out load (#100). It assigns
+  like `assign`, and the node holding the workload releases it once `node` is ready to claim. An
+  older agent cannot decode it and passes over it.
 - `progress`, with no key: a spec record that changed no assignment.
 - `relisted`, with no key, with `node` and `relist`: the scheduler stepped that node's fact
   carrying that nonce, which did not say draining. It is the last output of that step, so a reader
   that has it has every output of every step up to that fact. An older agent cannot decode it and
   passes over it.
 
-`table` also carries `returning`, the ids of the workloads whose return is under way, left out
+`table` also carries `returning`, the ids of the workloads whose return or move is under way, left out
 when empty, and `groups`, an object from group name to its `members` object, left out when
 empty; like `assignments` it replaces every group record before it.
 

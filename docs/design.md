@@ -2319,16 +2319,17 @@ claims by first claim wins. That only takes work an assignment meant for
 another node; the lease still picks one owner. It writes no facts, so the
 scheduler never assigns to it.
 
-What is not built yet: moving a running workload to its assignee (the
-scheduler only places free workloads), labels and the other node facts
-below, and replacing per-workload lease watching with assignments
-([Upgrading felixd and scale](#upgrading-felixd-and-scale)).
+What is not built yet: labels and the other node facts below, and
+replacing per-workload lease watching with assignments ([Upgrading felixd
+and scale](#upgrading-felixd-and-scale)). The scheduler moves running
+workloads only at a tick, to even out load ([Rebalancing at a
+tick](#rebalancing-at-a-tick)).
 
 ### Placement rules
 
 Part built (#100). Built: the placement record on `wl.<id>.placed`, its
 check in `felixd check` and the PLACED column of `ps`, ticks from
-`sys.facts`, and groups: the `group` field of a spec, the scheduler's `group`
+`sys.facts`, rebalancing at a tick, and groups: the `group` field of a spec, the scheduler's `group`
 record, the agents' barrier with `--group-bound-ms`, the reason `group-bound`,
 and the `ps` group table. Built from recorded state: the `HELD_AT` and `ASSIGN_LAG` columns of `ps`, with `trimmed` for an assignment offset `wl.scheduler.out` no longer holds, and the `.placed` head trim.
 Built for the status records (#246): the fact fields `assignments` and
@@ -2601,13 +2602,15 @@ mixed-version rule are under [Placement](#placement).
 Authority over one workload passes from the scheduler to first claim only
 through the agent rules, and back when the scheduler writes a newer
 assignment for it. The scheduler learns of a first-claim placement from the
-holder's fact and counts it as load; it never moves a workload off a node
-that still takes work, so the two do not fight.
+holder's fact and counts it as load; it never moves a workload it did not
+assign off a node that still takes work, so the two do not fight. At a tick
+it may move one it assigned there ([Rebalancing at a
+tick](#rebalancing-at-a-tick)).
 
 #### Reconsideration is a recorded input
 
-The scheduler reconsiders placement, today the timed table and later
-rebalancing, only on recorded input, never on a timer of its own. A tick is
+The scheduler reconsiders placement, the timed table and rebalancing, only
+on recorded input, never on a timer of its own. A tick is
 the first `sys.facts` record whose append time crosses a multiple of the
 period (ten minutes): with `m` the largest fact append time seen before it,
 a fact at `t` is a tick when `floor(t / period) > floor(m / period)`, or when
@@ -2633,6 +2636,45 @@ A separate tick stream was considered and rejected: it would be one more
 writer kind, and one more broker clock that can disagree with `sys.facts`. If
 no node appends a fact, there is nowhere to place anything and nothing to
 reconsider.
+
+#### Rebalancing at a tick
+
+Built (#100). Placing a new workload on the least loaded taker leaves a
+cluster uneven once a node joins, comes back after a crash or a plain drain,
+or is given more room: what the others took meanwhile stays with them. At
+each tick, after it has placed what is free, the scheduler moves running
+workloads from the takers fullest for their room to the emptiest, at most
+`MOVES_PER_TICK` (four) a tick, each move a restart from the workload's
+snapshot on the new node. It needs no new record and no agent change: a held
+workload is moved by the `return` record of [#82](#one-machine-one-failure-domain), whose
+holder lets it go once the target takes work and the scheduler answers it,
+and one assigned but not yet held is assigned again.
+
+- What counts. A taker's count is what is headed for it: what it holds and
+  is not assigned elsewhere, what is assigned to it, held or not, and the
+  group members placed on it. A workload on its way is counted where it is
+  going, so moves under way are never made twice and the next tick does
+  not overshoot.
+- When a move is made. From a taker holding `s` with room `S` to one with `t`
+  below its room `T`, only while `(s - 1) * T >= (t + 1) * S`: the source
+  stays at least as full for its room as the target becomes. A move so never
+  calls for the move back, and takers of one size end at most one apart.
+- Which. The fullest taker gives first, its highest id first, as a taker over
+  its room loses the highest ids, to the emptiest taker that may run it (its
+  ABI pin and its effect kinds), the lowest node id on a tie.
+- What stays. Group members, as a group moves only whole; a workload with no
+  assignment, which the scheduler did not place; one already on its way; one
+  waiting to go back to a node drained with `--return`; and the scheduler.
+- When it ends. Once the target's fact says it holds the workload, a plain
+  assignment ends the move, as it ends a return.
+
+Four a tick, every ten minutes of fact time, evens a node that comes back
+empty beside two holding fifteen each in three ticks. A move counts as a
+takeover for the workload's restart intensity, as a return does, and each
+workload moves at most once a tick. An agent from before #82 cannot decode a
+`return` and keeps the workload; the scheduler counts it at its target and
+the move never ends, which costs only that count. The TLA model does not
+cover moves.
 
 #### Status names what it acts on
 

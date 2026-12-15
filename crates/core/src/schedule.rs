@@ -32,6 +32,11 @@ pub const FORGET_INTERVALS: u64 = 30;
 /// `sys.facts` record past each multiple of it, so a reader can start from
 /// the latest table and older output can be trimmed.
 pub const TABLE_EVERY_MICROS: u64 = 10 * 60 * 1_000_000;
+/// The most running workloads the scheduler moves at one tick to even out
+/// load (#100). Each move restarts a workload on another node from its
+/// snapshot, so a cluster that is far out of balance evens out over several
+/// ticks rather than restarting much of its work at once.
+pub const MOVES_PER_TICK: usize = 4;
 
 /// A record on `sys.facts`: what a node says about itself. Agents append one
 /// every `every_ms` while a scheduler runs, and soon after a field changes.
@@ -194,7 +199,8 @@ pub enum Change {
     Table {
         assignments: BTreeMap<String, String>,
         /// The workloads in `assignments` being sent back to a node that
-        /// drained to come back, as [`Change::Return`] says.
+        /// drained to come back, or moved at a tick, as [`Change::Return`]
+        /// says.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         returning: BTreeSet<String>,
         /// Every group placement in force, by group name.
@@ -210,7 +216,8 @@ pub enum Change {
         members: BTreeMap<String, String>,
     },
     /// `workload` should run on `node`, which drained meaning to come back
-    /// and held it then (#82). Unlike an assignment, it asks whoever holds
+    /// and held it then (#82), or which the scheduler moves it to at a tick
+    /// to even out load (#100). Unlike an assignment, it asks whoever holds
     /// the workload elsewhere to let it go, once `node` takes work. It stands
     /// until a later record about the workload replaces it, an assignment to
     /// the same node once `node` holds it. An older agent cannot decode it
@@ -418,12 +425,15 @@ impl Scheduler {
             other => return Err(Refused::Stream(other.to_owned())),
         }
         let takers = self.takers();
-        let changes =
+        let mut changes =
             if wanted_changed || takers != before || self.groups_running() != running_before {
                 self.reconcile(&takers)
             } else {
                 Vec::new()
             };
+        if tick {
+            changes.extend(self.rebalance(&takers));
+        }
         let specs = self.specs;
         let record = |change| Record { specs, change };
         let mut out: Vec<Record> = if tick {
@@ -467,7 +477,7 @@ impl Scheduler {
     }
 
     /// The workloads whose assignment in force sends them back to a node
-    /// that drained meaning to come back.
+    /// that drained meaning to come back, or moves them at a tick.
     pub fn returning(&self) -> &BTreeSet<String> {
         &self.returning
     }
@@ -620,6 +630,21 @@ impl Scheduler {
         for workload in &over {
             self.assigned.remove(workload);
         }
+        // A move ends once the node it is sent to holds it: a plain
+        // assignment says so, and no node lets it go again.
+        let arrived: Vec<(String, String)> = self
+            .returning
+            .iter()
+            .filter_map(|w| {
+                let node = self.assigned.get(w)?;
+                let held = takers.get(node)?.holding.contains(w);
+                held.then(|| (w.clone(), node.clone()))
+            })
+            .collect();
+        for (workload, node) in arrived {
+            self.returning.remove(&workload);
+            changed.push((workload, Some(node)));
+        }
         let returned = self.give_back(takers, &mut load);
         for workload in &self.wanted {
             if self.declared.contains_key(workload) {
@@ -751,6 +776,123 @@ impl Scheduler {
         }
         self.give_back.retain(|_, to| !to.is_empty());
         changes
+    }
+
+    /// Moves running workloads from the takers that are fullest for their
+    /// room to the emptiest, at most [`MOVES_PER_TICK`], called only at a
+    /// tick (#100). A taker's count is what is headed for it: what it holds
+    /// and is not assigned elsewhere, what is assigned to it and the group
+    /// members placed on it. A move goes from a taker holding `s` of room
+    /// `S` to one with `t` of room `T`, below its room, only while
+    /// `(s - 1) * T >= (t + 1) * S`: the source stays at least as full,
+    /// for its room, as the target becomes, so a move never calls for the
+    /// move back and nodes of one size end at most one apart. The fullest
+    /// taker gives first, its highest id first, to the emptiest taker that
+    /// may run it, the lowest node id on a tie. Group members, workloads
+    /// with no assignment, workloads already on their way somewhere and
+    /// workloads waiting to go back to a node drained to come back are
+    /// never moved. A held workload is moved by a [`Change::Return`], which
+    /// asks its holder to let it go once the target takes work; one not
+    /// held yet is assigned again.
+    fn rebalance(&mut self, takers: &BTreeMap<String, Taker>) -> Vec<Change> {
+        let mut at: BTreeMap<&str, BTreeSet<String>> = takers
+            .keys()
+            .map(|node| (node.as_str(), BTreeSet::new()))
+            .collect();
+        for (node, taker) in takers {
+            let here = at.get_mut(node.as_str()).expect("every taker");
+            here.extend(
+                taker
+                    .holding
+                    .iter()
+                    .filter(|w| self.assigned.get(*w).is_none_or(|n| n == node))
+                    .cloned(),
+            );
+        }
+        let placed = self.groups.values().flatten();
+        for (workload, node) in self.assigned.iter().chain(placed) {
+            if let Some(here) = at.get_mut(node.as_str()) {
+                here.insert(workload.clone());
+            }
+        }
+        let mut changes = Vec::new();
+        while changes.len() < MOVES_PER_TICK {
+            let Some((workload, from, to)) = self.next_move(takers, &at) else {
+                break;
+            };
+            at.get_mut(from.as_str())
+                .expect("a taker")
+                .remove(&workload);
+            at.get_mut(to.as_str())
+                .expect("a taker")
+                .insert(workload.clone());
+            self.assigned.insert(workload.clone(), to.clone());
+            if takers[&from].holding.contains(&workload) {
+                self.returning.insert(workload.clone());
+                changes.push(Change::Return { workload, node: to });
+            } else {
+                changes.push(Change::Assign {
+                    workload,
+                    node: Some(to),
+                });
+            }
+        }
+        changes
+    }
+
+    /// The next move [`Self::rebalance`] makes, as the workload, the taker
+    /// it leaves and the one it goes to.
+    fn next_move(
+        &self,
+        takers: &BTreeMap<String, Taker>,
+        at: &BTreeMap<&str, BTreeSet<String>>,
+    ) -> Option<(String, String, String)> {
+        let count = |node: &str| at[node].len();
+        // Fuller first: s / S above s' / S', the lower node id on a tie.
+        let mut sources: Vec<&str> = at.keys().copied().collect();
+        sources.sort_by(|a, b| {
+            let (sa, sb) = (
+                count(a) * takers[*b].max_workloads,
+                count(b) * takers[*a].max_workloads,
+            );
+            sb.cmp(&sa).then(a.cmp(b))
+        });
+        for from in sources {
+            let s = count(from);
+            let room_s = takers[from].max_workloads;
+            let movable = at[from].iter().rev().filter(|w| {
+                self.wanted.contains(*w)
+                    && !self.declared.contains_key(*w)
+                    && !self.returning.contains(*w)
+                    && !self.give_back.values().any(|to| to.contains(*w))
+                    && self.assigned.get(*w).is_some_and(|n| n == from)
+            });
+            for workload in movable {
+                let pin = self.pinned.get(workload);
+                let bound = self.bound.get(workload);
+                let to = at
+                    .keys()
+                    .copied()
+                    .filter(|&to| {
+                        let (t, room_t) = (count(to), takers[to].max_workloads);
+                        to != from
+                            && t < room_t
+                            && (s - 1) * room_t >= (t + 1) * room_s
+                            && takers[to].runs(pin, bound)
+                    })
+                    .min_by(|a, b| {
+                        let (ta, tb) = (
+                            count(a) * takers[*b].max_workloads,
+                            count(b) * takers[*a].max_workloads,
+                        );
+                        ta.cmp(&tb).then(a.cmp(b))
+                    });
+                if let Some(to) = to {
+                    return Some((workload.clone(), from.to_owned(), to.to_owned()));
+                }
+            }
+        }
+        None
     }
 
     /// The groups every one of whose members is wanted and declares it. Two

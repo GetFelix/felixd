@@ -1720,7 +1720,8 @@ impl Node {
     }
 
     /// Waits until the scheduler sends `id`, which this node holds, back to
-    /// another node that drained meaning to come back (#82), and returns the
+    /// another node that drained meaning to come back (#82), or moves it to
+    /// another node at a tick to even out load (#100), and returns the
     /// offset of the record that does. Only while the scheduler is healthy,
     /// that node's `nodes` entry says it takes work, of the workload's ABI
     /// where it is pinned to one (#62) and performing the effect kinds it

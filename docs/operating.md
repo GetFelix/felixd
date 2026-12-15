@@ -442,6 +442,14 @@ are. This needs the scheduler, and every node on this build: `drain --return` wa
 scheduler runs, and an older node neither marks its facts nor lets a workload go back. A plain
 `felixd drain` of the node cancels the return.
 
+Without `--return`, the scheduler still evens out load at its ticks, every ten minutes of fact
+time (#100): it moves up to four running workloads a tick from the nodes fullest for their room
+to the emptiest, by the same release, so a node that comes back empty fills up over a few ticks.
+Each move restarts the workload from its snapshot on the new node and counts as a takeover for its
+restart intensity. Group members, the scheduler and workloads the scheduler did not assign stay
+where they are. An agent from before #82 never lets a workload go this way. Upgrade the scheduler
+with `felixd run --id scheduler --upgrade-at <offset> scheduler.wasm` to have it.
+
 An undrained or restarted node claims a group member placed on it only once the scheduler has
 answered a fact of it that does not say draining. A scheduler module older than the agents never
 answers, so those members wait for `--group-bound-ms`. Upgrade the scheduler with
