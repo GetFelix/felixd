@@ -372,7 +372,7 @@ impl fmt::Display for HostTrap {
 impl std::error::Error for HostTrap {}
 
 /// How the step at `step` failed: a stack overflow is a [`HostTrap`], and
-/// anything else poison.
+/// anything else as [`failed`] has it.
 fn step_failed(step: u64, error: WorkloadError) -> anyhow::Error {
     match error {
         WorkloadError::Failed(Failure {
@@ -383,8 +383,15 @@ fn step_failed(step: u64, error: WorkloadError) -> anyhow::Error {
     }
 }
 
+/// How a call failed: a host resource failure is transient, retried and
+/// in the end released as stuck like any other (#98), and anything else is
+/// poison.
 fn failed(error: WorkloadError) -> anyhow::Error {
     match error {
+        WorkloadError::Failed(Failure {
+            kind: FailureKind::Host,
+            message,
+        }) => anyhow::anyhow!("{message}"),
         WorkloadError::Failed(failure) => poison(failure.message),
         WorkloadError::SnapshotOutOfFuel => poison("a snapshot ran out of fuel"),
     }

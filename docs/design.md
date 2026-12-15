@@ -2014,8 +2014,16 @@ failovers. Three rules hold that:
   `--degraded-backoff-ms`, so another node usually claims first; a cluster of
   one node tries again itself after the wait. The holder that traps at the same
   step again finds the record and fails the workload as poison, naming the
-  node that trapped first. A host resource failure (memory the host cannot
-  give, a broken compile cache) is not told apart from a guest trap yet.
+  node that trapped first. Built: a host resource failure, memory the caps
+  allow that the host cannot give, is told apart from a guest trap. wasmtime
+  answers such a `memory.grow` `-1` as it does one the caps refuse, so a guest
+  that aborts on `-1` would trap as poison at an input another node gets past.
+  The store's limiter instead stops the call with a host resource error. It is
+  not the input's fault, so it is transient, not a host trap: the holder
+  retries from the last snapshot and, stuck for `--stuck-after-ms`, records it
+  as degraded and lets the workload go. A growth past the caps or the module's
+  maximum is still answered `-1`, the same on every node. A broken compile
+  cache is not told apart yet.
 
 ## State size
 
@@ -3016,8 +3024,8 @@ Payloads stay opaque bytes. The system's own records do not (#73):
   `check` and `replay` pass over a skipped step unread, before an upgrade at
   it, so an input that does not even decode can be skipped. Skips are
   history: a later spec that drops one conflicts with the output, and
-  admission rejects a request naming any, as it does upgrades. Not built: the
-  retry of a host-dependent trap on another node.
+  admission rejects a request naming any, as it does upgrades. The retry of a
+  host-dependent trap on another node is built too ([Trap classes](#determinism)).
 - **Failure modes are versioned.** The set of outcomes an effect kind can
   return is part of that kind's WIT version and is negotiated like any record
   format. Adding an outcome is a new version. Contract 0.2 already treats
