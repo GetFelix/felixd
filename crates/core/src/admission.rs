@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
-use crate::{DecodeError, module, names};
+use crate::{DecodeError, module, names, node};
 
 /// The request format this build writes and reads.
 const REQUEST_FORMAT: u32 = 1;
@@ -82,9 +82,20 @@ pub struct Decision {
     /// requesters were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// The record level the module that decided reads ([`node::READS`] of
+    /// its build, #65). Absent in decisions of a module from before it,
+    /// which reads [`READS_UNSAID`] at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<u32>,
     #[serde(flatten)]
     pub outcome: Outcome,
 }
+
+/// The record level taken for a decision that says none: the level of every
+/// build from when levels came in until decisions said theirs. A module
+/// older still decodes a request without what it does not know and accepts
+/// it, which `felixd run` finds when the accepted spec differs from its own.
+pub const READS_UNSAID: u32 = 1;
 
 // Decisions are decoded and handled one at a time, so the spec is not worth
 // a box.
@@ -190,6 +201,16 @@ impl Decision {
         Ok(decision)
     }
 
+    /// The record level of the module that made this decision, if it is
+    /// admission's module in force: `admission` is admission's own spec. A
+    /// decision on a request before the latest upgrade's input was made by a
+    /// module that may no longer run, so it says nothing of the one that
+    /// will decide next.
+    pub fn module_reads(&self, admission: &WorkloadSpec) -> Option<u32> {
+        let current_from = admission.upgrades.iter().map(|u| u.at).max().unwrap_or(0);
+        (self.request >= current_from).then(|| self.reads.unwrap_or(READS_UNSAID))
+    }
+
     pub fn accepted(&self) -> Option<&WorkloadSpec> {
         match &self.outcome {
             Outcome::Accepted { spec, .. } => Some(spec),
@@ -269,6 +290,7 @@ pub fn decide(policy: &Policy, offset: u64, publisher: Option<&str>, payload: &[
         request: offset,
         id,
         requester: publisher.map(str::to_owned),
+        reads: Some(node::READS),
         outcome,
     }
 }

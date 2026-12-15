@@ -1,0 +1,1 @@
+- Admission's decisions now say the record level its module reads, and `felixd run` refuses a spec that needs a higher level before it publishes the request, instead of finding afterwards that admission accepted it without the settings it did not know. Upgrade admission's module to this build to submit specs with node labels (#65).

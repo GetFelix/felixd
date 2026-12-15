@@ -26,7 +26,7 @@ use felixd_core::{names, output};
 use tokio::sync::watch;
 
 use crate::admin::{self, StreamKind};
-use crate::felix::{Felix, Trimmed};
+use crate::felix::{Felix, Lookup, Trimmed};
 use crate::module_store::{self, Fetched};
 use crate::runner::NeedsOperator;
 use crate::settings::Settings;
@@ -674,6 +674,18 @@ pub async fn request(
     // after both.
     let decisions_from = felix.read_tail(&decisions).await?;
     let specs_from = felix.read_tail(names::SPECS).await?;
+    // A module that reads a lower level would accept the spec without what
+    // it does not know, and its projector would record that (#65).
+    if let Some((level, field)) = spec.reads_needed()
+        && let Some(reads) = module_reads(felix, &decisions, decisions_from).await?
+        && reads < level
+    {
+        bail!(
+            "admission's module reads records up to level {reads}, below the {level} a spec \
+             with {field} needs, so it would accept the spec without them. Upgrade admission's \
+             module to this build first"
+        );
+    }
     let request = Request::new(id, spec, module.len() as u64, replication_factor);
     module_store::put(felix, &module).await?;
     let payload = request.encode();
@@ -753,6 +765,42 @@ pub async fn request(
         }
     }
 }
+
+/// The record level admission's module reads, from its latest decision on
+/// `decisions` below `tail`. `None` when it has decided nothing since its
+/// latest upgrade, or its spec cannot be read: then only the spec it accepts
+/// tells.
+async fn module_reads(felix: &Felix, decisions: &str, tail: u64) -> Result<Option<u32>> {
+    let Lookup::Value(Some(value)) = felix
+        .cache_lookup(names::WORKLOADS, names::ADMISSION)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Ok(admission) = WorkloadSpec::decode(&value) else {
+        return Ok(None);
+    };
+    let mut window = 16;
+    loop {
+        let from = tail.saturating_sub(window);
+        let (records, ended) = felix.read_back(decisions, from, tail).await?;
+        let latest = records
+            .iter()
+            .rev()
+            .find_map(|record| decision_of(&record.payload).ok());
+        if let Some(latest) = latest {
+            return Ok(latest.module_reads(&admission));
+        }
+        if ended || from == 0 || window >= MAX_DECISION_WINDOW {
+            return Ok(None);
+        }
+        window *= 8;
+    }
+}
+
+/// The most records `felixd run` reads back from admission's output for its
+/// latest decision. Admission writes little else, so this is plenty.
+const MAX_DECISION_WINDOW: u64 = 1024;
 
 /// Reads `stream` from `from` until `find` matches a record, or `deadline`.
 async fn wait_for<T>(

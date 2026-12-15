@@ -458,3 +458,35 @@ fn a_decision_that_dropped_the_bindings_admits_no_spec_with_them() {
     let new = decide(&policy, 7, Some(ALICE), &bound.encode());
     assert!(admits(&on_stream(&new), "wl", &bound.spec).is_ok());
 }
+
+#[test]
+fn a_decision_says_the_level_its_module_reads() {
+    let decision = decided(&request("wl"));
+    assert_eq!(decision.reads, Some(node::READS));
+    let admission = spec(names::ADMISSION);
+    assert_eq!(decision.module_reads(&admission), Some(node::READS));
+    // A decision from a module before levels were said reads as the level
+    // they came in at.
+    let mut old: serde_json::Value = serde_json::from_slice(&decision.encode()).unwrap();
+    old.as_object_mut().unwrap().remove("reads");
+    let old = Decision::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(old.reads, None);
+    assert_eq!(old.module_reads(&admission), Some(READS_UNSAID));
+}
+
+#[test]
+fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
+    let decision = decided(&request("wl"));
+    let mut admission = spec(names::ADMISSION);
+    admission.upgrades.push(crate::spec::Upgrade {
+        at: 7,
+        module: "cd".repeat(32),
+    });
+    // Decided at the upgrade's own input, by the new module.
+    assert_eq!(decision.module_reads(&admission), Some(node::READS));
+    admission.upgrades.push(crate::spec::Upgrade {
+        at: 8,
+        module: "ef".repeat(32),
+    });
+    assert_eq!(decision.module_reads(&admission), None);
+}

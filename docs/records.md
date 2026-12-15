@@ -518,9 +518,10 @@ from, which a broker stores only when it is set to (`FELIX_RECORD_PUBLISHERS=tru
 
 Admission's outputs on `wl.admission.out` are ordinary output records under the name `out`, keyed
 by the workload id (no key for a request that did not decode). Each payload is JSON: `format` (1),
-`request`, the `sys.intake` offset it answers, `id`, `requester`, the request's publisher, and
-`outcome`. `requester` is left out when the broker recorded none, and in decisions written before
-requesters were recorded, which read the same way:
+`request`, the `sys.intake` offset it answers, `id`, `requester`, the request's publisher, `reads`,
+the record level the deciding module's build reads (#65), and `outcome`. `requester` is left out
+when the broker recorded none, and in decisions written before requesters were recorded, which read
+the same way. `reads` is left out by a module from before it, which reads level 1 at most:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
@@ -685,6 +686,14 @@ nodes, so a node never meets such a spec until it is upgraded. A spec needs leve
 node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so
 upgrade it before it comes back. `felixd ps` names every node up below this build's level.
+
+Admission's module is a workload, not a node, so it says its level in each decision instead. Before
+it publishes a request, `felixd run` reads admission's latest decision and refuses a spec that needs
+a level above the decision's `reads`, since that module would accept the spec without what it does
+not know. A decision on a request below the input of admission's latest upgrade was made by a module
+that may no longer decide, so it is not counted; nor is anything while admission has decided nothing
+since that upgrade. Then only the spec admission accepts tells, and `felixd run` exits with an error
+when it differs from the one asked for.
 
 ## The resume fold
 

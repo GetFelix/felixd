@@ -812,3 +812,98 @@ async fn a_projector_that_starts_points_every_workload_at_its_newest_record() {
     )
     .await;
 }
+
+/// Appends `decision` to admission's output stream as if its module wrote
+/// it. No agent may run admission meanwhile: its replay would find the
+/// record is not its output.
+async fn append_decision(t: &TestFelix, decision: &Decision) {
+    let stream = names::output_stream(names::ADMISSION);
+    let payload = decision.encode();
+    let record = felixd_core::output::encode_addressed(
+        felixd_core::output::OutputHeader {
+            input_offset: decision.request,
+            index: 0,
+        },
+        1,
+        felixd_core::output::Addressed {
+            name: "out",
+            key: Some(decision.id.as_bytes()),
+            payload: &payload,
+        },
+    )
+    .unwrap();
+    loop {
+        let tail = t.felix.tail(&stream).await.unwrap();
+        let sent = t
+            .felix
+            .publish_if(&stream, vec![record.clone()], tail)
+            .await
+            .unwrap();
+        if matches!(sent, ConditionalWrite::Written { .. }) {
+            break;
+        }
+    }
+}
+
+/// `felixd run` refuses a spec that needs a record level admission's module
+/// reads below, before it publishes the request: that module would accept
+/// it without what it does not know (#65). A module that says this build's
+/// level lets it through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waits_for_admission_to_read_its_level() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let counter = felixd_testkit::workload("counter");
+    let mut decided = Decision {
+        format: 1,
+        request: 0,
+        id: "earlier".to_owned(),
+        requester: Some("p:someone".to_owned()),
+        reads: Some(1),
+        outcome: Outcome::Rejected {
+            reason: Reason::Unreadable,
+            detail: String::new(),
+        },
+    };
+    append_decision(&t, &decided).await;
+    let mut spec = admission::running(ID, &module::hash(&counter), vec![INPUT.to_owned()]);
+    spec.on = [("zone".to_owned(), "a".to_owned())].into();
+    let intake = t.felix.tail(names::INTAKE).await.unwrap();
+    let refused = admission::request(
+        &t.felix,
+        ID,
+        counter.clone(),
+        spec.clone(),
+        replication_factor(),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("admission's module reads records up to level 1, below the 2"),
+        "{refused}"
+    );
+    assert_eq!(
+        t.felix.tail(names::INTAKE).await.unwrap(),
+        intake,
+        "the refused request was published"
+    );
+
+    // Upgraded, its next decision says so.
+    decided.request = 1;
+    decided.reads = Some(felixd_core::node::READS);
+    append_decision(&t, &decided).await;
+    let waited = admission::request(
+        &t.felix,
+        ID,
+        counter,
+        spec,
+        replication_factor(),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(waited.contains("has not decided"), "{waited}");
+}
