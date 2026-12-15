@@ -18,6 +18,11 @@
 //! written. So each request is performed at most once, and one whose
 //! executor was lost is answered `unknown`.
 //!
+//! A kind safe to perform again ([`RETRY_SAFE`]), as `now` is, gets no
+//! start: one whose executor was lost before it answered has no start and no
+//! response, so the next executor performs it again and answers it as usual.
+//! A start an older build wrote for one is still answered `unknown`.
+//!
 //! The holder deletes the head of `.out` no further than the executor has
 //! answered ([`Answered`]): a request deleted before it is answered would
 //! never be answered, by this holder or the next. It deletes the head of the
@@ -51,6 +56,17 @@ pub const NOW: &str = "felixd:time/now@0.1.0";
 
 /// The kinds this build's executor performs.
 pub const SERVED: [&str; 1] = [NOW];
+
+/// The kinds safe to perform again, which the executor performs with no
+/// start before them: one whose executor was lost before its answer was
+/// written is performed again by the next, never answered `unknown`.
+pub const RETRY_SAFE: [&str; 1] = [NOW];
+
+/// Whether a request of `kind` is performed with no start, and again when
+/// its executor was lost before it answered.
+pub fn retry_safe(kind: &str) -> bool {
+    RETRY_SAFE.contains(&kind)
+}
 
 /// The `error` code for a request of a kind no executor on the node
 /// performs.
@@ -227,12 +243,17 @@ async fn serve(
             continue;
         }
         faults::before_effect().await;
-        writer
-            .append(response::encode_started(fence.epoch(), &request), request)
-            .await?;
+        // A kind safe to perform again needs no start: with none, the next
+        // executor performs it again if this one is lost before it answers.
+        if !retry_safe(requested.kind) {
+            writer
+                .append(response::encode_started(fence.epoch(), &request), request)
+                .await?;
+            faults::after_effect_started();
+        }
         let began = Instant::now();
-        faults::after_effect_started();
         let outcome = perform(&requested);
+        faults::after_effect_performed();
         let response = Response { request, outcome };
         writer
             .append(response::encode(fence.epoch(), &response), request)

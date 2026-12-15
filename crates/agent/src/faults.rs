@@ -26,6 +26,8 @@
 //!   and before `workloads` names it. The record may have landed.
 //! - `crash-after-effect-started=N`: abort once the executor's Nth start
 //!   record has landed, before it performs the request.
+//! - `crash-after-effect-performed=N`: abort once the executor has performed
+//!   its Nth request, before it appends the response.
 //! - `hold-effect=N`: the executor never starts the Nth request it would
 //!   perform, as one stuck on a slow effect would not finish it.
 //! - `abi-revision=N`: the node implements, and says it implements, the
@@ -151,6 +153,7 @@ static TRIMS: AtomicU64 = AtomicU64::new(0);
 static PROJECTIONS: AtomicU64 = AtomicU64::new(0);
 static EFFECTS_STARTED: AtomicU64 = AtomicU64::new(0);
 static EFFECTS: AtomicU64 = AtomicU64::new(0);
+static EFFECTS_PERFORMED: AtomicU64 = AtomicU64::new(0);
 
 /// A conditional write the answer faults count.
 #[derive(Clone, Copy, Debug)]
@@ -352,6 +355,13 @@ pub(crate) fn after_effect_started() {
     let n = EFFECTS_STARTED.fetch_add(1, Ordering::Relaxed) + 1;
     if fault("crash-after-effect-started") == Some(n) {
         crash("crash-after-effect-started");
+    }
+}
+
+pub(crate) fn after_effect_performed() {
+    let n = EFFECTS_PERFORMED.fetch_add(1, Ordering::Relaxed) + 1;
+    if fault("crash-after-effect-performed") == Some(n) {
+        crash("crash-after-effect-performed");
     }
 }
 

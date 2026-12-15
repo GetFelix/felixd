@@ -506,7 +506,9 @@ names a credential is answered `error` 2. A request of any other kind is
 answered `error` 1, as no executor performs it. A request is performed at most
 once: one whose executor was lost after it started it and before its answer was
 written is answered `unknown`, since it may have been performed, and the
-workload decides what that means for it.
+workload decides what that means for it. `now` is safe to perform again, so it
+is the exception: one whose executor was lost before its answer was written is
+performed again by the next and answered `ok`, never `unknown`.
 
 A spec may bound the requests a workload has outstanding, asked for and not
 yet answered (`felixd run --max-outstanding <n>`). A request asked for at the

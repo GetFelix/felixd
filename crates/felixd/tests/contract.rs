@@ -356,28 +356,103 @@ async fn a_request_at_the_bound_is_held_and_answered_without_being_performed() {
     diff_passes(&t, ID);
 }
 
-/// The holder is lost after its executor started a request and before it
-/// answered. The next holder's executor does not perform it again: it
-/// answers it `unknown`, once.
+/// The requests the starts on the response stream name, in stream order.
+async fn started(t: &TestFelix) -> Vec<EffectId> {
+    t.read_readable(&names::response_stream(ID))
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match response::decode(&r) {
+            Ok(response::Record::Started { request, .. }) => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The holder is lost after its executor performed a `now` request and
+/// before it answered. `now` is safe to perform again, so it wrote no start,
+/// and the next holder's executor performs it again and answers it `ok`,
+/// once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_whose_executor_was_lost_is_answered_unknown() {
+async fn a_now_request_whose_executor_was_lost_is_performed_again() {
     let Some(t) = test_felix().await else { return };
     t.submit(
         "faulty",
         &["--snapshot-every", "1000", "--effect", executor::NOW],
     )
     .await;
-    let mut first = t.start_agent_with_faults("crash-after-effect-started=1");
+    let mut first = t.start_agent_with_faults("crash-after-effect-performed=1");
     let request = format!("request:{}::", executor::NOW);
     t.publish_all(INPUT, inputs(&["a", &request])).await;
     first.exited(Duration::from_secs(60)).await;
     assert!(answered(&t).await.is_empty(), "nothing was answered");
+    assert!(
+        started(&t).await.is_empty(),
+        "now is performed with no start"
+    );
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64;
     let _second = t.start_agent();
     t.publish_all(INPUT, inputs(&["b"])).await;
     produced(&t, OUTPUT, 4).await;
     let [request] = requests(&t).await[..] else {
         panic!("one request on the output stream")
     };
+    assert_eq!(answered(&t).await, [request], "answered once");
+    let payloads = payloads(&t).await;
+    let prefix = answer_prefix(&request);
+    let answer = payloads
+        .iter()
+        .find_map(|p| p.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("{request:?} is answered in {payloads:?}"));
+    let hex = answer
+        .strip_prefix("ok:")
+        .unwrap_or_else(|| panic!("{answer} is ok"));
+    let micros = u64::from_str_radix(hex, 16).expect("the time in hex");
+    assert!(
+        micros >= before,
+        "{micros} is the time the next executor performed it"
+    );
+    diff_passes(&t, ID);
+}
+
+/// The holder is lost after a start for a request landed and before its
+/// answer, as an older build's executor, which wrote a start even for
+/// `now`, could be. The next holder's executor does not perform it again:
+/// it answers it `unknown`, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_started_request_whose_executor_was_lost_is_answered_unknown() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &["--snapshot-every", "1000", "--effect", executor::NOW],
+    )
+    .await;
+    let mut first = t.start_agent_with_faults("crash-after-effect-performed=1");
+    let request = format!("request:{}::", executor::NOW);
+    t.publish_all(INPUT, inputs(&["a", &request])).await;
+    first.exited(Duration::from_secs(60)).await;
+    assert!(answered(&t).await.is_empty(), "nothing was answered");
+    let [request] = requests(&t).await[..] else {
+        panic!("one request on the output stream")
+    };
+    // The start the first holder's executor would have written, were it
+    // from a build that starts every kind.
+    let resp = names::response_stream(ID);
+    let epoch = t
+        .read_all(&resp)
+        .await
+        .iter()
+        .filter_map(|(_, r)| response::decode(r).ok())
+        .map(|r| r.epoch())
+        .max()
+        .expect("the first holder's claim");
+    t.publish_all(&resp, [response::encode_started(epoch, &request)])
+        .await;
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 4).await;
     let want = format!("{}unknown", answer_prefix(&request));
     let payloads = payloads(&t).await;
     assert!(

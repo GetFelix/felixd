@@ -2919,8 +2919,12 @@ answered `error` 1, and a credential `now` takes none of `error` 2. Built
 (#71, fourth part): `unknown`. The executor appends a start for a request
 before it performs it, and the next holder's executor answers a request
 started and not answered `unknown` instead of performing it again, so every
-kind is at most once. A kind safe to perform again, as `now` is, could skip
-the start and be retried; none does yet. Built (#71, metrics): each node counts
+kind is at most once. Built (#71, retry): a kind safe to perform again, as
+`now` is, is performed with no start, so one whose executor was lost before
+it answered has neither a start nor a response, and the next holder's
+executor performs it again and answers it as usual instead of `unknown`.
+`now` is the only such kind. A start an older build wrote for one is still
+answered `unknown`. Built (#71, metrics): each node counts
 the responses its executors append by kind and outcome, times each effect
 from its start to its response, and reports each workload's executor queue
 as the records on its output stream the executor has not read
