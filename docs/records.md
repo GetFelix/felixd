@@ -646,7 +646,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   it has read, once it also has no claim under way. `draining` is left out when there is none.
   `assignments` is as in the node's facts, left out until it has read the scheduler's output.
   `abi` and `serves` are as in its facts; a node waits on no assignee whose entry lacks the ABI a
-  workload is pinned to or a kind it binds.
+  workload is pinned to or a kind it binds. `reads` is the record level its build reads (see
+  [Record levels](#record-levels)), left out when 0.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
   `felixd undrain` deletes it. While it is there the node gives up its leases and claims nothing.
@@ -660,6 +661,23 @@ from `n` = 0, and the key holds a manifest, JSON that starts with `{`:
 refuses a manifest of another format, of more than 64 MiB, or whose chunk count does not fit its
 length, then checks each chunk's length and hash, and the joined bytes against the key. A writer
 stores the chunks first and the manifest last. A manifest for a module of 8 MiB or less is refused, so each module has one representation.
+
+## Record levels
+
+A build reads records up to a level, a number in the core crate raised by hand whenever a build
+writes something an earlier one would misread, refuse or ignore (#65). A build reads everything a
+build at its level or below writes. Each node says its level in its `nodes` entry; an entry
+without one is level 0.
+
+| Level | Adds |
+|---|---|
+| 0 | Every build from before levels |
+| 1 | Host trap records (kind 11) and held requests (kind 12) on output streams, a spec's `group`, `abi`, `effects` and `skips`, the head trim of `wl.<id>.resp`, and `serves` in facts and `nodes` |
+
+`felixd run` refuses a spec that needs a level some node that is up reads below, naming those
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 1 when it has a
+group, an ABI pin, effect bindings or skipped inputs. A node that is down is not counted, so
+upgrade it before it comes back. `felixd ps` names every node up below this build's level.
 
 ## The resume fold
 

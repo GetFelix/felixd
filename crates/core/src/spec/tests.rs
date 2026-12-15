@@ -588,3 +588,37 @@ fn a_spec_is_served_by_a_node_that_performs_every_kind_it_binds() {
     spec.effects.kinds.insert("felixd:http/fetch@0.1.0".into());
     assert!(!spec.served_by(&serves));
 }
+
+#[test]
+fn a_spec_needs_level_1_only_for_what_an_older_build_misses() {
+    let plain = spec();
+    assert_eq!(plain.reads_needed(), None);
+    type Set = fn(&mut WorkloadSpec);
+    let cases: [(Set, &str); 4] = [
+        (
+            |s| s.group = Some(Group::new("g", ["a".to_owned(), "b".to_owned()])),
+            "a group",
+        ),
+        (
+            |s| s.abi = Some("felixd-1/wasmtime-50.0.0/x86_64".into()),
+            "an ABI pin",
+        ),
+        (
+            |s| {
+                s.effects.kinds.insert("felixd:time/now@0.1.0".into());
+            },
+            "effect bindings",
+        ),
+        (
+            |s| {
+                s.skips.insert(4);
+            },
+            "skipped inputs",
+        ),
+    ];
+    for (set, field) in cases {
+        let mut needs = spec();
+        set(&mut needs);
+        assert_eq!(needs.reads_needed(), Some((1, field)));
+    }
+}

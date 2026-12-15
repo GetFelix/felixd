@@ -188,6 +188,7 @@ async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
     let info = NodeInfo {
         abi: None,
         serves: Default::default(),
+        reads: felixd_core::node::READS,
         version: "0.0.0".into(),
         max_workloads: 64,
         held,

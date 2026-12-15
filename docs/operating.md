@@ -462,6 +462,13 @@ stopped; run it again, with `--keep-snapshots`, to trim it.
 Builds after 0.1.0-preview.1 leave a workload alone when they meet a record from a newer build,
 instead of failing it. Upgrade every node before you rely on a feature of the new build.
 
+From record level 1 (#65), `felixd run` checks this for the features below: it refuses a spec
+with a group, an ABI pin, effect bindings or skipped inputs while a node that is up reads a lower
+record level than the spec needs, and names those nodes. A node from before levels reads level 0.
+`felixd ps` names each such node under the nodes table. A node that is down is not counted, so
+upgrade it before it comes back. Admission's module is a workload, not a node, so upgrade it by
+hand as before ([records.md](records.md#record-levels)).
+
 Upgrade every node before you skip an input with `felixd run --skip` (#98). An older node reads
 the spec without its `skips`, steps the poison input again and fails the workload again under the
 new spec.
