@@ -481,6 +481,10 @@ check counts it once it has decided a request, so the first one after the upgrad
 against the spec admission accepts ([records.md](records.md#record-levels)). A module from before
 levels said none and is taken to read level 1.
 
+A step that overflows the stack is tried once more on another node only while every node that is up
+reads level 1. During an upgrade from a build before levels, such a step fails the workload as
+poison at once, and the failure names the old node; submit the workload again once it is upgraded.
+
 Upgrade every node before you skip an input with `felixd run --skip` (#98). An older node reads
 the spec without its `skips`, steps the poison input again and fails the workload again under the
 new spec.

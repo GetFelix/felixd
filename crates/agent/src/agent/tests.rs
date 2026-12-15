@@ -400,3 +400,20 @@ fn a_fact_names_the_claim_of_each_held_workload_once_it_landed() {
     drop(named);
     assert!(standing.held_at.lock().unwrap().is_empty());
 }
+
+#[test]
+fn a_trap_held_back_names_the_nodes_that_read_below_its_level() {
+    let one = [("old".to_owned(), "0.0.9".to_owned())];
+    assert_eq!(
+        trap_held_back("step 7 trapped", &one),
+        "step 7 trapped, and it is not tried on another node while node old (0.0.9) reads \
+         below record level 1: upgrade it to retry a host trap"
+    );
+    let two = [
+        ("a".to_owned(), "0.0.8".to_owned()),
+        ("b".to_owned(), "an unreadable entry".to_owned()),
+    ];
+    assert!(trap_held_back("x", &two).contains(
+        "while nodes a (0.0.8), b (an unreadable entry) read below record level 1: upgrade them"
+    ));
+}

@@ -588,6 +588,11 @@ pub fn encode_degraded(
     out
 }
 
+/// The record level a node needs to read a host trap record (#65): a build
+/// from before levels may be from before kind 11 and refuse it. A holder
+/// writes one only while every node that is up reads at least this.
+pub const HOST_TRAP_READS: u32 = 1;
+
 /// Builds the record a holder at `epoch` on `node` appends when it trapped at
 /// step `step` of spec record `spec` in a way that can depend on the host.
 /// A node id past 255 bytes is cut there.

@@ -2374,18 +2374,60 @@ async fn retry_host_trap(
         output_log::earlier_host_trap(felix, &spec.output, tail, (record, step)).await
     };
     match earlier.await {
-        Ok(Some(earlier)) => Err(format!(
-            "{reason}, as it did on {earlier}, so it does not depend on the host"
-        )),
-        Ok(None) => {
+        Ok(Some(earlier)) => {
+            return Err(format!(
+                "{reason}, as it did on {earlier}, so it does not depend on the host"
+            ));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not read the output stream to count a host trap");
+            return Ok(Ended::Lost);
+        }
+    }
+    // A node that is up and may be from before kind 11 refuses the record, and
+    // a workload reading the stream there stops for an operator, so while
+    // one is up the trap fails the workload as it did before the retry.
+    let behind = async {
+        let entries = felix.entries(names::NODES).await?;
+        anyhow::Ok(node::behind(
+            entries
+                .iter()
+                .map(|(id, value)| (id.as_str(), value.as_ref())),
+            output::HOST_TRAP_READS,
+        ))
+    };
+    match behind.await {
+        Ok(behind) if !behind.is_empty() => Err(trap_held_back(reason, &behind)),
+        Ok(_) => {
             let release = Release::HostTrap { step, reason };
             Ok(record_degraded(node, felix, id, spec, release, fence, confirmer).await)
         }
         Err(error) => {
-            tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not read the output stream to count a host trap");
+            tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not read nodes to count a host trap");
             Ok(Ended::Lost)
         }
     }
+}
+
+/// The failure reason for a host trap that is not retried because the nodes
+/// `behind`, as id and version, read records below
+/// [`output::HOST_TRAP_READS`].
+fn trap_held_back(reason: &str, behind: &[(String, String)]) -> String {
+    let named: Vec<String> = behind
+        .iter()
+        .map(|(node, version)| format!("{node} ({version})"))
+        .collect();
+    format!(
+        "{reason}, and it is not tried on another node while {} below record level {}: upgrade {} to retry a host trap",
+        if named.len() == 1 {
+            format!("node {} reads", named[0])
+        } else {
+            format!("nodes {} read", named.join(", "))
+        },
+        output::HOST_TRAP_READS,
+        if named.len() == 1 { "it" } else { "them" }
+    )
 }
 
 /// Records where the holder's replay and the output stream disagreed, before
