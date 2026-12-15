@@ -3159,8 +3159,9 @@ Payloads stay opaque bytes. The system's own records do not (#73):
   Input lag, claims, handoffs, steps, step latency, outputs, refusals and
   snapshots are built ([#18](https://github.com/GetFelix/felixd/issues/18)),
   and so are effects by kind and outcome, per-effect latency and each
-  workload's executor queue (#71). Pushing OTLP from felixd, traces, and
-  replay time are not.
+  workload's executor queue (#71), and how long a holder takes to resume
+  and how many steps it replays. Pushing OTLP from felixd and traces are
+  not.
 
 Plan 9's `ctl` files each had their own text commands and `errstr` returned a
 string that callers matched by text. Linux sysfs had to impose one value per
