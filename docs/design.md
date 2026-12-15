@@ -2854,8 +2854,15 @@ deletes `.out` before `.resp`, so it never finds a request whose answer is
 deleted, and never misses a start. Not built: dropping a second
 response to the same request, which a holder only writes when a
 `publish_if` refused for another reason lands later; each executor's own
-bound and its queue depth; advertising the kinds a node serves; and
-resolving credentials.
+bound and its queue depth; and resolving credentials. Built (#71, advertising): each
+node says in its facts and `nodes` entry which kinds its executor performs, and a workload that
+binds kinds runs only where every one is performed. A node that lacks one never claims it, the
+scheduler assigns it only to a node that performs them, takes it off one that stops performing
+one and gives a node back from a drain only what it performs, and no node waits on an assignee
+that lacks one. A node that performs a kind is the only one that runs a workload binding it,
+because a request answered `error` 1 for want of an executor is history that every replay keeps.
+`felixd ps` names a bound kind no node that is up performs. A node from before it says nothing,
+so the scheduler gives it none of these workloads, though it still claims one by first claim.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P

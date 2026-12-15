@@ -499,6 +499,17 @@ like any spec change. Upgrade every node and admission before you pin: an older 
 pin and claims the workload anyway, and an older admission drops it. Unpinned workloads run on
 any node, as before.
 
+A workload that binds effect kinds with `--effect` runs only on a node whose executor performs
+every one (#71). Each node says what its executor performs in its facts and `nodes` entry, and the
+scheduler assigns such a workload only to a node that performs them; this build performs
+`felixd:time/now@0.1.0`. A node that lacks a kind never claims the workload, since a request of
+that kind would be answered that no executor performs it and the workload's history would keep
+that answer. `felixd ps` names a bound kind that no node that is up performs; the workload waits
+until one does. A node from before this build says nothing of what it performs: the scheduler
+gives it no workload that binds a kind, but it still claims one by first claim, as before, so
+upgrade every node before you rely on this. The scheduler's choice is in its module, so upgrade
+it with `felixd run --id scheduler --upgrade-at <offset> scheduler.wasm` along with the agents.
+
 Nodes no longer write `failed` into a workload's spec (#238): the failure stays on its output
 stream, where every build finds it. An older node still writes `failed` there, and every build reads
 it, so a cluster mid-upgrade agrees on what failed. That write needs the node role's old grant on

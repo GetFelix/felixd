@@ -103,7 +103,7 @@ async fn a_request_the_spec_binds_is_recorded_and_checked_after_a_takeover() {
         t.spec().await.effects.kinds.iter().collect::<Vec<_>>(),
         ["felixd:http/fetch@0.1.0"]
     );
-    let mut first = t.start_agent();
+    let mut first = t.start_agent_with_faults("claim-any-effects=1");
     t.publish_all(
         INPUT,
         inputs(&["a", "request:felixd:http/fetch@0.1.0:gh-token:GET /", "b"]),
@@ -114,7 +114,7 @@ async fn a_request_the_spec_binds_is_recorded_and_checked_after_a_takeover() {
     // The next owner steps the request again under the same binding and
     // checks it against the record.
     first.kill();
-    let _second = t.start_agent();
+    let _second = t.start_agent_with_faults("claim-any-effects=1");
     t.publish_all(INPUT, inputs(&["c"])).await;
     produced(&t, OUTPUT, 5).await;
     let requests: Vec<_> = t
@@ -204,14 +204,14 @@ async fn a_response_is_merged_into_the_input_and_replays() {
         ],
     )
     .await;
-    let mut first = t.start_agent();
+    let mut first = t.start_agent_with_faults("claim-any-effects=1");
     t.publish_all(INPUT, inputs(&["a", "request"])).await;
     // The executor answers a kind no executor performs with an error, and
     // the answer is stepped like an input. Steps are numbered by the merge
     // log once responses are merged in.
     produced(&t, OUTPUT, 3).await;
     first.kill();
-    let _second = t.start_agent();
+    let _second = t.start_agent_with_faults("claim-any-effects=1");
     t.publish_all(INPUT, inputs(&["b"])).await;
     produced(&t, OUTPUT, 4).await;
     let [request] = requests(&t).await[..] else {
@@ -294,11 +294,11 @@ async fn a_request_at_the_bound_is_held_and_answered_without_being_performed() {
     // before the first is answered.
     t.publish_all(INPUT, inputs(&["request", "request", "request"]))
         .await;
-    let mut first = t.start_agent();
+    let mut first = t.start_agent_with_faults("claim-any-effects=1");
     // Three requests and three answers.
     produced(&t, OUTPUT, 6).await;
     first.kill();
-    let _second = t.start_agent();
+    let _second = t.start_agent_with_faults("claim-any-effects=1");
     t.publish_all(INPUT, inputs(&["b"])).await;
     produced(&t, OUTPUT, 7).await;
     let written: Vec<(EffectId, bool)> = t
@@ -943,7 +943,8 @@ async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
         ],
     )
     .await;
-    let mut first = t.start_agent_with_faults("hold-effect=2,skip-shared-deletion=0");
+    let mut first =
+        t.start_agent_with_faults("hold-effect=2,skip-shared-deletion=0,claim-any-effects=1");
     t.publish_all(INPUT, inputs(&["request", "request"])).await;
     // The first is answered, and `.out` may already be deleted past it. The
     // second is never answered by this holder.
@@ -989,7 +990,7 @@ async fn out_is_kept_from_a_request_the_executor_has_not_answered() {
     assert!(!answered(&t).await.contains(&request));
 
     first.kill();
-    let _second = t.start_agent_with_faults("skip-shared-deletion=0");
+    let _second = t.start_agent_with_faults("skip-shared-deletion=0,claim-any-effects=1");
     eventually(
         "the next holder to answer it",
         Duration::from_secs(60),

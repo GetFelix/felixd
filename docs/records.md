@@ -543,8 +543,11 @@ drain, while not draining, until it has read the scheduler's answer (left out wh
 `assignments`, the next `wl.scheduler.out` offset the node has not read (left out until it has
 read the scheduler's output once; it never goes down within one agent process), and `held_at`, an
 object from each held workload whose claim is on its output stream to `{"spec", "epoch"}`, the
-`sys.specs` offset of the spec record and the epoch that claim names (left out when empty). Those
-after `max_workloads` default to 0, empty, false and not known. The scheduler reads neither
+`sys.specs` offset of the spec record and the epoch that claim names (left out when empty),
+`abi`, the determinism ABI its build implements (#62), and `serves`, a sorted list of the effect
+kinds its executor performs (#71, left out when empty). Those after `max_workloads` default to 0,
+empty, false and not known. A fact without `abi` is given no workload pinned to an ABI, and one
+without `serves` no workload that binds an effect kind. The scheduler reads neither
 `assignments` nor `held_at`. Reading further into `wl.scheduler.out` alone does not make a node
 append a fact.
 An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
@@ -642,6 +645,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
 - A node has `version`, `max_workloads` and `held`, and `draining`, the nonce of the drain mark
   it has read, once it also has no claim under way. `draining` is left out when there is none.
   `assignments` is as in the node's facts, left out until it has read the scheduler's output.
+  `abi` and `serves` are as in its facts; a node waits on no assignee whose entry lacks the ABI a
+  workload is pinned to or a kind it binds.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
   `felixd undrain` deletes it. While it is there the node gives up its leases and claims nothing.

@@ -20,6 +20,7 @@ fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
         held_at: None,
         spec_record: None,
         abi: None,
+        bound: Default::default(),
         claim_spec: None,
         outputs: 0,
         last_epoch: None,
@@ -40,6 +41,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
         up,
         info: up.then(|| NodeInfo {
             abi: None,
+            serves: Default::default(),
             version: "0.1.0".into(),
             max_workloads: 64,
             held: leases,
@@ -252,6 +254,41 @@ fn a_pinned_workload_says_whether_a_node_up_implements_its_abi() {
         "{printed}"
     );
     assert!(!printed.contains("free: pinned"), "{printed}");
+}
+
+#[test]
+fn a_workload_names_an_effect_kind_no_node_up_performs() {
+    let now = "felixd:time/now@0.1.0".to_owned();
+    let fetch = "felixd:http/fetch@0.1.0".to_owned();
+    let mut served = workload("served", State::Running, Some(Lease::held("n", 1)));
+    served.bound = [now.clone()].into();
+    let mut stranded = workload("stranded", State::Waiting, None);
+    stranded.bound = [now.clone(), fetch].into();
+    let mut n = node("n", true, false, 1);
+    if let Some(info) = &mut n.info {
+        info.serves = [now.clone()].into();
+    }
+    // A node that is down counts for nothing, whatever it performed.
+    let mut down = node("down", false, false, 0);
+    down.info = Some(NodeInfo {
+        serves: ["felixd:http/fetch@0.1.0".to_owned()].into(),
+        ..n.info.clone().unwrap()
+    });
+    let report = Report {
+        workloads: vec![served, stranded],
+        nodes: vec![n, down],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains(
+            "stranded: binds effect kind felixd:http/fetch@0.1.0, which no node that is up \
+             performs\n"
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains("served: binds"), "{printed}");
 }
 
 #[test]

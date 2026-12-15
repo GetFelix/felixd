@@ -17,6 +17,20 @@ fn pinned_record(
     group: Option<Group>,
     abi: Option<&str>,
 ) -> Vec<u8> {
+    bound_record(id, state, group, abi, &[])
+}
+
+fn bound_record(
+    id: &str,
+    state: WorkloadState,
+    group: Option<Group>,
+    abi: Option<&str>,
+    kinds: &[&str],
+) -> Vec<u8> {
+    let effects = crate::spec::Effects {
+        kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+        ..Default::default()
+    };
     let spec = WorkloadSpec {
         module: "ab".repeat(32),
         inputs: vec!["in".into()],
@@ -31,7 +45,7 @@ fn pinned_record(
         group,
         limits: Limits::default(),
         failure: None,
-        effects: Default::default(),
+        effects,
         skips: Default::default(),
         abi: abi.map(str::to_owned),
         record: None,
@@ -53,6 +67,7 @@ fn fact(node: &str) -> NodeFact {
         assignments: None,
         held_at: BTreeMap::new(),
         returning: false,
+        serves: BTreeSet::new(),
     }
 }
 
@@ -123,6 +138,14 @@ impl Feed {
     fn pin(&mut self, at: u64, id: &str, group: Option<&Group>, abi: Option<&str>) -> Vec<Record> {
         self.specs += 1;
         let record = pinned_record(id, WorkloadState::Running, group.cloned(), abi);
+        self.s
+            .step(names::SPECS, self.specs - 1, at, &record)
+            .unwrap()
+    }
+
+    fn bind(&mut self, at: u64, id: &str, group: Option<&Group>, kinds: &[&str]) -> Vec<Record> {
+        self.specs += 1;
+        let record = bound_record(id, WorkloadState::Running, group.cloned(), None, kinds);
         self.s
             .step(names::SPECS, self.specs - 1, at, &record)
             .unwrap()
@@ -464,8 +487,9 @@ fn a_fact_never_exceeds_its_worst_case() {
         relist: u64::MAX,
         assignments: Some(u64::MAX),
         returning: false,
+        serves: BTreeSet::from(["felixd:time/now@0.1.0".to_owned()]),
     };
-    let worst = worst_fact_bytes("node-with-a-long-name", 100);
+    let worst = worst_fact_bytes("node-with-a-long-name", 100, &fact.serves);
     assert!(fact.encode().len() <= worst);
     assert!(worst - fact.encode().len() < 64, "the bound is tight");
 }
@@ -477,10 +501,11 @@ fn a_max_workloads_whose_facts_cannot_fit_is_refused() {
         + 7
         + r#"{"spec":18446744073709551615,"epoch":18446744073709551615}"#.len();
     let fits = (crate::MAX_WRITE_BYTES - 1024) / per_workload;
-    assert_eq!(check_fact_fits("n", 64), Ok(()));
-    assert_eq!(check_fact_fits("n", fits), Ok(()));
-    assert!(check_fact_fits("n", fits * 2).is_err());
-    assert!(check_fact_fits("n", usize::MAX).is_err());
+    let serves = BTreeSet::from(["felixd:time/now@0.1.0".to_owned()]);
+    assert_eq!(check_fact_fits("n", 64, &serves), Ok(()));
+    assert_eq!(check_fact_fits("n", fits, &serves), Ok(()));
+    assert!(check_fact_fits("n", fits * 2, &serves).is_err());
+    assert!(check_fact_fits("n", usize::MAX, &serves).is_err());
 }
 
 #[test]
@@ -1328,4 +1353,94 @@ fn a_node_back_on_another_abi_gets_back_only_what_it_can_run() {
     );
     assert_eq!(f.fact(7, of_abi("a", "Y")), vec![f.back("v", "a")]);
     assert_eq!(f.s.assignments()["w"], "b");
+}
+
+const NOW: &str = "felixd:time/now@0.1.0";
+const FETCH: &str = "felixd:http/fetch@0.1.0";
+
+fn serving(node: &str, kinds: &[&str]) -> NodeFact {
+    NodeFact {
+        serves: kinds.iter().map(|k| (*k).to_owned()).collect(),
+        ..fact(node)
+    }
+}
+
+/// Node `a` performs `now`, `b` `now` and `fetch`, and `c` is from a
+/// build that says nothing of effects, all heard at time 0.
+fn executors() -> Feed {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, serving("a", &[NOW]));
+    f.fact(0, serving("b", &[NOW, FETCH]));
+    f.fact(0, fact("c"));
+    f
+}
+
+#[test]
+fn a_workload_that_binds_effects_goes_only_to_a_node_that_performs_them() {
+    let mut f = executors();
+    let out = f.bind(1, "w1", None, &[NOW]);
+    assert_eq!(out, vec![f.assign("w1", Some("a"))]);
+    let out = f.bind(2, "w2", None, &[NOW, FETCH]);
+    assert_eq!(out, vec![f.assign("w2", Some("b"))]);
+    let out = f.bind(3, "w3", None, &[FETCH]);
+    assert_eq!(out, vec![f.assign("w3", Some("b"))]);
+    // b is full, and no other node performs fetch; c, which says nothing,
+    // is not counted.
+    let out = f.bind(4, "w4", None, &[FETCH]);
+    assert_eq!(out, vec![f.progress()]);
+    // Binding nothing, it goes to the least loaded node of any build.
+    let out = f.run(5, "w5");
+    assert_eq!(out, vec![f.assign("w5", Some("c"))]);
+}
+
+#[test]
+fn a_new_binding_moves_a_workload_off_a_node_that_lacks_a_kind() {
+    let mut f = executors();
+    let out = f.run(1, "w");
+    assert_eq!(out, vec![f.assign("w", Some("a"))]);
+    // a performs now: it stays.
+    let out = f.bind(2, "w", None, &[NOW]);
+    assert_eq!(out, vec![f.progress()]);
+    let out = f.bind(3, "w", None, &[FETCH]);
+    assert_eq!(out, vec![f.assign("w", Some("b"))]);
+    // A kind no node performs: assigned nowhere rather than to a node that
+    // would never claim it.
+    let out = f.bind(4, "w", None, &["felixd:gpu/infer@0.1.0"]);
+    assert_eq!(out, vec![f.assign("w", None)]);
+    // A node that performs it joins and gets it.
+    let out = f.fact(5, serving("d", &["felixd:gpu/infer@0.1.0"]));
+    assert_eq!(out, vec![f.assign("w", Some("d"))]);
+    // A binding dropped by a stop is forgotten.
+    f.spec(6, "w", WorkloadState::Stopped);
+    assert!(f.s.bound.is_empty());
+}
+
+#[test]
+fn a_node_that_stops_performing_a_kind_loses_the_workloads_that_bind_it() {
+    let mut f = executors();
+    let out = f.bind(1, "w", None, &[FETCH]);
+    assert_eq!(out, vec![f.assign("w", Some("b"))]);
+    // b comes back from a build without fetch.
+    let out = f.fact(2, serving("b", &[NOW]));
+    assert_eq!(out, vec![f.assign("w", None)]);
+}
+
+#[test]
+fn a_group_member_that_binds_effects_is_placed_on_a_node_that_performs_them() {
+    let mut f = executors();
+    let group = Group::new("g", ["m1".to_owned(), "m2".to_owned()]);
+    assert_eq!(f.bind(1, "m1", Some(&group), &[FETCH]), vec![f.progress()]);
+    let out = f.bind(2, "m2", Some(&group), &[]);
+    assert_eq!(out, vec![f.group("g", &[("m1", "b"), ("m2", "a")])]);
+}
+
+#[test]
+fn a_scheduler_that_has_stepped_no_binding_snapshots_as_before() {
+    let mut f = executors();
+    f.run(1, "w");
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(!state.contains("bound"), "{state}");
+    f.bind(2, "v", None, &[NOW]);
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(state.contains("bound"), "{state}");
 }

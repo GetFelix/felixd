@@ -243,6 +243,14 @@ impl WorkloadSpec {
         self.abi.as_deref().is_none_or(|pinned| pinned == abi)
     }
 
+    /// Whether a node whose executor performs the effect kinds `serves`
+    /// may run the workload: it performs every kind the spec binds (#71).
+    /// Run elsewhere, a request of a missing kind would be answered that no
+    /// executor performs it, and the workload's history keeps that answer.
+    pub fn served_by(&self, serves: &BTreeSet<String>) -> bool {
+        self.effects.kinds.is_subset(serves)
+    }
+
     /// Whether the workload steps more than one stream, and so has a merge
     /// log: several inputs, or effects whose responses it reads.
     pub fn merged(&self) -> bool {

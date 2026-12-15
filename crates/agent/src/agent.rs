@@ -185,6 +185,26 @@ struct Node {
     /// The determinism ABI this node implements (#62). It runs no workload
     /// pinned to another.
     abi: String,
+    /// The effect kinds its executor performs (#71). It runs no workload
+    /// that binds another.
+    serves: BTreeSet<String>,
+}
+
+/// What a workload needs of the node that runs it: the determinism ABI it
+/// is pinned to, if any (#62), and the effect kinds it binds (#71).
+#[derive(Clone, Copy)]
+struct Needs<'a> {
+    abi: Option<&'a str>,
+    bound: &'a BTreeSet<String>,
+}
+
+impl<'a> Needs<'a> {
+    fn of(spec: &'a WorkloadSpec) -> Self {
+        Needs {
+            abi: spec.abi.as_deref(),
+            bound: &spec.effects.kinds,
+        }
+    }
 }
 
 /// What this node says about itself in its facts and `nodes` entry.
@@ -374,6 +394,7 @@ impl Standing {
             held_at,
             returning: draining && self.returning.load(Ordering::SeqCst),
             abi: Some(faults::abi()),
+            serves: faults::serves(),
         }
     }
 }
@@ -460,7 +481,11 @@ struct Task {
 
 /// Refuses a configuration the node cannot run with.
 fn check(config: &AgentConfig) -> Result<()> {
-    felixd_core::schedule::check_fact_fits(&config.node_id, config.placement.max_workloads)?;
+    felixd_core::schedule::check_fact_fits(
+        &config.node_id,
+        config.placement.max_workloads,
+        &faults::serves(),
+    )?;
     anyhow::ensure!(
         config.lease.ttl >= MIN_TTL,
         "the lease TTL must be at least {} ms",
@@ -535,8 +560,14 @@ pub async fn run(
         entries: std::sync::Mutex::new(HashMap::new()),
         let_go: std::sync::Mutex::new(HashMap::new()),
         abi: faults::abi(),
+        serves: faults::serves(),
     });
-    tracing::info!(node = %node.node_id, abi = %node.abi, "agent started");
+    tracing::info!(
+        node = %node.node_id,
+        abi = %node.abi,
+        serves = ?node.serves,
+        "agent started"
+    );
     let presence = tokio::spawn({
         let node = node.clone();
         async move {
@@ -731,6 +762,7 @@ async fn announce(node: Arc<Node>) {
             blocked: node.standing.blocked.load(Ordering::SeqCst),
             assignments: node.assignments.read_to(),
             abi: Some(node.abi.clone()),
+            serves: node.serves.clone(),
         };
         let put = node
             .felix
@@ -986,6 +1018,22 @@ fn apply(
         }
         runs
     });
+    // Nor does it run one that binds an effect kind its executor does not
+    // perform: a request of that kind would be answered that no executor
+    // performs it, and the workload's history would keep the answer (#71).
+    let wanted = wanted.filter(|spec| {
+        let served = spec.served_by(&node.serves) || faults::claims_any_effects();
+        if !served {
+            tracing::info!(
+                workload = %id,
+                bound = ?spec.effects.kinds,
+                serves = ?node.serves,
+                "leaving a workload that binds an effect kind this node does not perform \
+                 to nodes that perform it"
+            );
+        }
+        served
+    });
     if let Some(task) = tasks.get(&id) {
         // A changed spec restarts the task, which resumes under it.
         if !task.handle.is_finished() && wanted.as_ref() == Some(&task.spec) {
@@ -1040,7 +1088,7 @@ async fn own(
                 &id,
                 spec.record,
                 spec.group.as_ref(),
-                spec.abi.as_deref(),
+                Needs::of(&spec),
                 &mut lease,
                 &mut stop,
             )
@@ -1481,7 +1529,7 @@ impl Node {
         id: &str,
         record: Option<u64>,
         group: Option<&Group>,
-        abi: Option<&str>,
+        needs: Needs<'_>,
         lease: &mut watch::Receiver<Seen>,
         stop: &mut watch::Receiver<bool>,
     ) -> Option<(Authority, u64)> {
@@ -1546,7 +1594,9 @@ impl Node {
                 group_since.unwrap_or(since).elapsed()
             });
             let decided = self.standing.drain_changes();
-            let assigned = self.assigned(id, record, group.zip(held), abi, since).await;
+            let assigned = self
+                .assigned(id, record, group.zip(held), needs, since)
+                .await;
             match self.placement.turn(id, &assigned, self.random()) {
                 Turn::Claim(delay, authority) => {
                     match wait_or_change(delay, lease, &mut assignments, stop).await {
@@ -1573,14 +1623,15 @@ impl Node {
     }
 
     /// What this node knows of the free workload `id`'s assignment. `record`
-    /// is the `sys.specs` offset of its spec, `abi` the determinism ABI it
-    /// is pinned to, and `since` when this node first saw it free.
+    /// is the `sys.specs` offset of its spec, `needs` the ABI it is pinned
+    /// to and the effect kinds it binds, and `since` when this node first
+    /// saw it free.
     async fn assigned(
         &self,
         id: &str,
         record: Option<u64>,
         group: Option<(&Group, Duration)>,
-        abi: Option<&str>,
+        needs: Needs<'_>,
         since: tokio::time::Instant,
     ) -> Assigned {
         // A group member follows its group's record whatever the scheduler's
@@ -1605,7 +1656,7 @@ impl Node {
                 scheduler_epoch: p.epoch,
             },
             Some(p) => AssignedTo::Elsewhere {
-                assignee: self.assignee(&p.node, abi).await,
+                assignee: self.assignee(&p.node, needs).await,
             },
         };
         Assigned {
@@ -1624,15 +1675,15 @@ impl Node {
     }
 
     /// Whether `node`'s entry in `nodes` says it would claim one more
-    /// workload pinned to `abi`, or to none, and was rewritten lately: one
-    /// whose build implements another ABI never claims it (#62), so nothing
-    /// waits on it. A read does not give the entry's
+    /// workload with `needs`, and was rewritten lately: one whose build
+    /// implements another ABI (#62), or whose executor does not perform a
+    /// kind it binds (#71), never claims it, so nothing waits on it. A read does not give the entry's
     /// expiry, so freshness comes from its version: a node rewrites its
     /// entry every renewal interval, and one whose version has not changed
     /// for [`LeaseTiming::renewed_within`] since this node first read it
     /// counts as gone, well before its entry expires. Anything but
     /// [`Assignee::Coming`] means nothing waits on a node that may not come.
-    async fn assignee(&self, node: &str, abi: Option<&str>) -> Assignee {
+    async fn assignee(&self, node: &str, needs: Needs<'_>) -> Assignee {
         let read = self.felix.cache_get_versioned(names::NODES, node);
         let found = tokio::time::timeout(CHECK_ASSIGNEE_EVERY, read).await;
         let now = tokio::time::Instant::now();
@@ -1661,7 +1712,7 @@ impl Node {
             return Assignee::Unavailable;
         }
         match NodeInfo::decode(&found.value) {
-            Ok(info) if info.takes(abi) => Assignee::Coming,
+            Ok(info) if info.takes(needs.abi, needs.bound) => Assignee::Coming,
             Ok(_) => Assignee::Unavailable,
             Err(_) => Assignee::Unreadable,
         }
@@ -1671,10 +1722,11 @@ impl Node {
     /// another node that drained meaning to come back (#82), and returns the
     /// offset of the record that does. Only while the scheduler is healthy,
     /// that node's `nodes` entry says it takes work, of the workload's ABI
-    /// where it is pinned to one (#62), and this node has not
+    /// where it is pinned to one (#62) and performing the effect kinds it
+    /// binds (#71), and this node has not
     /// let the workload go for that record already. A group member is never
     /// sent back: a group moves only whole.
-    async fn sent_back(&self, id: &str, abi: Option<&str>) -> u64 {
+    async fn sent_back(&self, id: &str, needs: Needs<'_>) -> u64 {
         let mut changes = self.assignments.changes();
         loop {
             if self.assignments.healthy(&self.timing, now_millis()) {
@@ -1690,7 +1742,7 @@ impl Node {
                             != Some(&p.offset)
                 });
                 if let Some(to) = to
-                    && self.assignee(&to.node, abi).await == Assignee::Coming
+                    && self.assignee(&to.node, needs).await == Assignee::Coming
                 {
                     return to.offset;
                 }
@@ -2045,7 +2097,7 @@ async fn run_held(
         _ = stop.wait_for(|stop| *stop) => Ended::Stopped,
         _ = draining.wait_for(|draining| *draining) => Ended::Drained,
         _ = fenced.wait_for(|fenced| *fenced), if spec.group.is_some() => Ended::Fenced,
-        offset = node.sent_back(id, spec.abi.as_deref()), if spec.group.is_none() => Ended::Returned { offset },
+        offset = node.sent_back(id, Needs::of(spec)), if spec.group.is_none() => Ended::Returned { offset },
     };
     let _ = end_renewals.send(());
     if let Ok((renewed, _)) = (&mut renewals.0).await {

@@ -573,3 +573,18 @@ fn an_abi_is_short_printable_and_has_no_spaces() {
     ));
     assert!(matches!(validate_abi("é"), Err(InvalidAbi::Characters(_))));
 }
+
+#[test]
+fn a_spec_is_served_by_a_node_that_performs_every_kind_it_binds() {
+    let mut spec = spec();
+    let serves: BTreeSet<String> = ["felixd:time/now@0.1.0".to_owned()].into();
+    assert!(
+        spec.served_by(&BTreeSet::new()),
+        "binding nothing, it runs anywhere"
+    );
+    spec.effects.kinds = serves.clone();
+    assert!(spec.served_by(&serves));
+    assert!(!spec.served_by(&BTreeSet::new()));
+    spec.effects.kinds.insert("felixd:http/fetch@0.1.0".into());
+    assert!(!spec.served_by(&serves));
+}
