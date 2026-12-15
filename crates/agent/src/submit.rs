@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail};
 use felix_client::ConditionalWrite;
+use felixd_core::labels::Labels;
 use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
@@ -82,6 +83,9 @@ pub struct Named {
     pub effects: Option<Effects>,
     /// The determinism ABI the workload is pinned to (#62).
     pub abi: Option<String>,
+    /// The node labels the workload is placed on (#100). Named means the
+    /// whole set, as for `effects`.
+    pub on: Option<Labels>,
 }
 
 /// The settings a spec gets from a submission.
@@ -96,6 +100,7 @@ pub struct Resolved {
     pub group: Option<Group>,
     pub effects: Effects,
     pub abi: Option<String>,
+    pub on: Labels,
 }
 
 impl Named {
@@ -136,6 +141,11 @@ impl Named {
                 .abi
                 .clone()
                 .or_else(|| kept.and_then(|k| k.abi.clone())),
+            on: self
+                .on
+                .clone()
+                .or_else(|| kept.map(|k| k.on.clone()))
+                .unwrap_or_default(),
         }
     }
 }
@@ -152,6 +162,9 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     }
     if let Some(abi) = &submission.named.abi {
         validate_abi(abi)?;
+    }
+    if let Some(on) = &submission.named.on {
+        felixd_core::labels::validate_all(on)?;
     }
     if let Some(why) =
         module::size_problem(submission.module.len() as u64, module::MAX_MODULE_BYTES)
@@ -247,6 +260,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         effects: resolved.effects,
         skips,
         abi: resolved.abi,
+        on: resolved.on,
         record: None,
     };
     ready_for(&felix, &submission.id, &spec).await?;

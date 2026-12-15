@@ -545,9 +545,11 @@ read the scheduler's output once; it never goes down within one agent process), 
 object from each held workload whose claim is on its output stream to `{"spec", "epoch"}`, the
 `sys.specs` offset of the spec record and the epoch that claim names (left out when empty),
 `abi`, the determinism ABI its build implements (#62), and `serves`, a sorted list of the effect
-kinds its executor performs (#71, left out when empty). Those after `max_workloads` default to 0,
+kinds its executor performs (#71, left out when empty), and `labels`, an object from each of the
+node's labels to its value, `arch` among them (#100, left out when empty). Those after `max_workloads` default to 0,
 empty, false and not known. A fact without `abi` is given no workload pinned to an ABI, and one
-without `serves` no workload that binds an effect kind. The scheduler reads neither
+without `serves` no workload that binds an effect kind, and one without `labels` no workload
+placed on labels. The scheduler reads neither
 `assignments` nor `held_at`. Reading further into `wl.scheduler.out` alone does not make a node
 append a fact.
 An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
@@ -634,7 +636,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   and `credentials`, a sorted list of names, each left out when empty; a spec that binds none
   has no `effects` and reads and compares as it did before (#97). A spec that skips steps has
   `skips`, a sorted list of step offsets every node, `check` and `replay` pass over unread (#98);
-  absent when it skips none. A spec that drops a skip its predecessor had conflicts with the
+  absent when it skips none. A spec placed on node labels has `on`, an object from each label's
+  key to its value, every one of which a node must have to run it (#100); absent when it lists
+  none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
   also has `failure`: `class` (`transient`, `needs-operator` or `poison`) and `detail`. A
   `failure` that is a string is from an older build and reads as poison. The cache value also has `record`, the `sys.specs` offset of the spec record
@@ -646,8 +650,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
 - A node has `version`, `max_workloads` and `held`, and `draining`, the nonce of the drain mark
   it has read, once it also has no claim under way. `draining` is left out when there is none.
   `assignments` is as in the node's facts, left out until it has read the scheduler's output.
-  `abi` and `serves` are as in its facts; a node waits on no assignee whose entry lacks the ABI a
-  workload is pinned to or a kind it binds. `reads` is the record level its build reads (see
+  `abi`, `serves` and `labels` are as in its facts; a node waits on no assignee whose entry lacks
+  the ABI a workload is pinned to, a kind it binds or a label it is placed on. `reads` is the record level its build reads (see
   [Record levels](#record-levels)), left out when 0.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
@@ -674,10 +678,12 @@ without one is level 0.
 |---|---|
 | 0 | Every build from before levels |
 | 1 | Host trap records (kind 11) and held requests (kind 12) on output streams, a spec's `group`, `abi`, `effects` and `skips`, the head trim of `wl.<id>.resp`, and `serves` in facts and `nodes` |
+| 2 | A spec's `on`, and `labels` in facts and `nodes` |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 1 when it has a
-group, an ABI pin, effect bindings or skipped inputs. A node that is down is not counted, so
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 2 when it lists
+node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
+inputs. A node that is down is not counted, so
 upgrade it before it comes back. `felixd ps` names every node up below this build's level.
 
 ## The resume fold

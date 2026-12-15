@@ -32,6 +32,7 @@ fn bound_record(
         ..Default::default()
     };
     let spec = WorkloadSpec {
+        on: Default::default(),
         module: "ab".repeat(32),
         inputs: vec!["in".into()],
         output: names::output_stream(id),
@@ -55,6 +56,7 @@ fn bound_record(
 
 fn fact(node: &str) -> NodeFact {
     NodeFact {
+        labels: Default::default(),
         abi: None,
         node: node.into(),
         every_ms: 2000,
@@ -465,7 +467,14 @@ fn a_fact_never_exceeds_its_worst_case() {
     let ids: BTreeSet<String> = (0..100)
         .map(|i| format!("{i:0>width$}", width = names::MAX_ID_LEN))
         .collect();
+    let labels: Labels = (0..crate::labels::MAX_LABELS)
+        .map(|i| {
+            let key = format!("{i:x<width$}", width = crate::labels::MAX_LABEL_LEN);
+            (key, "v".repeat(crate::labels::MAX_LABEL_LEN))
+        })
+        .collect();
     let fact = NodeFact {
+        labels: labels.clone(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),
         every_ms: u64::MAX,
@@ -489,7 +498,7 @@ fn a_fact_never_exceeds_its_worst_case() {
         returning: false,
         serves: BTreeSet::from(["felixd:time/now@0.1.0".to_owned()]),
     };
-    let worst = worst_fact_bytes("node-with-a-long-name", 100, &fact.serves);
+    let worst = worst_fact_bytes("node-with-a-long-name", 100, &fact.serves, &labels);
     assert!(fact.encode().len() <= worst);
     assert!(worst - fact.encode().len() < 64, "the bound is tight");
 }
@@ -502,10 +511,10 @@ fn a_max_workloads_whose_facts_cannot_fit_is_refused() {
         + r#"{"spec":18446744073709551615,"epoch":18446744073709551615}"#.len();
     let fits = (crate::MAX_WRITE_BYTES - 1024) / per_workload;
     let serves = BTreeSet::from(["felixd:time/now@0.1.0".to_owned()]);
-    assert_eq!(check_fact_fits("n", 64, &serves), Ok(()));
-    assert_eq!(check_fact_fits("n", fits, &serves), Ok(()));
-    assert!(check_fact_fits("n", fits * 2, &serves).is_err());
-    assert!(check_fact_fits("n", usize::MAX, &serves).is_err());
+    assert_eq!(check_fact_fits("n", 64, &serves, &Labels::new()), Ok(()));
+    assert_eq!(check_fact_fits("n", fits, &serves, &Labels::new()), Ok(()));
+    assert!(check_fact_fits("n", fits * 2, &serves, &Labels::new()).is_err());
+    assert!(check_fact_fits("n", usize::MAX, &serves, &Labels::new()).is_err());
 }
 
 #[test]
@@ -1659,4 +1668,98 @@ fn a_workload_waiting_to_go_back_is_not_moved_by_a_tick() {
     assert_eq!(f.s.assignments()["w3"], "b");
     assert_eq!(f.s.assignments()["w9"], "a");
     assert_eq!(f.s.assignments()["w1"], "a");
+}
+
+fn labelled_record(id: &str, on: &[(&str, &str)]) -> Vec<u8> {
+    let mut record = SpecRecord::decode(&spec_record(id, WorkloadState::Running)).unwrap();
+    record.spec.on = on
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    record.encode()
+}
+
+/// A fact of `node` with the labels `labels`.
+fn labelled(node: &str, labels: &[(&str, &str)]) -> NodeFact {
+    NodeFact {
+        labels: labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..fact(node)
+    }
+}
+
+impl Feed {
+    fn place(&mut self, at: u64, id: &str, on: &[(&str, &str)]) -> Vec<Record> {
+        self.specs += 1;
+        self.s
+            .step(names::SPECS, self.specs - 1, at, &labelled_record(id, on))
+            .unwrap()
+    }
+}
+
+/// Nodes `a` and `b` in zone `x`, `c` in zone `y` and `d` from a build that
+/// says no labels, all heard at time 0.
+fn zoned() -> Feed {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, labelled("a", &[("zone", "x")]));
+    f.fact(0, labelled("b", &[("zone", "x"), ("disk", "ssd")]));
+    f.fact(0, labelled("c", &[("zone", "y")]));
+    f.fact(0, fact("d"));
+    f
+}
+
+#[test]
+fn a_workload_that_lists_labels_goes_only_to_a_node_that_has_them() {
+    let mut f = zoned();
+    let x = [("zone", "x")];
+    assert_eq!(f.place(1, "w1", &x), vec![f.assign("w1", Some("a"))]);
+    assert_eq!(f.place(2, "w2", &x), vec![f.assign("w2", Some("b"))]);
+    let ssd = [("disk", "ssd")];
+    assert_eq!(f.place(3, "w3", &ssd), vec![f.assign("w3", Some("b"))]);
+    assert_eq!(f.place(4, "w4", &x), vec![f.assign("w4", Some("a"))]);
+    // a and b are full: nowhere else is in zone x, and d, which says
+    // nothing, is not counted.
+    assert_eq!(f.place(5, "w5", &x), vec![f.progress()]);
+    let y = [("zone", "y")];
+    assert_eq!(f.place(6, "w6", &y), vec![f.assign("w6", Some("c"))]);
+    // Listing nothing, it goes to the least loaded node of any build.
+    assert_eq!(f.run(7, "w7"), vec![f.assign("w7", Some("d"))]);
+}
+
+#[test]
+fn new_labels_move_a_workload_and_a_node_that_loses_one_loses_it() {
+    let mut f = zoned();
+    assert_eq!(f.run(1, "w"), vec![f.assign("w", Some("a"))]);
+    // a is in zone x: it stays.
+    assert_eq!(f.place(2, "w", &[("zone", "x")]), vec![f.progress()]);
+    assert_eq!(
+        f.place(3, "w", &[("zone", "y")]),
+        vec![f.assign("w", Some("c"))]
+    );
+    // c moves to zone z, so w has nowhere to go.
+    assert_eq!(
+        f.fact(4, labelled("c", &[("zone", "z")])),
+        vec![f.assign("w", None)]
+    );
+    // A node in zone y joins and gets it.
+    assert_eq!(
+        f.fact(5, labelled("e", &[("zone", "y")])),
+        vec![f.assign("w", Some("e"))]
+    );
+    // Labels dropped by a stop are forgotten.
+    f.spec(6, "w", WorkloadState::Stopped);
+    assert!(f.s.on.is_empty());
+}
+
+#[test]
+fn a_scheduler_with_no_labels_snapshots_as_before() {
+    let mut f = zoned();
+    f.run(1, "w");
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(!state.contains(r#""on""#), "{state}");
+    f.place(2, "v", &[("zone", "x")]);
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(state.contains(r#""on""#), "{state}");
 }

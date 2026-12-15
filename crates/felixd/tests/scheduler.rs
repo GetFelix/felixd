@@ -156,6 +156,7 @@ async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
 /// a test, and its id sorts before every test node's, so it is picked first.
 async fn fake_fact(t: &TestFelix, node: &str) {
     let fact = NodeFact {
+        labels: Default::default(),
         abi: None,
         serves: Default::default(),
         node: node.into(),
@@ -186,6 +187,7 @@ impl Drop for FakeEntry {
 
 async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
     let info = NodeInfo {
+        labels: Default::default(),
         abi: None,
         serves: Default::default(),
         reads: felixd_core::node::READS,
@@ -1210,6 +1212,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     .await;
     // Past the forget window, with the stale node's facts landing all along.
     let stale = NodeFact {
+        labels: Default::default(),
         abi: None,
         serves: Default::default(),
         node: "g11-0stale".into(),

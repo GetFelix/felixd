@@ -3,6 +3,7 @@ use crate::class::{ErrorClass, Failure};
 
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
+        on: Default::default(),
         module: "ab".repeat(32),
         inputs: vec!["sensors".into()],
         output: "wl.temp.out".into(),
@@ -621,4 +622,22 @@ fn a_spec_needs_level_1_only_for_what_an_older_build_misses() {
         set(&mut needs);
         assert_eq!(needs.reads_needed(), Some((1, field)));
     }
+}
+
+#[test]
+fn a_spec_that_lists_labels_needs_level_2_and_reads_as_before_without() {
+    let mut on = spec();
+    on.on.insert("zone".into(), "a".into());
+    assert_eq!(on.reads_needed(), Some((2, "node labels")));
+    // Labels outrank anything else that needs a lower level.
+    on.skips.insert(4);
+    assert_eq!(on.reads_needed(), Some((2, "node labels")));
+    let json = serde_json::to_string(&on).unwrap();
+    assert!(json.contains(r#""on":{"zone":"a"}"#), "{json}");
+    assert!(!serde_json::to_string(&spec()).unwrap().contains(r#""on""#));
+    let zone_a = [("zone".to_owned(), "a".to_owned())].into();
+    let zone_b = [("zone".to_owned(), "b".to_owned())].into();
+    assert!(on.placed_on(&zone_a));
+    assert!(!on.placed_on(&zone_b));
+    assert!(spec().placed_on(&Labels::new()));
 }

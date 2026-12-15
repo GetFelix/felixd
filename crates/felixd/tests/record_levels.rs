@@ -61,3 +61,46 @@ async fn a_spec_that_needs_a_newer_level_waits_for_every_node_up_to_read_it() {
     t.felix.cache_delete(names::NODES, "old").await.unwrap();
     assert!(t.run("bound", &module, INPUT, &bound).success());
 }
+
+/// A node one level behind holds back only what the newest level adds:
+/// node labels (#100), not effect bindings.
+#[tokio::test]
+async fn a_node_one_level_behind_holds_back_only_node_labels() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let _new = t.start_node_with_args("new", "", common::LEASE_TTL, &["--label", "zone=a"]);
+    let module = t.submit_as("plain", "counter", &[]).await;
+    let new = eventually("new's entry in nodes", SOON, || async {
+        let value = t.felix.cache_get(names::NODES, "new").await.ok()??;
+        NodeInfo::decode(&value).ok()
+    })
+    .await;
+    // A node of the build before labels, as its entry reads.
+    let old = NodeInfo {
+        reads: 1,
+        labels: Default::default(),
+        version: "0.0.9".into(),
+        ..new
+    };
+    t.felix
+        .cache_put(names::NODES, "old", Bytes::from(old.encode()))
+        .await
+        .unwrap();
+    let on = ["--on", "zone=a"];
+    assert!(!t.run("placed", &module, INPUT, &on).success());
+    assert!(
+        t.felix
+            .cache_get(names::WORKLOADS, "placed")
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused spec is not written"
+    );
+    assert!(
+        t.run("bound", &module, INPUT, &["--effect", executor::NOW])
+            .success()
+    );
+    t.felix.cache_delete(names::NODES, "old").await.unwrap();
+    assert!(t.run("placed", &module, INPUT, &on).success());
+}

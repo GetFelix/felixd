@@ -29,6 +29,7 @@ fn kept() -> WorkloadSpec {
         credentials: ["github".to_owned()].into(),
         max_outstanding: None,
     };
+    spec.on = [("zone".to_owned(), "a".to_owned())].into();
     spec
 }
 
@@ -43,6 +44,7 @@ fn a_run_with_nothing_to_keep_takes_the_defaults_for_what_it_leaves_out() {
     assert_eq!(settings.limits, Limits::default());
     assert_eq!(settings.group, None);
     assert!(settings.effects.is_empty());
+    assert!(settings.on.is_empty());
 }
 
 #[test]
@@ -57,6 +59,7 @@ fn an_upgrade_that_names_nothing_keeps_every_setting_of_the_spec_it_replaces() {
     assert_eq!(settings.limits, kept.limits);
     assert_eq!(settings.group, kept.group);
     assert_eq!(settings.effects, kept.effects);
+    assert_eq!(settings.on, kept.on);
 }
 
 #[test]
@@ -93,4 +96,21 @@ fn effects_named_on_an_upgrade_replace_the_whole_set() {
     let settings = named.over(Some(&kept));
     assert_eq!(settings.effects, named.effects.unwrap());
     assert_eq!(settings.limits, kept.limits);
+}
+
+#[test]
+fn labels_named_on_an_upgrade_replace_the_whole_set() {
+    let kept = kept();
+    let named = Named {
+        on: Some([("disk".to_owned(), "ssd".to_owned())].into()),
+        ..Named::default()
+    };
+    let settings = named.over(Some(&kept));
+    assert_eq!(settings.on, named.on.unwrap());
+    // An empty set named clears them.
+    let cleared = Named {
+        on: Some(Default::default()),
+        ..Named::default()
+    };
+    assert!(cleared.over(Some(&kept)).on.is_empty());
 }

@@ -125,6 +125,11 @@ enum Command {
         /// (each is single use). Both files must be writable by felixd.
         #[arg(long, env = "FELIXD_REFRESH_TOKEN_FILE")]
         refresh_token_file: Option<PathBuf>,
+        /// Label this node `KEY=VALUE`, such as its failure domain
+        /// (`zone=b`), for `felixd run --on`. Repeat it for more, up to 15.
+        /// The node adds its instruction set as `arch` itself.
+        #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
+        labels: Vec<(String, String)>,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -380,6 +385,14 @@ enum Command {
         /// drops the pin (#62). Unset runs on any node.
         #[arg(long, value_name = "ABI")]
         abi: Option<String>,
+        /// Run the workload only on nodes labelled `KEY=VALUE`, as
+        /// `felixd agent --label` labels them, or `arch=` an instruction
+        /// set. Repeat it for more: a node needs every one. Nodes of an older
+        /// build have no labels and leave it alone. Upgrade every node and
+        /// admission first: admission refuses it while a node cannot read it
+        /// (#100).
+        #[arg(long = "on", value_name = "KEY=VALUE", value_parser = parse_label)]
+        on: Vec<(String, String)>,
         /// Replicas of felixd's caches and the workload's output and snapshot
         /// streams. More than one makes them `Quorum`. Use 1 against a single
         /// broker. Caches that already exist keep their replicas.
@@ -458,6 +471,7 @@ async fn felixd() -> Result<()> {
             metrics_max_workloads,
             admission_token_file,
             refresh_token_file,
+            labels,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -500,6 +514,7 @@ async fn felixd() -> Result<()> {
                 ),
                 degraded_backoff: Duration::from_millis(degraded_backoff_ms),
                 admission_token,
+                labels: labels.into_iter().collect(),
             };
             let ran = match connection.settings() {
                 Ok(settings) => felixd_agent::agent::run(&settings, config, shutdown).await,
@@ -699,6 +714,7 @@ async fn felixd() -> Result<()> {
             credentials,
             max_outstanding,
             abi,
+            on,
             replication_factor,
             wait_secs,
             upgrade_at,
@@ -740,12 +756,17 @@ async fn felixd() -> Result<()> {
                     max_outstanding,
                 }),
                 abi,
+                // Like the effects, any label names the whole set.
+                on: (!on.is_empty()).then(|| on.into_iter().collect()),
             };
             if let Some(effects) = &named.effects {
                 effects.validate()?;
             }
             if let Some(abi) = &named.abi {
                 felixd_core::spec::validate_abi(abi)?;
+            }
+            if let Some(on) = &named.on {
+                felixd_core::labels::validate_all(on)?;
             }
             if !names::is_system(&id) && upgrade_at.is_none() && skips.is_empty() {
                 let felix = Felix::connect(&settings).await?;
@@ -766,6 +787,7 @@ async fn felixd() -> Result<()> {
                     spec.group = settings.group;
                     spec.effects = settings.effects;
                     spec.abi = settings.abi;
+                    spec.on = settings.on;
                     let within = Duration::from_secs(wait_secs);
                     let submitted =
                         admission::request(&felix, &id, bytes, spec, replication_factor, within)
@@ -892,6 +914,11 @@ fn parse_target(to: &str) -> Result<Target, String> {
     u64::try_from(micros)
         .map(Target::Time)
         .map_err(|_| "the time is before 1970".to_owned())
+}
+
+/// A `--label` or `--on` label: `KEY=VALUE`.
+fn parse_label(label: &str) -> Result<(String, String), String> {
+    felixd_core::labels::parse(label).map_err(|e| e.to_string())
 }
 
 fn default_node_id() -> String {

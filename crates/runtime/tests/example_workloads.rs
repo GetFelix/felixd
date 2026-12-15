@@ -148,6 +148,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
     use felixd_core::schedule::NodeFact;
     use felixd_core::spec::{Limits, SpecRecord, WorkloadSpec, WorkloadState};
     let fact = |node: &str, draining| NodeFact {
+        labels: Default::default(),
         abi: None,
         serves: Default::default(),
         node: node.into(),
@@ -164,6 +165,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
     };
     let spec = |id: &str, state| {
         let spec = WorkloadSpec {
+            on: Default::default(),
             module: "ab".repeat(32),
             inputs: vec!["in".into()],
             output: names::output_stream(id),

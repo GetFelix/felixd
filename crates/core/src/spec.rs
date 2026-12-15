@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::class::{ErrorClass, Failure};
+use crate::labels::Labels;
 use crate::merge::MAX_INPUTS;
 use crate::{DecodeError, codec, names};
 
@@ -90,6 +91,13 @@ pub struct WorkloadSpec {
     /// change it, which is how a workload moves to a build with another ABI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<String>,
+    /// The node labels the workload runs under (#100): only a node with
+    /// every one, each with the same value, claims it, and the scheduler
+    /// assigns it only to such a node ([`crate::labels`]). Empty runs on any
+    /// node, as every spec did before the field. A new spec record may
+    /// change it, which moves the workload.
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    pub on: Labels,
     /// Why the workload failed. Set with [`WorkloadState::Failed`], which
     /// only builds before #238 write: a failure now stays on the output
     /// stream.
@@ -228,6 +236,16 @@ fn default_snapshot_every() -> u64 {
     DEFAULT_SNAPSHOT_EVERY
 }
 
+/// The spec fields a node reads only from a record level on, the newest
+/// level first (#65): a build below it ignores or refuses the field.
+pub const LEVELLED: [(u32, &str); 5] = [
+    (2, "node labels"),
+    (1, "a group"),
+    (1, "an ABI pin"),
+    (1, "effect bindings"),
+    (1, "skipped inputs"),
+];
+
 impl WorkloadSpec {
     /// The limits and effects a step of this spec runs under.
     pub fn runs_under(&self) -> RunsUnder {
@@ -251,20 +269,28 @@ impl WorkloadSpec {
         self.effects.kinds.is_subset(serves)
     }
 
+    /// Whether a node labelled `labels` may run the workload: it has every
+    /// label the spec's `on` lists (#100).
+    pub fn placed_on(&self, labels: &Labels) -> bool {
+        crate::labels::matches(labels, &self.on)
+    }
+
     /// The record level a node needs to run the workload as its spec says
     /// (#65), with the first field that needs it: a build below it would
     /// ignore or refuse that field ([`crate::node::READS`]). `None` when a
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
-        let needs = [
-            (self.group.is_some(), "a group"),
-            (self.abi.is_some(), "an ABI pin"),
-            (!self.effects.is_empty(), "effect bindings"),
-            (!self.skips.is_empty(), "skipped inputs"),
+        let present = [
+            !self.on.is_empty(),
+            self.group.is_some(),
+            self.abi.is_some(),
+            !self.effects.is_empty(),
+            !self.skips.is_empty(),
         ];
-        needs
+        LEVELLED
             .into_iter()
-            .find_map(|(needed, field)| needed.then_some((1, field)))
+            .zip(present)
+            .find_map(|((level, field), present)| present.then_some((level, field)))
     }
 
     /// Whether the workload steps more than one stream, and so has a merge

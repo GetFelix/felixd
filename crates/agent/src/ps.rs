@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use felixd_core::class::Failure;
+use felixd_core::labels::Labels;
 use felixd_core::lease::Lease;
 use felixd_core::node::{self, Drain, NodeInfo};
 use felixd_core::placement::{Authority, PlacementRecord};
@@ -142,6 +143,8 @@ pub struct Workload {
     pub abi: Option<String>,
     /// The effect kinds the spec binds (#71).
     pub bound: BTreeSet<String>,
+    /// The node labels the spec places the workload on (#100).
+    pub on: Labels,
     /// The spec record the holder's claim names, as the holder's latest fact
     /// reports it for the lease's epoch. `None` when no such fact was read,
     /// as from a node of an older build.
@@ -455,6 +458,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
             spec_record: None,
             abi: None,
             bound: BTreeSet::new(),
+            on: Labels::new(),
             claim_spec: None,
             outputs: 0,
             last_epoch: None,
@@ -468,6 +472,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
                 workload.spec_record = spec.record;
                 workload.abi = spec.abi.clone();
                 workload.bound = spec.effects.kinds.clone();
+                workload.on = spec.on.clone();
                 if let Err(error) = read_streams(&felix, &spec, &mut workload).await {
                     workload.unread = Some(format!("{error:#}"));
                 }

@@ -324,6 +324,8 @@ fn check(
     if let Some(abi) = &spec.abi {
         validate_abi(abi).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     }
+    // Labels too only narrow where the workload runs (#100).
+    crate::labels::validate_all(&spec.on).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     if !spec.upgrades.is_empty() {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }

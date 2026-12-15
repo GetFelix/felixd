@@ -47,6 +47,7 @@ async fn shutdown_ends_a_wait_that_never_finishes() {
 
 fn config(ttl: Duration, stuck_after: Duration) -> AgentConfig {
     AgentConfig {
+        labels: Default::default(),
         node_id: "node".into(),
         lease: LeaseTiming { ttl },
         placement: FirstClaimWins {

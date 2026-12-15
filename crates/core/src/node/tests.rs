@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn node_info_round_trips() {
     let info = NodeInfo {
+        labels: Default::default(),
         abi: None,
         version: "0.0.0".into(),
         max_workloads: 4,
@@ -34,6 +35,7 @@ fn node_info_round_trips() {
 #[test]
 fn only_an_acknowledgement_of_this_mark_counts() {
     let info = |draining| NodeInfo {
+        labels: Default::default(),
         abi: None,
         version: "0.0.0".into(),
         max_workloads: 4,
@@ -83,6 +85,7 @@ fn a_drain_mark_round_trips_and_refuses_another_format() {
 #[test]
 fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
     let info = NodeInfo {
+        labels: Default::default(),
         abi: None,
         version: "0.0.0".into(),
         max_workloads: 2,
@@ -120,6 +123,7 @@ fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
 fn a_node_takes_a_pinned_workload_only_of_its_abi() {
     let none = BTreeSet::new();
     let info = NodeInfo {
+        labels: Default::default(),
         abi: Some("felixd-1/wasmtime-50.0.0/x86_64".into()),
         version: "0.0.0".into(),
         max_workloads: 4,
@@ -133,19 +137,19 @@ fn a_node_takes_a_pinned_workload_only_of_its_abi() {
     let bytes = info.encode();
     assert!(String::from_utf8_lossy(&bytes).contains(r#""abi":"felixd-1/wasmtime-50.0.0/x86_64""#));
     assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
-    assert!(info.takes(None, &none));
-    assert!(info.takes(Some("felixd-1/wasmtime-50.0.0/x86_64"), &none));
-    assert!(!info.takes(Some("felixd-1/wasmtime-50.0.0/aarch64"), &none));
+    assert!(info.takes(needs(None, &none)));
+    assert!(info.takes(needs(Some("felixd-1/wasmtime-50.0.0/x86_64"), &none)));
+    assert!(!info.takes(needs(Some("felixd-1/wasmtime-50.0.0/aarch64"), &none)));
     // A build before the field takes no pinned workload.
     let older = NodeInfo {
         abi: None,
         ..info.clone()
     };
-    assert!(older.takes(None, &none));
-    assert!(!older.takes(Some("felixd-1/wasmtime-50.0.0/x86_64"), &none));
+    assert!(older.takes(needs(None, &none)));
+    assert!(!older.takes(needs(Some("felixd-1/wasmtime-50.0.0/x86_64"), &none)));
     // Full, it takes nothing.
     let full = NodeInfo { held: 4, ..info };
-    assert!(!full.takes(None, &none));
+    assert!(!full.takes(needs(None, &none)));
 }
 
 #[test]
@@ -153,6 +157,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     let now = "felixd:time/now@0.1.0".to_owned();
     let fetch = "felixd:http/fetch@0.1.0".to_owned();
     let info = NodeInfo {
+        labels: Default::default(),
         serves: BTreeSet::from([now.clone()]),
         reads: 0,
         version: "0.0.0".into(),
@@ -166,9 +171,9 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     let bytes = info.encode();
     assert!(String::from_utf8_lossy(&bytes).contains(r#""serves":["felixd:time/now@0.1.0"]"#));
     assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
-    assert!(info.takes(None, &BTreeSet::new()));
-    assert!(info.takes(None, &BTreeSet::from([now.clone()])));
-    assert!(!info.takes(None, &BTreeSet::from([now.clone(), fetch])));
+    assert!(info.takes(needs(None, &BTreeSet::new())));
+    assert!(info.takes(needs(None, &BTreeSet::from([now.clone()]))));
+    assert!(!info.takes(needs(None, &BTreeSet::from([now.clone(), fetch]))));
     // A build before the field, or one that performs none, reads the same
     // and takes no workload that binds a kind.
     let older = NodeInfo {
@@ -177,17 +182,18 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
         ..info.clone()
     };
     assert!(!String::from_utf8_lossy(&older.encode()).contains("serves"));
-    assert!(older.takes(None, &BTreeSet::new()));
-    assert!(!older.takes(None, &BTreeSet::from([now.clone()])));
+    assert!(older.takes(needs(None, &BTreeSet::new())));
+    assert!(!older.takes(needs(None, &BTreeSet::from([now.clone()]))));
     // Full, it takes nothing.
     let full = NodeInfo { held: 4, ..info };
-    assert!(!full.takes(None, &BTreeSet::from([now])));
+    assert!(!full.takes(needs(None, &BTreeSet::from([now]))));
 }
 
 #[test]
 fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
     let at = |reads| {
         NodeInfo {
+            labels: Default::default(),
             abi: None,
             version: format!("0.{reads}.0"),
             max_workloads: 4,
@@ -203,7 +209,7 @@ fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
     let (old, new) = (at(0), at(READS));
     // A level is written only when not 0, so an older entry reads as 0.
     assert!(!String::from_utf8_lossy(&old).contains("reads"));
-    assert!(String::from_utf8_lossy(&new).contains(r#""reads":1"#));
+    assert!(String::from_utf8_lossy(&new).contains(&format!(r#""reads":{READS}"#)));
     let newer_format = br#"{"format":2,"value":{}}"#.to_vec();
     let garbage = b"not json".to_vec();
     let entries = [
@@ -220,4 +226,55 @@ fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
         ]
     );
     assert_eq!(behind([("b", old.as_slice())], 0), []);
+}
+
+/// What a workload pinned to `abi` that binds `bound` and lists no labels
+/// needs.
+fn needs<'a>(abi: Option<&'a str>, bound: &'a BTreeSet<String>) -> Needs<'a> {
+    static NONE: Labels = Labels::new();
+    Needs {
+        abi,
+        bound,
+        on: &NONE,
+    }
+}
+
+#[test]
+fn a_node_takes_a_workload_only_if_it_has_every_label_its_spec_lists() {
+    let none = BTreeSet::new();
+    let zone_a: Labels = [("zone".to_owned(), "a".to_owned())].into();
+    let info = NodeInfo {
+        labels: crate::labels::of_node(&zone_a),
+        version: "0.0.0".into(),
+        max_workloads: 4,
+        held: 1,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        abi: None,
+        serves: BTreeSet::new(),
+        reads: READS,
+    };
+    let bytes = info.encode();
+    assert!(String::from_utf8_lossy(&bytes).contains(r#""zone":"a""#));
+    assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
+    let on = |on: &'static Labels| Needs {
+        abi: None,
+        bound: &none,
+        on,
+    };
+    static ZONE_A: std::sync::LazyLock<Labels> =
+        std::sync::LazyLock::new(|| [("zone".to_owned(), "a".to_owned())].into());
+    static ZONE_B: std::sync::LazyLock<Labels> =
+        std::sync::LazyLock::new(|| [("zone".to_owned(), "b".to_owned())].into());
+    assert!(info.takes(on(&ZONE_A)));
+    assert!(!info.takes(on(&ZONE_B)));
+    // A build before labels says none, and takes no workload that lists one.
+    let older = NodeInfo {
+        labels: Labels::new(),
+        ..info
+    };
+    assert!(!String::from_utf8_lossy(&older.encode()).contains("labels"));
+    assert!(!older.takes(on(&ZONE_A)));
+    assert!(older.takes(needs(None, &none)));
 }
