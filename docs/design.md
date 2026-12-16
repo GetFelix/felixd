@@ -2139,7 +2139,9 @@ kinds like any other.
 
 A planned upgrade drains the node with a return intent (`felixd drain
 --return`). The node's mark says so, and its facts say `returning` while it
-drains. The scheduler records, from those facts, what the node held, and when
+drains, and name in `drained` what it let go for the mark, so a workload it
+claimed too shortly before the mark for any fact to list it is not missed.
+The scheduler records, from those facts, what the node held, and when
 a fact says the node takes work again it sends those workloads back with a
 `return` record on `wl.scheduler.out` instead of leaving them where first
 claim put them. The node now holding one releases it once that node shows

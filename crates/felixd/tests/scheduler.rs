@@ -156,6 +156,7 @@ async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
 /// a test, and its id sorts before every test node's, so it is picked first.
 async fn fake_fact(t: &TestFelix, node: &str) {
     let fact = NodeFact {
+        drained: Default::default(),
         labels: Default::default(),
         abi: None,
         serves: Default::default(),
@@ -1212,6 +1213,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     .await;
     // Past the forget window, with the stale node's facts landing all along.
     let stale = NodeFact {
+        drained: Default::default(),
         labels: Default::default(),
         abi: None,
         serves: Default::default(),

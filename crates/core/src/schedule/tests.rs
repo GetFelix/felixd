@@ -56,6 +56,7 @@ fn bound_record(
 
 fn fact(node: &str) -> NodeFact {
     NodeFact {
+        drained: Default::default(),
         labels: Default::default(),
         abi: None,
         node: node.into(),
@@ -474,6 +475,7 @@ fn a_fact_never_exceeds_its_worst_case() {
         })
         .collect();
     let fact = NodeFact {
+        drained: Default::default(),
         labels: labels.clone(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),
@@ -501,6 +503,42 @@ fn a_fact_never_exceeds_its_worst_case() {
     let worst = worst_fact_bytes("node-with-a-long-name", 100, &fact.serves, &labels);
     assert!(fact.encode().len() <= worst);
     assert!(worst - fact.encode().len() < 64, "the bound is tight");
+}
+
+#[test]
+fn a_fact_listing_what_it_let_go_for_a_drain_stays_within_its_worst_case() {
+    let ids: Vec<String> = (0..100)
+        .map(|i| format!("{i:0>width$}", width = names::MAX_ID_LEN))
+        .collect();
+    let (held, let_go) = ids.split_at(1);
+    let fact = NodeFact {
+        drained: let_go.iter().cloned().collect(),
+        labels: Labels::new(),
+        abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
+        node: "node-with-a-long-name".into(),
+        every_ms: u64::MAX,
+        max_workloads: 100,
+        held: 100,
+        held_at: held
+            .iter()
+            .map(|id| {
+                let claim = HeldClaim {
+                    spec: u64::MAX,
+                    epoch: u64::MAX,
+                };
+                (id.clone(), claim)
+            })
+            .collect(),
+        holding: held.iter().cloned().collect(),
+        draining: true,
+        blocked: true,
+        relist: u64::MAX,
+        assignments: Some(u64::MAX),
+        returning: true,
+        serves: BTreeSet::new(),
+    };
+    let worst = worst_fact_bytes("node-with-a-long-name", 100, &fact.serves, &Labels::new());
+    assert!(fact.encode().len() <= worst);
 }
 
 #[test]
@@ -1075,6 +1113,22 @@ fn a_node_drained_to_come_back_is_sent_back_what_it_held() {
     );
     assert!(f.s.returning().is_empty());
     assert!(f.s.to_give_back().is_empty());
+}
+
+#[test]
+fn a_workload_claimed_just_before_the_drain_is_sent_back_too() {
+    let mut f = Feed::hearing(&["a", "b", "c"]);
+    assert_eq!(f.run(1, "w"), vec![f.assign("w", Some("a"))]);
+    // a claims w and is marked before any fact of it names w: its draining
+    // fact says it let w go.
+    let left = NodeFact {
+        drained: BTreeSet::from(["w".to_owned()]),
+        ..leaving("a", &[])
+    };
+    assert_eq!(f.fact(2, left), vec![f.assign("w", Some("b"))]);
+    assert_eq!(f.s.to_give_back()["a"], BTreeSet::from(["w".to_owned()]));
+    f.fact(3, holding("b", &["w"]));
+    assert_eq!(f.fact(4, fact("a")), vec![f.back("w", "a")]);
 }
 
 #[test]

@@ -210,6 +210,11 @@ struct Standing {
     claiming: AtomicUsize,
     /// The workloads this node holds.
     holding: std::sync::Mutex<BTreeSet<String>>,
+    /// The workloads this node let go while marked, since the mark was set:
+    /// what its facts say it is to be given back when the mark means it to
+    /// come back (#82). A workload is added before it leaves `holding`, so
+    /// a fact that reads `holding` first finds it in one or the other.
+    drained: std::sync::Mutex<BTreeSet<String>>,
     /// What the claim of each held workload names, once it is on the
     /// output stream. Set after the workload is in `holding` and taken out
     /// before it leaves.
@@ -253,6 +258,7 @@ impl Standing {
             returning: AtomicBool::new(false),
             claiming: AtomicUsize::new(0),
             holding: std::sync::Mutex::new(BTreeSet::new()),
+            drained: std::sync::Mutex::new(BTreeSet::new()),
             held_at: std::sync::Mutex::new(BTreeMap::new()),
             group_members: watch::channel(0).0,
             blocked: AtomicBool::new(false),
@@ -297,10 +303,14 @@ impl Standing {
     /// Sets `draining`. Lifting a drain takes a new relist nonce before
     /// anything can see the lift. Returns whether it changed.
     fn set_draining(&self, marked: bool) -> bool {
+        // Held across the change, so a workload let go as it happens is
+        // counted for the mark it was let go under.
+        let mut drained = self.drained.lock().unwrap_or_else(|e| e.into_inner());
         self.draining.send_if_modified(|now| {
             if *now == marked {
                 return false;
             }
+            drained.clear();
             if !marked {
                 let next = self.next_relist.fetch_add(1, Ordering::SeqCst).max(1);
                 self.relist.store(next, Ordering::SeqCst);
@@ -371,6 +381,22 @@ impl Standing {
             .cloned()
             .collect();
         held_at.retain(|id, _| holding.contains(id));
+        let returning = draining && self.returning.load(Ordering::SeqCst);
+        // Read after `holding`. Within `max_workloads` with what it holds:
+        // nothing is claimed while marked, so the two are at most what it
+        // held when the mark was set.
+        let drained: BTreeSet<String> = match returning {
+            true => self
+                .drained
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|id| !holding.contains(*id))
+                .take(max_workloads.saturating_sub(holding.len()))
+                .cloned()
+                .collect(),
+            false => BTreeSet::new(),
+        };
         NodeFact {
             node: node_id.to_owned(),
             every_ms: u64::try_from(facts_every.as_millis()).unwrap_or(u64::MAX),
@@ -382,7 +408,8 @@ impl Standing {
             relist,
             assignments: None,
             held_at,
-            returning: draining && self.returning.load(Ordering::SeqCst),
+            returning,
+            drained,
             abi: Some(faults::abi()),
             serves: faults::serves(),
             // Set by the caller, which knows the node's labels.
@@ -430,6 +457,12 @@ impl<'a> Holds<'a> {
 
 impl Drop for Holds<'_> {
     fn drop(&mut self) {
+        {
+            let mut drained = self.0.drained.lock().unwrap_or_else(|e| e.into_inner());
+            if *self.0.draining.borrow() {
+                drained.insert(self.1.clone());
+            }
+        }
         let mut holding = self.0.holding.lock().unwrap_or_else(|e| e.into_inner());
         holding.remove(&self.1);
     }
