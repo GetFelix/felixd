@@ -59,9 +59,22 @@ async fn ps_shows_the_holder_and_how_far_it_is_along_its_input() {
         node.info.is_some() && node.leases == 1 && !node.draining,
         "{node:?}"
     );
+    // The node says the cores and memory it found.
+    let resources = node.info.as_ref().unwrap().resources;
+    assert!(resources.cores.is_some_and(|c| c >= 1), "{node:?}");
+    assert!(resources.memory_bytes.is_some_and(|m| m > 0), "{node:?}");
     let printed = printed(&t);
     assert!(printed.contains(&agent.node_id), "{printed}");
     assert!(printed.contains("running"), "{printed}");
+    let row: Vec<&str> = printed
+        .lines()
+        .skip_while(|l| !l.starts_with("NODE"))
+        .find(|l| l.starts_with(&agent.node_id))
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(row[4], resources.cores.unwrap().to_string(), "{printed}");
+    assert!(row[5].ends_with("iB"), "{printed}");
 }
 
 /// The state comes from the output stream: a needs-operator record for the

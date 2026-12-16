@@ -56,6 +56,7 @@ fn bound_record(
 
 fn fact(node: &str) -> NodeFact {
     NodeFact {
+        resources: Default::default(),
         drained: Default::default(),
         labels: Default::default(),
         abi: None,
@@ -475,6 +476,10 @@ fn a_fact_never_exceeds_its_worst_case() {
         })
         .collect();
     let fact = NodeFact {
+        resources: Resources {
+            cores: Some(u32::MAX),
+            memory_bytes: Some(u64::MAX),
+        },
         drained: Default::default(),
         labels: labels.clone(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
@@ -512,6 +517,10 @@ fn a_fact_listing_what_it_let_go_for_a_drain_stays_within_its_worst_case() {
         .collect();
     let (held, let_go) = ids.split_at(1);
     let fact = NodeFact {
+        resources: Resources {
+            cores: Some(u32::MAX),
+            memory_bytes: Some(u64::MAX),
+        },
         drained: let_go.iter().cloned().collect(),
         labels: Labels::new(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),

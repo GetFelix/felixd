@@ -280,6 +280,7 @@ fn each_node_is_named_by_its_newest_assignment_in_the_table_or_a_group() {
 
 fn node_fact(node: &str, assignments: Option<u64>, held_at: &[(&str, u64, u64)]) -> Vec<u8> {
     NodeFact {
+        resources: Default::default(),
         drained: Default::default(),
         labels: Default::default(),
         abi: None,

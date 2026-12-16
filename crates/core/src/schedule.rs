@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::labels::Labels;
+use crate::node::Resources;
 use crate::spec::{Group, SpecRecord, WorkloadState};
 use crate::{DecodeError, codec, names};
 
@@ -102,6 +103,10 @@ pub struct NodeFact {
     /// workload whose spec lists labels.
     #[serde(default, skip_serializing_if = "Labels::is_empty")]
     pub labels: Labels,
+    /// The cores and memory it found it has. The scheduler does not read
+    /// them yet. Left out by a build before them.
+    #[serde(default, skip_serializing_if = "Resources::is_empty")]
+    pub resources: Resources,
     /// What a node draining to come back let go since its mark was set and
     /// no longer holds (#82). The scheduler gives these back with what its
     /// facts said it held, so a workload claimed just before the mark is
@@ -137,6 +142,11 @@ pub fn worst_fact_bytes(
     labels: &Labels,
 ) -> usize {
     let bare = NodeFact {
+        // The largest a node can say.
+        resources: Resources {
+            cores: Some(u32::MAX),
+            memory_bytes: Some(u64::MAX),
+        },
         drained: Default::default(),
         node: node.to_owned(),
         every_ms: u64::MAX,

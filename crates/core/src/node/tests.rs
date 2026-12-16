@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn node_info_round_trips() {
     let info = NodeInfo {
+        resources: Default::default(),
         labels: Default::default(),
         abi: None,
         version: "0.0.0".into(),
@@ -25,16 +26,31 @@ fn node_info_round_trips() {
     assert_eq!(NodeInfo::decode(&draining.encode()), Ok(draining));
     let read = NodeInfo {
         assignments: Some(912),
-        ..info
+        ..info.clone()
     };
     let bytes = read.encode();
     assert!(String::from_utf8_lossy(&bytes).contains(r#""assignments":912"#));
     assert_eq!(NodeInfo::decode(&bytes), Ok(read));
+    let sized = NodeInfo {
+        resources: Resources {
+            cores: Some(8),
+            memory_bytes: None,
+        },
+        ..info
+    };
+    let bytes = sized.encode();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains(r#""resources":{"cores":8}"#),
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(NodeInfo::decode(&bytes), Ok(sized));
 }
 
 #[test]
 fn only_an_acknowledgement_of_this_mark_counts() {
     let info = |draining| NodeInfo {
+        resources: Default::default(),
         labels: Default::default(),
         abi: None,
         version: "0.0.0".into(),
@@ -85,6 +101,7 @@ fn a_drain_mark_round_trips_and_refuses_another_format() {
 #[test]
 fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
     let info = NodeInfo {
+        resources: Default::default(),
         labels: Default::default(),
         abi: None,
         version: "0.0.0".into(),
@@ -123,6 +140,7 @@ fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
 fn a_node_takes_a_pinned_workload_only_of_its_abi() {
     let none = BTreeSet::new();
     let info = NodeInfo {
+        resources: Default::default(),
         labels: Default::default(),
         abi: Some("felixd-1/wasmtime-50.0.0/x86_64".into()),
         version: "0.0.0".into(),
@@ -157,6 +175,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     let now = "felixd:time/now@0.1.0".to_owned();
     let fetch = "felixd:http/fetch@0.1.0".to_owned();
     let info = NodeInfo {
+        resources: Default::default(),
         labels: Default::default(),
         serves: BTreeSet::from([now.clone()]),
         reads: 0,
@@ -193,6 +212,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
 fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
     let at = |reads| {
         NodeInfo {
+            resources: Default::default(),
             labels: Default::default(),
             abi: None,
             version: format!("0.{reads}.0"),
@@ -244,6 +264,7 @@ fn a_node_takes_a_workload_only_if_it_has_every_label_its_spec_lists() {
     let none = BTreeSet::new();
     let zone_a: Labels = [("zone".to_owned(), "a".to_owned())].into();
     let info = NodeInfo {
+        resources: Default::default(),
         labels: crate::labels::of_node(&zone_a),
         version: "0.0.0".into(),
         max_workloads: 4,

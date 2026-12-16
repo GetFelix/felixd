@@ -2329,9 +2329,12 @@ claims by first claim wins. That only takes work an assignment meant for
 another node; the lease still picks one owner. It writes no facts, so the
 scheduler never assigns to it.
 
-What is not built yet: the node facts below beyond labels ([Node
-labels](#node-labels)), and replacing per-workload lease watching with assignments ([Upgrading felixd
-and scale](#upgrading-felixd-and-scale)). The scheduler moves running
+Built of the node facts below: labels ([Node labels](#node-labels)), and
+the cores and memory a node finds it may use, which it says in its facts and
+`nodes` entry and `felixd ps` prints. The scheduler does not read cores or
+memory yet. What is not built yet: the other facts, and replacing
+per-workload lease watching with assignments ([Upgrading felixd and
+scale](#upgrading-felixd-and-scale)). The scheduler moves running
 workloads only at a tick, to even out load ([Rebalancing at a
 tick](#rebalancing-at-a-tick)).
 

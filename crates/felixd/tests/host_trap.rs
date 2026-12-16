@@ -151,6 +151,7 @@ async fn a_host_trap_is_not_retried_while_a_node_reads_below_its_level() {
     // A node from before levels, as its entry reads, in before the one that
     // traps starts.
     let old = NodeInfo {
+        resources: Default::default(),
         version: "0.0.9".into(),
         max_workloads: 0,
         held: 0,

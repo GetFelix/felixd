@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use felixd_agent::ps::{HeldAt, Landed, Node, PlacedBy, Position, Report, Reported, Workload};
 use felixd_core::class::{ErrorClass, Failure};
 use felixd_core::lease::Lease;
-use felixd_core::node::{Drain, NodeInfo};
+use felixd_core::node::{Drain, NodeInfo, Resources};
 use felixd_core::placement::{Authority, Reason};
 use felixd_core::status::{Degraded, Diverged, Parked, State};
 
@@ -41,6 +41,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
         id: id.into(),
         up,
         info: up.then(|| NodeInfo {
+            resources: Default::default(),
             labels: Default::default(),
             abi: None,
             serves: Default::default(),
@@ -118,7 +119,7 @@ fn every_input_and_the_merge_log_get_a_line() {
         ["wl.join.merge", "38", "41", "3"]
     );
     assert!(
-        printed.contains("node-2  yes  1       64   0.1.0    yes"),
+        printed.contains("node-2  yes  1       64   -      -       0.1.0    yes"),
         "{printed}"
     );
 }
@@ -310,11 +311,11 @@ fn a_mark_the_node_has_not_acknowledged_is_pending_and_an_unreadable_entry_is_up
     };
     let printed = render(&report);
     assert!(
-        printed.contains("old    yes  1       64   0.1.0    pending"),
+        printed.contains("old    yes  1       64   -      -       0.1.0    pending"),
         "{printed}"
     );
     assert!(
-        printed.contains("newer  yes  0       ?    ?        no"),
+        printed.contains("newer  yes  0       ?    -      -       ?        no"),
         "{printed}"
     );
     assert!(
@@ -603,16 +604,16 @@ fn a_scheduled_report_shows_whether_each_node_read_its_newest_assignment() {
         .map(|l| l.split_whitespace().collect())
         .collect();
     assert_eq!(
-        rows[0][6..],
+        rows[0][8..],
         ["ASSIGNMENT", "READ_TO", "READING"],
         "{printed}"
     );
     assert_eq!(rows[1][..1], ["cur"]);
-    assert_eq!(rows[1][6..], ["912", "913", "current"]);
-    assert_eq!(rows[2][6..], ["912", "912", "lagging"]);
-    assert_eq!(rows[3][6..], ["912", "900", "not-yet-reported"]);
-    assert_eq!(rows[4][6..], ["912", "?", "unknown"]);
-    assert_eq!(rows[5][6..], ["-", "40", "-"]);
+    assert_eq!(rows[1][8..], ["912", "913", "current"]);
+    assert_eq!(rows[2][8..], ["912", "912", "lagging"]);
+    assert_eq!(rows[3][8..], ["912", "900", "not-yet-reported"]);
+    assert_eq!(rows[4][8..], ["912", "?", "unknown"]);
+    assert_eq!(rows[5][8..], ["-", "40", "-"]);
     assert!(
         printed.contains("lagging: a fact the node appended"),
         "{printed}"
@@ -724,4 +725,42 @@ fn a_workload_placed_on_labels_says_whether_a_node_up_has_them() {
         "{printed}"
     );
     assert!(!printed.contains("free: placed"), "{printed}");
+}
+
+#[test]
+fn the_nodes_table_shows_what_each_node_found_it_has() {
+    let mut big = node("big", true, false, 0);
+    if let Some(info) = big.info.as_mut() {
+        info.resources = Resources {
+            cores: Some(16),
+            memory_bytes: Some(16_314_748 * 1024),
+        };
+    }
+    let mut small = node("small", true, false, 0);
+    if let Some(info) = small.info.as_mut() {
+        info.resources = Resources {
+            cores: Some(2),
+            memory_bytes: Some(512 << 20),
+        };
+    }
+    let old = node("old", true, false, 0);
+    let down = node("down", false, false, 0);
+    let report = Report {
+        workloads: vec![],
+        nodes: vec![big, small, old, down],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    let rows: Vec<Vec<&str>> = printed
+        .lines()
+        .skip_while(|l| !l.starts_with("NODE"))
+        .take(5)
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows[0][4..6], ["CORES", "MEMORY"], "{printed}");
+    assert_eq!(rows[1][4..6], ["16", "15.6GiB"], "{printed}");
+    assert_eq!(rows[2][4..6], ["2", "512MiB"], "{printed}");
+    assert_eq!(rows[3][4..6], ["-", "-"], "{printed}");
+    assert_eq!(rows[4][4..6], ["-", "-"], "{printed}");
 }

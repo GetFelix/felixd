@@ -15,9 +15,10 @@ use felixd_core::{labels, node};
 /// column: who placed the holder's claim. HELD_AT is the claim's epoch and
 /// the assignment it acted on, and ASSIGN_LAG how many scheduler records that
 /// assignment is behind the one in force (0 when current), or `trimmed` when
-/// the scheduler's output no longer holds it. The nodes table
-/// then has ASSIGNMENT: the offset of the newest assignment naming the node,
-/// READ_TO: the next scheduler offset its latest fact says it has not read,
+/// the scheduler's output no longer holds it. The nodes table shows
+/// the CORES and MEMORY each node found it may use, `-` where it does not
+/// say, and while a scheduler runs it has ASSIGNMENT: the offset of the
+/// newest assignment naming the node, READ_TO: the next scheduler offset its latest fact says it has not read,
 /// and READING: whether it has read that assignment, by its facts. A workload
 /// pinned to a determinism ABI says so below the table, and whether any node
 /// that is up implements it, and one that binds an effect kind no node that
@@ -203,7 +204,9 @@ pub(crate) fn render(report: &Report) -> String {
         table(&mut out, &rows);
     }
     let _ = writeln!(out);
-    let mut header = row(&["NODE", "UP", "LEASES", "MAX", "VERSION", "DRAINING"]);
+    let mut header = row(&[
+        "NODE", "UP", "LEASES", "MAX", "CORES", "MEMORY", "VERSION", "DRAINING",
+    ]);
     if report.scheduled {
         header.extend(row(&["ASSIGNMENT", "READ_TO", "READING"]));
     }
@@ -225,11 +228,22 @@ pub(crate) fn render(report: &Report) -> String {
             (true, false) => "yes",
             (false, _) => "no",
         };
+        let resources = n
+            .info
+            .as_ref()
+            .map(|info| info.resources)
+            .unwrap_or_default();
         let mut cells = vec![
             n.id.clone(),
             up.to_owned(),
             n.leases.to_string(),
             max,
+            resources
+                .cores
+                .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+            resources
+                .memory_bytes
+                .map_or_else(|| "-".to_owned(), memory),
             version,
             draining.to_owned(),
         ];
@@ -359,6 +373,17 @@ fn state_word(state: Option<&State>) -> &'static str {
         Some(State::Running) => "running",
         Some(State::Claiming) => "claiming",
         Some(State::Waiting) => "waiting",
+    }
+}
+
+/// Memory as `ps` prints it: whole MiB below a GiB, else GiB to one place.
+fn memory(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes < GIB {
+        format!("{}MiB", bytes / MIB)
+    } else {
+        format!("{:.1}GiB", bytes as f64 / GIB as f64)
     }
 }
 
