@@ -1,16 +1,19 @@
 //! Spec records on `sys.specs`: appending one, reading one back, and folding
 //! a workload's history.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
-use felix_client::{CacheCondition, ConditionalWrite};
+use felix_client::{CacheCondition, CacheConditionResult, ConditionalWrite, VersionedValue};
 use felixd_core::class::OperatorReason;
 use felixd_core::names;
 use felixd_core::output::{self, Record};
 use felixd_core::spec::{SpecRecord, WorkloadSpec, moves_forward};
+use tokio::time::Instant;
 
 use crate::admission::{self, Gate};
-use crate::felix::{Felix, Trimmed};
+use crate::felix::{self, Felix, Trimmed};
 use crate::runner::NeedsOperator;
 
 /// Appends `record` at the tail of `sys.specs` and returns its offset, which
@@ -110,17 +113,51 @@ fn unrecorded(detail: impl Into<String>) -> NeedsOperator {
 
 /// Writes `spec`, the cache value of the record at `spec.record`, into
 /// `workloads`, unless the entry already names that record or a later one
-/// ([`moves_forward`]). Returns `None` if it wrote, or the record the entry
-/// names if it did not.
+/// ([`moves_forward`]). Returns `None` once the entry names that record,
+/// whether this write or another put it there, or the later record the
+/// entry names.
+///
+/// A put whose answer was lost, as when the shard's leader moved before a
+/// quorum held it, may or may not have landed. The entry is read again and
+/// the put sent under the new condition, so a put that landed is found
+/// there and one that did not is made, until [`felix::RESEND_WITHIN`].
 pub(crate) async fn project(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<u64>> {
     let ours = spec.record.context("a projected spec names its record")?;
+    let value = Bytes::from(spec.encode());
+    project_with(
+        ours,
+        || felix.cache_get_versioned(names::WORKLOADS, id),
+        |condition| felix.cache_put_if(names::WORKLOADS, id, value.clone(), None, condition),
+        felix::RESEND_WITHIN,
+    )
+    .await
+}
+
+/// [`project`] over `get`, which reads the entry, and `put`, which writes it
+/// under a condition, resending for `within`.
+async fn project_with<G, GF, P, PF>(
+    ours: u64,
+    mut get: G,
+    mut put: P,
+    within: Duration,
+) -> Result<Option<u64>>
+where
+    G: FnMut() -> GF,
+    GF: Future<Output = Result<Option<VersionedValue>>>,
+    P: FnMut(CacheCondition) -> PF,
+    PF: Future<Output = Result<CacheConditionResult>>,
+{
+    let deadline = Instant::now() + within;
     loop {
-        let found = felix.cache_get_versioned(names::WORKLOADS, id).await?;
+        let found = get().await?;
         let condition = match &found {
             Some(found) => {
                 let current = WorkloadSpec::decode(&found.value)
                     .ok()
                     .and_then(|c| c.record);
+                if current == Some(ours) {
+                    return Ok(None);
+                }
                 if !moves_forward(current, ours) {
                     return Ok(current);
                 }
@@ -128,17 +165,14 @@ pub(crate) async fn project(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Res
             }
             None => CacheCondition::Absent,
         };
-        let put = felix
-            .cache_put_if(
-                names::WORKLOADS,
-                id,
-                Bytes::from(spec.encode()),
-                None,
-                condition,
-            )
-            .await?;
-        if put.applied {
-            return Ok(None);
+        match put(condition).await {
+            Ok(put) if put.applied => return Ok(None),
+            Ok(_) => {}
+            Err(error) if Instant::now() < deadline && felix::resendable(&error) => {
+                tracing::info!(error = %format!("{error:#}"), "a workloads entry write was not answered; reading it again");
+                tokio::time::sleep(felix::RESEND_PAUSE).await;
+            }
+            Err(error) => return Err(error),
         }
     }
 }

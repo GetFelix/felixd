@@ -423,3 +423,126 @@ fn a_divergence_record_this_build_cannot_read_is_an_unreadable_park() {
     assert!(unreadable_park(&unreadable_divergence(3)));
     assert!(!unreadable_park(&divergence(3)));
 }
+
+/// A `workloads` entry naming spec record `record`, at `version`.
+fn entry(record: u64, version: u64) -> VersionedValue {
+    let mut spec = admission::running("wl", "abc", vec!["in".to_owned()]);
+    spec.record = Some(record);
+    VersionedValue {
+        value: Bytes::from(spec.encode()),
+        version,
+    }
+}
+
+fn leader_moved() -> anyhow::Error {
+    felix_client::BrokerError::new(
+        felix_client::ErrorCode::LeadershipLost,
+        felix_client::RetryClass::OutcomeUnknown,
+        "this broker does not lead the shard before the write could reach a quorum",
+    )
+    .into()
+}
+
+/// Projects record `ours` over an entry that starts as `start`, with `put`
+/// answering each write in turn. Returns what the projection returned, and
+/// the entry as it ends.
+async fn projected(
+    ours: u64,
+    start: Option<VersionedValue>,
+    mut answers: Vec<std::result::Result<bool, anyhow::Error>>,
+) -> (Result<Option<u64>>, Option<VersionedValue>) {
+    let entry = std::cell::RefCell::new(start);
+    answers.reverse();
+    let answers = std::cell::RefCell::new(answers);
+    let result = project_with(
+        ours,
+        || {
+            let now = entry.borrow().clone();
+            async move { Ok(now) }
+        },
+        |condition| {
+            let held = match (&condition, &*entry.borrow()) {
+                (CacheCondition::Absent, None) => true,
+                (CacheCondition::Version(want), Some(found)) => *want == found.version,
+                _ => false,
+            };
+            let answer = answers.borrow_mut().pop().expect("an answer for each put");
+            // An answer of `Ok(false)` refuses even a condition that holds:
+            // another writer landed first, which the next read shows.
+            let landed = matches!(answer, Ok(true)) && held
+                || answer
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("landed"));
+            if landed {
+                let version = entry.borrow().as_ref().map_or(1, |e| e.version + 1);
+                *entry.borrow_mut() = Some(self::entry(ours, version));
+            }
+            let result = answer.map(|applied| CacheConditionResult {
+                applied: applied && held,
+                version: None,
+            });
+            async move { result }
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+    (result, entry.into_inner())
+}
+
+fn names(entry: &Option<VersionedValue>) -> Option<u64> {
+    entry
+        .as_ref()
+        .and_then(|e| WorkloadSpec::decode(&e.value).ok())
+        .and_then(|s| s.record)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_whose_answer_was_lost_but_landed_is_done() {
+    // The leader moved after the put was applied: the next read finds it.
+    let landed = leader_moved().context("landed");
+    let (result, entry) = projected(7, Some(entry(3, 1)), vec![Err(landed)]).await;
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(names(&entry), Some(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_whose_answer_was_lost_and_did_not_land_is_sent_again() {
+    let (result, entry) = projected(7, None, vec![Err(leader_moved()), Ok(true)]).await;
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(names(&entry), Some(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_refused_for_good_is_not_sent_again() {
+    let forbidden = felix_client::BrokerError::new(
+        felix_client::ErrorCode::Forbidden,
+        felix_client::RetryClass::Fatal,
+        "no",
+    );
+    let (result, entry) = projected(7, None, vec![Err(forbidden.into())]).await;
+    assert!(result.is_err());
+    assert_eq!(names(&entry), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_whose_answers_stay_lost_gives_up() {
+    let answers = (0..200).map(|_| Err(leader_moved())).collect();
+    let (result, _) = projected(7, None, answers).await;
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("quorum"), "{error:#}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_already_names_the_record_is_left_as_it_is() {
+    // Another projector, as the admission one, put it there first.
+    let (result, entry) = projected(7, Some(entry(7, 4)), vec![]).await;
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(entry.unwrap().version, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_names_a_later_record_is_named_back() {
+    let (result, entry) = projected(7, Some(entry(9, 4)), vec![]).await;
+    assert_eq!(result.unwrap(), Some(9));
+    assert_eq!(names(&entry), Some(9));
+}
