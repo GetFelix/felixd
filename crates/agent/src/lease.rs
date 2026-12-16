@@ -613,12 +613,43 @@ async fn renew<S: LeaseStore>(store: &S, held: &mut Held) -> Result<bool> {
     }
 }
 
+/// How many times [`release`] deletes again at the version it reads back,
+/// when renewals of this holder's own keep landing under it.
+const RELEASE_TRIES: usize = 3;
+
 /// Gives the lease up so another node can claim it at once. Best effort: if it
 /// fails, the lease expires by itself.
+///
+/// A renewal whose answer was lost, or that was in flight when the holder
+/// stopped, may have moved the version past the one `held` knows, and a
+/// delete at that version is refused. Only this holder writes its own epoch,
+/// so when the lease read back is still its own it deletes again at the
+/// version found, rather than leave the next node to wait out the TTL.
 pub(crate) async fn release<S: LeaseStore>(store: &S, held: &Held) {
-    if let Err(error) = store.delete_if(&held.workload, held.version).await {
-        tracing::warn!(workload = %held.workload, %error, "could not release the lease");
+    let ours = Lease::held(&held.node, held.epoch);
+    let mut version = held.version;
+    for _ in 0..RELEASE_TRIES {
+        match store.delete_if(&held.workload, version).await {
+            Ok(CacheConditionResult { applied: true, .. }) => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(workload = %held.workload, %error, "could not release the lease");
+                return;
+            }
+        }
+        match store.get_versioned(&held.workload).await {
+            Ok(Some(found)) if Lease::decode(&found.value).as_ref() == Ok(&ours) => {
+                version = found.version;
+            }
+            // Gone, or another node's: nothing of this holder's is left.
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(workload = %held.workload, %error, "could not read the lease back to release it");
+                return;
+            }
+        }
     }
+    tracing::warn!(workload = %held.workload, "could not release the lease: its version kept moving");
 }
 
 #[cfg(test)]

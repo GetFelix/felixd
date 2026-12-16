@@ -66,6 +66,16 @@ impl FakeStore {
         self.state.lock().unwrap().live().map(|e| e.1)
     }
 
+    /// A renewal of the holder's lands, its answer lost: same value, a newer
+    /// version.
+    fn renewed_unseen(&self) {
+        let mut s = self.state.lock().unwrap();
+        let v = s.next_version;
+        s.next_version += 1;
+        let value = s.live().expect("a live lease").0.clone();
+        s.entry = Some((value, v, Instant::now() + TTL));
+    }
+
     /// Another writer replaces the entry.
     fn overwrite(&self) {
         let mut s = self.state.lock().unwrap();
@@ -453,6 +463,19 @@ async fn release_deletes_only_this_holders_lease() {
         version: store.version().unwrap(),
         ..held
     };
+    release(&store, &held).await;
+    assert_eq!(store.version(), None);
+}
+
+/// A renewal whose answer was lost landed: the store is at a newer version
+/// than the holder knows, with its own lease. The release still deletes it,
+/// so the next node need not wait out the TTL.
+#[tokio::test(start_paused = true)]
+async fn release_deletes_a_lease_a_lost_renewal_moved() {
+    let store = FakeStore::default();
+    let held = take(&store, "a").await.unwrap();
+    store.renewed_unseen();
+    assert_ne!(store.version(), Some(held.version));
     release(&store, &held).await;
     assert_eq!(store.version(), None);
 }
