@@ -1826,3 +1826,147 @@ fn a_scheduler_with_no_labels_snapshots_as_before() {
     let state = serde_json::to_string(&f.s).unwrap();
     assert!(state.contains(r#""on""#), "{state}");
 }
+
+const MIB: u64 = 1 << 20;
+
+/// A fact of `node` saying it may use `memory` bytes, with room for four.
+fn with_memory(node: &str, memory: u64, ids: &[&str]) -> NodeFact {
+    NodeFact {
+        max_workloads: 4,
+        resources: crate::node::Resources {
+            cores: None,
+            memory_bytes: Some(memory),
+        },
+        ..holding(node, ids)
+    }
+}
+
+impl Feed {
+    /// Runs `id` with its memory capped at `memory` bytes.
+    fn capped(&mut self, at: u64, id: &str, memory: u64) -> Vec<Record> {
+        self.specs += 1;
+        let mut record = SpecRecord::decode(&spec_record(id, WorkloadState::Running)).unwrap();
+        record.spec.limits.max_memory_bytes = memory;
+        self.s
+            .step(names::SPECS, self.specs - 1, at, &record.encode())
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_node_is_given_only_what_fits_in_the_memory_it_says_it_may_use() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, with_memory("a", 200 * MIB, &[]));
+    f.fact(
+        0,
+        NodeFact {
+            max_workloads: 4,
+            ..fact("b")
+        },
+    );
+    // a is the lowest id with the least load, and 128 MiB fits in it.
+    assert_eq!(
+        f.capped(1, "w1", 128 * MIB),
+        vec![f.assign("w1", Some("a"))]
+    );
+    // b is less loaded.
+    assert_eq!(f.run(2, "w2"), vec![f.assign("w2", Some("b"))]);
+    // A tie, and 64 MiB still fits in a beside w1.
+    assert_eq!(f.run(3, "w3"), vec![f.assign("w3", Some("a"))]);
+    // a is no fuller than b, but has 8 MiB left: b, which says nothing of
+    // its memory, takes it.
+    assert_eq!(f.run(4, "w4"), vec![f.assign("w4", Some("b"))]);
+    assert_eq!(f.capped(5, "w5", 8 * MIB), vec![f.assign("w5", Some("a"))]);
+}
+
+#[test]
+fn a_workload_too_big_for_every_node_waits_until_one_has_the_memory() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, with_memory("a", 64 * MIB, &[]));
+    assert_eq!(f.capped(1, "w", 128 * MIB), vec![f.progress()]);
+    assert!(!f.s.assignments().contains_key("w"));
+    // Back with more memory.
+    assert_eq!(
+        f.fact(2, with_memory("a", 256 * MIB, &[])),
+        vec![f.assign("w", Some("a"))]
+    );
+    // A lower cap that fits counts as soon as the spec says so.
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, with_memory("a", 64 * MIB, &[]));
+    f.capped(1, "w", 128 * MIB);
+    assert_eq!(f.capped(2, "w", 32 * MIB), vec![f.assign("w", Some("a"))]);
+}
+
+#[test]
+fn what_a_node_holds_counts_against_its_memory() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, with_memory("a", 128 * MIB, &[]));
+    f.fact(0, with_memory("b", 1024 * MIB, &[]));
+    // a took x by first claim, and has 64 MiB left.
+    f.run(1, "x");
+    f.fact(2, with_memory("a", 128 * MIB, &["x"]));
+    f.fact(2, with_memory("b", 1024 * MIB, &[]));
+    assert_eq!(f.s.assignments()["x"], "a");
+    assert_eq!(f.capped(3, "y", 96 * MIB), vec![f.assign("y", Some("b"))]);
+}
+
+#[test]
+fn a_node_back_with_less_memory_is_sent_back_what_fits() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, with_memory("a", 1024 * MIB, &[]));
+    f.fact(0, with_memory("b", 1024 * MIB, &[]));
+    f.capped(1, "u", 512 * MIB);
+    f.capped(2, "v", 128 * MIB);
+    f.fact(3, with_memory("a", 1024 * MIB, &["u", "v"]));
+    let leave = NodeFact {
+        draining: true,
+        returning: true,
+        ..with_memory("a", 1024 * MIB, &[])
+    };
+    f.fact(4, leave);
+    f.fact(5, with_memory("b", 1024 * MIB, &["u", "v"]));
+    // Back with 256 MiB: u, the lower id, does not fit, and v does.
+    assert_eq!(
+        f.fact(6, with_memory("a", 256 * MIB, &[])),
+        vec![f.back("v", "a")]
+    );
+    assert!(f.s.to_give_back()["a"].contains("u"));
+}
+
+#[test]
+fn a_tick_moves_nothing_to_a_node_whose_memory_it_would_not_fit_in() {
+    let small = |ids: &[&str]| NodeFact {
+        resources: crate::node::Resources {
+            cores: None,
+            memory_bytes: Some(64 * MIB),
+        },
+        ..sized("b", 4, ids)
+    };
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, sized("a", 4, &[]));
+    for w in ["w1", "w2", "w3", "w4"] {
+        assert_eq!(f.run(1, w), vec![f.assign(w, Some("a"))]);
+    }
+    let all = ["w1", "w2", "w3", "w4"];
+    f.fact(2, sized("a", 4, &all));
+    assert_eq!(f.fact(3, small(&[])), vec![]);
+    // By count two would move, but b has room for one cap of 64 MiB.
+    let out = f.tick(1, &[small(&[])], sized("a", 4, &all));
+    let after = [("w1", "a"), ("w2", "a"), ("w3", "a"), ("w4", "b")];
+    assert_eq!(out, vec![table_moving(4, &after, &["w4"])]);
+}
+
+#[test]
+fn a_scheduler_that_has_seen_no_memory_snapshots_as_before() {
+    let mut f = Feed::hearing(&["a"]);
+    f.run(1, "w");
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(!state.contains("memory"), "{state}");
+    f.capped(2, "v", 128 * MIB);
+    f.fact(3, with_memory("b", 256 * MIB, &[]));
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(state.contains(r#""memory":{"v":134217728}"#), "{state}");
+    assert!(state.contains(r#""memory_bytes":268435456"#), "{state}");
+    let back = Scheduler::decode(&f.s.encode()).unwrap();
+    assert_eq!(serde_json::to_string(&back).unwrap(), state);
+}
