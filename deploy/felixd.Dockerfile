@@ -6,8 +6,10 @@
 # Compiles from source with the pinned toolchain and Cargo.lock; it does not
 # use the release archives, which are built per host by scripts/release-build.sh.
 
-# Docker Hub by default. CI can pass a mirror of the same official images.
-ARG BASE_REGISTRY=docker.io/library
+# The official Docker images, from Amazon's public mirror of them: Docker Hub
+# refuses anonymous pulls from shared runners when they hit its rate limit.
+# Pass BASE_REGISTRY=docker.io/library to pull from Docker Hub itself.
+ARG BASE_REGISTRY=public.ecr.aws/docker/library
 
 FROM ${BASE_REGISTRY}/rust:1.97-bookworm AS build
 WORKDIR /felixd
