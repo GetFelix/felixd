@@ -22,7 +22,8 @@ use felixd_core::{labels, node};
 /// and READING: whether it has read that assignment, by its facts. A workload
 /// pinned to a determinism ABI says so below the table, and whether any node
 /// that is up implements it, and one that binds an effect kind no node that
-/// is up performs names the kind.
+/// is up performs names the kind. One whose memory cap is more than every
+/// node that is up may use says so.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -169,6 +170,23 @@ pub(crate) fn render(report: &Report) -> String {
                     w.id
                 )
             });
+        }
+        if let Some(cap) = w.max_memory {
+            // The scheduler gives it no node it would not fit in, and a node
+            // that says no memory is limited by count alone (#100).
+            let fits = report.nodes.iter().any(|n| {
+                n.up && n
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.resources.memory_bytes.is_none_or(|may| cap <= may))
+            });
+            if !fits && report.nodes.iter().any(|n| n.up) {
+                details.push(format!(
+                    "{}: caps its memory at {}, more than any node that is up may use",
+                    w.id,
+                    memory(cap)
+                ));
+            }
         }
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));

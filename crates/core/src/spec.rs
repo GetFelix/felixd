@@ -207,11 +207,14 @@ pub struct Limits {
 /// The default fuel for one call into a workload.
 pub const DEFAULT_FUEL_PER_CALL: u64 = 50_000_000;
 
+/// The default cap on a workload's linear memory, in bytes.
+pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 64 << 20;
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
             fuel_per_call: DEFAULT_FUEL_PER_CALL,
-            max_memory_bytes: 64 << 20,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             snapshot_fuel: default_snapshot_fuel(),
         }
     }
