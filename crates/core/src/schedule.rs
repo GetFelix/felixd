@@ -1238,7 +1238,8 @@ impl Scheduler {
                     true => 0,
                     false => memory,
                 };
-                // Off the machines the group already uses where room allows:
+                // Off the domains the group already uses where room allows:
+                // first the values of its spread label, then machines, since
                 // one machine is one failure domain (#82).
                 let used: BTreeSet<&str> =
                     placed.values().filter_map(|n| self.machine_of(n)).collect();
@@ -1248,12 +1249,29 @@ impl Scheduler {
                         .as_deref()
                         .is_some_and(|m| used.contains(m))
                 };
+                let spread = group.spread.as_deref();
+                let domains: BTreeSet<&str> = spread
+                    .map(|key| {
+                        placed
+                            .values()
+                            .filter_map(|n| self.label_of(n, key))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let shares_domain = |node: &str| {
+                    spread.is_some_and(|key| {
+                        takers[node]
+                            .labels
+                            .get(key)
+                            .is_some_and(|v| domains.contains(v.as_str()))
+                    })
+                };
                 let pick = trial
                     .iter()
                     .filter(|&(node, &l)| {
                         takers[node].has_room(l, need(node)) && takers[node].runs(pin, bound, on)
                     })
-                    .min_by_key(|&(node, &l)| (shares(node), l.count, node))
+                    .min_by_key(|&(node, &l)| (shares_domain(node), shares(node), l.count, node))
                     .map(|(node, _)| node.clone());
                 let Some(node) = pick else {
                     fits = false;
@@ -1281,6 +1299,14 @@ impl Scheduler {
     /// The machine node `node` last said it runs on, if it said.
     fn machine_of(&self, node: &str) -> Option<&str> {
         self.nodes.get(node).and_then(|h| h.machine.as_deref())
+    }
+
+    /// The value of the label `key` node `node` last said it has, if any.
+    fn label_of(&self, node: &str, key: &str) -> Option<&str> {
+        self.nodes
+            .get(node)
+            .and_then(|h| h.labels.get(key))
+            .map(String::as_str)
     }
 
     /// The state as JSON, for snapshots and `inspect`.

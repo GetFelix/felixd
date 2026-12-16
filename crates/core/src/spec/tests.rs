@@ -423,11 +423,13 @@ fn a_group_is_two_or_more_sorted_members_one_of_them_the_workload() {
     let unsorted = Group {
         name: "g".into(),
         members: vec!["b".into(), "a".into()],
+        spread: None,
     };
     assert_eq!(validate_group("a", &unsorted), Err(InvalidGroup::Unsorted));
     let twice = Group {
         name: "g".into(),
         members: vec!["a".into(), "a".into()],
+        spread: None,
     };
     assert_eq!(validate_group("a", &twice), Err(InvalidGroup::Unsorted));
     assert_eq!(
@@ -438,6 +440,14 @@ fn a_group_is_two_or_more_sorted_members_one_of_them_the_workload() {
         validate_group("a", &group("bad name", &["a", "b"])),
         Err(InvalidGroup::Name(_))
     ));
+    assert_eq!(
+        validate_group("a", &group("g", &["a", "b"]).spread_by("Zone")),
+        Err(InvalidGroup::Spread("Zone".into()))
+    );
+    assert_eq!(
+        validate_group("a", &group("g", &["a", "b"]).spread_by("topology/zone")),
+        Ok(())
+    );
     assert!(matches!(
         validate_group("a", &group("g", &["a", "b/c"])),
         Err(InvalidGroup::Member(_))
@@ -640,4 +650,20 @@ fn a_spec_that_lists_labels_needs_level_2_and_reads_as_before_without() {
     assert!(on.placed_on(&zone_a));
     assert!(!on.placed_on(&zone_b));
     assert!(spec().placed_on(&Labels::new()));
+}
+
+#[test]
+fn a_group_says_its_spread_only_when_it_has_one() {
+    let plain = serde_json::to_value(Group::new("g", ["a".to_owned(), "b".to_owned()])).unwrap();
+    assert_eq!(
+        plain,
+        serde_json::json!({"name": "g", "members": ["a", "b"]})
+    );
+    let spread = Group::new("g", ["a".to_owned(), "b".to_owned()]).spread_by("zone");
+    let json = serde_json::to_value(&spread).unwrap();
+    assert_eq!(json["spread"], "zone");
+    // A group from a build before spreads reads as spread over nothing.
+    let old: Group = serde_json::from_value(plain).unwrap();
+    assert_eq!(old.spread, None);
+    assert_eq!(serde_json::from_value::<Group>(json).unwrap(), spread);
 }
