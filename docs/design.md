@@ -1998,9 +1998,12 @@ failovers. Three rules hold that:
   as there is nothing to diverge from. Moving a live workload to a new ABI at
   a recorded input is proposed in
   [docs/proposals/62-snapshot-abi.md](proposals/62-snapshot-abi.md). Not built:
-  that switch, pinning by default, and CI that replays the same inputs on x86_64 and
-  aarch64 to take the instruction set out of the identifier. A divergence
-  record still names the three versions it did.
+  that switch, pinning by default, and taking the instruction set out of the
+  identifier. The `cross-isa` CI jobs already replay the same inputs on x86_64
+  and aarch64 and match ([Lessons from
+  Barrelfish](#lessons-from-barrelfish)), but they leave out stack depth,
+  which still depends on the instruction set, so the identifier keeps naming
+  it. A divergence record still names the three versions it did.
 - **Trap classes**
   ([#98](https://github.com/GetFelix/felixd/issues/98)). A trap that depends only on the inputs (a guest panic,
   running out of fuel) is a poison input and fails the workload. A trap that
