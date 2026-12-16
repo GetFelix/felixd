@@ -59,6 +59,10 @@ const STEP_BUCKETS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.
 /// Snapshot times, in seconds.
 const SNAPSHOT_BUCKETS: &[f64] = &[0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0];
 
+/// Resume times, from a holder's claim landing to the end of its replay, in
+/// seconds.
+const RESUME_BUCKETS: &[f64] = &[0.01, 0.05, 0.25, 1.0, 5.0, 30.0, 120.0, 600.0];
+
 /// Effect times, from its start on the response stream to its response, in
 /// seconds.
 const EFFECT_BUCKETS: &[f64] = &[0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0];
@@ -237,6 +241,9 @@ pub(crate) struct WorkloadMetrics {
     merge_entries: AtomicU64,
     restarts: AtomicU64,
     snapshot_bytes: AtomicU64,
+    /// How long its last resume here took, in microseconds, or [`UNKNOWN`]
+    /// before the first.
+    resume_micros: AtomicU64,
     inputs: Mutex<Vec<Arc<InputMetrics>>>,
     /// Responses this node's executor appended for the workload.
     effect_responses: AtomicU64,
@@ -257,6 +264,7 @@ impl WorkloadMetrics {
             merge_entries: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
             snapshot_bytes: AtomicU64::new(0),
+            resume_micros: AtomicU64::new(UNKNOWN),
             inputs: Mutex::new(Vec::new()),
             effect_responses: AtomicU64::new(0),
             effect_next: AtomicU64::new(0),
@@ -318,6 +326,12 @@ impl WorkloadMetrics {
 
     pub(crate) fn snapshot_size(&self, bytes: u64) {
         self.snapshot_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The last resume here took `took`.
+    pub(crate) fn resumed(&self, took: Duration) {
+        let micros = u64::try_from(took.as_micros()).map_or(UNKNOWN - 1, |m| m.min(UNKNOWN - 1));
+        self.resume_micros.store(micros, Ordering::Relaxed);
     }
 
     /// Where `input` is, as the offset it steps next.
@@ -406,6 +420,10 @@ pub(crate) struct Metrics {
     snapshots_written: AtomicU64,
     snapshots_skipped: AtomicU64,
     snapshot_seconds: Histogram,
+    resume_seconds: Histogram,
+    /// Steps holders here ran again to resume, as their output stream showed
+    /// an earlier holder had stepped them.
+    replayed_steps: AtomicU64,
     /// When the node token expires, in seconds since the epoch, or
     /// [`NO_EXPIRY`] when unknown.
     token_expires_at: AtomicI64,
@@ -441,6 +459,8 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         snapshots_written: AtomicU64::new(0),
         snapshots_skipped: AtomicU64::new(0),
         snapshot_seconds: Histogram::new(SNAPSHOT_BUCKETS),
+        resume_seconds: Histogram::new(RESUME_BUCKETS),
+        replayed_steps: AtomicU64::new(0),
         token_expires_at: AtomicI64::new(NO_EXPIRY),
         token_refreshes: Default::default(),
         effects: Default::default(),
@@ -536,6 +556,15 @@ pub(crate) fn token_expires_at(at: Option<i64>) {
 pub(crate) fn token_refreshed(ok: bool) {
     if let Some(m) = get() {
         m.token_refreshes[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A holder resumed a workload: from its claim landing to the end of its
+/// replay took `took`, and it ran `replayed` steps again on the way.
+pub(crate) fn resumed(took: Duration, replayed: u64) {
+    if let Some(m) = get() {
+        m.resume_seconds.observe(took);
+        m.replayed_steps.fetch_add(replayed, Ordering::Relaxed);
     }
 }
 

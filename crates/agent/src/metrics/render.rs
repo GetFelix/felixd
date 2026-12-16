@@ -220,6 +220,29 @@ impl Metrics {
         );
         family(
             &mut out,
+            "felixd_resume_duration_seconds",
+            "histogram",
+            "Time from a holder's claim landing to the end of its replay, restoring its snapshot included.",
+        );
+        histogram(
+            &mut out,
+            "felixd_resume_duration_seconds",
+            "",
+            &self.resume_seconds,
+        );
+        family(
+            &mut out,
+            "felixd_replayed_steps_total",
+            "counter",
+            "Steps holders ran again to resume, as their output stream showed were stepped.",
+        );
+        let _ = writeln!(
+            out,
+            "felixd_replayed_steps_total {}",
+            self.replayed_steps.load(Ordering::Relaxed)
+        );
+        family(
+            &mut out,
             "felixd_effects_total",
             "counter",
             "Responses this node's executors appended to effect requests, by kind (each kind served, or other) and outcome.",
@@ -365,6 +388,23 @@ impl Metrics {
                 "felixd_workload_snapshot_bytes{{workload=\"{id}\"}} {}",
                 w.snapshot_bytes.load(Ordering::Relaxed)
             );
+        }
+        // Not for `_other` either, and not before the first resume here.
+        family(
+            &mut out,
+            "felixd_workload_resume_seconds",
+            "gauge",
+            "How long the workload's last resume on this node took.",
+        );
+        for (id, w) in workloads.iter().filter(|(id, _)| id != super::OTHER) {
+            let micros = w.resume_micros.load(Ordering::Relaxed);
+            if micros != super::UNKNOWN {
+                let _ = writeln!(
+                    out,
+                    "felixd_workload_resume_seconds{{workload=\"{id}\"}} {}",
+                    micros as f64 / 1e6
+                );
+            }
         }
         family(
             &mut out,
