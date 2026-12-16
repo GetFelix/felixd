@@ -1,0 +1,1 @@
+The scheduler gives a node only work whose memory caps fit in the memory the node says it may use, together with what it already holds and is assigned. A node that says nothing is limited by `--max-workloads` alone.
