@@ -56,6 +56,7 @@ fn bound_record(
 
 fn fact(node: &str) -> NodeFact {
     NodeFact {
+        resources: Default::default(),
         labels: Default::default(),
         abi: None,
         node: node.into(),
@@ -474,6 +475,10 @@ fn a_fact_never_exceeds_its_worst_case() {
         })
         .collect();
     let fact = NodeFact {
+        resources: Resources {
+            cores: Some(u32::MAX),
+            memory_bytes: Some(u64::MAX),
+        },
         labels: labels.clone(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),

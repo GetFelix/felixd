@@ -551,11 +551,14 @@ object from each held workload whose claim is on its output stream to `{"spec", 
 `sys.specs` offset of the spec record and the epoch that claim names (left out when empty),
 `abi`, the determinism ABI its build implements (#62), and `serves`, a sorted list of the effect
 kinds its executor performs (#71, left out when empty), and `labels`, an object from each of the
-node's labels to its value, `arch` among them (#100, left out when empty). Those after `max_workloads` default to 0,
+node's labels to its value, `arch` among them (#100, left out when empty), and `resources`,
+`{"cores", "memory_bytes"}`, the threads the agent may run at once and the bytes of memory it may
+use, read when it starts and limited by its cgroup (each left out when not known, and the object
+when both are). Those after `max_workloads` default to 0,
 empty, false and not known. A fact without `abi` is given no workload pinned to an ABI, and one
 without `serves` no workload that binds an effect kind, and one without `labels` no workload
 placed on labels. The scheduler reads neither
-`assignments` nor `held_at`. Reading further into `wl.scheduler.out` alone does not make a node
+`assignments`, `held_at` nor `resources`, so `resources` needs no record level. Reading further into `wl.scheduler.out` alone does not make a node
 append a fact.
 An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
 a second of a change. The scheduler counts a node as gone once the latest `sys.facts` append time
@@ -655,7 +658,7 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
 - A node has `version`, `max_workloads` and `held`, and `draining`, the nonce of the drain mark
   it has read, once it also has no claim under way. `draining` is left out when there is none.
   `assignments` is as in the node's facts, left out until it has read the scheduler's output.
-  `abi`, `serves` and `labels` are as in its facts; a node waits on no assignee whose entry lacks
+  `abi`, `serves`, `labels` and `resources` are as in its facts; a node waits on no assignee whose entry lacks
   the ABI a workload is pinned to, a kind it binds or a label it is placed on. `reads` is the record level its build reads (see
   [Record levels](#record-levels)), left out when 0.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and

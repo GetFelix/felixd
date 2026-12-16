@@ -85,6 +85,31 @@ pub struct NodeInfo {
     /// from before levels, which reads level 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reads: u32,
+    /// The cores and memory it found it has. Left out by a build before
+    /// them, and where it found neither.
+    #[serde(default, skip_serializing_if = "Resources::is_empty")]
+    pub resources: Resources,
+}
+
+/// The cores and memory a node found it may use: discovered facts, read once
+/// when it starts, limited by its cgroup where it runs in one. Nothing acts
+/// on them yet, so a build that ignores them misreads nothing and they need
+/// no record level; they say what a node has, for `felixd ps` and later for
+/// the scheduler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resources {
+    /// The threads it may run at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<u32>,
+    /// The memory it may use, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+impl Resources {
+    pub fn is_empty(&self) -> bool {
+        self.cores.is_none() && self.memory_bytes.is_none()
+    }
 }
 
 fn is_zero(level: &u32) -> bool {

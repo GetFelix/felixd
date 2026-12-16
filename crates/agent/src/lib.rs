@@ -29,6 +29,7 @@
 //!   projector of admission's decisions, and requests on `sys.intake`.
 //! - [`specs`]: spec records on `sys.specs` and their projection into
 //!   `workloads`.
+//! - [`resources`]: the cores and memory a node finds it may use.
 //! - [`faults`]: crashes and dropped inputs the integration tests inject.
 
 pub mod admin;
@@ -56,6 +57,7 @@ mod merge;
 mod output;
 mod placement;
 mod readers;
+mod resources;
 mod retention;
 mod runner;
 mod skip;

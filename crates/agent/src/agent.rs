@@ -19,7 +19,7 @@ use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
 use felixd_core::labels::{self, Labels};
 use felixd_core::lease::{LeaseTiming, MIN_TTL};
-use felixd_core::node::{self, Needs, NodeInfo};
+use felixd_core::node::{self, Needs, NodeInfo, Resources};
 use felixd_core::output::Abi;
 use felixd_core::placement::{
     Assigned, AssignedTo, Assignee, Authority, FirstClaimWins, GroupHold, GroupPlaced, Placement,
@@ -42,6 +42,7 @@ use crate::lease::{self, Confirmer, Fence, Held, Losses, Strain};
 use crate::metrics::{self, Claim, Handoff, HolderToken};
 use crate::output::{self as output_log, Recorded, record_failure};
 use crate::placement;
+use crate::resources;
 use crate::runner::{
     Divergence, LostLease, ModuleMissing, Modules, NeedsOperator, Outcome, run_workload,
 };
@@ -195,6 +196,8 @@ struct Node {
     /// Its labels, its instruction set among them (#100). It runs no
     /// workload whose spec lists a label it lacks.
     labels: Labels,
+    /// The cores and memory it found when it started.
+    resources: Resources,
 }
 
 /// What this node says about itself in its facts and `nodes` entry.
@@ -385,8 +388,9 @@ impl Standing {
             returning: draining && self.returning.load(Ordering::SeqCst),
             abi: Some(faults::abi()),
             serves: faults::serves(),
-            // Set by the caller, which knows the node's labels.
+            // Set by the caller, which knows the node's labels and resources.
             labels: Labels::new(),
+            resources: Resources::default(),
         }
     }
 }
@@ -556,12 +560,15 @@ pub async fn run(
         abi: faults::abi(),
         serves: faults::serves(),
         labels: labels::of_node(&config.labels),
+        resources: resources::discover(),
     });
     tracing::info!(
         node = %node.node_id,
         abi = %node.abi,
         serves = ?node.serves,
         labels = ?node.labels,
+        cores = ?node.resources.cores,
+        memory_bytes = ?node.resources.memory_bytes,
         "agent started"
     );
     let presence = tokio::spawn({
@@ -761,6 +768,7 @@ async fn announce(node: Arc<Node>) {
             serves: node.serves.clone(),
             labels: node.labels.clone(),
             reads: node::READS,
+            resources: node.resources,
         };
         let put = node
             .felix
@@ -824,6 +832,7 @@ async fn write_facts(node: Arc<Node>) {
         );
         fact.assignments = node.assignments.read_to();
         fact.labels = node.labels.clone();
+        fact.resources = node.resources;
         fact
     };
     let landed = || node.standing.facts_due_from(tokio::time::Instant::now());
