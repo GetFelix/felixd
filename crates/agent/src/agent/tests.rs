@@ -205,6 +205,36 @@ fn a_won_claim_is_held_by_the_time_the_claim_ends() {
 }
 
 #[test]
+fn a_fact_draining_to_come_back_names_what_it_let_go_for_the_mark() {
+    let standing = Standing::new();
+    let owned = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<BTreeSet<_>>();
+    let before = Holds::start(&standing, "before");
+    drop(before);
+    let w = Holds::start(&standing, "w");
+    let v = Holds::start(&standing, "v");
+    standing.returning.store(true, Ordering::SeqCst);
+    assert!(standing.set_draining(true));
+    // Still held: named as held, not as let go.
+    drop(w);
+    let fact = fact_of(&standing);
+    assert_eq!(fact.holding, owned(&["v"]));
+    assert_eq!(fact.drained, owned(&["w"]));
+    drop(v);
+    let fact = fact_of(&standing);
+    assert!(fact.holding.is_empty());
+    assert_eq!(fact.drained, owned(&["v", "w"]));
+    // A plain drain names nothing to give back.
+    standing.returning.store(false, Ordering::SeqCst);
+    assert!(fact_of(&standing).drained.is_empty());
+    // The lift ends it, and the next mark starts afresh.
+    assert!(standing.set_draining(false));
+    assert!(fact_of(&standing).drained.is_empty());
+    standing.returning.store(true, Ordering::SeqCst);
+    assert!(standing.set_draining(true));
+    assert!(fact_of(&standing).drained.is_empty());
+}
+
+#[test]
 fn a_fact_names_every_held_workload_even_past_max_workloads() {
     let standing = Standing::new();
     let names = ["a", "b", "c"];
