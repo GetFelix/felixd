@@ -180,6 +180,12 @@ but until Felix can report a stream's tail to a reader
 ([Felix #1621](https://github.com/GetFelix/felix/issues/1621)) it needs publish
 grants on the streams it reads, as `felixd check` does.
 
+A workload run with `--render` writes its state beside each snapshot, as its
+`inspect` returns it then. `felixd at counter` prints the state after the
+latest snapshot, and `--input 41` the state after the latest snapshot of input
+41 or an earlier one, read from the snapshot stream alone: no module, no
+runtime and no replay, so it reads state from before an upgrade as it was.
+
 To check an upgrade before it goes live, run the new version of a module over
 the recorded inputs and compare its outputs with the recorded ones. This builds
 a changed `counter`, which counts by two once the total reaches ten, and checks

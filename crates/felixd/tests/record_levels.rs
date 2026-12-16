@@ -188,3 +188,35 @@ async fn a_node_leaves_a_spec_that_needs_a_level_its_build_does_not_read() {
     })
     .await;
 }
+
+/// A node of the build before renderings holds back a spec that renders its
+/// snapshots (#76), and not one placed on labels.
+#[tokio::test]
+async fn a_node_before_renderings_holds_back_only_a_spec_that_renders() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let _new = t.start_node_with_args("new", "", common::LEASE_TTL, &["--label", "zone=a"]);
+    let module = t.submit_as("plain", "counter", &[]).await;
+    let new = eventually("new's entry in nodes", SOON, || async {
+        let value = t.felix.cache_get(names::NODES, "new").await.ok()??;
+        NodeInfo::decode(&value).ok()
+    })
+    .await;
+    let old = NodeInfo {
+        reads: 2,
+        version: "0.0.9".into(),
+        ..new
+    };
+    t.felix
+        .cache_put(names::NODES, "old", Bytes::from(old.encode()))
+        .await
+        .unwrap();
+    assert!(!t.run("rendered", &module, INPUT, &["--render"]).success());
+    assert!(
+        t.run("placed", &module, INPUT, &["--on", "zone=a"])
+            .success()
+    );
+    t.felix.cache_delete(names::NODES, "old").await.unwrap();
+    assert!(t.run("rendered", &module, INPUT, &["--render"]).success());
+}

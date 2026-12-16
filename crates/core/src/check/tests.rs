@@ -587,6 +587,7 @@ fn a_refused_new_module_never_decides_what_a_check_runs() {
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |module: &str, fuel: u64| WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: module.into(),
         inputs: vec!["in".into()],
         output: "wl.wl.out".into(),
@@ -634,6 +635,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |input: &str, fuel: u64| WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: "aa".into(),
         inputs: vec![input.into()],
         output: "wl.wl.out".into(),
@@ -680,6 +682,7 @@ fn a_degraded_record_before_the_first_claim_is_passed_over() {
     use crate::spec::{WorkloadSpec, WorkloadState};
     let spec = |input: &str| WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: "aa".into(),
         inputs: vec![input.into()],
         output: "wl.wl.out".into(),
@@ -1037,6 +1040,7 @@ fn a_check_judges_a_cut_stream_under_the_spec_its_trim_carries() {
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |module: &str, fuel: u64| WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: module.into(),
         inputs: vec!["in".into()],
         output: "wl.wl.out".into(),
@@ -1200,6 +1204,7 @@ fn a_divergence_record_before_the_first_claim_is_passed_over() {
     use crate::spec::{WorkloadSpec, WorkloadState};
     let spec = |input: &str| WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: "aa".into(),
         inputs: vec![input.into()],
         output: "wl.wl.out".into(),
@@ -1274,6 +1279,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
     use crate::spec::{Limits, Upgrade, WorkloadSpec, WorkloadState};
     let spec = |upgrades: Vec<Upgrade>| WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: "aa".into(),
         inputs: vec!["in".into()],
         output: "wl.wl.out".into(),
@@ -1319,6 +1325,7 @@ fn the_latest_spec_that_ran_decides_the_skips() {
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |skips: &[u64]| WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: "aa".into(),
         inputs: vec!["in".into()],
         output: "wl.wl.out".into(),

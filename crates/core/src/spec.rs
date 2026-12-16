@@ -106,6 +106,11 @@ pub struct WorkloadSpec {
     /// change it, which moves the workload.
     #[serde(default, skip_serializing_if = "Labels::is_empty")]
     pub on: Labels,
+    /// Whether each snapshot carries its state as the workload's `inspect`
+    /// renders it, so a past state reads without the module (#76). Off, as
+    /// every spec was before the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub render: bool,
     /// Why the workload failed. Set with [`WorkloadState::Failed`], which
     /// only builds before #238 write: a failure now stays on the output
     /// stream.
@@ -249,7 +254,8 @@ fn default_snapshot_every() -> u64 {
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 5] = [
+pub const LEVELLED: [(u32, &str); 6] = [
+    (3, "rendered snapshots"),
     (2, "node labels"),
     (1, "a group"),
     (1, "an ABI pin"),
@@ -292,6 +298,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.render,
             !self.on.is_empty(),
             self.group.is_some(),
             self.abi.is_some(),

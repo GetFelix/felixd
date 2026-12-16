@@ -41,6 +41,8 @@ pub enum DecodeError {
     TooManyChunks(u32),
     #[error("snapshot manifest names a determinism ABI that is not 1 to 64 printable ASCII bytes")]
     BadAbi,
+    #[error("snapshot rendering is not UTF-8")]
+    BadText,
 }
 
 /// The most bytes felixd writes to Felix at once: one step's output records,

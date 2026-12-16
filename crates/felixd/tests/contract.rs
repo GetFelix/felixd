@@ -7,6 +7,7 @@
 mod common;
 
 use std::collections::HashSet;
+use std::process::Stdio;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -601,7 +602,8 @@ async fn addressed_outputs_land_with_their_name_and_key() {
     diff_passes(&t, "down");
 }
 
-/// The kinds on the snapshot stream: `C` for a chunk, `M` for a manifest.
+/// The kinds on the snapshot stream: `C` for a chunk, `M` for a manifest,
+/// `R` for a rendering.
 async fn snapshot_layout(t: &TestFelix) -> String {
     t.read_all(SNAPSHOTS)
         .await
@@ -611,6 +613,7 @@ async fn snapshot_layout(t: &TestFelix) -> String {
             snapshot::Record::Manifest(_) => 'M',
             snapshot::Record::Whole(..) => 'W',
             snapshot::Record::Upgrade(_) => 'U',
+            snapshot::Record::Rendering { .. } => 'R',
         })
         .collect()
 }
@@ -647,6 +650,80 @@ async fn chunked_snapshots_write_only_changed_chunks_and_restore_identically() {
     assert!(ok, "{state}");
     assert_eq!(state, r#"{"chunks":[0,3,0,1]}"#);
     diff_passes(&t, ID);
+}
+
+/// What `felixd at` prints for workload `ID`, with `args`: whether it
+/// succeeded, stdout and stderr.
+fn at(t: &TestFelix, args: &[&str]) -> (bool, String, String) {
+    let out = t
+        .felixd(&["at", ID])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rendered_snapshot_reads_as_replay_reaches_it_without_the_module() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("faulty", &["--snapshot-every", "1", "--render"])
+        .await;
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, inputs(&["chunks:4", "touch:1", "touch:1", "x"]))
+        .await;
+    eventually("four snapshots", Duration::from_secs(60), || async {
+        (snapshot_layout(&t).await.matches('M').count() >= 4).then_some(())
+    })
+    .await;
+    // Each manifest has its rendering right after it, in the same write.
+    assert_eq!(snapshot_layout(&t).await, "CCCCMRCMRCMRMR");
+    let offsets: Vec<String> = t
+        .read_all(INPUT)
+        .await
+        .iter()
+        .map(|(offset, _)| offset.to_string())
+        .collect();
+    // The latest state, and the state as of the first input, read as a
+    // replay to those inputs finds them.
+    let (ok, latest, said) = at(&t, &[]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!("after input {}", offsets[3])),
+        "{said}"
+    );
+    let (ok, replayed) = t.replay(&["--id", ID, "--to", &offsets[3]]);
+    assert!(ok, "{replayed}");
+    assert_eq!(latest, replayed);
+    let (ok, first, said) = at(&t, &["--input", &offsets[0]]);
+    assert!(ok, "{said}");
+    let (ok, replayed) = t.replay(&["--id", ID, "--to", &offsets[0]]);
+    assert!(ok, "{replayed}");
+    assert_eq!(first, replayed);
+    assert_ne!(first, latest);
+    diff_passes(&t, ID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workload_that_does_not_render_has_nothing_to_read_at() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("faulty", &["--snapshot-every", "1"]).await;
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, inputs(&["chunks:1"])).await;
+    eventually("a snapshot", Duration::from_secs(60), || async {
+        snapshot_layout(&t).await.contains('M').then_some(())
+    })
+    .await;
+    assert!(!snapshot_layout(&t).await.contains('R'));
+    let (ok, printed, said) = at(&t, &[]);
+    assert!(!ok);
+    assert_eq!(printed, "");
+    assert!(said.contains("has no rendering"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -791,6 +868,7 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
         .unwrap();
     t.put_spec(&WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: hash,
         inputs: vec![INPUT.into()],
         output: OUTPUT.into(),
@@ -851,6 +929,7 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
     }
     let spec = WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: hash.clone(),
         inputs: vec![INPUT.into()],
         output: OUTPUT.into(),

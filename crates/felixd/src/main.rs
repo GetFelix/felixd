@@ -253,6 +253,21 @@ enum Command {
         /// The node, by the id it runs with.
         node: String,
     },
+    /// Print a workload's state as of a snapshot, as its `inspect` returned
+    /// it when the snapshot was written, for a workload run with `--render`.
+    /// Reads the snapshot stream only: no module, no runtime and no replay,
+    /// so it reads state from before a module upgrade or a felixd upgrade
+    /// as it was then. Says which input the state is after on stderr.
+    At {
+        #[command(flatten)]
+        connection: Connection,
+        /// The workload's name.
+        id: String,
+        /// The state after the latest snapshot of this input or an earlier
+        /// one, rather than after the latest snapshot.
+        #[arg(long, value_name = "OFFSET")]
+        input: Option<u64>,
+    },
     /// Bring admission up: create the namespace and its system namespace,
     /// write the grants of felixd's roles there (see docs/design.md,
     /// "Grants"), and write admission's spec directly, the one spec not
@@ -403,6 +418,14 @@ enum Command {
         /// (#100).
         #[arg(long = "on", value_name = "KEY=VALUE", value_parser = parse_label)]
         on: Vec<(String, String)>,
+        /// Write the state beside each snapshot as the workload's `inspect`
+        /// returns it, for `felixd at` to read without the module. Each
+        /// snapshot then also restores into a second instance on the node
+        /// that holds the workload, so it takes that much longer and that
+        /// much more memory while it lasts. Upgrade every node and admission
+        /// first: admission refuses it while a node cannot read it (#76).
+        #[arg(long)]
+        render: bool,
         /// Replicas of felixd's caches and the workload's output and snapshot
         /// streams. More than one makes them `Quorum`. Use 1 against a single
         /// broker. Caches that already exist keep their replicas.
@@ -652,6 +675,21 @@ async fn felixd() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(500).min(left)).await;
             }
         }
+        Command::At {
+            connection,
+            id,
+            input,
+        } => {
+            let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, input).await?;
+            eprintln!(
+                "workload {id}: the state after input {}, from the snapshot at {}:{}",
+                rendered.input,
+                names::snapshot_stream(&id),
+                rendered.snapshot
+            );
+            println!("{}", rendered.text);
+            Ok(())
+        }
         Command::Undrain { connection, node } => {
             if drain::lift(&connection.settings()?, &node).await? {
                 println!("node {node} is no longer draining");
@@ -726,6 +764,7 @@ async fn felixd() -> Result<()> {
             max_outstanding,
             abi,
             on,
+            render,
             replication_factor,
             wait_secs,
             upgrade_at,
@@ -773,6 +812,7 @@ async fn felixd() -> Result<()> {
                 abi,
                 // Like the effects, any label names the whole set.
                 on: (!on.is_empty()).then(|| on.into_iter().collect()),
+                render: render.then_some(true),
             };
             if let Some(effects) = &named.effects {
                 effects.validate()?;
@@ -803,6 +843,7 @@ async fn felixd() -> Result<()> {
                     spec.effects = settings.effects;
                     spec.abi = settings.abi;
                     spec.on = settings.on;
+                    spec.render = settings.render;
                     let within = Duration::from_secs(wait_secs);
                     let submitted =
                         admission::request(&felix, &id, bytes, spec, replication_factor, within)
