@@ -543,7 +543,9 @@ Node facts are on `sys.facts`, one shard, and are the scheduler's second input. 
 `{"format": 1, "value": ...}` with `node`, the node's id, `every_ms`, how often it appends one when
 nothing changes, `max_workloads`, `held`, how many workloads it holds, `holding`, their ids (at most
 `max_workloads`, left out when empty), and the booleans `draining`, `blocked` (it cannot read
-its drain mark) and `returning` (it drains with `--return`, left out when false), and `relist`, a nonce the node sends after it starts and after each lift of its
+its drain mark) and `returning` (it drains with `--return`, left out when false), `drained`, while
+`returning`, the ids of the workloads it let go since the mark was set and no longer holds (at
+most `max_workloads` with `holding`, left out when empty), and `relist`, a nonce the node sends after it starts and after each lift of its
 drain, while not draining, until it has read the scheduler's answer (left out when 0),
 `assignments`, the next `wl.scheduler.out` offset the node has not read (left out until it has
 read the scheduler's output once; it never goes down within one agent process), and `held_at`, an

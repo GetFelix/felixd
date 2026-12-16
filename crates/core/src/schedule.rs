@@ -107,6 +107,14 @@ pub struct NodeFact {
     /// them yet. Left out by a build before them.
     #[serde(default, skip_serializing_if = "Resources::is_empty")]
     pub resources: Resources,
+    /// What a node draining to come back let go since its mark was set and
+    /// no longer holds (#82). The scheduler gives these back with what its
+    /// facts said it held, so a workload claimed just before the mark is
+    /// given back even when no fact named it as held. Within
+    /// `max_workloads` together with `holding`, and empty unless
+    /// `returning`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub drained: BTreeSet<String>,
 }
 
 /// What a node's claim on a workload names: the `sys.specs` offset of the
@@ -139,6 +147,7 @@ pub fn worst_fact_bytes(
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
         },
+        drained: Default::default(),
         node: node.to_owned(),
         every_ms: u64::MAX,
         max_workloads,
@@ -160,7 +169,9 @@ pub fn worst_fact_bytes(
     };
     let claim_bytes = serde_json::to_vec(&claim).map_or(0, |c| c.len());
     let per_workload = (names::MAX_ID_LEN + 3) + (names::MAX_ID_LEN + 4 + claim_bytes);
-    (bare.encode().len() + r#","holding":[],"held_at":{}"#.len())
+    // A name in `drained` is one `holding` no longer has, and costs less
+    // than a held one, which `held_at` names too.
+    (bare.encode().len() + r#","holding":[],"held_at":{},"drained":[]"#.len())
         .saturating_add(max_workloads.saturating_mul(per_workload))
 }
 
@@ -537,10 +548,13 @@ impl Scheduler {
 
     /// Notes what `fact`'s node is to be given back, before the fact
     /// replaces the node's last one. A draining fact meaning to come back
-    /// adds what the node held in its last fact and holds in this one: an
-    /// agent appends a fact soon after any change, and says it is draining
-    /// only once no claim is under way, so the two cover what it held when
-    /// it began to drain, even when some is released before it says so. A
+    /// adds what the node held in its last fact, holds in this one, and
+    /// says in `drained` it let go for the mark. An agent says it is
+    /// draining only once no claim is under way, and counts what it lets go
+    /// from the mark on, so these cover what it held when it began to
+    /// drain: even a workload claimed too shortly before the mark for any
+    /// fact to name it. A fact from a build before `drained` relies on its
+    /// last fact alone, which an agent appends soon after any change. A
     /// draining fact that does not mean to come back drops the lot: the
     /// operator's latest mark wins.
     fn note_return(&mut self, fact: &NodeFact) {
@@ -557,7 +571,11 @@ impl Scheduler {
             .map(|h| h.holding.iter())
             .into_iter()
             .flatten();
-        let held: Vec<String> = before.chain(&fact.holding).cloned().collect();
+        let held: Vec<String> = before
+            .chain(&fact.holding)
+            .chain(&fact.drained)
+            .cloned()
+            .collect();
         let to = self.give_back.entry(fact.node.clone()).or_default();
         to.extend(held);
         // The scheduler is placed by first claim wins, never by itself.
