@@ -2348,8 +2348,10 @@ scheduler never assigns to it.
 
 Built of the node facts below: labels ([Node labels](#node-labels)), and
 the cores and memory a node finds it may use, which it says in its facts and
-`nodes` entry and `felixd ps` prints. The scheduler does not read cores or
-memory yet. What is not built yet: the other facts, and replacing
+`nodes` entry and `felixd ps` prints. The scheduler gives a node that says
+how much memory it may use only work that fits ([Fitting in a node's
+memory](#fitting-in-a-nodes-memory)); it does not read cores yet. What is not
+built yet: the other facts, and replacing
 per-workload lease watching with assignments ([Upgrading felixd and
 scale](#upgrading-felixd-and-scale)). The scheduler moves running
 workloads only at a tick, to even out load ([Rebalancing at a
@@ -2705,6 +2707,33 @@ workload moves at most once a tick. An agent from before #82 cannot decode a
 `return` and keeps the workload; the scheduler counts it at its target and
 the move never ends, which costs only that count. The TLA model does not
 cover moves.
+
+#### Fitting in a node's memory
+
+Built (#100). Each spec caps its workload's linear memory (`felixd run
+--max-memory`, 64 MiB by default), and each node says in its facts the
+memory it may use. The scheduler gives a node work only while the caps of
+what it holds, what is assigned to it and the group members placed on it,
+with the new one, fit in that memory. The rule is a filter beside room,
+ABI, effect kinds and labels, and it holds wherever the scheduler places:
+a new or freed workload, a return to a node drained with `--return`, a
+group and a move at a tick. Load is still the count, so a node with memory
+to spare is not preferred for it.
+
+- Caps, not use. A cap is the most a workload may grow to, and every node
+  fails it at the same step past it, so summing caps never overcommits a
+  node, at the cost of leaving memory a workload never touches unused.
+- Nothing is moved for memory. A node that comes back with less keeps what
+  it holds and what is assigned to it, and gets nothing more until it fits;
+  a return that does not fit waits, and one after it that fits goes first.
+- One that fits nowhere is left unassigned, and is taken by first claim
+  wins, as in a full cluster: placement is policy, and the lease, not the
+  scheduler, decides who runs it. It is assigned once a node has room.
+  `felixd ps` names a workload whose cap is more than every node that is up
+  may use.
+- A node from before it says no memory and is limited by `--max-workloads`
+  alone, so mixed versions only place more freely. The scheduler, held by
+  first claim, is not counted.
 
 #### Node labels
 

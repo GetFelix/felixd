@@ -12,6 +12,7 @@ use super::render;
 fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
     Workload {
         on: Default::default(),
+        max_memory: None,
         id: id.into(),
         state: Some(state),
         holder,
@@ -765,6 +766,42 @@ fn the_nodes_table_shows_what_each_node_found_it_has() {
     assert_eq!(rows[2][4..6], ["2", "512MiB"], "{printed}");
     assert_eq!(rows[3][4..6], ["-", "-"], "{printed}");
     assert_eq!(rows[4][4..6], ["-", "-"], "{printed}");
+}
+
+#[test]
+fn a_workload_whose_memory_cap_no_node_up_has_room_for_says_so() {
+    const MIB: u64 = 1 << 20;
+    let mut big = workload("big", State::Waiting, None);
+    big.max_memory = Some(512 * MIB);
+    let mut small = workload("small", State::Waiting, None);
+    small.max_memory = Some(64 * MIB);
+    let mut a = node("node-a", true, false, 0);
+    if let Some(info) = &mut a.info {
+        info.resources.memory_bytes = Some(256 * MIB);
+    }
+    let gone = node("node-gone", false, false, 0);
+    let report = Report {
+        workloads: vec![big, small],
+        nodes: vec![a, gone],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains("big: caps its memory at 512MiB, more than any node that is up may use\n"),
+        "{printed}"
+    );
+    assert!(!printed.contains("small: caps"), "{printed}");
+
+    // A node from before resources says no memory, and the scheduler limits
+    // it by count alone, so the cap fits there.
+    let mut old = node("node-old", true, false, 0);
+    if let Some(info) = &mut old.info {
+        info.resources = Resources::default();
+    }
+    let mut report = report;
+    report.nodes.push(old);
+    assert!(!render(&report).contains("big: caps"));
 }
 
 #[test]

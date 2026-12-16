@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::labels::Labels;
 use crate::node::Resources;
-use crate::spec::{Group, SpecRecord, WorkloadState};
+use crate::spec::{DEFAULT_MAX_MEMORY_BYTES, Group, SpecRecord, WorkloadState};
 use crate::{DecodeError, codec, names};
 
 /// The `sys.facts` record format this build writes and reads.
@@ -337,6 +337,13 @@ pub struct Scheduler {
     /// every one. Left out of a snapshot when empty, as `pinned` is.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     on: BTreeMap<String, Labels>,
+    /// The memory cap each wanted workload's spec sets, for those that set
+    /// another than [`DEFAULT_MAX_MEMORY_BYTES`]. A node that says how much
+    /// memory it may use is given work only while the caps of what it holds
+    /// and is assigned fit in it. Left out of a snapshot when empty, as
+    /// `pinned` is.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    memory: BTreeMap<String, u64>,
     /// By node, what it held when it drained meaning to come back, and has
     /// not been given back yet (#82). Left out of a snapshot when empty, as
     /// `returning` is, so a scheduler with no return under way snapshots as
@@ -363,11 +370,14 @@ struct Heard {
     serves: BTreeSet<String>,
     #[serde(skip_serializing_if = "Labels::is_empty")]
     labels: Labels,
+    /// The memory it says it may use, if it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_bytes: Option<u64>,
 }
 
 /// A node that takes work, how much, what it holds already, the
-/// determinism ABI it implements, the effect kinds it performs and its
-/// labels.
+/// determinism ABI it implements, the effect kinds it performs, its
+/// labels and the memory it may use, if it says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Taker {
     max_workloads: usize,
@@ -375,6 +385,27 @@ struct Taker {
     abi: Option<String>,
     serves: BTreeSet<String>,
     labels: Labels,
+    memory_bytes: Option<u64>,
+}
+
+/// What a taker is given: how many workloads, and the sum of their memory
+/// caps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Load {
+    count: usize,
+    memory: u64,
+}
+
+impl Load {
+    fn add(&mut self, memory: u64) {
+        self.count = self.count.saturating_add(1);
+        self.memory = self.memory.saturating_add(memory);
+    }
+
+    fn take(&mut self, memory: u64) {
+        self.count = self.count.saturating_sub(1);
+        self.memory = self.memory.saturating_sub(memory);
+    }
 }
 
 impl Taker {
@@ -392,6 +423,24 @@ impl Taker {
             && bound.is_none_or(|kinds| kinds.is_subset(&self.serves))
             && on.is_none_or(|on| crate::labels::matches(&self.labels, on))
     }
+
+    /// Whether, given `load`, it has room for one more workload whose
+    /// memory cap is `memory`: below its `max_workloads`, and, if it says
+    /// how much memory it may use, with the caps still fitting in it.
+    fn has_room(&self, load: Load, memory: u64) -> bool {
+        load.count < self.max_workloads
+            && self
+                .memory_bytes
+                .is_none_or(|may| load.memory.saturating_add(memory) <= may)
+    }
+}
+
+/// The memory cap of `workload`, as `memory` records it.
+fn cap(memory: &BTreeMap<String, u64>, workload: &str) -> u64 {
+    memory
+        .get(workload)
+        .copied()
+        .unwrap_or(DEFAULT_MAX_MEMORY_BYTES)
 }
 
 impl Scheduler {
@@ -446,6 +495,13 @@ impl Scheduler {
                         None => self.on.remove(&record.id),
                     };
                     wanted_changed |= placed.as_ref() != self.on.get(&record.id);
+                    let memory = Some(record.spec.limits.max_memory_bytes)
+                        .filter(|m| running && *m != DEFAULT_MAX_MEMORY_BYTES);
+                    let capped = match memory {
+                        Some(memory) => self.memory.insert(record.id.clone(), memory),
+                        None => self.memory.remove(&record.id),
+                    };
+                    wanted_changed |= capped.as_ref() != self.memory.get(&record.id);
                     wanted_changed |= if running {
                         self.wanted.insert(record.id)
                     } else {
@@ -476,6 +532,7 @@ impl Scheduler {
                     abi: fact.abi,
                     serves: fact.serves,
                     labels: fact.labels,
+                    memory_bytes: fact.resources.memory_bytes,
                 };
                 self.nodes.insert(fact.node, heard);
                 self.forget_silent();
@@ -644,6 +701,7 @@ impl Scheduler {
                     abi: h.abi.clone(),
                     serves: h.serves.clone(),
                     labels: h.labels.clone(),
+                    memory_bytes: h.memory_bytes,
                 };
                 (node.clone(), taker)
             })
@@ -675,12 +733,19 @@ impl Scheduler {
             }
             keep
         });
-        let mut load: BTreeMap<&str, usize> = takers
+        let memory = &self.memory;
+        let mut load: BTreeMap<&str, Load> = takers
             .iter()
-            .map(|(node, t)| (node.as_str(), t.holding.len()))
+            .map(|(node, t)| {
+                let load = Load {
+                    count: t.holding.len(),
+                    memory: t.holding.iter().map(|w| cap(memory, w)).sum(),
+                };
+                (node.as_str(), load)
+            })
             .collect();
         for members in self.groups.values() {
-            add_load(&mut load, takers, members, 1);
+            add_load(&mut load, takers, members, memory, true);
         }
         let mut over: Vec<String> = Vec::new();
         for (node, taker) in takers {
@@ -692,7 +757,10 @@ impl Scheduler {
                 .collect();
             let room = taker.max_workloads.saturating_sub(taker.holding.len());
             over.extend(extra.iter().skip(room).map(|w| (*w).clone()));
-            *load.get_mut(node.as_str()).expect("every taker") += extra.len().min(room);
+            let l = load.get_mut(node.as_str()).expect("every taker");
+            for w in extra.iter().take(room) {
+                l.add(cap(memory, w));
+            }
         }
         for workload in &over {
             self.assigned.remove(workload);
@@ -733,14 +801,19 @@ impl Scheduler {
                 && let Some(l) = load.get_mut(node.as_str())
                 && !takers[&node].holding.contains(workload)
             {
-                *l = l.saturating_sub(1);
+                l.take(cap(&self.memory, workload));
             }
+            // What it holds is counted already.
+            let need = |node: &str| match takers[node].holding.contains(workload) {
+                true => 0,
+                false => cap(&self.memory, workload),
+            };
             let pick = load
                 .iter()
                 .filter(|&(&node, &l)| {
-                    l < takers[node].max_workloads && takers[node].runs(pin, bound, on)
+                    takers[node].has_room(l, need(node)) && takers[node].runs(pin, bound, on)
                 })
-                .min_by_key(|&(&node, &l)| (l, node))
+                .min_by_key(|&(&node, &l)| (l.count, node))
                 .map(|(&node, _)| node);
             let Some(node) = pick else {
                 if misplaced || over.contains(workload) {
@@ -749,7 +822,9 @@ impl Scheduler {
                 continue;
             };
             if !takers[node].holding.contains(workload) {
-                *load.get_mut(node).expect("picked from load") += 1;
+                load.get_mut(node)
+                    .expect("picked from load")
+                    .add(cap(&self.memory, workload));
             }
             self.assigned.insert(workload.clone(), node.to_owned());
             changed.push((workload.clone(), Some(node.to_owned())));
@@ -764,7 +839,7 @@ impl Scheduler {
             .map(|(workload, node)| Change::Assign { workload, node })
             .collect();
         changes.extend(returned);
-        let mut load: BTreeMap<String, usize> =
+        let mut load: BTreeMap<String, Load> =
             load.into_iter().map(|(n, l)| (n.to_owned(), l)).collect();
         changes.extend(self.place_groups(takers, &mut load));
         changes
@@ -781,7 +856,7 @@ impl Scheduler {
     fn give_back(
         &mut self,
         takers: &BTreeMap<String, Taker>,
-        load: &mut BTreeMap<&str, usize>,
+        load: &mut BTreeMap<&str, Load>,
     ) -> Vec<Change> {
         let mut changes = Vec::new();
         for (node, to) in &mut self.give_back {
@@ -819,12 +894,19 @@ impl Scheduler {
                 else {
                     continue;
                 };
-                if l >= taker.max_workloads {
+                if l.count >= taker.max_workloads {
                     break;
                 }
+                let memory = cap(&self.memory, workload);
+                let counted = self.assigned.get(workload) == Some(node);
+                // One whose cap does not fit yet waits, and one after it
+                // that fits goes first.
+                if !counted && !taker.has_room(l, memory) {
+                    continue;
+                }
                 // Load counts what a node is assigned and does not hold.
-                if self.assigned.get(workload) != Some(node) {
-                    *load.get_mut(name).expect("found above") += 1;
+                if !counted {
+                    load.get_mut(name).expect("found above").add(memory);
                 }
                 // Off the node it was assigned to, whose load counted it.
                 if let Some(from) = self.assigned.insert(workload.clone(), node.clone())
@@ -834,7 +916,7 @@ impl Scheduler {
                         .get(&from)
                         .is_some_and(|t| t.holding.contains(workload))
                 {
-                    *l = l.saturating_sub(1);
+                    l.take(memory);
                 }
                 self.returning.insert(workload.clone());
                 changes.push(Change::Return {
@@ -917,6 +999,12 @@ impl Scheduler {
         at: &BTreeMap<&str, BTreeSet<String>>,
     ) -> Option<(String, String, String)> {
         let count = |node: &str| at[node].len();
+        // The caps of what is headed for each taker, against the memory it
+        // may use.
+        let used: BTreeMap<&str, u64> = at
+            .iter()
+            .map(|(node, here)| (*node, here.iter().map(|w| cap(&self.memory, w)).sum()))
+            .collect();
         // Fuller first: s / S above s' / S', the lower node id on a tie.
         let mut sources: Vec<&str> = at.keys().copied().collect();
         sources.sort_by(|a, b| {
@@ -945,8 +1033,12 @@ impl Scheduler {
                     .copied()
                     .filter(|&to| {
                         let (t, room_t) = (count(to), takers[to].max_workloads);
+                        let load = Load {
+                            count: t,
+                            memory: used[to],
+                        };
                         to != from
-                            && t < room_t
+                            && takers[to].has_room(load, cap(&self.memory, workload))
                             && (s - 1) * room_t >= (t + 1) * room_s
                             && takers[to].runs(pin, bound, on)
                     })
@@ -1068,7 +1160,7 @@ impl Scheduler {
     fn place_groups(
         &mut self,
         takers: &BTreeMap<String, Taker>,
-        load: &mut BTreeMap<String, usize>,
+        load: &mut BTreeMap<String, Load>,
     ) -> Vec<Change> {
         let mut changes = Vec::new();
         let complete: BTreeMap<String, Group> = self
@@ -1089,7 +1181,7 @@ impl Scheduler {
             .collect();
         for name in gone {
             if let Some(members) = self.groups.remove(&name) {
-                add_load_owned(load, takers, &members, -1);
+                add_load_owned(load, takers, &members, &self.memory, false);
             }
             changes.push(Change::Group {
                 group: name,
@@ -1118,7 +1210,7 @@ impl Scheduler {
             }
             let mut trial = load.clone();
             if let Some(current) = current {
-                add_load_owned(&mut trial, takers, current, -1);
+                add_load_owned(&mut trial, takers, current, &self.memory, false);
             }
             let mut placed = running.clone();
             let mut fits = true;
@@ -1126,18 +1218,26 @@ impl Scheduler {
                 let pin = self.pinned.get(member);
                 let bound = self.bound.get(member);
                 let on = self.on.get(member);
+                let memory = cap(&self.memory, member);
+                let need = |node: &str| match takers[node].holding.contains(member) {
+                    true => 0,
+                    false => memory,
+                };
                 let pick = trial
                     .iter()
                     .filter(|&(node, &l)| {
-                        l < takers[node].max_workloads && takers[node].runs(pin, bound, on)
+                        takers[node].has_room(l, need(node)) && takers[node].runs(pin, bound, on)
                     })
-                    .min_by_key(|&(node, &l)| (l, node))
+                    .min_by_key(|&(node, &l)| (l.count, node))
                     .map(|(node, _)| node.clone());
                 let Some(node) = pick else {
                     fits = false;
                     break;
                 };
-                *trial.get_mut(&node).expect("picked from the load") += 1;
+                trial
+                    .get_mut(&node)
+                    .expect("picked from the load")
+                    .add(need(&node));
                 placed.insert(member.clone(), node);
             }
             if !fits || current == Some(&placed) {
@@ -1163,29 +1263,34 @@ impl Scheduler {
     }
 }
 
-/// Adds `by` to the load of each taker that `members` places a member on
-/// and that does not hold it already.
+/// Adds to the load of each taker that `members` places a member on and
+/// that does not hold it already, or takes from it when not `add`.
 fn add_load(
-    load: &mut BTreeMap<&str, usize>,
+    load: &mut BTreeMap<&str, Load>,
     takers: &BTreeMap<String, Taker>,
     members: &BTreeMap<String, String>,
-    by: isize,
+    memory: &BTreeMap<String, u64>,
+    add: bool,
 ) {
     for (member, node) in members {
         if let Some((taker, t)) = takers.get_key_value(node)
             && !t.holding.contains(member)
             && let Some(l) = load.get_mut(taker.as_str())
         {
-            *l = l.saturating_add_signed(by);
+            match add {
+                true => l.add(cap(memory, member)),
+                false => l.take(cap(memory, member)),
+            }
         }
     }
 }
 
 fn add_load_owned(
-    load: &mut BTreeMap<String, usize>,
+    load: &mut BTreeMap<String, Load>,
     takers: &BTreeMap<String, Taker>,
     members: &BTreeMap<String, String>,
-    by: isize,
+    memory: &BTreeMap<String, u64>,
+    add: bool,
 ) {
     for (member, node) in members {
         if takers
@@ -1193,7 +1298,10 @@ fn add_load_owned(
             .is_some_and(|t| !t.holding.contains(member))
             && let Some(l) = load.get_mut(node)
         {
-            *l = l.saturating_add_signed(by);
+            match add {
+                true => l.add(cap(memory, member)),
+                false => l.take(cap(memory, member)),
+            }
         }
     }
 }
