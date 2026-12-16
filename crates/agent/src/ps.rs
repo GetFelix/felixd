@@ -145,6 +145,8 @@ pub struct Workload {
     pub bound: BTreeSet<String>,
     /// The node labels the spec places the workload on (#100).
     pub on: Labels,
+    /// The record level the spec says it needs, 0 for none (#65).
+    pub reads: u32,
     /// The most linear memory the spec lets the workload grow to, which the
     /// scheduler fits in a node's memory (#100). `None` when the spec does
     /// not decode.
@@ -463,6 +465,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
             abi: None,
             bound: BTreeSet::new(),
             on: Labels::new(),
+            reads: 0,
             max_memory: None,
             claim_spec: None,
             outputs: 0,
@@ -478,6 +481,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
                 workload.abi = spec.abi.clone();
                 workload.bound = spec.effects.kinds.clone();
                 workload.on = spec.on.clone();
+                workload.reads = spec.reads;
                 workload.max_memory = Some(spec.limits.max_memory_bytes);
                 if let Err(error) = read_streams(&felix, &spec, &mut workload).await {
                     workload.unread = Some(format!("{error:#}"));

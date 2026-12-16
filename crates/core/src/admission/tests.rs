@@ -20,6 +20,7 @@ fn spec(id: &str) -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        reads: 0,
         abi: None,
         record: None,
     }

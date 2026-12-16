@@ -556,10 +556,13 @@ kinds its executor performs (#71, left out when empty), and `labels`, an object 
 node's labels to its value, `arch` among them (#100, left out when empty), and `resources`,
 `{"cores", "memory_bytes"}`, the threads the agent may run at once and the bytes of memory it may
 use, read when it starts and limited by its cgroup (each left out when not known, and the object
-when both are), and `machine`, as in its `nodes` entry (#82, left out when not known). Those after `max_workloads` default to 0,
+when both are), and `machine`, as in its `nodes` entry (#82, left out when not known), and `reads`, the record
+level its build reads (#65, left out by a build before it). Those after `max_workloads` default to 0,
 empty, false and not known. A fact without `abi` is given no workload pinned to an ABI, and one
 without `serves` no workload that binds an effect kind, and one without `labels` no workload
-placed on labels. A fact with `memory_bytes` is given work only while the memory caps of what the
+placed on labels. A fact with `reads` is given no workload whose spec's `reads` is higher; one
+without is held back from none, since it is from a build before facts said a level, and
+`felixd run` checks the levels of the nodes that are up before it writes a spec. A fact with `memory_bytes` is given work only while the memory caps of what the
 node holds and is assigned fit in it; one without is limited by `max_workloads` alone, so
 `resources` needs no record level: a scheduler that does not read it only places more freely.
 The scheduler places a group's members on machines no other member of it uses while one with room
@@ -656,6 +659,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   `skips`, a sorted list of step offsets every node, `check` and `replay` pass over unread (#98);
   absent when it skips none. A spec placed on node labels has `on`, an object from each label's
   key to its value, every one of which a node must have to run it (#100); absent when it lists
+  none. A spec that needs a record level has `reads`, the level, which `felixd run` writes as the
+  highest that any of its fields needs (see [Record levels](#record-levels)); absent when it needs
   none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
   also has `failure`: `class` (`transient`, `needs-operator` or `poison`) and `detail`. A
@@ -707,6 +712,14 @@ nodes, so a node never meets such a spec until it is upgraded. A spec needs leve
 node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so
 upgrade it before it comes back. `felixd ps` names every node up below this build's level.
+
+The spec says the level it needs in `reads`, so a node that missed that check still never runs it
+as less than it says. A node whose build reads below a spec's `reads` leaves the workload to nodes
+that read it, and the scheduler assigns it only to them; `felixd ps` says when no node that is up
+reads it. That covers a node that was down when the spec was written, and a spec written by a
+build newer than every node: a node never ignores a field it does not know because its spec
+needs a level it reads. `reads` needs no level of its own: a build before it ignores it, as it
+ignores the fields the level is for.
 
 Admission's module is a workload, not a node, so it says its level in each decision instead. Before
 it publishes a request, `felixd run` reads admission's latest decision and refuses a spec that needs

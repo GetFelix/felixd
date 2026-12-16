@@ -103,6 +103,11 @@ pub struct NodeFact {
     /// workload whose spec lists labels.
     #[serde(default, skip_serializing_if = "Labels::is_empty")]
     pub labels: Labels,
+    /// The record level its build reads ([`crate::node::READS`], #65): it is
+    /// given no workload whose spec needs a higher one. A fact from a build
+    /// before it names none, and that node is held back from no workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<u32>,
     /// The cores and memory it found it has. The scheduler does not read
     /// them yet. Left out by a build before them.
     #[serde(default, skip_serializing_if = "Resources::is_empty")]
@@ -170,6 +175,7 @@ pub fn worst_fact_bytes(
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         serves: serves.clone(),
         labels: labels.clone(),
+        reads: Some(u32::MAX),
     };
     let claim = HeldClaim {
         spec: u64::MAX,
@@ -345,6 +351,12 @@ pub struct Scheduler {
     /// every one. Left out of a snapshot when empty, as `pinned` is.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     on: BTreeMap<String, Labels>,
+    /// The record level each wanted workload's spec says it needs, for
+    /// those that need one (#65). Such a workload goes only to a node whose
+    /// facts say its build reads that level, or say no level. Left out of
+    /// a snapshot when empty, as `pinned` is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reads: BTreeMap<String, u32>,
     /// The memory cap each wanted workload's spec sets, for those that set
     /// another than [`DEFAULT_MAX_MEMORY_BYTES`]. A node that says how much
     /// memory it may use is given work only while the caps of what it holds
@@ -378,6 +390,9 @@ struct Heard {
     serves: BTreeSet<String>,
     #[serde(skip_serializing_if = "Labels::is_empty")]
     labels: Labels,
+    /// The record level its build reads, if it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reads: Option<u32>,
     /// The memory it says it may use, if it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_bytes: Option<u64>,
@@ -396,8 +411,34 @@ struct Taker {
     abi: Option<String>,
     serves: BTreeSet<String>,
     labels: Labels,
+    /// The record level its build reads, if its facts say.
+    reads: Option<u32>,
     memory_bytes: Option<u64>,
     machine: Option<String>,
+}
+
+/// What workload `id`'s spec asks of the node that runs it, from the
+/// scheduler `s`. A macro, not a method, so it borrows only the fields it
+/// reads.
+macro_rules! needs {
+    ($s:expr, $id:expr) => {
+        Needs {
+            pin: $s.pinned.get($id),
+            bound: $s.bound.get($id),
+            on: $s.on.get($id),
+            reads: $s.reads.get($id).copied().unwrap_or(0),
+        }
+    };
+}
+
+/// What a workload's spec asks of the node that runs it: the determinism
+/// ABI it is pinned to, the effect kinds it binds and the labels it lists,
+/// each if any, and the record level it needs, 0 if none.
+struct Needs<'a> {
+    pin: Option<&'a String>,
+    bound: Option<&'a BTreeSet<String>>,
+    on: Option<&'a Labels>,
+    reads: u32,
 }
 
 /// What a taker is given: how many workloads, and the sum of their memory
@@ -421,19 +462,21 @@ impl Load {
 }
 
 impl Taker {
-    /// Whether it may run a workload pinned to `pin`, or to none, that
-    /// binds the effect kinds `bound`, or none, and lists the labels `on`,
-    /// or none: its build implements the pin, its executor performs every
-    /// kind and it has every label.
-    fn runs(
-        &self,
-        pin: Option<&String>,
-        bound: Option<&BTreeSet<String>>,
-        on: Option<&Labels>,
-    ) -> bool {
-        pin.is_none_or(|pin| self.abi.as_ref() == Some(pin))
-            && bound.is_none_or(|kinds| kinds.is_subset(&self.serves))
-            && on.is_none_or(|on| crate::labels::matches(&self.labels, on))
+    /// Whether it may run a workload that needs `needs`: its build
+    /// implements the pin, its executor performs every kind, it has every
+    /// label and its build reads the level. A node whose facts name no level
+    /// is held back from none: its build is from before facts named one,
+    /// and `felixd run` checks the levels of nodes that are up before it
+    /// writes a spec.
+    fn runs(&self, needs: &Needs) -> bool {
+        needs.pin.is_none_or(|pin| self.abi.as_ref() == Some(pin))
+            && needs
+                .bound
+                .is_none_or(|kinds| kinds.is_subset(&self.serves))
+            && needs
+                .on
+                .is_none_or(|on| crate::labels::matches(&self.labels, on))
+            && self.reads.is_none_or(|reads| needs.reads <= reads)
     }
 
     /// Whether, given `load`, it has room for one more workload whose
@@ -507,6 +550,12 @@ impl Scheduler {
                         None => self.on.remove(&record.id),
                     };
                     wanted_changed |= placed.as_ref() != self.on.get(&record.id);
+                    let level = Some(record.spec.reads).filter(|r| running && *r != 0);
+                    let levelled = match level {
+                        Some(level) => self.reads.insert(record.id.clone(), level),
+                        None => self.reads.remove(&record.id),
+                    };
+                    wanted_changed |= levelled.as_ref() != self.reads.get(&record.id);
                     let memory = Some(record.spec.limits.max_memory_bytes)
                         .filter(|m| running && *m != DEFAULT_MAX_MEMORY_BYTES);
                     let capped = match memory {
@@ -544,6 +593,7 @@ impl Scheduler {
                     abi: fact.abi,
                     serves: fact.serves,
                     labels: fact.labels,
+                    reads: fact.reads,
                     memory_bytes: fact.resources.memory_bytes,
                     machine: fact.machine,
                 };
@@ -714,6 +764,7 @@ impl Scheduler {
                     abi: h.abi.clone(),
                     serves: h.serves.clone(),
                     labels: h.labels.clone(),
+                    reads: h.reads,
                     memory_bytes: h.memory_bytes,
                     machine: h.machine.clone(),
                 };
@@ -799,12 +850,9 @@ impl Scheduler {
             if self.declared.contains_key(workload) {
                 continue;
             }
-            let pin = self.pinned.get(workload);
-            let bound = self.bound.get(workload);
-            let on = self.on.get(workload);
+            let needs = needs!(self, workload);
             let current = self.assigned.get(workload);
-            if current.is_some_and(|node| takers.get(node).is_some_and(|t| t.runs(pin, bound, on)))
-            {
+            if current.is_some_and(|node| takers.get(node).is_some_and(|t| t.runs(&needs))) {
                 continue;
             }
             // On a taker of another ABI, or whose executor lacks a kind it
@@ -825,7 +873,7 @@ impl Scheduler {
             let pick = load
                 .iter()
                 .filter(|&(&node, &l)| {
-                    takers[node].has_room(l, need(node)) && takers[node].runs(pin, bound, on)
+                    takers[node].has_room(l, need(node)) && takers[node].runs(&needs)
                 })
                 .min_by_key(|&(&node, &l)| (l.count, node))
                 .map(|(&node, _)| node);
@@ -883,7 +931,7 @@ impl Scheduler {
             to.retain(|w| {
                 self.wanted.contains(w)
                     && !self.declared.contains_key(w)
-                    && taker.runs(self.pinned.get(w), self.bound.get(w), self.on.get(w))
+                    && taker.runs(&needs!(self, w))
             });
             let back: Vec<String> = to
                 .iter()
@@ -1039,9 +1087,7 @@ impl Scheduler {
                     && self.assigned.get(*w).is_some_and(|n| n == from)
             });
             for workload in movable {
-                let pin = self.pinned.get(workload);
-                let bound = self.bound.get(workload);
-                let on = self.on.get(workload);
+                let needs = needs!(self, workload);
                 let to = at
                     .keys()
                     .copied()
@@ -1054,7 +1100,7 @@ impl Scheduler {
                         to != from
                             && takers[to].has_room(load, cap(&self.memory, workload))
                             && (s - 1) * room_t >= (t + 1) * room_s
-                            && takers[to].runs(pin, bound, on)
+                            && takers[to].runs(&needs)
                     })
                     .min_by(|a, b| {
                         let (ta, tb) = (
@@ -1216,9 +1262,7 @@ impl Scheduler {
             if let Some(current) = current
                 && current.iter().all(|(m, n)| {
                     running.get(m) == Some(n)
-                        || takers.get(n).is_some_and(|t| {
-                            t.runs(self.pinned.get(m), self.bound.get(m), self.on.get(m))
-                        })
+                        || takers.get(n).is_some_and(|t| t.runs(&needs!(self, m)))
                 })
             {
                 continue;
@@ -1230,9 +1274,7 @@ impl Scheduler {
             let mut placed = running.clone();
             let mut fits = true;
             for member in group.members.iter().filter(|m| !running.contains_key(*m)) {
-                let pin = self.pinned.get(member);
-                let bound = self.bound.get(member);
-                let on = self.on.get(member);
+                let needs = needs!(self, member);
                 let memory = cap(&self.memory, member);
                 let need = |node: &str| match takers[node].holding.contains(member) {
                     true => 0,
@@ -1269,7 +1311,7 @@ impl Scheduler {
                 let pick = trial
                     .iter()
                     .filter(|&(node, &l)| {
-                        takers[node].has_room(l, need(node)) && takers[node].runs(pin, bound, on)
+                        takers[node].has_room(l, need(node)) && takers[node].runs(&needs)
                     })
                     .min_by_key(|&(node, &l)| (shares_domain(node), shares(node), l.count, node))
                     .map(|(node, _)| node.clone());

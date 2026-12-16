@@ -2099,6 +2099,15 @@ workload as poison, as it did before the retry. A held request needs no
 check of its own: only a spec that binds effects writes one, and that spec
 needs level 1 already.
 
+Built (#65, second part): a spec says the record level it needs, and a node
+whose build reads less leaves the workload, as it leaves one pinned to
+another ABI; its facts say its level, and the scheduler assigns such a spec
+only to nodes that read it. So a node that was down when the spec was
+written, or meets a spec from a newer build, leaves the workload rather than
+run it without a field it does not know. Not built: an unknown record kind or version on a workload's
+streams still fails it or holds it for an operator rather than leaving it to
+a node that reads it.
+
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every
 agent watching every workload lease.

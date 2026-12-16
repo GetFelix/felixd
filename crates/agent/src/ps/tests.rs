@@ -283,6 +283,7 @@ fn node_fact(node: &str, assignments: Option<u64>, held_at: &[(&str, u64, u64)])
         resources: Default::default(),
         drained: Default::default(),
         machine: None,
+        reads: None,
         labels: Default::default(),
         abi: None,
         serves: Default::default(),
