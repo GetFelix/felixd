@@ -7,6 +7,8 @@ fn metrics(max_workloads: usize) -> Metrics {
         node: "n\"1".into(),
         max_workloads,
         draining: AtomicBool::new(false),
+        node_degraded: AtomicBool::new(false),
+        node_degraded_times: AtomicU64::new(0),
         leases_held: AtomicI64::new(0),
         claims: Default::default(),
         handoffs: Default::default(),
@@ -482,5 +484,38 @@ fn the_executor_queue_is_hidden_until_the_tail_is_read_and_not_shared() {
     assert!(
         text.contains("felixd_effect_responses_total{workload=\"_other\"} 1"),
         "{text}"
+    );
+}
+
+#[test]
+fn a_node_that_cannot_reach_felix_says_so_and_counts_each_time() {
+    let m = metrics(10);
+    let text = m.render();
+    assert_eq!(
+        line(&text, "felixd_node_degraded "),
+        "felixd_node_degraded 0"
+    );
+    assert_eq!(
+        line(&text, "felixd_node_degraded_total "),
+        "felixd_node_degraded_total 0"
+    );
+    m.set_node_degraded(true);
+    m.set_node_degraded(true);
+    let text = m.render();
+    assert_eq!(
+        line(&text, "felixd_node_degraded "),
+        "felixd_node_degraded 1"
+    );
+    m.set_node_degraded(false);
+    m.set_node_degraded(true);
+    m.set_node_degraded(false);
+    let text = m.render();
+    assert_eq!(
+        line(&text, "felixd_node_degraded "),
+        "felixd_node_degraded 0"
+    );
+    assert_eq!(
+        line(&text, "felixd_node_degraded_total "),
+        "felixd_node_degraded_total 2"
     );
 }

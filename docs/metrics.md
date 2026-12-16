@@ -34,6 +34,8 @@ scrape_configs:
 |---|---|---|
 | `felixd_node_info{node,version}` | gauge | always 1 |
 | `felixd_node_draining` | gauge | 1 while the node is marked draining and claims nothing |
+| `felixd_node_degraded` | gauge | 1 while the node can't reach Felix: a call to Felix failed, or a read of its drain mark is still waiting, and no call was answered for two thirds of the lease TTL. The leases it holds are paused by then. Back to 0 at the next answer |
+| `felixd_node_degraded_total` | counter | times the node found it couldn't reach Felix |
 | `felixd_leases_held` | gauge | workloads the node holds the lease of and runs |
 | `felixd_lease_claims_total{result}` | counter | `won`, `contended` (another node's lease was there) or `error` |
 | `felixd_lease_handoffs_total{reason}` | counter | leases the node let go of for another to take: `drained`, `lost` when it was not renewed in time or was taken, `degraded` when the workload stayed stuck on an error, or `returned` when it went back to a node drained with `--return` |
@@ -126,3 +128,6 @@ labels above are what it sees. Traces and replay time are not built (see
   `felixd ps` for the workload, which shows where.
 - *Is a drain finished?* `felixd_node_draining` is 1 and `felixd_leases_held`
   is 0.
+- *Can a node reach Felix?* `felixd_node_degraded` is 1 while it can't. Its
+  workloads are paused, and `ps`, which reads Felix, can't say so. One node
+  at 1 is that node's network; every node at 1 is Felix.

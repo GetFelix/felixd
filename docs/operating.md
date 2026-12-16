@@ -403,7 +403,10 @@ under Docker and under rootless Podman.
 - **Metrics.** Start agents with `--metrics-bind` and scrape each one. [metrics.md](metrics.md)
   lists every metric and the questions they answer. The endpoint is plain HTTP without
   authentication and names workloads and streams, so keep it on an internal network. `/live`
-  answers `ok` for a probe.
+  answers `ok` for a probe. `felixd_node_degraded` is 1 on a node that can't reach Felix:
+  it marks nothing failed and claims again once Felix answers, and its log says
+  `degraded: this node can't reach Felix` when it starts and `Felix answers this node again`
+  when it ends.
 - **`felixd check`** replays every workload over its input and compares the result with its
   output stream. Run it on a schedule. It exits 1 on anything it finds.
 
