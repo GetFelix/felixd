@@ -14,6 +14,8 @@
 //!   the node facts it writes for the scheduler.
 //! - [`agent`]: watches the workloads and leases caches and runs what it claims.
 //! - [`lease`]: claims, renews and releases a workload's lease.
+//! - [`reach`]: whether this node can reach Felix, and its local `degraded`
+//!   state when it can't.
 //! - [`runner`]: runs one workload: resume, then step, append and snapshot.
 //! - [`output`]: appends a step's outputs exactly once.
 //! - [`merge`]: appends to the merge log of a workload with several inputs.
@@ -55,6 +57,7 @@ mod lease;
 mod merge;
 mod output;
 mod placement;
+mod reach;
 mod readers;
 mod retention;
 mod runner;

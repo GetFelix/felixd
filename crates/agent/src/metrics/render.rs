@@ -37,6 +37,28 @@ impl Metrics {
         );
         family(
             &mut out,
+            "felixd_node_degraded",
+            "gauge",
+            "1 while this node can't reach Felix: a call failed and none was answered for two thirds of the lease TTL.",
+        );
+        let _ = writeln!(
+            out,
+            "felixd_node_degraded {}",
+            u8::from(self.node_degraded.load(Ordering::Relaxed))
+        );
+        family(
+            &mut out,
+            "felixd_node_degraded_total",
+            "counter",
+            "Times this node found it couldn't reach Felix.",
+        );
+        let _ = writeln!(
+            out,
+            "felixd_node_degraded_total {}",
+            self.node_degraded_times.load(Ordering::Relaxed)
+        );
+        family(
+            &mut out,
             "felixd_leases_held",
             "gauge",
             "Workloads this node holds the lease of and runs.",

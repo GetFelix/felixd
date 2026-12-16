@@ -3428,12 +3428,22 @@ release binaries are built reproducibly and signed (#23).
   fencing token at the storage layer, not the host's clock, keeps a second
   copy from writing.
 
-For the first two, the node will report itself as `degraded`
-locally, a node state apart from the workload state `felixd ps` shows
-(not built yet, [#99](https://github.com/GetFelix/felixd/issues/99)),
-marks nothing failed, and claims again when Felix is back. Recovery is resume
-from an offset, which is the normal path. If the whole Felix quorum is gone,
-every workload stalls until it returns, and that is visible on every node.
+For the first two, the node reports itself as `degraded` locally, a node
+state apart from the workload state `felixd ps` shows, marks nothing failed,
+and claims again when Felix is back. Recovery is resume from an offset, which
+is the normal path. If the whole Felix quorum is gone, every workload stalls
+until it returns, and that is visible on every node.
+
+Built: the local state. The node is degraded once a call it makes to Felix
+has failed, or a read of its drain mark has waited, and no call has been
+answered for two thirds of the lease TTL, the time a holder runs without a
+renewal, so by then every lease it holds is paused. The calls are the read of
+its drain mark every second, its `nodes` entry, its renewals, its claims and
+its facts. Any answer ends it, a refused renewal included. It is
+`felixd_node_degraded` and `felixd_node_degraded_total` on the node's metrics
+([metrics.md](metrics.md)) and a warning in its log, since the node can't
+write it to Felix for `ps` to show. Native workloads are not built, so the
+rule covers Wasm only.
 
 Plan 9 lost to Unix being good enough. Its POSIX layer, APE, could not emulate
 much of what existing programs needed, and losing the root file server meant
