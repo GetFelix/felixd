@@ -58,6 +58,7 @@ fn fact(node: &str) -> NodeFact {
     NodeFact {
         resources: Default::default(),
         drained: Default::default(),
+        machine: None,
         labels: Default::default(),
         abi: None,
         node: node.into(),
@@ -481,6 +482,7 @@ fn a_fact_never_exceeds_its_worst_case() {
             memory_bytes: Some(u64::MAX),
         },
         drained: Default::default(),
+        machine: Some(crate::node::machine_id("boot")),
         labels: labels.clone(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),
@@ -522,6 +524,7 @@ fn a_fact_listing_what_it_let_go_for_a_drain_stays_within_its_worst_case() {
             memory_bytes: Some(u64::MAX),
         },
         drained: let_go.iter().cloned().collect(),
+        machine: Some(crate::node::machine_id("boot")),
         labels: Labels::new(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),
@@ -1969,4 +1972,66 @@ fn a_scheduler_that_has_seen_no_memory_snapshots_as_before() {
     assert!(state.contains(r#""memory_bytes":268435456"#), "{state}");
     let back = Scheduler::decode(&f.s.encode()).unwrap();
     assert_eq!(serde_json::to_string(&back).unwrap(), state);
+}
+
+/// Feeds a fact for each node, naming the machine it says.
+fn on_machines(nodes: &[(&str, Option<&str>)]) -> Feed {
+    let mut f = Feed::hearing(&[]);
+    for (node, machine) in nodes {
+        f.fact(
+            0,
+            NodeFact {
+                machine: machine.map(str::to_owned),
+                ..fact(node)
+            },
+        );
+    }
+    f
+}
+
+#[test]
+fn a_group_is_spread_over_machines_where_room_allows() {
+    // `b` is as idle as `c` and comes first, but shares `a`'s machine.
+    let mut f = on_machines(&[("a", Some("m1")), ("b", Some("m1")), ("c", Some("m2"))]);
+    let g = pair("g", "x", "y");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "c")])]);
+}
+
+#[test]
+fn a_group_shares_a_machine_when_no_other_has_room() {
+    // Two members and one machine with room: one failure domain is better
+    // than not running.
+    let mut f = on_machines(&[("a", Some("m1")), ("b", Some("m1"))]);
+    let g = pair("g", "x", "y");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "b")])]);
+}
+
+#[test]
+fn a_member_still_running_keeps_the_rest_off_its_machine() {
+    let mut f = on_machines(&[("a", Some("m1")), ("b", Some("m1")), ("c", Some("m2"))]);
+    f.fact(
+        0,
+        NodeFact {
+            machine: Some("m1".to_owned()),
+            ..holding("a", &["x"])
+        },
+    );
+    let g = pair("g", "x", "y");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "c")])]);
+}
+
+#[test]
+fn nodes_that_say_no_machine_share_none() {
+    // A build from before machines: placed by load alone, as before.
+    let mut f = on_machines(&[("a", None), ("b", None), ("c", Some("m2"))]);
+    let g = pair("g", "x", "y");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "b")])]);
 }

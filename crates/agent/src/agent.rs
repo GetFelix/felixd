@@ -423,6 +423,7 @@ impl Standing {
             // Set by the caller, which knows the node's labels and resources.
             labels: Labels::new(),
             resources: Resources::default(),
+            machine: None,
         }
     }
 }
@@ -920,6 +921,7 @@ async fn write_facts(node: Arc<Node>) {
         fact.assignments = node.assignments.read_to();
         fact.labels = node.labels.clone();
         fact.resources = node.resources;
+        fact.machine = node.machine.clone();
         fact
     };
     let landed = || {
