@@ -2712,6 +2712,8 @@ to spare is not preferred for it.
 - One that fits nowhere is left unassigned, and is taken by first claim
   wins, as in a full cluster: placement is policy, and the lease, not the
   scheduler, decides who runs it. It is assigned once a node has room.
+  `felixd ps` names a workload whose cap is more than every node that is up
+  may use.
 - A node from before it says no memory and is limited by `--max-workloads`
   alone, so mixed versions only place more freely. The scheduler, held by
   first claim, is not counted.
