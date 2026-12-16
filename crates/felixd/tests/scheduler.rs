@@ -189,6 +189,7 @@ impl Drop for FakeEntry {
 
 async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
     let info = NodeInfo {
+        machine: None,
         resources: Default::default(),
         labels: Default::default(),
         abi: None,

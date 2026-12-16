@@ -41,6 +41,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
         id: id.into(),
         up,
         info: up.then(|| NodeInfo {
+            machine: None,
             resources: Default::default(),
             labels: Default::default(),
             abi: None,
@@ -275,6 +276,7 @@ fn a_workload_names_an_effect_kind_no_node_up_performs() {
     // A node that is down counts for nothing, whatever it performed.
     let mut down = node("down", false, false, 0);
     down.info = Some(NodeInfo {
+        machine: None,
         serves: ["felixd:http/fetch@0.1.0".to_owned()].into(),
         reads: felixd_core::node::READS,
         ..n.info.clone().unwrap()
@@ -763,4 +765,40 @@ fn the_nodes_table_shows_what_each_node_found_it_has() {
     assert_eq!(rows[2][4..6], ["2", "512MiB"], "{printed}");
     assert_eq!(rows[3][4..6], ["-", "-"], "{printed}");
     assert_eq!(rows[4][4..6], ["-", "-"], "{printed}");
+}
+
+#[test]
+fn nodes_up_on_one_machine_are_named_as_one_failure_domain() {
+    let on = |id: &str, up: bool, machine: Option<&str>| {
+        let mut n = node(id, up, false, 0);
+        n.up = up;
+        n.info = Some(NodeInfo {
+            machine: machine.map(str::to_owned),
+            ..node(id, true, false, 0).info.unwrap()
+        });
+        n
+    };
+    let report = Report {
+        workloads: Vec::new(),
+        nodes: vec![
+            on("node-a", true, Some("m1")),
+            on("node-b", true, Some("m2")),
+            on("node-c", true, Some("m1")),
+            on("node-d", false, Some("m2")),
+            on("node-e", true, None),
+        ],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains("node-a, node-c run on one machine, so they are one failure domain\n"),
+        "{printed}"
+    );
+    // A node that is down, or says no machine, shares none.
+    assert_eq!(
+        printed.matches("one failure domain").count(),
+        1,
+        "{printed}"
+    );
 }

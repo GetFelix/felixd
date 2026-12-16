@@ -34,6 +34,7 @@ async fn a_spec_that_needs_a_newer_level_waits_for_every_node_up_to_read_it() {
 
     // A node from before levels, as its entry reads.
     let old = NodeInfo {
+        machine: None,
         reads: 0,
         abi: None,
         serves: Default::default(),
@@ -78,6 +79,7 @@ async fn a_node_one_level_behind_holds_back_only_node_labels() {
     .await;
     // A node of the build before labels, as its entry reads.
     let old = NodeInfo {
+        machine: None,
         reads: 1,
         labels: Default::default(),
         version: "0.0.9".into(),

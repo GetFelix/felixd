@@ -89,6 +89,48 @@ pub struct NodeInfo {
     /// them, and where it found neither.
     #[serde(default, skip_serializing_if = "Resources::is_empty")]
     pub resources: Resources,
+    /// The machine it runs on (#82): [`machine_id`] of the running kernel's
+    /// boot id, the same for every agent on one machine, containers on it
+    /// included, and new after a reboot. Left out by a build before it and
+    /// where the kernel says none. Only `felixd ps` reads it, so it needs no
+    /// record level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// The id a node says for the machine it runs on, from the kernel's boot
+/// id: a hash of it, so the entry names the machine without publishing the
+/// boot id itself.
+pub fn machine_id(boot_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"felixd machine\0")
+        .chain_update(boot_id.trim().as_bytes())
+        .finalize();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The nodes among `nodes` that say one machine, each set in id order, the
+/// sets in order of their first id. A node that says no machine is in none.
+pub fn sharing_a_machine<'a>(
+    nodes: impl IntoIterator<Item = (&'a str, &'a NodeInfo)>,
+) -> Vec<Vec<String>> {
+    let mut by_machine: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (id, info) in nodes {
+        if let Some(machine) = &info.machine {
+            by_machine.entry(machine).or_default().push(id.to_owned());
+        }
+    }
+    let mut shared: Vec<Vec<String>> = by_machine
+        .into_values()
+        .filter(|ids| ids.len() > 1)
+        .map(|mut ids| {
+            ids.sort();
+            ids
+        })
+        .collect();
+    shared.sort();
+    shared
 }
 
 /// The cores and memory a node found it may use: discovered facts, read once

@@ -10,6 +10,7 @@
 use felixd_core::node::Resources;
 
 const MEMINFO: &str = "/proc/meminfo";
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const CGROUP_V2_MAX: &str = "/sys/fs/cgroup/memory.max";
 const CGROUP_V1_LIMIT: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
 
@@ -28,6 +29,14 @@ pub(crate) fn discover() -> Resources {
         cores,
         memory_bytes,
     }
+}
+
+/// The machine this node runs on (#82): an id from the running kernel's
+/// boot id, which every process on the machine reads alike, in a container
+/// or not, and which a reboot changes. `None` where the kernel says none.
+pub(crate) fn machine() -> Option<String> {
+    let boot_id = std::fs::read_to_string(BOOT_ID).ok()?;
+    (!boot_id.trim().is_empty()).then(|| felixd_core::node::machine_id(&boot_id))
 }
 
 /// The lower of the machine's memory and a cgroup limit, or whichever is

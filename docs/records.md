@@ -662,7 +662,11 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   `assignments` is as in the node's facts, left out until it has read the scheduler's output.
   `abi`, `serves`, `labels` and `resources` are as in its facts; a node waits on no assignee whose entry lacks
   the ABI a workload is pinned to, a kind it binds or a label it is placed on. `reads` is the record level its build reads (see
-  [Record levels](#record-levels)), left out when 0.
+  [Record levels](#record-levels)), left out when 0. `machine` names the machine the node runs on
+  (#82): 32 hex digits of a SHA-256 of the running kernel's boot id, the same for every agent on one
+  machine, containers on it included, and new after a reboot. It is left out by a build before it
+  and where the kernel says none, and needs no record level: only `felixd ps` and the agent's
+  warning read it.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
   `felixd undrain` deletes it. While it is there the node gives up its leases and claims nothing.

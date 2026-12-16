@@ -2140,6 +2140,23 @@ pools, which pin an instance to a NUMA node over local shared memory, never
 over Felix. A GPU or DPU host is an effect executor that advertises its effect
 kinds like any other.
 
+Built (#82, first rule): seeing it. Each node says in its `nodes` entry which
+machine it runs on, a hash of the running kernel's boot id, so agents on one
+machine say the same id, containers on it included, and nothing about the
+machine is published. An agent warns once its own entry is written if another
+node up says its machine, and `felixd ps` names the nodes up on one machine
+as one failure domain.
+
+- Warn, not refuse. A node restarted under a new id finds its old entry up
+  until it expires, and a test or a laptop runs several agents on one
+  machine on purpose, so a second agent starts and is named.
+- The kernel, not the machine id. `/etc/machine-id` is often missing in a
+  container and differs between containers on one host, which share one
+  kernel and fail together. The boot id is the host's in every container
+  and changes on a reboot, which is the failure it stands for.
+- Not yet a placement input. Groups are not spread, so nothing places by
+  machine yet; a spread across failure domains would read it beside labels.
+
 A planned upgrade drains the node with a return intent (`felixd drain
 --return`). The node's mark says so, and its facts say `returning` while it
 drains, and name in `drained` what it let go for the mark, so a workload it
