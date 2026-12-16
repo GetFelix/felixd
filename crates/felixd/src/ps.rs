@@ -23,7 +23,8 @@ use felixd_core::{labels, node};
 /// pinned to a determinism ABI says so below the table, and whether any node
 /// that is up implements it, and one that binds an effect kind no node that
 /// is up performs names the kind. One whose memory cap is more than every
-/// node that is up may use says so.
+/// node that is up may use says so. Nodes up on one machine are named below
+/// the nodes table.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -280,6 +281,19 @@ pub(crate) fn render(report: &Report) -> String {
         let _ = writeln!(
             out,
             "no node is up and not draining: waiting workloads wait until one is"
+        );
+    }
+    // Agents on one machine fail together (#82).
+    let up = report
+        .nodes
+        .iter()
+        .filter(|n| n.up)
+        .filter_map(|n| Some((n.id.as_str(), n.info.as_ref()?)));
+    for ids in node::sharing_a_machine(up) {
+        let _ = writeln!(
+            out,
+            "{} run on one machine, so they are one failure domain",
+            ids.join(", ")
         );
     }
     let readings: Vec<Reading> = if report.scheduled {

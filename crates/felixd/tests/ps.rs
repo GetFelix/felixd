@@ -77,6 +77,47 @@ async fn ps_shows_the_holder_and_how_far_it_is_along_its_input() {
     assert!(row[5].ends_with("iB"), "{printed}");
 }
 
+/// Two agents on this machine say the same machine, and `ps` names them as
+/// one failure domain (#82).
+#[tokio::test(flavor = "multi_thread")]
+async fn ps_names_agents_on_one_machine() {
+    let Some(t) = test_felix().await else { return };
+    // The nodes cache exists once a workload has been submitted.
+    t.submit("counter", &[]).await;
+    let a = t.start_agent();
+    let b = t.start_agent();
+    let machine = eventually(
+        "both nodes to say their machine",
+        Duration::from_secs(30),
+        || async {
+            let report = ps(&t.settings, &[]).await.ok()?;
+            let says = |id: &str| {
+                report
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id && n.up)?
+                    .info
+                    .as_ref()?
+                    .machine
+                    .clone()
+            };
+            let (one, two) = (says(&a.node_id)?, says(&b.node_id)?);
+            (one == two).then_some(one)
+        },
+    )
+    .await;
+    assert_eq!(machine.len(), 32, "{machine}");
+    let printed = printed(&t);
+    let line = printed
+        .lines()
+        .find(|l| l.ends_with("run on one machine, so they are one failure domain"))
+        .unwrap_or_else(|| panic!("{printed}"));
+    assert!(
+        line.contains(&a.node_id) && line.contains(&b.node_id),
+        "{printed}"
+    );
+}
+
 /// The state comes from the output stream: a needs-operator record for the
 /// current spec record parks the workload, with no node involved.
 #[tokio::test(flavor = "multi_thread")]

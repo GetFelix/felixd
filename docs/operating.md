@@ -15,7 +15,8 @@ nothing on its own disk that matters, so a node can lose its disk and rejoin. A 
 - **Felix**: brokers and a control plane. Use three brokers and replication factor 3
   (`Quorum`) to survive a broker failure. One broker is fine for trying things out.
 - **One `felixd agent` per machine.** Each agent claims workloads, runs them and writes their
-  output to Felix. Several agents on one machine are not independent failure domains.
+  output to Felix. Several agents on one machine are not independent failure domains: an agent
+  warns when it finds another node up on its machine, and `felixd ps` names them (#82).
 - **The `felixd` command line**, run from anywhere that can reach Felix, to submit workloads
   (`run`), set up a namespace (`init`), look at the cluster (`ps`, `check`, `replay`) and move
 work (`drain`, `undrain`).

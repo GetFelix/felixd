@@ -201,6 +201,8 @@ struct Node {
     labels: Labels,
     /// The cores and memory it found when it started.
     resources: Resources,
+    /// The machine it runs on, from the kernel's boot id (#82).
+    machine: Option<String>,
 }
 
 /// What this node says about itself in its facts and `nodes` entry.
@@ -598,6 +600,7 @@ pub async fn run(
         serves: faults::serves(),
         labels: labels::of_node(&config.labels),
         resources: resources::discover(),
+        machine: resources::machine(),
     });
     tracing::info!(
         node = %node.node_id,
@@ -606,6 +609,7 @@ pub async fn run(
         labels = ?node.labels,
         cores = ?node.resources.cores,
         memory_bytes = ?node.resources.memory_bytes,
+        machine = ?node.machine,
         "agent started"
     );
     let presence = tokio::spawn({
@@ -789,11 +793,13 @@ fn seen_for<'a>(
 /// Writes this node to `nodes` every TTL/3 with a TTL, so the entry goes
 /// away soon after the node does.
 async fn announce(node: Arc<Node>) {
+    let mut checked_machine = false;
     loop {
         // Draining is read before the claims under way, so a claim that
         // starts after both reads finds the mark itself.
         let draining = *node.standing.draining.borrow();
         let info = NodeInfo {
+            machine: node.machine.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             max_workloads: node.max_workloads,
             held: node.held.load(Ordering::Relaxed),
@@ -818,13 +824,49 @@ async fn announce(node: Arc<Node>) {
             )
             .await;
         node.reach.note(&put);
-        if let Err(error) = put {
-            tracing::warn!(%error, "could not write this node to nodes");
+        match put {
+            Err(error) => tracing::warn!(%error, "could not write this node to nodes"),
+            Ok(_) if !checked_machine => {
+                checked_machine = true;
+                warn_of_shared_machine(&node).await;
+            }
+            Ok(_) => {}
         }
         tokio::select! {
             () = tokio::time::sleep(node.timing.renew_after()) => {}
             () = node.standing.announce_now.notified() => {}
         }
+    }
+}
+
+/// Warns, once its own entry is written, of any other node up on this
+/// machine (#82): one machine is one failure domain, however many agents it
+/// runs, so the operator runs one agent on it. It only warns: a node
+/// restarted under a new id finds its old entry up until it expires, and
+/// that must not stop it.
+async fn warn_of_shared_machine(node: &Node) {
+    if node.machine.is_none() {
+        return;
+    }
+    let entries = match node.felix.entries(names::NODES).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::debug!(%error, "could not read nodes to look for another agent on this machine");
+            return;
+        }
+    };
+    let others: Vec<String> = entries
+        .iter()
+        .filter(|(id, _)| *id != node.node_id)
+        .filter_map(|(id, value)| Some((id, NodeInfo::decode(value).ok()?)))
+        .filter(|(_, info)| info.machine == node.machine)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !others.is_empty() {
+        tracing::warn!(
+            others = ?others,
+            "another node is up on this machine: agents on one machine are one failure domain, so run one agent per machine"
+        );
     }
 }
 
