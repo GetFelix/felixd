@@ -5,6 +5,7 @@ use crate::spec::Limits;
 fn spec(id: &str) -> WorkloadSpec {
     WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: "ab".repeat(32),
         inputs: vec!["in".to_owned()],
         output: names::output_stream(id),

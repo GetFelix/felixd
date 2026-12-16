@@ -19,6 +19,11 @@
 //! (8)`: `felixd run --upgrade-at` writes it before the spec that names the
 //! upgrade, see [`Pending`].
 //!
+//! A rendering, kind 3, has the body `input_offset (8) | text`: what the
+//! workload's `inspect` returned for the state of the manifest just before
+//! it, as UTF-8, so the state can be read without the module (#76). Only a
+//! spec with `render` has them, and it needs record level 3.
+//!
 //! A version 2 record is a whole snapshot, `version | input_offset (8) |
 //! output_tail (8) | epoch (8) | state`, and reads as one chunk. Version 1
 //! has no epoch and reads as epoch 0.
@@ -34,11 +39,15 @@ const UNSTAMPED: u8 = 1;
 const CHUNK: u8 = 0;
 const MANIFEST: u8 = 1;
 const UPGRADE: u8 = 2;
+const RENDERING: u8 = 3;
 
 /// The most chunks a snapshot may have.
 pub const MAX_CHUNKS: u32 = 65_536;
 /// The largest chunk a snapshot may have.
 pub const MAX_CHUNK_BYTES: usize = 4 << 20;
+/// The longest rendering written beside a snapshot. A longer one is left
+/// out, so a snapshot never waits on a write larger than a chunk.
+pub const MAX_RENDERING_BYTES: usize = 4 << 20;
 
 /// A chunk's sha256.
 pub type Hash = [u8; 32];
@@ -99,6 +108,13 @@ pub enum Record<'a> {
     Manifest(Manifest),
     /// An upgrade about to be recorded. Not a snapshot.
     Upgrade(Pending),
+    /// The state of the manifest just before it, as the workload's `inspect`
+    /// renders it (#76). Not a snapshot.
+    Rendering {
+        epoch: u64,
+        input_offset: u64,
+        text: &'a str,
+    },
 }
 
 /// An upgrade at input `at` that `felixd run` checked against the snapshot
@@ -128,7 +144,7 @@ impl Record<'_> {
     pub fn epoch(&self) -> u64 {
         match self {
             Record::Whole(taken, _) => taken.epoch,
-            Record::Chunk { epoch, .. } => *epoch,
+            Record::Chunk { epoch, .. } | Record::Rendering { epoch, .. } => *epoch,
             Record::Manifest(manifest) => manifest.taken.epoch,
             Record::Upgrade(_) => 0,
         }
@@ -138,7 +154,7 @@ impl Record<'_> {
     pub fn taken(&self) -> Option<Taken> {
         match self {
             Record::Whole(taken, _) => Some(*taken),
-            Record::Chunk { .. } | Record::Upgrade(_) => None,
+            Record::Chunk { .. } | Record::Upgrade(_) | Record::Rendering { .. } => None,
             Record::Manifest(manifest) => Some(manifest.taken),
         }
     }
@@ -204,6 +220,18 @@ pub fn encode_upgrade(pending: &Pending) -> Vec<u8> {
     out
 }
 
+/// Builds a rendering record: `text`, what `inspect` returned for the state
+/// at `input_offset`, written by the owner at `epoch` right after the
+/// manifest of that state.
+pub fn encode_rendering(epoch: u64, input_offset: u64, text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18 + text.len());
+    out.extend([VERSION, RENDERING]);
+    out.extend(epoch.to_be_bytes());
+    out.extend(input_offset.to_be_bytes());
+    out.extend(text.as_bytes());
+    out
+}
+
 /// Reads a snapshot stream record.
 pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
     let mut r = Reader::new(record);
@@ -219,10 +247,19 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
         }
         VERSION => {
             let kind = r.u8()?;
-            if kind != CHUNK && kind != MANIFEST && kind != UPGRADE {
+            if ![CHUNK, MANIFEST, UPGRADE, RENDERING].contains(&kind) {
                 return Err(DecodeError::UnknownKind(kind));
             }
             let epoch = r.u64()?;
+            if kind == RENDERING {
+                let input_offset = r.u64()?;
+                let text = std::str::from_utf8(r.rest()).map_err(|_| DecodeError::BadText)?;
+                return Ok(Record::Rendering {
+                    epoch,
+                    input_offset,
+                    text,
+                });
+            }
             if kind == UPGRADE {
                 let pending = Pending {
                     at: r.u64()?,

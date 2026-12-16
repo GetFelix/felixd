@@ -86,6 +86,10 @@ pub struct Named {
     /// The node labels the workload is placed on (#100). Named means the
     /// whole set, as for `effects`.
     pub on: Option<Labels>,
+    /// Render each snapshot beside it (#76). `None` or `Some(false)` was
+    /// not asked for: a run then renders nothing, and an upgrade keeps the
+    /// spec's.
+    pub render: Option<bool>,
 }
 
 /// The settings a spec gets from a submission.
@@ -101,6 +105,7 @@ pub struct Resolved {
     pub effects: Effects,
     pub abi: Option<String>,
     pub on: Labels,
+    pub render: bool,
 }
 
 impl Named {
@@ -146,6 +151,7 @@ impl Named {
                 .clone()
                 .or_else(|| kept.map(|k| k.on.clone()))
                 .unwrap_or_default(),
+            render: self.render.or(kept.map(|k| k.render)).unwrap_or_default(),
         }
     }
 }
@@ -261,6 +267,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         skips,
         abi: resolved.abi,
         on: resolved.on,
+        render: resolved.render,
         record: None,
     };
     ready_for(&felix, &submission.id, &spec).await?;

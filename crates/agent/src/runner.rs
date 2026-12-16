@@ -1375,8 +1375,16 @@ impl Steps<'_> {
             },
             epoch: self.fence.epoch(),
         };
+        let (chunks, rendering) = if self.spec.render {
+            self.render(input_offset, chunks).await?
+        } else {
+            (chunks, None)
+        };
         faults::before_snapshot_write();
-        let manifest = match self.write_snapshot(taken, &chunks).await {
+        let manifest = match self
+            .write_snapshot(taken, &chunks, rendering.as_deref())
+            .await
+        {
             Ok(manifest) => manifest,
             Err(error) if error.is::<HeldForUpgrade>() => {
                 tracing::info!(
@@ -1582,7 +1590,69 @@ impl Steps<'_> {
     /// determinism makes correct, so it writes after them. One from a later
     /// epoch means this owner is superseded. Chunks that land without their
     /// manifest are inert.
-    async fn write_snapshot(&mut self, taken: Taken, chunks: &[Vec<u8>]) -> Result<Manifest> {
+    /// What the workload's `inspect` returns for the state `chunks` hold,
+    /// for a spec that renders its snapshots (#76), with the chunks back. It
+    /// runs in a fresh instance restored from them, so the instance that
+    /// steps never calls `inspect` and every node steps the same however it
+    /// renders. A rendering that cannot be had, or is longer than
+    /// [`snapshot::MAX_RENDERING_BYTES`], is left out with a warning: it is
+    /// for reading the state, and the snapshot is whole without it.
+    async fn render(
+        &self,
+        input_offset: u64,
+        chunks: Vec<Vec<u8>>,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>)> {
+        let compiled = self
+            .modules
+            .compiled(self.felix, self.spec.module_at(input_offset))
+            .await?;
+        let fresh = match self
+            .modules
+            .runtime
+            .instantiate(&compiled, self.spec.limits)
+        {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!(workload = self.snap_stream, input = input_offset, %error, "could not render a snapshot");
+                return Ok((chunks, None));
+            }
+        };
+        let mut slot = Some((fresh, chunks));
+        let rendered = blocking(&self.modules.calls, &mut slot, |(fresh, chunks)| {
+            let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+            fresh.restore(&refs)?;
+            fresh.inspect()
+        })
+        .await?;
+        let (_, chunks) = slot.expect("blocking puts the value back");
+        let rendering = match rendered {
+            Ok(text) if text.len() <= snapshot::MAX_RENDERING_BYTES => Some(text),
+            Ok(text) => {
+                tracing::warn!(
+                    workload = self.snap_stream,
+                    input = input_offset,
+                    bytes = text.len(),
+                    "a snapshot's rendering is longer than {} bytes and was left out",
+                    snapshot::MAX_RENDERING_BYTES
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(workload = self.snap_stream, input = input_offset, %error, "could not render a snapshot");
+                None
+            }
+        };
+        Ok((chunks, rendering))
+    }
+
+    /// Writes the snapshot `chunks` hold, then its manifest, and `rendering`
+    /// right after the manifest in the same write when it fits there.
+    async fn write_snapshot(
+        &mut self,
+        taken: Taken,
+        chunks: &[Vec<u8>],
+        rendering: Option<&str>,
+    ) -> Result<Manifest> {
         let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
         let plan = snapshot::plan(self.previous.as_ref(), &refs);
         let records: Vec<Vec<u8>> = plan
@@ -1602,6 +1672,7 @@ impl Steps<'_> {
                 end += 1;
             }
             let mut batch = records[next..end].to_vec();
+            let chunks_written = batch.len() as u64;
             let mut manifest = None;
             if end == records.len() {
                 // The manifest goes in the same write as the last chunks when
@@ -1616,8 +1687,25 @@ impl Steps<'_> {
                     .expect("one offset per chunk written");
                 let record = snapshot::encode_manifest(&m);
                 if batch.is_empty() || bytes + record.len() <= MAX_WRITE_BYTES {
+                    let bytes = bytes + record.len();
                     batch.push(record);
                     manifest = Some(m);
+                    if let Some(text) = rendering {
+                        let record = snapshot::encode_rendering(
+                            taken.epoch,
+                            taken.header.input_offset,
+                            text,
+                        );
+                        if bytes + record.len() <= MAX_WRITE_BYTES {
+                            batch.push(record);
+                        } else {
+                            tracing::warn!(
+                                workload = self.snap_stream,
+                                input = taken.header.input_offset,
+                                "a snapshot's rendering did not fit in its manifest's write and was left out"
+                            );
+                        }
+                    }
                 }
             }
             if !self.fence.held().await {
@@ -1636,7 +1724,6 @@ impl Steps<'_> {
                             self.snap_stream, self.snap_tail
                         )));
                     }
-                    let chunks_written = count - u64::from(manifest.is_some());
                     written_at.extend(offset..offset + chunks_written);
                     self.snap_tail = offset + count;
                     if let Some(manifest) = manifest {

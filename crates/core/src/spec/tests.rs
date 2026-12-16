@@ -4,6 +4,7 @@ use crate::class::{ErrorClass, Failure};
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: "ab".repeat(32),
         inputs: vec!["sensors".into()],
         output: "wl.temp.out".into(),
@@ -650,6 +651,19 @@ fn a_spec_that_lists_labels_needs_level_2_and_reads_as_before_without() {
     assert!(on.placed_on(&zone_a));
     assert!(!on.placed_on(&zone_b));
     assert!(spec().placed_on(&Labels::new()));
+}
+
+#[test]
+fn a_spec_that_renders_its_snapshots_needs_level_3_and_says_so_only_then() {
+    let mut render = spec();
+    render.render = true;
+    render.on.insert("zone".into(), "a".into());
+    assert_eq!(render.reads_needed(), Some((3, "rendered snapshots")));
+    let json = serde_json::to_string(&render).unwrap();
+    assert!(json.contains(r#""render":true"#), "{json}");
+    assert!(!serde_json::to_string(&spec()).unwrap().contains("render"));
+    let old: WorkloadSpec = serde_json::from_str(&serde_json::to_string(&spec()).unwrap()).unwrap();
+    assert!(!old.render);
 }
 
 #[test]

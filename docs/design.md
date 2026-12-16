@@ -278,6 +278,7 @@ felixd agent      run on every node
 felixd run        submit a workload
 felixd check      verify output streams against a replay of their inputs
 felixd replay     rebuild a workload at an offset or time
+felixd at         print a workload's state as of a snapshot, without its module
 felixd ps         show workloads, holders, positions and nodes
 felixd drain      move a node's workloads off it; felixd undrain lets it claim again
 ```
@@ -3533,6 +3534,22 @@ Tracked in #76.
   moves on.
 - Looking at a past state should be an everyday command (`fx at`), not a
   debugging session.
+
+Built (#76, first part): renderings. A spec with `render`, set with `felixd
+run --render`, has each snapshot's state rendered beside it: the holder
+restores the snapshot's chunks into a fresh instance of the module that wrote
+them, calls `inspect` there and writes the text as a rendering record right
+after the manifest, in the same write ([records.md](records.md)). The instance
+that steps never calls `inspect`, so a node that renders steps the same as one
+that does not. A rendering that fails or is longer than 4 MiB is left out with
+a warning, since the snapshot is whole without it; the cost is a second
+restore per snapshot, in time and in memory while it lasts. `felixd at <id>`
+prints the latest snapshot's rendering, and `--input N` that of the latest
+snapshot of input `N` or below, read from the snapshot stream alone. Retention
+keeps a rendering as long as its snapshot. A spec with `render` needs record
+level 3. Not built: the two tiers, runtimes kept per ABI, and reading a
+rendering from the output stream's view of time (`--to` a time, as `replay`
+takes).
 
 Plan 9's dump showed each past day as a directory that `cat` could read years
 later, without the file server that wrote it. Fossil kept frequent local

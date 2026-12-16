@@ -360,6 +360,7 @@ On `wl.<id>.snap`. A version 3 snapshot is chunk records followed by one manifes
 |---|---|
 | 0, chunk | sha256 of the bytes (32), the bytes |
 | 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it, then the effect requests outstanding (8) when there are any or an ABI follows, then for a pinned workload the determinism ABI's length (1) and bytes |
+| 3, rendering | input offset (8), then what the workload's `inspect` returned for that state, as UTF-8 |
 
 The input offset is the last input the state includes, and the output tail is the output stream's
 next offset when the snapshot was taken. The count of effect requests outstanding (#71), asked for,
@@ -377,6 +378,12 @@ earlier snapshot. `snapshot::plan` takes the previous manifest and the new chunk
 chunks to write; a chunk the previous manifest holds, or one already in this snapshot, is referenced
 instead. Reading a chunk back checks its bytes against the hash the manifest names
 (`snapshot::read_chunk`). A snapshot has at most 65,536 chunks of at most 4 MiB.
+
+A rendering (#76) is written only for a spec with `render`, right after the manifest of the state
+it renders, in the same write, with the same epoch and input offset: `felixd at` reads the record
+after a manifest as its rendering only when all three match. A snapshot that could not be rendered,
+or whose rendering was longer than 4 MiB, has none. A rendering is not a snapshot and is passed over
+like a chunk. It needs record level 3: a build below it refuses the kind.
 
 A version 2 record is a whole snapshot and reads as one chunk:
 
@@ -656,7 +663,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   `skips`, a sorted list of step offsets every node, `check` and `replay` pass over unread (#98);
   absent when it skips none. A spec placed on node labels has `on`, an object from each label's
   key to its value, every one of which a node must have to run it (#100); absent when it lists
-  none. A spec that drops a skip its predecessor had conflicts with the
+  none. A spec that renders its snapshots has `render`, `true`, and each snapshot then has a
+  rendering beside it (#76); absent when it renders none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
   also has `failure`: `class` (`transient`, `needs-operator` or `poison`) and `detail`. A
   `failure` that is a string is from an older build and reads as poison. The cache value also has `record`, the `sys.specs` offset of the spec record
@@ -701,10 +709,11 @@ without one is level 0.
 | 0 | Every build from before levels |
 | 1 | Host trap records (kind 11) and held requests (kind 12) on output streams, a spec's `group`, `abi`, `effects` and `skips`, the head trim of `wl.<id>.resp`, and `serves` in facts and `nodes` |
 | 2 | A spec's `on`, and `labels` in facts and `nodes` |
+| 3 | A spec's `render`, and rendering records (kind 3) on snapshot streams |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 2 when it lists
-node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 3 when it renders its
+snapshots, level 2 when it lists node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so
 upgrade it before it comes back. `felixd ps` names every node up below this build's level.
 

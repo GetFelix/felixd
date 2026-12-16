@@ -65,8 +65,8 @@ fn an_unknown_version_is_refused() {
     record[0] = 4;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(4)));
     let mut chunk = encode_chunk(1, &sha256(b""), b"");
-    chunk[1] = 3;
-    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(3)));
+    chunk[1] = 4;
+    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(4)));
 }
 
 fn manifest(epoch: u64, chunks: &[(&[u8], u64)]) -> Manifest {
@@ -326,4 +326,35 @@ fn a_manifest_whose_abi_is_cut_or_not_printable_is_refused() {
     let last = spaced.len() - 1;
     spaced[last] = b' ';
     assert_eq!(decode(&spaced), Err(DecodeError::BadAbi));
+}
+
+#[test]
+fn a_rendering_round_trips_and_is_not_a_snapshot() {
+    let record = encode_rendering(4, 9, "{\"n\":9}");
+    assert_eq!(&record[..2], [3, 3]);
+    assert_eq!(&record[2..10], 4u64.to_be_bytes());
+    assert_eq!(&record[10..18], 9u64.to_be_bytes());
+    assert_eq!(&record[18..], b"{\"n\":9}");
+    let decoded = decode(&record).unwrap();
+    assert_eq!(
+        decoded,
+        Record::Rendering {
+            epoch: 4,
+            input_offset: 9,
+            text: "{\"n\":9}"
+        }
+    );
+    assert_eq!(decoded.epoch(), 4);
+    assert_eq!(decoded.taken(), None);
+}
+
+#[test]
+fn a_rendering_that_is_not_utf8_or_has_no_input_is_refused() {
+    let mut record = encode_rendering(4, 9, "");
+    record.push(0xff);
+    assert_eq!(decode(&record), Err(DecodeError::BadText));
+    assert!(matches!(
+        decode(&encode_rendering(4, 9, "")[..14]),
+        Err(DecodeError::Truncated { .. })
+    ));
 }

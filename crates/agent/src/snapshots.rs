@@ -30,7 +30,7 @@ impl Snapshot {
     pub(crate) fn decode(record: &Bytes) -> Result<Option<Snapshot>, felixd_core::DecodeError> {
         Ok(match snapshot::decode(record)? {
             Record::Whole(taken, state) => Some(Snapshot::Whole(taken, record.slice_ref(state))),
-            Record::Chunk { .. } | Record::Upgrade(_) => None,
+            Record::Chunk { .. } | Record::Upgrade(_) | Record::Rendering { .. } => None,
             Record::Manifest(manifest) => Some(Snapshot::Chunked(manifest)),
         })
     }

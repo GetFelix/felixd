@@ -271,6 +271,7 @@ async fn spec_for(t: &common::TestFelix, module: &[u8]) -> WorkloadSpec {
     }
     WorkloadSpec {
         on: Default::default(),
+        render: false,
         module: module::hash(module),
         inputs: vec![INPUT.into()],
         output: OUTPUT.into(),
