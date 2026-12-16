@@ -31,6 +31,13 @@ const PAGE_RECORDS: u32 = 256;
 /// served by the broker.
 const READY_WITHIN: Duration = Duration::from_secs(20);
 
+/// How long a write whose answer was lost, or that a broker asked to have
+/// sent again, is read back and sent again, as when a shard's leader moves.
+pub(crate) const RESEND_WITHIN: Duration = READY_WITHIN;
+
+/// The pause before such a write is read back and sent again.
+pub(crate) const RESEND_PAUSE: Duration = Duration::from_millis(200);
+
 /// How long a node writes leases without asking for lease tokens after the
 /// brokers would not mint one, before it asks again. A broker given the lease
 /// key, or a role given the templates by `felixd init`, is then picked up
@@ -763,8 +770,12 @@ impl Felix {
 
     /// Every live entry of `cache`, sorted by key, or none when the cache
     /// does not exist.
+    ///
+    /// A broker still opening the cache's shard, as after its leader moved,
+    /// refuses the watch for now; that is waited out like a write's.
     pub async fn entries(&self, cache: &str) -> Result<Vec<(String, Bytes)>> {
-        let mut watch = match self.watch_retained(cache).await {
+        let watch = until(unavailable, || self.watch_retained(cache)).await;
+        let mut watch = match watch {
             Ok(watch) => watch,
             Err(error) if not_found(&error) => return Ok(Vec::new()),
             Err(error) => return Err(error),
@@ -857,7 +868,7 @@ where
     loop {
         match call().await {
             Err(error) if Instant::now() < deadline && retry(&error) => {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(RESEND_PAUSE).await;
             }
             result => return result,
         }
@@ -916,7 +927,7 @@ fn mint_refused(error: &anyhow::Error) -> bool {
 /// again leaves the key as one write would, so even an unknown outcome is
 /// safe to resend. A conditional write is not: its resend would be refused
 /// by the version it wrote.
-fn resendable(error: &anyhow::Error) -> bool {
+pub(crate) fn resendable(error: &anyhow::Error) -> bool {
     not_ready(error)
         || error.downcast_ref::<BrokerError>().is_some_and(|broker| {
             matches!(

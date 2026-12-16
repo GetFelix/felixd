@@ -206,3 +206,30 @@ fn a_holder_reopens_its_client_only_for_a_newer_token_close_to_expiry() {
     assert!(!reopen(1_002, 1_002, 1_000));
     assert!(!reopen(1_002, 1_001, 1_000));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_watch_refused_while_the_shard_opens_is_opened_again_and_a_missing_cache_is_not() {
+    // What `felixd drain` met on a broker that had just become the leader:
+    // "stream drains cannot be subscribed to right now: this broker is still
+    // opening the shard".
+    let mut calls = 0;
+    let opened = until(unavailable, || {
+        calls += 1;
+        let first = calls == 1;
+        async move {
+            if first {
+                Err(refused(ErrorCode::ShardUnavailable, RetryClass::Retry))
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await;
+    assert!(opened.is_ok());
+    assert_eq!(calls, 2);
+    // A cache never created reads as having no entries, at once.
+    assert!(!unavailable(&refused(
+        ErrorCode::NotFound,
+        RetryClass::Fatal
+    )));
+}
