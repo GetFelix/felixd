@@ -405,6 +405,10 @@ pub(crate) struct Metrics {
     node: String,
     max_workloads: usize,
     draining: AtomicBool,
+    /// Whether this node can't reach Felix ([`crate::reach`]), and how many
+    /// times it has found it couldn't.
+    node_degraded: AtomicBool,
+    node_degraded_times: AtomicU64,
     leases_held: AtomicI64,
     claims: [AtomicU64; 3],
     handoffs: [AtomicU64; 4],
@@ -442,6 +446,8 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         node: node.to_owned(),
         max_workloads,
         draining: AtomicBool::new(false),
+        node_degraded: AtomicBool::new(false),
+        node_degraded_times: AtomicU64::new(0),
         leases_held: AtomicI64::new(0),
         claims: Default::default(),
         handoffs: Default::default(),
@@ -520,6 +526,21 @@ pub(crate) fn failed() {
 pub(crate) fn draining(draining: bool) {
     if let Some(m) = get() {
         m.draining.store(draining, Ordering::Relaxed);
+    }
+}
+
+/// Whether this node can't reach Felix. Counted each time it becomes so.
+pub(crate) fn node_degraded(degraded: bool) {
+    if let Some(m) = get() {
+        m.set_node_degraded(degraded);
+    }
+}
+
+impl Metrics {
+    fn set_node_degraded(&self, degraded: bool) {
+        if !self.node_degraded.swap(degraded, Ordering::Relaxed) && degraded {
+            self.node_degraded_times.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

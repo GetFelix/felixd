@@ -280,6 +280,7 @@ async fn the_holder_renews_every_third_of_the_ttl_at_the_version_it_wrote() {
             &tx,
             &mut Confirmer::new().1,
             &Strain::default(),
+            &Reach::default(),
         ),
     )
     .await;
@@ -313,6 +314,7 @@ async fn a_refused_renewal_loses_the_lease_at_once() {
             &tx,
             &mut Confirmer::new().1,
             &Strain::default(),
+            &Reach::default(),
         ),
     )
     .await;
@@ -336,6 +338,7 @@ async fn an_expired_lease_is_not_renewed() {
             &tx,
             &mut Confirmer::new().1,
             &Strain::default(),
+            &Reach::default(),
         ),
     )
     .await;
@@ -358,6 +361,7 @@ async fn without_felix_the_holder_stops_by_its_own_clock_at_two_thirds() {
                 &tx,
                 &mut Confirmer::new().1,
                 &Strain::default(),
+                &Reach::default(),
             ),
         )
         .await;
@@ -391,6 +395,7 @@ async fn a_renewal_whose_answer_was_lost_is_found_by_reading_it_back() {
             &tx,
             &mut Confirmer::new().1,
             &Strain::default(),
+            &Reach::default(),
         ),
     )
     .await;
@@ -426,6 +431,7 @@ async fn a_read_back_renewal_is_credited_from_the_earliest_attempt_it_may_be() {
                 &tx,
                 &mut Confirmer::new().1,
                 &Strain::default(),
+                &Reach::default(),
             ),
         )
         .await
@@ -459,9 +465,10 @@ async fn a_confirmation_renews_at_once() {
     let (tx, _fence) = held.fence();
     let (confirmer, mut asks) = Confirmer::new();
     let strain = Strain::default();
+    let reach = Reach::default();
     let start = Instant::now();
     tokio::select! {
-        _ = hold(&store, &mut held, &tx, &mut asks, &strain) => panic!("the lease was lost"),
+        _ = hold(&store, &mut held, &tx, &mut asks, &strain, &reach) => panic!("the lease was lost"),
         confirmed = confirmer.confirm() => assert!(confirmed),
     }
     assert_eq!(Instant::now(), start);
@@ -476,9 +483,11 @@ async fn a_confirmation_is_refused_once_another_node_holds_the_lease() {
     let (confirmer, mut asks) = Confirmer::new();
     store.overwrite();
     let strain = Strain::default();
-    let (lost, confirmed) = tokio::join!(hold(&store, &mut held, &tx, &mut asks, &strain), async {
-        confirmer.confirm().await
-    });
+    let reach = Reach::default();
+    let (lost, confirmed) = tokio::join!(
+        hold(&store, &mut held, &tx, &mut asks, &strain, &reach),
+        async { confirmer.confirm().await }
+    );
     assert_eq!(lost, Lost::Refused);
     assert!(!confirmed);
 }
@@ -493,9 +502,10 @@ async fn a_late_renewal_pauses_the_fence_until_it_is_applied() {
     // before the broker's 9 s expiry.
     store.set(|s| s.slow_puts = Duration::from_secs(4));
     let (mut asks, strain) = (Confirmer::new().1, Strain::default());
+    let reach = Reach::default();
     let holder = tokio::time::timeout(
         Duration::from_secs(8),
-        hold(&store, &mut held, &tx, &mut asks, &strain),
+        hold(&store, &mut held, &tx, &mut asks, &strain, &reach),
     );
     let writer = async {
         tokio::time::sleep(Duration::from_millis(6500)).await;
@@ -516,9 +526,10 @@ async fn a_paused_fence_gives_up_once_the_renewals_stop() {
     let (tx, fence) = held.fence();
     store.set(|s| s.down = true);
     let (mut asks, strain) = (Confirmer::new().1, Strain::default());
+    let reach = Reach::default();
     let start = Instant::now();
     let holder = async {
-        let lost = hold(&store, &mut held, &tx, &mut asks, &strain).await;
+        let lost = hold(&store, &mut held, &tx, &mut asks, &strain, &reach).await;
         drop(tx);
         lost
     };
@@ -551,6 +562,7 @@ async fn a_renewal_unanswered_for_a_ttl_counts_as_failed() {
             &tx,
             &mut Confirmer::new().1,
             &Strain::default(),
+            &Reach::default(),
         ),
     )
     .await;
@@ -587,10 +599,18 @@ async fn the_holder_reports_slow_renewals() {
     let mut held = take(&store, "a").await.unwrap();
     let (tx, _fence) = held.fence();
     let strain = Strain::default();
+    let reach = Reach::default();
     store.set(|s| s.slow_puts = Duration::from_secs(2));
     let holding = tokio::time::timeout(
         Duration::from_secs(6),
-        hold(&store, &mut held, &tx, &mut Confirmer::new().1, &strain),
+        hold(
+            &store,
+            &mut held,
+            &tx,
+            &mut Confirmer::new().1,
+            &strain,
+            &reach,
+        ),
     )
     .await;
     assert!(holding.is_err(), "the lease was lost: {holding:?}");
@@ -630,7 +650,8 @@ async fn a_claim_that_does_not_ask_gets_no_token_and_renews_without_one() {
     let (tx, _fence) = held.fence();
     let (_confirmer, mut asks) = Confirmer::new();
     let strain = Strain::default();
-    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain);
+    let reach = Reach::default();
+    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain, &reach);
     let _ = tokio::time::timeout(TTL * 2, renewing).await;
     assert_eq!(store.state.lock().unwrap().asked_tokens, 0);
 }
@@ -654,7 +675,8 @@ async fn each_renewal_moves_the_holder_to_its_fresh_token() {
     // writes do.
     let writer = held.clone();
     let strain = Strain::default();
-    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain);
+    let reach = Reach::default();
+    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain, &reach);
     let _ = tokio::time::timeout(
         timing().renew_after() * 2 + Duration::from_millis(1),
         renewing,
@@ -677,7 +699,8 @@ async fn a_renewal_applied_without_a_token_keeps_the_lease_and_the_old_token() {
     let (_confirmer, mut asks) = Confirmer::new();
     let writer = held.clone();
     let strain = Strain::default();
-    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain);
+    let reach = Reach::default();
+    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain, &reach);
     let _ = tokio::time::timeout(timing().renew_after() + Duration::from_millis(1), renewing).await;
     assert_eq!(current(&writer).await, claimed);
     assert_eq!(held.version, store.version().unwrap(), "the renewal stands");
@@ -695,4 +718,30 @@ fn losses_in_a_row_back_off_further_until_a_long_hold() {
     // Held for six TTLs, however that hold ended: the next loss is a first.
     losses.held(TTL * 6, timing());
     assert_eq!(losses.lost(timing(), 1.0), Duration::from_millis(1500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewals_tell_the_node_whether_felix_answered_them() {
+    let store = FakeStore::default();
+    let mut held = take(&store, "a").await.unwrap();
+    let (tx, _fence) = held.fence();
+    let (mut asks, strain) = (Confirmer::new().1, Strain::default());
+    let reach = Reach::default();
+    let within = timing().stop_after();
+    store.set(|s| s.down = true);
+    let lost = hold(&store, &mut held, &tx, &mut asks, &strain, &reach).await;
+    assert_eq!(lost, Lost::Unreachable);
+    assert!(matches!(
+        reach.check(Instant::now(), within),
+        Some(crate::reach::Change::Degraded { .. })
+    ));
+    // A refusal is an answer.
+    store.set(|s| s.down = false);
+    store.overwrite();
+    let lost = hold(&store, &mut held, &tx, &mut asks, &strain, &reach).await;
+    assert_eq!(lost, Lost::Refused);
+    assert!(matches!(
+        reach.check(Instant::now(), within),
+        Some(crate::reach::Change::Back { .. })
+    ));
 }

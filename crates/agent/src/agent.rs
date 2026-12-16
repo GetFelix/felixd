@@ -42,6 +42,7 @@ use crate::lease::{self, Confirmer, Fence, Held, Losses, Strain};
 use crate::metrics::{self, Claim, Handoff, HolderToken};
 use crate::output::{self as output_log, Recorded, record_failure};
 use crate::placement;
+use crate::reach::{self, Reach};
 use crate::resources;
 use crate::runner::{
     Divergence, LostLease, ModuleMissing, Modules, NeedsOperator, Outcome, run_workload,
@@ -175,6 +176,8 @@ struct Node {
     claims: Semaphore,
     /// How this node's renewals are doing. New claims wait while they are slow.
     strain: Strain,
+    /// Whether this node can reach Felix (#99).
+    reach: Reach,
     standing: Standing,
     assignments: Assignments,
     facts_every: Duration,
@@ -550,6 +553,7 @@ pub async fn run(
         mark_reads: drain::MarkReads::default(),
         claims: Semaphore::new(CLAIMS_AT_ONCE),
         strain: Strain::default(),
+        reach: Reach::default(),
         standing: Standing::new(),
         assignments: Assignments::new(),
         facts_every: config.facts_every,
@@ -580,6 +584,7 @@ pub async fn run(
                 assignments::follow(&node.felix, &node.assignments),
                 write_facts(node.clone()),
                 fence_self(node.clone()),
+                watch_reach(node.clone()),
             );
         }
     });
@@ -779,6 +784,7 @@ async fn announce(node: Arc<Node>) {
                 node.timing.ttl_millis(),
             )
             .await;
+        node.reach.note(&put);
         if let Err(error) = put {
             tracing::warn!(%error, "could not write this node to nodes");
         }
@@ -795,8 +801,13 @@ async fn announce(node: Arc<Node>) {
 async fn follow_drain(node: Arc<Node>) {
     let mut failing = false;
     loop {
-        match node.mark_reads.marked(&node.felix, &node.node_id).await {
+        let read = {
+            let _waiting = node.reach.waiting();
+            node.mark_reads.marked(&node.felix, &node.node_id).await
+        };
+        match read {
             Ok(marked) => {
+                node.reach.answered();
                 failing = false;
                 let returning = marked && node.mark_reads.returning();
                 node.standing.returning.store(returning, Ordering::SeqCst);
@@ -804,9 +815,10 @@ async fn follow_drain(node: Arc<Node>) {
             }
             // Keeps what it last read. Logged once per run of failures.
             Err(error) if !std::mem::replace(&mut failing, true) => {
+                node.reach.missed();
                 tracing::warn!(error = %format!("{error:#}"), "{CANNOT_READ_MARK}");
             }
-            Err(_) => {}
+            Err(_) => node.reach.missed(),
         }
         // A claim reads the mark too, so a node that cannot read it says it
         // takes no work, and nobody waits for it.
@@ -835,7 +847,10 @@ async fn write_facts(node: Arc<Node>) {
         fact.resources = node.resources;
         fact
     };
-    let landed = || node.standing.facts_due_from(tokio::time::Instant::now());
+    let landed = || {
+        node.reach.answered();
+        node.standing.facts_due_from(tokio::time::Instant::now());
+    };
     assignments::write_facts(
         &node.felix,
         &node.assignments,
@@ -869,6 +884,33 @@ async fn fence_self(node: Arc<Node>) {
             }
         }
         tokio::time::sleep(CHECK_FENCE_EVERY).await;
+    }
+}
+
+/// Says when this node can't reach Felix and when it can again: a local
+/// node state, on its metrics and in its log, since it can't write it to
+/// Felix (#99). Its holders pause on their own clocks, and it claims again
+/// once Felix answers, so this marks nothing failed.
+async fn watch_reach(node: Arc<Node>) {
+    let within = node.timing.stop_after();
+    let every = reach::CHECK_EVERY.min(within / 4);
+    loop {
+        match node.reach.check(tokio::time::Instant::now(), within) {
+            Some(reach::Change::Degraded { silent }) => {
+                metrics::node_degraded(true);
+                tracing::warn!(
+                    ?silent,
+                    "degraded: this node can't reach Felix, so the workloads it holds are \
+                     paused; it claims again once Felix answers"
+                );
+            }
+            Some(reach::Change::Back { after }) => {
+                metrics::node_degraded(false);
+                tracing::info!(?after, "Felix answers this node again: no longer degraded");
+            }
+            None => {}
+        }
+        tokio::time::sleep(every).await;
     }
 }
 
@@ -1224,6 +1266,7 @@ async fn own(
         let tokens = node.timing.ttl >= lease::TOKENS_FROM_TTL;
         let claimed =
             lease::claim(&node.felix, &node.node_id, &id, node.timing, tokens, floor).await;
+        node.reach.note(&claimed);
         let mut failed = false;
         // A lease it won is in the cache, and named in its facts, before the
         // node can say it is draining.
@@ -1960,7 +2003,7 @@ async fn run_held(
         let (node, mut held) = (node.clone(), held.clone());
         async move {
             let lost = tokio::select! {
-                lost = lease::hold(&node.felix, &mut held, &deadline, &mut asks, &node.strain) => Some(lost),
+                lost = lease::hold(&node.felix, &mut held, &deadline, &mut asks, &node.strain, &node.reach) => Some(lost),
                 _ = ended => None,
             };
             (held, lost)

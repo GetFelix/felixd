@@ -41,6 +41,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 
 use crate::felix::Felix;
+use crate::reach::Reach;
 
 /// The shortest lease TTL whose claims ask for a lease token. A token
 /// expires with the lease entry, rounded down to the second, so it lives at
@@ -490,15 +491,16 @@ impl Confirmer {
 }
 
 /// Renews `held` until it is lost, moving `deadline` forward after each
-/// renewal and telling `strain` how long each took. A request on `asks`
-/// renews at once and is answered only if that renewal is applied. Runs until
-/// it returns or is dropped.
+/// renewal, telling `strain` how long each took and `reach` whether Felix
+/// answered it. A request on `asks` renews at once and is answered only if
+/// that renewal is applied. Runs until it returns or is dropped.
 pub(crate) async fn hold<S: LeaseStore>(
     store: &S,
     held: &mut Held,
     deadline: &watch::Sender<Instant>,
     asks: &mut Asks,
     strain: &Strain,
+    reach: &Reach,
 ) -> Lost {
     loop {
         let asked = tokio::select! {
@@ -514,6 +516,7 @@ pub(crate) async fn hold<S: LeaseStore>(
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer to the renewal in time")));
             strain.note(started.elapsed(), held.timing);
+            reach.note(&renewed);
             match renewed {
                 Ok(true) => {
                     if Instant::now() >= paused_at {
