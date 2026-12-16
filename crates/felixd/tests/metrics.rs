@@ -7,7 +7,7 @@ mod common;
 use std::net::TcpListener;
 use std::time::Duration;
 
-use common::{ID, INPUT, eventually, replication_factor, test_felix};
+use common::{ID, INPUT, OUTPUT, eventually, replication_factor, test_felix};
 use felixd_agent::executor;
 
 fn count(i: u64) -> Vec<u8> {
@@ -175,4 +175,45 @@ async fn a_node_reports_the_effects_its_executor_answers() {
         scrape(&addr, &queue).await.filter(|&v| v == 0.0)
     })
     .await;
+}
+
+/// A holder that takes over steps again every input the output stream shows
+/// the last one stepped, and the node times that resume and counts the steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_times_a_resume_and_counts_the_steps_it_ran_again() {
+    let Some(t) = test_felix().await else { return };
+    // No snapshot in the way, so the next holder replays every input.
+    t.submit("counter", &["--snapshot-every", "1000"]).await;
+    let mut first = t.start_agent();
+    t.publish_all(INPUT, (0..20).map(count)).await;
+    eventually("the outputs", Duration::from_secs(60), || async {
+        (t.outputs(OUTPUT).await.len() >= 20).then_some(())
+    })
+    .await;
+    first.kill();
+
+    let addr = free_addr();
+    let _next = t.start_node_with_args(
+        "metrics-node",
+        "",
+        Duration::from_secs(2),
+        &["--metrics-bind", &addr],
+    );
+    reaches(&addr, "felixd_resume_duration_seconds_count", 1.0).await;
+    assert_eq!(
+        scrape(&addr, "felixd_replayed_steps_total").await,
+        Some(20.0)
+    );
+    let took = scrape(
+        &addr,
+        &format!("felixd_workload_resume_seconds{{workload=\"{ID}\"}}"),
+    )
+    .await
+    .expect("the workload's last resume");
+    assert!(took > 0.0, "{took}");
+    // Replayed steps are steps too.
+    assert_eq!(
+        scrape(&addr, &format!("felixd_steps_total{{workload=\"{ID}\"}}")).await,
+        Some(20.0)
+    );
 }

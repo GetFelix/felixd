@@ -44,6 +44,8 @@ scrape_configs:
 | `felixd_workload_failures_total` | counter | workloads the node marked failed |
 | `felixd_snapshots_total{result}` | counter | `written`, or `skipped` when a snapshot ran out of `snapshot_fuel` |
 | `felixd_snapshot_duration_seconds` | histogram | taking and writing a snapshot, all workloads |
+| `felixd_resume_duration_seconds` | histogram | from a holder's claim landing on the output stream to the end of its replay: restoring the snapshot and stepping again every input the stream shows an earlier holder stepped, 10 ms to 10 min. A resume with nothing to replay is the claim and the restore |
+| `felixd_replayed_steps_total` | counter | steps holders on the node ran again to resume. They count in `felixd_steps_total` too |
 | `felixd_token_refreshes_total{result}` | counter | node token refreshes: `ok` or `failed`. Stays 0 without `--refresh-token-file` |
 | `felixd_token_expiry_seconds` | gauge | seconds until the node token expires, negative once it has. Only with `--refresh-token-file` and a token that says when it expires |
 | `felixd_effects_total{kind,outcome}` | counter | responses the node's executors appended to effect requests (#71), by outcome (`ok`, `error`, `timeout`, `unknown`, `backpressure`, `held`: a request held at the spec's bound, answered without being performed) and kind: each kind this build serves by name, such as `felixd:time/now@0.1.0`, and every other kind together as `other`. An `unknown` for a request a lost executor started is counted when the executor reads the request again |
@@ -65,6 +67,7 @@ holder going quiet and the new one starting.
 | `felixd_merge_log_appends_total` | counter | entries appended to the merge log of a workload with several inputs |
 | `felixd_workload_restarts_total` | counter | times its run was restarted after an error talking to Felix |
 | `felixd_workload_snapshot_bytes` | gauge | size of its last snapshot, chunks together |
+| `felixd_workload_resume_seconds` | gauge | how long its last resume on this node took, as `felixd_resume_duration_seconds` times it. Absent until it has resumed here |
 | `felixd_input_lag_records{input}` | gauge | records on the input past the next one the workload steps |
 | `felixd_effect_responses_total` | counter | responses this node's executor appended to the workload's effect requests |
 | `felixd_effect_queue_records` | gauge | the executor's queue: records on the workload's output stream past the next one its executor here reads, outputs and requests alike |
@@ -101,7 +104,7 @@ bounded by the workload's inputs.
 
 felixd does not push OTLP. An OpenTelemetry Collector scrapes the endpoint
 with its Prometheus receiver and exports it from there; the metric names and
-labels above are what it sees. Traces and replay time are not built (see
+labels above are what it sees. Traces are not built (see
 [design.md](design.md#operating-a-cluster)).
 
 ## Questions the metrics answer
@@ -109,6 +112,10 @@ labels above are what it sees. Traces and replay time are not built (see
 - *Is a workload keeping up?* `felixd_input_lag_records` falling or flat near
   0, and `rate(felixd_steps_total[1m])` against the input rate.
 - *Is a step slow?* `histogram_quantile(0.99, rate(felixd_step_duration_seconds_bucket[5m]))`.
+- *How long does a takeover take?* `histogram_quantile(0.99, rate(felixd_resume_duration_seconds_bucket[1h]))`,
+  then `topk(5, felixd_workload_resume_seconds)` for the workloads behind it. A long resume with
+  many `felixd_replayed_steps_total` means snapshots are too far apart; one with few means the
+  restore is slow.
 - *Is a workload moving between nodes?* `rate(felixd_lease_claims_total{result="won"}[10m])`
   above 0 with no drain, or `felixd_lease_handoffs_total{reason="lost"}`:
   leases are not renewed in time, which is a slow node or broker.

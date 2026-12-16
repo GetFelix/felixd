@@ -547,6 +547,7 @@ async fn run(
     )
     .await?;
     progress.claim_landed();
+    let claimed = Instant::now();
     // A new owner carries on from the last trim on the stream, so its floors
     // never go below an earlier owner's, whatever `keep_snapshots` says now.
     let last_trim = match spec.keep_snapshots.is_some() || faults::enforce_trim_floors() {
@@ -739,7 +740,12 @@ async fn run(
         metrics: workload_metrics,
         positions,
         progress,
+        resuming: Some((claimed, 0)),
     };
+    // Nothing on the stream past what the snapshot covers: resumed already.
+    if resume.stepped_to() <= resume.next_input {
+        steps.resumed();
+    }
     match &merge {
         None => steps.position(0, resume.next_input),
         Some(merge) => {
@@ -1166,9 +1172,24 @@ struct Steps<'a> {
     metrics: Option<Arc<WorkloadMetrics>>,
     positions: Vec<Arc<InputMetrics>>,
     progress: &'a Progress,
+    /// When this holder's claim landed and the steps it has run again since,
+    /// until it has stepped every input the output stream shows an earlier
+    /// holder stepped.
+    resuming: Option<(Instant, u64)>,
 }
 
 impl Steps<'_> {
+    /// Notes that the replay is over, once.
+    fn resumed(&mut self) {
+        if let Some((claimed, replayed)) = self.resuming.take() {
+            let took = claimed.elapsed();
+            metrics::resumed(took, replayed);
+            if let Some(m) = &self.metrics {
+                m.resumed(took);
+            }
+        }
+    }
+
     /// Notes that `input` is stepped up to `next`.
     fn position(&self, input: usize, next: u64) {
         WorkloadMetrics::position(&self.positions, input, next);
@@ -1245,6 +1266,12 @@ impl Steps<'_> {
         self.log.append(batch).await?;
         self.progress
             .stepped(offset, offset >= self.resume.stepped_to(), wrote);
+        if let Some((_, replayed)) = &mut self.resuming {
+            *replayed += 1;
+        }
+        if offset + 1 >= self.resume.stepped_to() {
+            self.resumed();
+        }
         if wrote && faults::fail_after_append() {
             anyhow::bail!("injected: a transient failure after an append");
         }

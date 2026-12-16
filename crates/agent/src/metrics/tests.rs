@@ -18,6 +18,8 @@ fn metrics(max_workloads: usize) -> Metrics {
         snapshots_written: AtomicU64::new(0),
         snapshots_skipped: AtomicU64::new(0),
         snapshot_seconds: Histogram::new(SNAPSHOT_BUCKETS),
+        resume_seconds: Histogram::new(RESUME_BUCKETS),
+        replayed_steps: AtomicU64::new(0),
         token_expires_at: AtomicI64::new(NO_EXPIRY),
         token_refreshes: Default::default(),
         effects: Default::default(),
@@ -481,6 +483,53 @@ fn the_executor_queue_is_hidden_until_the_tail_is_read_and_not_shared() {
     assert!(!text.contains("felixd_effect_queue_records{"), "{text}");
     assert!(
         text.contains("felixd_effect_responses_total{workload=\"_other\"} 1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_resume_is_timed_for_the_node_and_kept_per_workload() {
+    let m = metrics(1);
+    let (a, _) = m.workload("a");
+    let (b, shared) = m.workload("b");
+    assert!(shared);
+    let text = m.render();
+    assert_eq!(
+        line(&text, "felixd_resume_duration_seconds_count"),
+        "felixd_resume_duration_seconds_count 0"
+    );
+    assert_eq!(
+        line(&text, "felixd_replayed_steps_total"),
+        "felixd_replayed_steps_total 0"
+    );
+    assert!(
+        !text.contains("felixd_workload_resume_seconds{"),
+        "no resume yet: {text}"
+    );
+
+    m.resume_seconds.observe(Duration::from_millis(1500));
+    m.replayed_steps.fetch_add(40, Ordering::Relaxed);
+    a.resumed(Duration::from_millis(1500));
+    b.resumed(Duration::from_millis(20));
+    let text = m.render();
+    assert_eq!(
+        line(&text, "felixd_resume_duration_seconds_bucket{le=\"5\"}"),
+        "felixd_resume_duration_seconds_bucket{le=\"5\"} 1"
+    );
+    assert_eq!(
+        line(&text, "felixd_resume_duration_seconds_bucket{le=\"1\"}"),
+        "felixd_resume_duration_seconds_bucket{le=\"1\"} 0"
+    );
+    assert_eq!(
+        line(&text, "felixd_replayed_steps_total"),
+        "felixd_replayed_steps_total 40"
+    );
+    assert_eq!(
+        line(&text, "felixd_workload_resume_seconds{workload=\"a\"}"),
+        "felixd_workload_resume_seconds{workload=\"a\"} 1.5"
+    );
+    assert!(
+        !text.contains("felixd_workload_resume_seconds{workload=\"_other\""),
         "{text}"
     );
 }
