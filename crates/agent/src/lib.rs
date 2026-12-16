@@ -8,6 +8,7 @@
 //! - [`check`]: what `felixd check` does.
 //! - [`replay`]: what `felixd replay` does.
 //! - [`ps`]: what `felixd ps` does.
+//! - [`at`]: what `felixd at` does.
 //! - [`metrics`]: the Prometheus endpoint and what feeds it.
 //! - [`drain`]: drain marks, which make a node give up its leases.
 //! - [`assignments`]: the scheduler's assignments as a node follows them, and
@@ -38,6 +39,7 @@ pub mod admin;
 pub mod admission;
 pub mod agent;
 pub mod assignments;
+pub mod at;
 pub mod check;
 pub mod drain;
 pub mod executor;

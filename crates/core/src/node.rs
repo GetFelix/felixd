@@ -20,9 +20,10 @@ const DRAIN_FORMAT: u32 = 1;
 /// at its level or below writes. Level 0 is every build from before levels;
 /// level 1 adds host trap records, held requests, groups, ABI pins, effect
 /// bindings and skipped inputs, the head trim of `.resp` and the `serves`
-/// fact; level 2 adds node labels and a spec's `on` (records.md, Record
+/// fact; level 2 adds node labels and a spec's `on`; level 3 adds a spec's
+/// `render` and rendering records on snapshot streams (records.md, Record
 /// levels).
-pub const READS: u32 = 2;
+pub const READS: u32 = 3;
 
 /// What a workload needs of the node that runs it: the determinism ABI it
 /// is pinned to, if any (#62), the effect kinds it binds (#71) and the

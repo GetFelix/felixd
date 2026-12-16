@@ -669,7 +669,7 @@ fn a_node_up_on_an_older_record_level_is_named() {
     gone.info.as_mut().unwrap().reads = 0;
     // One level behind, only what the newest level added is named.
     let mut last = node("last", true, false, 0);
-    last.info.as_mut().unwrap().reads = 1;
+    last.info.as_mut().unwrap().reads = 2;
     let report = Report {
         workloads: Vec::new(),
         nodes: vec![old, gone, last, node("new", true, false, 0)],
@@ -679,17 +679,17 @@ fn a_node_up_on_an_older_record_level_is_named() {
     let printed = render(&report);
     assert!(
         printed.contains(&format!(
-            "old: reads records up to level 0, below this build's {}: a spec with node labels, \
-             a group, an ABI pin, effect bindings or skipped inputs is refused until it is \
-             upgraded\n",
+            "old: reads records up to level 0, below this build's {}: a spec with rendered \
+             snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
+             refused until it is upgraded\n",
             felixd_core::node::READS
         )),
         "{printed}"
     );
     assert!(
         printed.contains(
-            "last: reads records up to level 1, below this build's 2: a spec with node labels is \
-             refused until it is upgraded\n"
+            "last: reads records up to level 2, below this build's 3: a spec with rendered \
+             snapshots is refused until it is upgraded\n"
         ),
         "{printed}"
     );
