@@ -410,6 +410,7 @@ fn a_fact_is_written_when_it_changes_or_the_interval_passes() {
     let fact = NodeFact {
         resources: Default::default(),
         drained: Default::default(),
+        machine: None,
         labels: Default::default(),
         abi: None,
         serves: Default::default(),

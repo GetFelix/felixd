@@ -150,6 +150,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
     let fact = |node: &str, draining| NodeFact {
         resources: Default::default(),
         drained: Default::default(),
+        machine: None,
         labels: Default::default(),
         abi: None,
         serves: Default::default(),

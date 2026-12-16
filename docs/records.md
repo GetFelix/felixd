@@ -556,12 +556,14 @@ kinds its executor performs (#71, left out when empty), and `labels`, an object 
 node's labels to its value, `arch` among them (#100, left out when empty), and `resources`,
 `{"cores", "memory_bytes"}`, the threads the agent may run at once and the bytes of memory it may
 use, read when it starts and limited by its cgroup (each left out when not known, and the object
-when both are). Those after `max_workloads` default to 0,
+when both are), and `machine`, as in its `nodes` entry (#82, left out when not known). Those after `max_workloads` default to 0,
 empty, false and not known. A fact without `abi` is given no workload pinned to an ABI, and one
 without `serves` no workload that binds an effect kind, and one without `labels` no workload
 placed on labels. A fact with `memory_bytes` is given work only while the memory caps of what the
 node holds and is assigned fit in it; one without is limited by `max_workloads` alone, so
-`resources` needs no record level: a scheduler that does not read it only places more freely. The
+`resources` needs no record level: a scheduler that does not read it only places more freely.
+The scheduler places a group's members on machines no other member of it uses while one with room
+does; a fact without `machine` shares a machine with none, so it needs no record level either. The
 scheduler reads neither `assignments`, `held_at` nor `cores`. Reading further into `wl.scheduler.out` alone does not make a node
 append a fact.
 An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
