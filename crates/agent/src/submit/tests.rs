@@ -23,6 +23,7 @@ fn kept() -> WorkloadSpec {
     spec.group = Some(Group {
         name: "pair".to_owned(),
         members: vec!["counter".to_owned(), "other".to_owned()],
+        spread: Some("zone".to_owned()),
     });
     spec.effects = Effects {
         kinds: ["felixd:http/fetch@0.1.0".to_owned()].into(),

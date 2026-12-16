@@ -158,6 +158,7 @@ async fn fake_fact(t: &TestFelix, node: &str) {
     let fact = NodeFact {
         resources: Default::default(),
         drained: Default::default(),
+        machine: None,
         labels: Default::default(),
         abi: None,
         serves: Default::default(),
@@ -1218,6 +1219,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     let stale = NodeFact {
         resources: Default::default(),
         drained: Default::default(),
+        machine: None,
         labels: Default::default(),
         abi: None,
         serves: Default::default(),

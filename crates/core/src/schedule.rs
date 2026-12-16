@@ -115,6 +115,13 @@ pub struct NodeFact {
     /// `returning`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub drained: BTreeSet<String>,
+    /// The machine it runs on, as its `nodes` entry says it
+    /// ([`crate::node::machine_id`], #82). The scheduler spreads a group's
+    /// members over machines by it. Left out by a build before it, or a
+    /// node that cannot read its boot id, and such a node shares a machine
+    /// with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// What a node's claim on a workload names: the `sys.specs` offset of the
@@ -148,6 +155,7 @@ pub fn worst_fact_bytes(
             memory_bytes: Some(u64::MAX),
         },
         drained: Default::default(),
+        machine: Some(crate::node::machine_id("")),
         node: node.to_owned(),
         every_ms: u64::MAX,
         max_workloads,
@@ -373,6 +381,9 @@ struct Heard {
     /// The memory it says it may use, if it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_bytes: Option<u64>,
+    /// The machine it runs on, if it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
 }
 
 /// A node that takes work, how much, what it holds already, the
@@ -386,6 +397,7 @@ struct Taker {
     serves: BTreeSet<String>,
     labels: Labels,
     memory_bytes: Option<u64>,
+    machine: Option<String>,
 }
 
 /// What a taker is given: how many workloads, and the sum of their memory
@@ -533,6 +545,7 @@ impl Scheduler {
                     serves: fact.serves,
                     labels: fact.labels,
                     memory_bytes: fact.resources.memory_bytes,
+                    machine: fact.machine,
                 };
                 self.nodes.insert(fact.node, heard);
                 self.forget_silent();
@@ -702,6 +715,7 @@ impl Scheduler {
                     serves: h.serves.clone(),
                     labels: h.labels.clone(),
                     memory_bytes: h.memory_bytes,
+                    machine: h.machine.clone(),
                 };
                 (node.clone(), taker)
             })
@@ -1147,7 +1161,8 @@ impl Scheduler {
     /// Places each complete group with one record, or not at all. A group
     /// whose members all stopped running, or never ran, is placed on the
     /// least loaded takers with room, the lowest id first, and only if every
-    /// member fits. While members run, a new placement keeps each of them on
+    /// member fits. A taker on a machine another member already uses is
+    /// picked only when no other has room. While members run, a new placement keeps each of them on
     /// its node, which is how a member freed elsewhere is placed again. A
     /// member on a dead node is held there until the node is forgotten (see
     /// [`Self::running`]). A group with a member running off its placement
@@ -1223,12 +1238,40 @@ impl Scheduler {
                     true => 0,
                     false => memory,
                 };
+                // Off the domains the group already uses where room allows:
+                // first the values of its spread label, then machines, since
+                // one machine is one failure domain (#82).
+                let used: BTreeSet<&str> =
+                    placed.values().filter_map(|n| self.machine_of(n)).collect();
+                let shares = |node: &str| {
+                    takers[node]
+                        .machine
+                        .as_deref()
+                        .is_some_and(|m| used.contains(m))
+                };
+                let spread = group.spread.as_deref();
+                let domains: BTreeSet<&str> = spread
+                    .map(|key| {
+                        placed
+                            .values()
+                            .filter_map(|n| self.label_of(n, key))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let shares_domain = |node: &str| {
+                    spread.is_some_and(|key| {
+                        takers[node]
+                            .labels
+                            .get(key)
+                            .is_some_and(|v| domains.contains(v.as_str()))
+                    })
+                };
                 let pick = trial
                     .iter()
                     .filter(|&(node, &l)| {
                         takers[node].has_room(l, need(node)) && takers[node].runs(pin, bound, on)
                     })
-                    .min_by_key(|&(node, &l)| (l.count, node))
+                    .min_by_key(|&(node, &l)| (shares_domain(node), shares(node), l.count, node))
                     .map(|(node, _)| node.clone());
                 let Some(node) = pick else {
                     fits = false;
@@ -1251,6 +1294,19 @@ impl Scheduler {
             });
         }
         changes
+    }
+
+    /// The machine node `node` last said it runs on, if it said.
+    fn machine_of(&self, node: &str) -> Option<&str> {
+        self.nodes.get(node).and_then(|h| h.machine.as_deref())
+    }
+
+    /// The value of the label `key` node `node` last said it has, if any.
+    fn label_of(&self, node: &str, key: &str) -> Option<&str> {
+        self.nodes
+            .get(node)
+            .and_then(|h| h.labels.get(key))
+            .map(String::as_str)
     }
 
     /// The state as JSON, for snapshots and `inspect`.

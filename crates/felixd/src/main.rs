@@ -308,8 +308,10 @@ enum Command {
     /// operator writes, it stores the module, creates the streams and writes
     /// the spec itself with the control plane token.
     Run {
+        // Boxed: `run` takes the most flags, and an unboxed connection makes
+        // its variant the size of every command.
         #[command(flatten)]
-        connection: Connection,
+        connection: Box<Connection>,
         /// The workload's name, used in its stream names.
         #[arg(long)]
         id: String,
@@ -372,6 +374,14 @@ enum Command {
         /// `--group-bound-ms`, then runs wherever it is claimed.
         #[arg(long, value_parser = parse_group)]
         group: Option<Group>,
+        /// Spread the group's members over the values of this node label,
+        /// such as `zone`: each member goes to a node whose value no other
+        /// member's node has, where room allows, and then off the machines
+        /// the others use. A node without the label shares no value. Needs
+        /// `--group`, and every member submitted with the same key. A
+        /// scheduler from a build before it places the group without it.
+        #[arg(long, requires = "group")]
+        spread_by: Option<String>,
         /// Let the workload request this kind of effect, a versioned
         /// interface such as `felixd:http/fetch@0.1.0`. Repeat it for more
         /// kinds. A step that requests a kind its spec does not bind fails
@@ -748,6 +758,7 @@ async fn felixd() -> Result<()> {
             max_memory,
             snapshot_fuel,
             group,
+            spread_by,
             effects,
             credentials,
             max_outstanding,
@@ -771,6 +782,10 @@ async fn felixd() -> Result<()> {
                         max_takeovers,
                         window_ms,
                     });
+            let group = group.map(|g| match spread_by {
+                Some(key) => g.spread_by(key),
+                None => g,
+            });
             if let Some(group) = &group {
                 validate_group(&id, group)?;
             }

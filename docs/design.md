@@ -2155,8 +2155,14 @@ as one failure domain.
   container and differs between containers on one host, which share one
   kernel and fail together. The boot id is the host's in every container
   and changes on a reboot, which is the failure it stands for.
-- Not yet a placement input. Groups are not spread, so nothing places by
-  machine yet; a spread across failure domains would read it beside labels.
+- A placement preference, not a rule. Each node says its machine in its
+  facts too, and the scheduler places a group's members on machines no
+  other member of the group uses while one with room does, so a machine
+  going down takes one member, not the group. Where only a machine a member
+  already uses has room, the member goes there: a group on one failure
+  domain beats one that never starts. Only group members are spread; a
+  single workload goes where load says, and a node that says no machine
+  shares none.
 
 A planned upgrade drains the node with a return intent (`felixd drain
 --return`). The node's mark says so, and its facts say `returning` while it
@@ -2747,8 +2753,12 @@ scheduler's view of them replays.
 
 - Matching. Equality on every listed label, nothing more: no sets, no
   negation and no preference. A spec with no `on` runs anywhere, as before.
-  Spreading a group across failure domains, the use that asks for more, is
-  left for when groups are spread at all.
+  Groups are spread over machines (#82), and over a label such as `zone`
+  when the group names it with `felixd run --spread-by zone`: members go to
+  nodes with a value no other member's node has while one with room does,
+  then off the machines the others use. A node without the label shares no
+  value. Like the machine spread it is a preference, not a rule, and a
+  scheduler from a build before it spreads over machines alone.
 - Who decides. Both ways of placing filter on it, as on the ABI pin and the
   effect kinds: the scheduler assigns the workload only to a taker with the
   labels, and an agent never claims one whose labels it lacks, by first claim

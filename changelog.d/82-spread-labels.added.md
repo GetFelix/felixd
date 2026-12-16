@@ -1,0 +1,1 @@
+- `felixd run --spread-by <label>` spreads a group's members over the values of a node label, such as `zone`, before it spreads them over machines, where room allows (#82, #100).
