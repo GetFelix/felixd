@@ -207,3 +207,25 @@ fn run_names_the_defaults_it_no_longer_fills_in() {
         );
     }
 }
+
+#[test]
+fn a_spread_needs_a_group() {
+    let parse = |extra: &[&str]| {
+        let mut args = vec![
+            "felixd",
+            "run",
+            "--brokers=127.0.0.1:5000",
+            "--tenant=t",
+            "--token-file=t.jwt",
+            "--controlplane-url=http://127.0.0.1",
+            "--id=a",
+            "--input=in",
+        ];
+        args.extend(extra);
+        args.push("m.wasm");
+        Cli::try_parse_from(args)
+    };
+    assert!(parse(&["--group=g=a,b", "--spread-by=zone"]).is_ok());
+    assert!(parse(&["--group=g=a,b"]).is_ok());
+    assert!(parse(&["--spread-by=zone"]).is_err());
+}

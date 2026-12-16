@@ -489,6 +489,11 @@ pub enum InvalidInputs {
 pub struct Group {
     pub name: String,
     pub members: Vec<String>,
+    /// A node label whose values are failure domains, such as `zone`: the
+    /// scheduler places members on nodes with values no other member's node
+    /// has, where room allows, before it spreads them over machines (#82).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<String>,
 }
 
 /// The most members a group may list. A `group` record names every member
@@ -504,7 +509,14 @@ impl Group {
         Group {
             name: name.into(),
             members,
+            spread: None,
         }
+    }
+
+    /// The same group, spread over the values of the node label `key`.
+    pub fn spread_by(mut self, key: impl Into<String>) -> Group {
+        self.spread = Some(key.into());
+        self
     }
 }
 
@@ -527,6 +539,10 @@ pub fn validate_group(workload: &str, group: &Group) -> Result<(), InvalidGroup>
             return Err(InvalidGroup::System(member.clone()));
         }
     }
+    if let Some(key) = &group.spread {
+        // Any value will do: only the key is checked here.
+        crate::labels::validate(key, "x").map_err(|_| InvalidGroup::Spread(key.clone()))?;
+    }
     if !group.members.iter().any(|m| m == workload) {
         return Err(InvalidGroup::NotAMember(workload.to_owned()));
     }
@@ -547,6 +563,8 @@ pub enum InvalidGroup {
     System(String),
     #[error("{0} is not among its group's members")]
     NotAMember(String),
+    #[error("not a valid label key to spread a group by: {0}")]
+    Spread(String),
 }
 
 /// `inputs` in JSON: `"input": "a"` for one, `"inputs": ["a", "b"]` for

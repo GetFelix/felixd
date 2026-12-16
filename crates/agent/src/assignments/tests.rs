@@ -221,6 +221,7 @@ async fn a_restarted_reader_shows_nothing_until_it_reaches_the_tail() {
     let g = Group {
         name: "g".into(),
         members: vec!["m1".into(), "m2".into()],
+        spread: None,
     };
     let mut f = Followed::default();
     let mut views = Vec::new();

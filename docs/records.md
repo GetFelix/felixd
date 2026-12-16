@@ -563,7 +563,11 @@ placed on labels. A fact with `memory_bytes` is given work only while the memory
 node holds and is assigned fit in it; one without is limited by `max_workloads` alone, so
 `resources` needs no record level: a scheduler that does not read it only places more freely.
 The scheduler places a group's members on machines no other member of it uses while one with room
-does; a fact without `machine` shares a machine with none, so it needs no record level either. The
+does; a fact without `machine` shares a machine with none, so it needs no record level either. A
+spec's group may name a node label key in `spread`, and the scheduler then places members first on
+nodes whose value for that label no other member's node has, then off the machines the others use;
+a node without the label shares no value. `spread` is left out when the group has none, and needs
+no record level: a scheduler that does not read it spreads over machines alone. The
 scheduler reads neither `assignments`, `held_at` nor `cores`. Reading further into `wl.scheduler.out` alone does not make a node
 append a fact.
 An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half

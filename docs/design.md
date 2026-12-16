@@ -2752,8 +2752,12 @@ scheduler's view of them replays.
 
 - Matching. Equality on every listed label, nothing more: no sets, no
   negation and no preference. A spec with no `on` runs anywhere, as before.
-  Groups are spread over machines (#82), but not yet over a label such
-  as `zone`, which would ask for a spread key in the spec.
+  Groups are spread over machines (#82), and over a label such as `zone`
+  when the group names it with `felixd run --spread-by zone`: members go to
+  nodes with a value no other member's node has while one with room does,
+  then off the machines the others use. A node without the label shares no
+  value. Like the machine spread it is a preference, not a rule, and a
+  scheduler from a build before it spreads over machines alone.
 - Who decides. Both ways of placing filter on it, as on the ABI pin and the
   effect kinds: the scheduler assigns the workload only to a taker with the
   labels, and an agent never claims one whose labels it lacks, by first claim

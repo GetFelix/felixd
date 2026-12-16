@@ -2035,3 +2035,70 @@ fn nodes_that_say_no_machine_share_none() {
     let out = f.run_in(2, "y", &g);
     assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "b")])]);
 }
+
+/// Feeds a fact for each node, naming its machine and its `zone`, if any.
+fn in_zones(nodes: &[(&str, &str, Option<&str>)]) -> Feed {
+    let mut f = Feed::hearing(&[]);
+    for (node, machine, zone) in nodes {
+        f.fact(
+            0,
+            NodeFact {
+                machine: Some((*machine).to_owned()),
+                labels: zone
+                    .map(|z| [("zone".to_owned(), z.to_owned())].into())
+                    .unwrap_or_default(),
+                ..fact(node)
+            },
+        );
+    }
+    f
+}
+
+#[test]
+fn a_group_spread_by_a_label_takes_another_value_before_another_machine() {
+    // `b` is on another machine than `a` but in the same zone; `c` is in
+    // another zone.
+    let nodes = [
+        ("a", "m1", Some("z1")),
+        ("b", "m2", Some("z1")),
+        ("c", "m3", Some("z2")),
+    ];
+    let mut f = in_zones(&nodes);
+    let g = pair("g", "x", "y").spread_by("zone");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "c")])]);
+    // Without the label, another machine is enough.
+    let mut f = in_zones(&nodes);
+    let g = pair("g", "x", "y");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "b")])]);
+}
+
+#[test]
+fn a_group_in_one_value_still_leaves_the_machines_it_uses() {
+    // One zone has room: the members share it, on two machines.
+    let mut f = in_zones(&[
+        ("a", "m1", Some("z1")),
+        ("b", "m1", Some("z1")),
+        ("c", "m2", Some("z1")),
+    ]);
+    let g = pair("g", "x", "y").spread_by("zone");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "c")])]);
+}
+
+#[test]
+fn a_node_without_the_spread_label_shares_no_value() {
+    let mut f = in_zones(&[
+        ("a", "m1", Some("z1")),
+        ("b", "m2", Some("z1")),
+        ("c", "m3", None),
+    ]);
+    let g = pair("g", "x", "y").spread_by("zone");
+    f.run_in(1, "x", &g);
+    let out = f.run_in(2, "y", &g);
+    assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "c")])]);
+}
