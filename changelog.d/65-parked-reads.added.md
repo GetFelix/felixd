@@ -1,0 +1,1 @@
+- A workload that an older build stopped for an operator because it could not read an input runs again on a node of a build that may read it. The record is passed over once, and one written again straight after stays for an operator (#65).

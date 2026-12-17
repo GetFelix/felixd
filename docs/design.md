@@ -2116,8 +2116,20 @@ other nodes. With no such node up, the record is what it was before: an
 input stops the workload for an operator, and its own output or a snapshot
 fails it as poison. A node that leaves a workload checks once a lease TTL
 whether such a node is still up, and takes the workload back when none is.
-Not built: a node of a newer build passing over a needs-operator record that
-an older build wrote for a record the newer one reads.
+
+Built (#65, fourth part): a needs-operator record that an input was
+unreadable is passed over once. A node of a newer build may read the record
+that an older build could not, so a node that finds such a record last on
+the output stream, under the spec record it runs, claims and runs the
+workload instead of leaving it parked. If the input is still unreadable it
+writes the record again, and that one stays: a needs-operator record of the
+same reason and spec record with only a claim after it, and no output,
+rejection or effect request, means a node has already tried. So an upgrade
+resumes workloads that an older build parked, and a node of the same build
+runs at most once more before the workload waits for an operator. Other
+reasons are left for an operator, since a spec change is what clears them.
+`felixd ps` shows such a workload as needing an operator until a node runs
+it.
 
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every

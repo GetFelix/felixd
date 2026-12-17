@@ -1626,7 +1626,9 @@ enum OnStream {
 /// Whether the last record on the output stream says that the spec record
 /// this spec comes from needs an operator, or that the workload failed under
 /// this spec. Only a spec change, which is a new spec record and a new cache
-/// version, or removing the workload clears either.
+/// version, or removing the workload clears either, except that a record
+/// that an input was unreadable is passed over once
+/// ([`output_log::passes_over`]).
 async fn recorded_end(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<OnStream>> {
     let Some(record) = spec.record else {
         return Ok(None);
@@ -1636,6 +1638,11 @@ async fn recorded_end(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Op
         return Ok(None);
     };
     if let Some(parked) = status::parked(&last.payload, record) {
+        // A build that reads more may get past an input an earlier one
+        // could not read: run it once more (#65).
+        if output_log::passes_over(felix, &spec.output, &last, record).await? {
+            return Ok(None);
+        }
         return Ok(Some(OnStream::NeedsOperator(parked.reason)));
     }
     let failed = crate::ps::failure_in(felix, id, spec, &last.payload).await?;
