@@ -335,6 +335,12 @@ refuses an input the workload has already run, and a workload that has not
 failed. Like `--upgrade-at`, it writes the spec directly with the operator's
 token.
 
+The inputs a workload skipped are a regression corpus for the fix.
+`felixd replay --id counter --skipped` runs each one again on the state the
+workload had just before it and says whether it still fails, and with
+`--module counter-fixed.wasm` checks that a new module runs every one before
+you upgrade to it. It exits with 1 if any still fails, and writes nothing.
+
 `felixd ps` shows where every workload is: its state (`running`, `waiting`
 for a holder, `needs-operator` with the reason, `degraded` with the class and
 detail, `failed` with the reason and, if it failed on a replay that differed,

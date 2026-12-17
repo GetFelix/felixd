@@ -1,0 +1,1 @@
+- `felixd replay --to` passes over inputs skipped with `felixd run --skip`, as nodes and `felixd check` do, instead of failing on the poison input again.

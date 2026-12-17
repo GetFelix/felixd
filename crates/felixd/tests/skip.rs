@@ -88,6 +88,29 @@ async fn a_failed_workload_runs_on_past_a_skipped_input() {
     assert!(ok, "{report}");
     let (ok, report) = t.replay(&["--id", ID, "--diff"]);
     assert!(ok && report.contains("outputs match"), "{report}");
+
+    // A replay past the skip passes over it too.
+    let (ok, report) = t.replay(&["--id", ID, "--to", &at("c")]);
+    assert!(ok, "{report}");
+
+    // The skipped input still fails the module that skipped it, and runs
+    // under one that handles it: the skips are a regression corpus (#101).
+    let (ok, report) = t.replay(&["--id", ID, "--skipped"]);
+    assert!(!ok, "{report}");
+    assert!(
+        report.starts_with(&format!("input {poison}: fails: "))
+            && report.contains("asked to poison")
+            && report.contains("started from the snapshot of input"),
+        "{report}"
+    );
+    let fixed = std::env::temp_dir().join(format!("felixd-{}-fixed.wasm", t.settings.namespace));
+    std::fs::write(&fixed, felixd_testkit::workload("counter")).unwrap();
+    let (ok, report) = t.replay(&["--id", ID, "--skipped", "--module", fixed.to_str().unwrap()]);
+    assert!(ok, "{report}");
+    assert!(
+        report.starts_with(&format!("input {poison}: runs, 1 output")),
+        "{report}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -107,4 +130,9 @@ async fn a_running_workload_cannot_skip() {
         "only a failed workload skips"
     );
     assert!(t.spec().await.skips.is_empty());
+    let (ok, report) = t.replay(&["--id", ID, "--skipped"]);
+    assert!(
+        ok && report == format!("{ID} has skipped no input"),
+        "{report}"
+    );
 }

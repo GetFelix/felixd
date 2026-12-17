@@ -14,7 +14,7 @@ use felixd_agent::agent::AgentConfig;
 use felixd_agent::check::{Origin, check};
 use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
-use felixd_agent::replay::{Target, diff, other_abi_note, replay};
+use felixd_agent::replay::{Outcome, Target, diff, other_abi_note, replay, skipped};
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, plan, submit};
 use felixd_core::grants::Extras;
@@ -175,7 +175,11 @@ enum Command {
         /// appended before it. For a workload with several inputs, an offset on
         /// its merge log, or a time compared with when entries were merged. A
         /// diff runs to the last input by default.
-        #[arg(long, value_parser = parse_target, required_unless_present = "diff")]
+        #[arg(
+            long,
+            value_parser = parse_target,
+            required_unless_present_any = ["diff", "skipped"]
+        )]
         to: Option<Target>,
         /// Compare each output the replay produces with the one on the output
         /// stream and report the first divergence. Exits with 1 if it finds
@@ -204,6 +208,12 @@ enum Command {
         /// restored, to run the whole history.
         #[arg(long)]
         from_start: bool,
+        /// Run each input the workload skipped (`felixd run --skip`) again on
+        /// the state just before it and say whether it still fails. With
+        /// `--module`, check that a fix runs every one. Exits with 1 if any
+        /// fails.
+        #[arg(long, conflicts_with_all = ["to", "diff", "from_start"])]
+        skipped: bool,
     },
     /// Print the determinism ABI this build implements, for `felixd run
     /// --abi`: what decides a workload's outputs besides its module, inputs
@@ -708,6 +718,40 @@ async fn felixd() -> Result<()> {
                 println!("node {node} is no longer draining");
             } else {
                 println!("node {node} was not draining");
+            }
+            Ok(())
+        }
+        Command::Replay {
+            connection,
+            id,
+            module,
+            skipped: true,
+            ..
+        } => {
+            let settings = connection.settings()?;
+            let reruns = skipped(&settings, &id, module.as_deref()).await?;
+            if reruns.is_empty() {
+                println!("{id} has skipped no input");
+                return Ok(());
+            }
+            let mut failed = false;
+            for rerun in reruns {
+                let said = match rerun.outcome {
+                    Outcome::Runs { outputs: 1 } => "runs, 1 output".to_owned(),
+                    Outcome::Runs { outputs } => format!("runs, {outputs} outputs"),
+                    Outcome::Fails(reason) => {
+                        failed = true;
+                        format!("fails: {reason}")
+                    }
+                    Outcome::FailsEarlier(at, reason) => {
+                        failed = true;
+                        format!("not reached: input {at} fails first: {reason}")
+                    }
+                };
+                println!("input {}: {said} (started from {})", rerun.at, rerun.start);
+            }
+            if failed {
+                std::process::exit(1);
             }
             Ok(())
         }

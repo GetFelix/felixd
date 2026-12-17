@@ -228,6 +228,89 @@ pub async fn diff(
     })
 }
 
+/// What a skipped input does when it is run again ([`skipped`]).
+#[derive(Debug)]
+pub struct Rerun {
+    /// The skipped input's offset, on the merge log for a workload with
+    /// several inputs.
+    pub at: u64,
+    /// Where the state it ran on began: a snapshot or the initial state.
+    pub start: Start,
+    pub outcome: Outcome,
+}
+
+/// Whether a skipped input still fails the module that ran it again.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It ran and produced this many outputs.
+    Runs { outputs: usize },
+    /// It failed the module again, for this reason.
+    Fails(String),
+    /// An earlier input, which the workload ran, failed the module first, at
+    /// this offset and for this reason. Only another module can do this.
+    FailsEarlier(u64, String),
+}
+
+/// Runs each input workload `id` skipped (#101), the poison inputs an operator
+/// passed over with `felixd run --skip`, again on the state the workload had
+/// just before it, and says whether it still fails. With `module`, as for
+/// [`replay`], that module runs instead, so the skipped inputs are a
+/// regression corpus for a fix: every one should run. Each starts from the
+/// nearest snapshot before it, or the initial state, and runs the inputs
+/// between under the workload's other skips. Writes nothing.
+pub async fn skipped(settings: &Settings, id: &str, module: Option<&str>) -> Result<Vec<Rerun>> {
+    let (felix, spec) = open(settings, id).await?;
+    let mut feed = Feed::new(&felix, id, &spec);
+    let mut reruns = Vec::new();
+    for &at in &spec.skips {
+        let (mut workload, start, kept, mut upgrades) =
+            start(&felix, id, &spec, module, at, false).await?;
+        let ran = run_inputs(
+            &mut feed,
+            (&mut workload, &mut upgrades),
+            &spec.skips,
+            &[],
+            replay::first_input(start.snapshot()),
+            at,
+            |_, _| None::<()>,
+        )
+        .await;
+        if let Err(error) = ran {
+            // An input the workload ran that fails this module, rather than
+            // one that cannot be read.
+            if module.is_some()
+                && let Some(&StepFailed(failed)) = error.downcast_ref::<StepFailed>()
+            {
+                let reason = format!("{:#}", error.root_cause());
+                reruns.push(Rerun {
+                    at,
+                    start,
+                    outcome: Outcome::FailsEarlier(failed, reason),
+                });
+                continue;
+            }
+            return Err(older_than_snapshots(error, &start, &kept, at, 0));
+        }
+        let (page, _) = feed.page(at, at + 1).await?;
+        let step = page
+            .into_iter()
+            .find(|step| step.at == at)
+            .with_context(|| format!("skipped input {at} is not on {}", feed.stream()))?;
+        upgrades.reach(&mut workload, at)?;
+        let input = step
+            .input?
+            .with_context(|| format!("skipped offset {at} on {} is not an input", feed.stream()))?;
+        let outcome = match workload.step(input.as_input()) {
+            Ok(stepped) => Outcome::Runs {
+                outputs: input::produced(stepped).len(),
+            },
+            Err(error) => Outcome::Fails(format!("{error:#}")),
+        };
+        reruns.push(Rerun { at, start, outcome });
+    }
+    Ok(reruns)
+}
+
 async fn open(settings: &Settings, id: &str) -> Result<(Felix, WorkloadSpec)> {
     let felix = Felix::connect(settings).await?;
     let spec = felix
@@ -235,11 +318,14 @@ async fn open(settings: &Settings, id: &str) -> Result<(Felix, WorkloadSpec)> {
         .await?
         .context("no such workload")?;
     let cached = WorkloadSpec::decode(&spec)?;
-    // Module and input are the first claim's; the upgrades are the latest
-    // spec's, which says where each later module takes over.
+    // Module and input are the first claim's; the upgrades and skips are the
+    // latest spec's, which says where each later module takes over and every
+    // input an operator has passed over since. Skips only grow.
     let upgrades = cached.upgrades.clone();
+    let skips = cached.skips.clone();
     let mut spec = specs::lineage(&felix, id, cached).await?;
     spec.upgrades = upgrades;
+    spec.skips = skips;
     Ok((felix, spec))
 }
 
@@ -442,6 +528,17 @@ async fn unreadable(felix: &Felix, module: &str, candidate: &[u8]) -> Result<Opt
 /// handing each step's offset and outputs to `each`, and stops at the first
 /// step `each` returns something for. `limits` are `(first input, runs
 /// under)` changes, as [`judged`] gives them.
+/// The context of an input that fails the module stepping it, so a caller can
+/// tell it from an input that cannot be read.
+#[derive(Debug)]
+struct StepFailed(u64);
+
+impl std::fmt::Display for StepFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "input {} fails the workload", self.0)
+    }
+}
+
 async fn run_inputs<T>(
     feed: &mut Feed<'_>,
     (workload, upgrades): (&mut Workload, &mut Upgrades),
@@ -469,7 +566,7 @@ async fn run_inputs<T>(
             };
             let stepped = workload
                 .step(input.as_input())
-                .with_context(|| format!("input {} fails the workload", step.at))?;
+                .with_context(|| StepFailed(step.at))?;
             let outputs = input::produced(stepped);
             if let Some(found) = each(step.at, &outputs) {
                 return Ok(Some(found));
