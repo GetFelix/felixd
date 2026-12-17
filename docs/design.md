@@ -1996,11 +1996,28 @@ failovers. Three rules hold that:
   could trip a limit at another input; it records that the workload needs an
   operator (`snapshot of another determinism ABI`) instead, and pinning the
   workload back runs it again. With no output past the snapshot it restores,
-  as there is nothing to diverge from. Moving a live workload to a new ABI at
-  a recorded input is proposed in
-  [docs/proposals/62-snapshot-abi.md](proposals/62-snapshot-abi.md). Not built:
-  that switch, pinning by default, and taking the instruction set out of the
-  identifier. The `cross-isa` CI jobs already replay the same inputs on x86_64
+  as there is nothing to diverge from.
+
+  Built (#62, second part): the switch at a recorded input, as
+  [docs/proposals/62-snapshot-abi.md](proposals/62-snapshot-abi.md) picks.
+  `felixd run --abi B --upgrade-at N` writes an upgrade whose `abi` is B: the
+  pin stays what it was for every input before N, and inputs from N run under
+  B. The module may be the one already running. The holder of the ABI before
+  runs up to N, writes a snapshot of the state before N under its own ABI and
+  leaves the workload, and a node of B resumes from that snapshot. So nothing
+  is replayed under an ABI that did not first run it. A node of either ABI may
+  claim the workload, and the scheduler counts both, but a node whose ABI is
+  not the one in force where the workload resumes, the input after its
+  latest snapshot, leaves it, names it in `leaves` in its facts, and takes it
+  back once that changes: a node of B that claims before the snapshot is
+  written waits for it, and the node of the ABI before waits until a later
+  spec. A snapshot taken under the ABI its input runs under restores on any
+  node; one taken under another still needs an operator when outputs follow
+  it, as above. An upgrade's `abi` needs record level 4. As with a module
+  upgrade, an output an owner of the spec before writes past N is replayed
+  under B. `felixd check` and `felixd replay` run every input under the
+  build they are, since runtimes are not kept per ABI yet. Not built: pinning
+  by default, and taking the instruction set out of the identifier. The `cross-isa` CI jobs already replay the same inputs on x86_64
   and aarch64 and match ([Lessons from
   Barrelfish](#lessons-from-barrelfish)), but they leave out stack depth,
   which still depends on the instruction set, so the identifier keeps naming

@@ -1,0 +1,1 @@
+- `felixd run --abi B --upgrade-at N` moves a running workload to determinism ABI B at input N. The node of the ABI before runs every input before N, writes the snapshot a node of B resumes from and leaves the workload, so no input is replayed under an ABI that did not first run it (#62).

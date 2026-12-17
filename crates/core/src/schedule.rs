@@ -348,6 +348,13 @@ pub struct Scheduler {
     /// a scheduler that has stepped no pin snapshots as it did before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pinned: BTreeMap<String, String>,
+    /// The ABIs each wanted pinned workload switches to at a recorded input
+    /// (#62), for those that switch. It goes to a node whose build
+    /// implements its pin or any of these, and a node that cannot run where
+    /// the workload is leaves it. Left out of a snapshot when empty, as
+    /// `pinned` is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    switches: BTreeMap<String, BTreeSet<String>>,
     /// The effect kinds each wanted workload binds, for those that bind
     /// any (#71). Such a workload goes only to a node whose facts say its
     /// executor performs every one. Left out of a snapshot when empty, as
@@ -438,6 +445,7 @@ macro_rules! needs {
         Needs {
             id: $id,
             pin: $s.pinned.get($id),
+            switches: $s.switches.get($id),
             bound: $s.bound.get($id),
             on: $s.on.get($id),
             reads: $s.reads.get($id).copied().unwrap_or(0),
@@ -451,6 +459,7 @@ macro_rules! needs {
 struct Needs<'a> {
     id: &'a str,
     pin: Option<&'a String>,
+    switches: Option<&'a BTreeSet<String>>,
     bound: Option<&'a BTreeSet<String>>,
     on: Option<&'a Labels>,
     reads: u32,
@@ -485,10 +494,15 @@ impl Taker {
     /// one, and `felixd run` checks the levels of nodes that are up before
     /// it writes a spec.
     fn runs(&self, needs: &Needs) -> bool {
-        needs.pin.is_none_or(|pin| self.abi.as_ref() == Some(pin))
-            && needs
-                .bound
-                .is_none_or(|kinds| kinds.is_subset(&self.serves))
+        needs.pin.is_none_or(|pin| {
+            self.abi.as_ref() == Some(pin)
+                || self
+                    .abi
+                    .as_ref()
+                    .is_some_and(|abi| needs.switches.is_some_and(|s| s.contains(abi)))
+        }) && needs
+            .bound
+            .is_none_or(|kinds| kinds.is_subset(&self.serves))
             && needs
                 .on
                 .is_none_or(|on| crate::labels::matches(&self.labels, on))
@@ -554,6 +568,19 @@ impl Scheduler {
                         None => self.pinned.remove(&record.id),
                     };
                     wanted_changed |= pinned.as_ref() != self.pinned.get(&record.id);
+                    let switches: BTreeSet<String> = record
+                        .spec
+                        .upgrades
+                        .iter()
+                        .filter_map(|u| u.abi.clone())
+                        .filter(|_| running && record.spec.abi.is_some())
+                        .collect();
+                    let switched = if switches.is_empty() {
+                        self.switches.remove(&record.id)
+                    } else {
+                        self.switches.insert(record.id.clone(), switches)
+                    };
+                    wanted_changed |= switched.as_ref() != self.switches.get(&record.id);
                     let kinds = Some(record.spec.effects.kinds)
                         .filter(|kinds| running && !kinds.is_empty());
                     let bound = match kinds {

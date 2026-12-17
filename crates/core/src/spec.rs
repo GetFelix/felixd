@@ -134,6 +134,12 @@ pub struct Upgrade {
     pub at: u64,
     /// Hex sha256 of the module.
     pub module: String,
+    /// The determinism ABI the workload is pinned to from `at` on, if the
+    /// upgrade moves it to another (#62). Inputs before `at` keep the pin
+    /// in force before, so nothing is replayed under an ABI that did not
+    /// first run it. The module may be the one already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
 }
 
 /// The restart intensity limit: more than `max_takeovers` takeovers within
@@ -254,7 +260,8 @@ fn default_snapshot_every() -> u64 {
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 6] = [
+pub const LEVELLED: [(u32, &str); 7] = [
+    (4, "an ABI switch"),
     (3, "rendered snapshots"),
     (2, "node labels"),
     (1, "a group"),
@@ -273,9 +280,40 @@ impl WorkloadSpec {
     }
 
     /// Whether a build that implements the determinism ABI `abi` may run
-    /// the workload: it is pinned to none, or to that one (#62).
+    /// some of the workload: it is pinned to none, or to that one before or
+    /// after an ABI switch (#62). Which inputs it may run is
+    /// [`WorkloadSpec::runs_at`].
     pub fn runs_on(&self, abi: &str) -> bool {
-        self.abi.as_deref().is_none_or(|pinned| pinned == abi)
+        self.pins().is_none_or(|pins| pins.contains(abi))
+    }
+
+    /// Every determinism ABI the workload is pinned to, before and after
+    /// each switch, or `None` when it starts unpinned and so runs anywhere
+    /// until its first switch (#62).
+    pub fn pins(&self) -> Option<BTreeSet<&str>> {
+        let first = self.abi.as_deref()?;
+        Some(
+            std::iter::once(first)
+                .chain(self.upgrades.iter().filter_map(|u| u.abi.as_deref()))
+                .collect(),
+        )
+    }
+
+    /// The determinism ABI input `offset` runs under: that of the last
+    /// upgrade at or below it that names one, else the spec's pin (#62).
+    pub fn abi_at(&self, offset: u64) -> Option<&str> {
+        self.upgrades
+            .iter()
+            .rev()
+            .filter(|u| u.at <= offset)
+            .find_map(|u| u.abi.as_deref())
+            .or(self.abi.as_deref())
+    }
+
+    /// Whether a build that implements `abi` may run input `offset`: it
+    /// runs under no pin, or under that one.
+    pub fn runs_at(&self, offset: u64, abi: &str) -> bool {
+        self.abi_at(offset).is_none_or(|pinned| pinned == abi)
     }
 
     /// Whether a node whose executor performs the effect kinds `serves`
@@ -298,6 +336,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.upgrades.iter().any(|u| u.abi.is_some()),
             self.render,
             !self.on.is_empty(),
             self.group.is_some(),

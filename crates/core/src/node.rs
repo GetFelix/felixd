@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DecodeError;
 use crate::labels::Labels;
-use crate::spec::WorkloadSpec;
+use crate::spec::{Upgrade, WorkloadSpec};
 
 /// The `nodes` value format this build writes and reads.
 const FORMAT: u32 = 1;
@@ -21,9 +21,9 @@ const DRAIN_FORMAT: u32 = 1;
 /// level 1 adds host trap records, held requests, groups, ABI pins, effect
 /// bindings and skipped inputs, the head trim of `.resp` and the `serves`
 /// fact; level 2 adds node labels and a spec's `on`; level 3 adds a spec's
-/// `render` and rendering records on snapshot streams (records.md, Record
-/// levels).
-pub const READS: u32 = 3;
+/// `render` and rendering records on snapshot streams; level 4 adds an
+/// upgrade's `abi`, an ABI switch (records.md, Record levels).
+pub const READS: u32 = 4;
 
 /// What a workload needs of the node that runs it: the determinism ABI it
 /// is pinned to, if any (#62), the effect kinds it binds (#71) and the
@@ -31,6 +31,8 @@ pub const READS: u32 = 3;
 #[derive(Clone, Copy, Debug)]
 pub struct Needs<'a> {
     pub abi: Option<&'a str>,
+    /// Its upgrades, whose ABIs it is pinned to after each switch.
+    pub upgrades: &'a [Upgrade],
     pub bound: &'a BTreeSet<String>,
     pub on: &'a Labels,
 }
@@ -39,6 +41,7 @@ impl<'a> Needs<'a> {
     pub fn of(spec: &'a WorkloadSpec) -> Self {
         Needs {
             abi: spec.abi.as_deref(),
+            upgrades: &spec.upgrades,
             bound: &spec.effects.kinds,
             on: &spec.on,
         }
@@ -215,7 +218,14 @@ impl NodeInfo {
     /// every label its spec lists.
     pub fn takes(&self, needs: Needs<'_>) -> bool {
         self.takes_work()
-            && needs.abi.is_none_or(|abi| self.abi.as_deref() == Some(abi))
+            && needs.abi.is_none_or(|first| {
+                let own = self.abi.as_deref();
+                own == Some(first)
+                    || needs
+                        .upgrades
+                        .iter()
+                        .any(|u| u.abi.as_deref() == own && own.is_some())
+            })
             && needs.bound.is_subset(&self.serves)
             && crate::labels::matches(&self.labels, needs.on)
     }

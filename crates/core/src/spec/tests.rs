@@ -150,11 +150,13 @@ fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
     old.upgrades = vec![Upgrade {
         at: 20,
         module: "cd".repeat(32),
+        abi: None,
     }];
     let mut next = old.clone();
     next.upgrades.push(Upgrade {
         at: 40,
         module: "ef".repeat(32),
+        abi: None,
     });
     assert_eq!(old.conflicts_with_history(&next), None);
     next.upgrades.clear();
@@ -328,6 +330,7 @@ fn upgraded(at: &[u64]) -> WorkloadSpec {
             .map(|&at| Upgrade {
                 at,
                 module: format!("{at:02x}").repeat(32),
+                abi: None,
             })
             .collect(),
         ..spec()
@@ -705,4 +708,51 @@ fn a_spec_says_the_level_it_needs_and_only_a_node_that_reads_it_runs_it() {
     // A spec from a build before the field needs none.
     let old: WorkloadSpec = serde_json::from_str(&serde_json::to_string(&spec()).unwrap()).unwrap();
     assert_eq!(old.reads, 0);
+}
+
+#[test]
+fn an_abi_switch_pins_the_inputs_from_its_offset() {
+    let (a, b) = (
+        "felixd-1/wasmtime-50.0.0/x86_64",
+        "felixd-2/wasmtime-50.0.0/x86_64",
+    );
+    let mut switched = spec();
+    switched.abi = Some(a.to_owned());
+    switched.upgrades = vec![
+        Upgrade {
+            at: 10,
+            module: switched.module.clone(),
+            abi: Some(b.to_owned()),
+        },
+        // A later module upgrade with no ABI keeps the one in force.
+        Upgrade {
+            at: 20,
+            module: "cd".repeat(32),
+            abi: None,
+        },
+    ];
+    assert_eq!(switched.abi_at(9), Some(a));
+    assert_eq!(switched.abi_at(10), Some(b));
+    assert_eq!(switched.abi_at(25), Some(b));
+    assert!(switched.runs_at(9, a) && !switched.runs_at(9, b));
+    assert!(switched.runs_at(10, b) && !switched.runs_at(10, a));
+    // Either ABI may hold it, for the inputs it runs.
+    assert!(switched.runs_on(a) && switched.runs_on(b));
+    assert!(!switched.runs_on("felixd-3/wasmtime-50.0.0/x86_64"));
+    assert_eq!(switched.pins(), Some([a, b].into()));
+    // A build before switches would ignore one, so it needs level 4.
+    assert_eq!(switched.reads_needed(), Some((4, "an ABI switch")));
+    assert_eq!(
+        WorkloadSpec::decode(&switched.encode()),
+        Ok(switched.clone())
+    );
+    let json = String::from_utf8(switched.encode()).unwrap();
+    assert_eq!(json.matches(r#""abi":"#).count(), 2, "{json}");
+
+    // A workload that starts unpinned runs anywhere until its switch.
+    switched.abi = None;
+    assert_eq!(switched.abi_at(9), None);
+    assert!(switched.runs_at(9, "felixd-3/wasmtime-50.0.0/x86_64"));
+    assert!(!switched.runs_at(10, a));
+    assert_eq!(switched.pins(), None);
 }

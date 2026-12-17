@@ -351,6 +351,7 @@ fn a_request_cannot_name_module_upgrades() {
     asked.spec.upgrades = vec![crate::spec::Upgrade {
         at: 5,
         module: "cd".repeat(32),
+        abi: None,
     }];
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
@@ -483,12 +484,14 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
     admission.upgrades.push(crate::spec::Upgrade {
         at: 7,
         module: "cd".repeat(32),
+        abi: None,
     });
     // Decided at the upgrade's own input, by the new module.
     assert_eq!(decision.module_reads(&admission), Some(node::READS));
     admission.upgrades.push(crate::spec::Upgrade {
         at: 8,
         module: "ef".repeat(32),
+        abi: None,
     });
     assert_eq!(decision.module_reads(&admission), None);
 }

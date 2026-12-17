@@ -206,3 +206,74 @@ async fn a_snapshot_of_another_abi_is_not_replayed_under_this_one() {
     .await;
     assert_eq!(holder(&t, ID).await.as_deref(), Some("other"));
 }
+
+/// `felixd run --abi B --upgrade-at N` moves a running workload to ABI B at
+/// input N (#62). The node of the ABI before runs every input before N,
+/// writes the snapshot of the state before it under its own ABI and leaves
+/// the workload; the node of B resumes from that snapshot, so no input runs
+/// under an ABI that did not first run it, and the counter's totals carry
+/// on without a gap.
+#[tokio::test]
+async fn a_workload_moves_to_another_abi_at_the_input_its_spec_names() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let revision = felixd_runtime::DETERMINISM_REVISION + 1;
+    let other = abi_of(revision);
+    let own = felixd_runtime::abi();
+    let _own = t.start_node("own", "");
+    let _other = t.start_node("other", &format!("abi-revision={revision}"));
+    let module = t
+        .submit_as(ID, "counter", &["--abi", &own, "--snapshot-every", "100"])
+        .await;
+    held_by(&t, ID, "own").await;
+    let i0 = t.first_offset(INPUT).await;
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    eventually("the outputs before the switch", SOON, || async {
+        (t.outputs(OUTPUT).await.len() >= 5).then_some(())
+    })
+    .await;
+
+    let at = (i0 + 8).to_string();
+    assert!(
+        t.run(ID, &module, INPUT, &["--abi", &other, "--upgrade-at", &at])
+            .success()
+    );
+    let spec = t.spec().await;
+    assert_eq!(spec.abi.as_deref(), Some(own.as_str()));
+    assert_eq!(spec.abi_at(i0 + 8), Some(other.as_str()));
+    // Both nodes pick up the new spec before the inputs past the switch.
+    tokio::time::sleep(LEASE_TTL * 2).await;
+    t.publish_all(INPUT, (5..12).map(count)).await;
+    let totals = eventually("the outputs after the switch", SOON, || async {
+        let found = t.outputs(OUTPUT).await;
+        (found.len() >= 12).then_some(found)
+    })
+    .await;
+    let totals: Vec<u64> = totals
+        .iter()
+        .map(|(_, record)| {
+            let (_, out) = felixd_core::output::decode(record)
+                .unwrap()
+                .output()
+                .unwrap();
+            u64::from_be_bytes(out.payload.try_into().unwrap())
+        })
+        .collect();
+    assert_eq!(totals, (1..=12).collect::<Vec<u64>>());
+    held_by(&t, ID, "other").await;
+
+    let boundary = t
+        .read_all(SNAPSHOTS)
+        .await
+        .iter()
+        .find_map(|(_, r)| match snapshot::decode(r) {
+            Ok(Record::Manifest(m)) if m.taken.header.input_offset == i0 + 7 => Some(m),
+            _ => None,
+        })
+        .expect("the snapshot before the switch");
+    assert_eq!(boundary.abi.as_deref(), Some(own.as_str()));
+    // The node of the ABI before does not take it back.
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, ID).await.as_deref(), Some("other"));
+}

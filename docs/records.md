@@ -558,7 +558,8 @@ its drain mark) and `returning` (it drains with `--return`, left out when false)
 `returning`, the ids of the workloads it let go since the mark was set and no longer holds (at
 most `max_workloads` with `holding`, left out when empty), `leaves`, the ids of workloads it met
 a record on whose version or kind its build does not know while a node whose build reads more was
-up, which the scheduler gives to other nodes (at most `max_workloads` with `holding` and
+up, or whose next input runs under a determinism ABI its build does not implement, which the
+scheduler gives to other nodes (at most `max_workloads` with `holding` and
 `drained`, left out when empty), and `relist`, a nonce the node sends after it starts and after each lift of its
 drain, while not draining, until it has read the scheduler's answer (left out when 0),
 `assignments`, the next `wl.scheduler.out` offset the node has not read (left out until it has
@@ -722,9 +723,11 @@ without one is level 0.
 | 1 | Host trap records (kind 11) and held requests (kind 12) on output streams, a spec's `group`, `abi`, `effects` and `skips`, the head trim of `wl.<id>.resp`, and `serves` in facts and `nodes` |
 | 2 | A spec's `on`, and `labels` in facts and `nodes` |
 | 3 | A spec's `render`, and rendering records (kind 3) on snapshot streams |
+| 4 | An upgrade's `abi` in a spec, an ABI switch |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 3 when it renders its
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 4 when an upgrade
+switches its ABI, level 3 when it renders its
 snapshots, level 2 when it lists node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so
 upgrade it before it comes back. `felixd ps` names every node up below this build's level.

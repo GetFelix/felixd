@@ -202,9 +202,19 @@ fn resuming(last: Option<u64>) -> Resume {
     .unwrap()
 }
 
+/// A spec pinned to `abi`.
+fn pinned_to(abi: &str) -> WorkloadSpec {
+    let mut spec = crate::admission::running("w", &"ab".repeat(32), vec!["in".to_owned()]);
+    spec.abi = Some(abi.to_owned());
+    spec
+}
+
 #[test]
 fn a_snapshot_of_another_abi_is_restored_only_with_no_output_after_it() {
     let past = resuming(Some(12));
+    let other_abi = |snapshot: &Snapshot, own: &str, resume: &Resume| {
+        other_abi(snapshot, &pinned_to(own), own, resume)
+    };
     // Of this node's ABI, or naming none: restored as before.
     assert!(other_abi(&pinned_snapshot(Some("B")), "B", &past).is_none());
     assert!(other_abi(&pinned_snapshot(None), "B", &past).is_none());
@@ -258,4 +268,31 @@ fn a_record_a_newer_build_may_have_written_says_what_it_is_otherwise() {
         outcome(poison("bad")).unwrap(),
         Outcome::Failed("bad".to_owned())
     );
+}
+
+/// Across a switch the snapshot before it was taken under the ABI before,
+/// and the outputs after it are replayed under the ABI after, which is what
+/// ran them (#62).
+#[test]
+fn the_snapshot_before_an_abi_switch_restores_under_the_abi_after() {
+    let mut switched = pinned_to("A");
+    switched.upgrades = vec![felixd_core::spec::Upgrade {
+        at: 10,
+        module: switched.module.clone(),
+        abi: Some("B".to_owned()),
+    }];
+    let past = resuming(Some(12));
+    assert!(other_abi(&pinned_snapshot(Some("A")), &switched, "B", &past).is_none());
+    // A snapshot of B before the switch was not taken under the ABI its
+    // input runs under.
+    let refused = other_abi(&pinned_snapshot(Some("B")), &switched, "A", &past).unwrap();
+    assert_eq!(refused.reason, OperatorReason::SnapshotAbi);
+    // The holder leaves where the next input runs under another ABI.
+    assert!(other_abi_at(&switched, 9, "A").is_none());
+    let other = other_abi_at(&switched, 10, "A").unwrap();
+    assert_eq!(
+        other.to_string(),
+        "input 10 runs under determinism ABI B, not this build's A"
+    );
+    assert!(other_abi_at(&switched, 9, "B").is_some());
 }

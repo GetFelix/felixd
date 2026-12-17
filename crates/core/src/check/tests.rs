@@ -1302,6 +1302,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
     let upgraded = spec(vec![Upgrade {
         at: 10,
         module: "bb".into(),
+        abi: None,
     }]);
     let claimed = HashMap::from([(0, spec(Vec::new())), (1, upgraded.clone())]);
     let records = [

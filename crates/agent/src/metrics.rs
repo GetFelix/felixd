@@ -179,6 +179,9 @@ pub(crate) enum Handoff {
     /// does not know, so the node left it to a node whose build reads more
     /// (#65).
     Newer,
+    /// The workload's next input runs under another determinism ABI than
+    /// this build's, after or before a switch its spec records (#62).
+    Abi,
 }
 
 /// The token a holder wrote its workload's streams with (#74).
@@ -415,7 +418,7 @@ pub(crate) struct Metrics {
     node_degraded_times: AtomicU64,
     leases_held: AtomicI64,
     claims: [AtomicU64; 3],
-    handoffs: [AtomicU64; 5],
+    handoffs: [AtomicU64; 6],
     holds: [AtomicU64; 2],
     needs_operator: [AtomicU64; REASONS.len()],
     degraded: [AtomicU64; CLASSES.len()],

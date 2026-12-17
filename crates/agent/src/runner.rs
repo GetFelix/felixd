@@ -188,6 +188,11 @@ pub(crate) enum Outcome {
         reason: String,
         otherwise: Box<Outcome>,
     },
+    /// The next input runs under another determinism ABI than this build's
+    /// (#62). The holder wrote the snapshot a node of that ABI resumes
+    /// from, if it ran up to the switch, and leaves the workload to such a
+    /// node.
+    OtherAbi(String),
 }
 
 /// A workload no node of this build can run, through no fault of its
@@ -417,6 +422,39 @@ impl fmt::Display for HostTrap {
 
 impl std::error::Error for HostTrap {}
 
+/// The input at `step` runs under determinism ABI `abi`, not this build's
+/// `own` (#62): the spec switches to it there, or switched from it before
+/// where the workload is. The holder leaves the workload to a node whose
+/// build implements it.
+#[derive(Debug)]
+pub(crate) struct OtherAbi {
+    step: u64,
+    abi: String,
+    own: String,
+}
+
+impl fmt::Display for OtherAbi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "input {} runs under determinism ABI {}, not this build's {}",
+            self.step, self.abi, self.own
+        )
+    }
+}
+
+impl std::error::Error for OtherAbi {}
+
+/// [`OtherAbi`], if `spec` runs input `step` under an ABI other than `own`.
+fn other_abi_at(spec: &WorkloadSpec, step: u64, own: &str) -> Option<OtherAbi> {
+    let abi = spec.abi_at(step).filter(|&abi| abi != own)?;
+    Some(OtherAbi {
+        step,
+        abi: abi.to_owned(),
+        own: own.to_owned(),
+    })
+}
+
 /// How the step at `step` failed: a stack overflow is a [`HostTrap`], and
 /// anything else as [`failed`] has it.
 fn step_failed(step: u64, error: WorkloadError) -> anyhow::Error {
@@ -535,6 +573,9 @@ fn outcome(error: anyhow::Error) -> Result<Outcome> {
     };
     if let Some(Superseded(epoch)) = error.downcast_ref::<Superseded>() {
         return Ok(Outcome::Superseded(*epoch));
+    }
+    if let Some(other) = error.downcast_ref::<OtherAbi>() {
+        return Ok(Outcome::OtherAbi(other.to_string()));
     }
     if let Some(found) = error.downcast_ref::<FailedOnStream>() {
         return Ok(Outcome::FailedOnStream {
@@ -687,9 +728,15 @@ async fn run(
     if let Some(refused) = snapshot
         .as_ref()
         .filter(|_| resume.restore)
-        .and_then(|s| other_abi(s, &faults::abi(), &resume))
+        .and_then(|s| other_abi(s, spec, &faults::abi(), &resume))
     {
         return Err(refused.into());
+    }
+    // Where the workload is, its spec may say another ABI runs it: past a
+    // switch for a node of the ABI before, or before one for a node of the
+    // ABI after (#62).
+    if let Some(other) = other_abi_at(spec, resume.next_input, &faults::abi()) {
+        return Err(other.into());
     }
     // The snapshot was written by the module that ran its input, and the
     // upgrades after that input are still to come.
@@ -1175,10 +1222,19 @@ async fn merge_next_at(felix: &Felix, spec: &WorkloadSpec, step: u64) -> Result<
 /// compute another NaN and fail as a divergence (#62). With no output past it
 /// there is nothing to diverge from, so it restores. A snapshot that
 /// names no ABI restores as before.
-fn other_abi(snapshot: &Snapshot, own: &str, resume: &Resume) -> Option<NeedsOperator> {
+fn other_abi(
+    snapshot: &Snapshot,
+    spec: &WorkloadSpec,
+    own: &str,
+    resume: &Resume,
+) -> Option<NeedsOperator> {
     let taken = snapshot.manifest()?.abi.as_deref()?;
     let header = snapshot.taken().header;
-    (taken != own && resume.replaying(header.input_offset)).then(|| {
+    // Across a switch the snapshot before it was taken under the ABI the
+    // spec names for its input, and the inputs after it run under their
+    // own, which only a node of that ABI runs.
+    let expected = spec.abi_at(header.input_offset).unwrap_or(own);
+    (taken != expected && resume.replaying(header.input_offset)).then(|| {
         NeedsOperator::new(
             OperatorReason::SnapshotAbi,
             format!(
@@ -1280,6 +1336,9 @@ impl Steps<'_> {
     /// Runs the step at `offset`, the input's offset for a workload with one
     /// input and the merge entry's for one with several.
     async fn step(&mut self, offset: u64, input: StepInput) -> Result<()> {
+        if let Some(other) = other_abi_at(self.spec, offset, &faults::abi()) {
+            return Err(self.switch_abi(other).await?.into());
+        }
         self.reach_upgrades(offset).await?;
         let stamp = input.timestamp_micros();
         let interval = self
@@ -1357,6 +1416,34 @@ impl Steps<'_> {
             self.fuel_since_snapshot = 0;
         }
         Ok(())
+    }
+
+    /// Writes the snapshot of the state before the step `other` names,
+    /// which runs under another ABI, so that a node of that ABI resumes
+    /// from it and replays nothing under an ABI that did not first run it
+    /// (#62), and returns `other` to end the run. Every step before has
+    /// run, so the snapshot is of the input just before. It is not written
+    /// again where the last snapshot is that one.
+    async fn switch_abi(&mut self, other: OtherAbi) -> Result<OtherAbi> {
+        let before = other.step.checked_sub(1);
+        let written = self
+            .previous
+            .as_ref()
+            .is_some_and(|m| Some(m.taken.header.input_offset) == before);
+        if let Some(before) = before.filter(|_| !written) {
+            match self.snapshot(before).await {
+                Ok(()) => {}
+                Err(error) if error.is::<SnapshotSkipped>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        tracing::info!(
+            workload = self.snap_stream,
+            input = other.step,
+            abi = other.abi,
+            "the next input runs under another determinism ABI, leaving the workload to a node of it"
+        );
+        Ok(other)
     }
 
     /// Hands the state to the module of the latest upgrade at or below
@@ -1746,7 +1833,7 @@ impl Steps<'_> {
                     .chain((0..batch.len() as u64).map(|i| self.snap_tail + i))
                     .collect();
                 let m = plan
-                    .manifest(taken, self.spec.abi.as_deref(), &at)
+                    .manifest(taken, self.spec.abi_at(taken.header.input_offset), &at)
                     .expect("one offset per chunk written");
                 let record = snapshot::encode_manifest(&m);
                 if batch.is_empty() || bytes + record.len() <= MAX_WRITE_BYTES {
