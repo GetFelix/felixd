@@ -152,6 +152,22 @@ impl Feed {
             .unwrap()
     }
 
+    /// Runs `id` pinned to `abi`, switching to `to` at input 10.
+    fn switch(&mut self, at: u64, id: &str, abi: &str, to: &str) -> Vec<Record> {
+        self.specs += 1;
+        let mut record =
+            SpecRecord::decode(&pinned_record(id, WorkloadState::Running, None, Some(abi)))
+                .unwrap();
+        record.spec.upgrades = vec![crate::spec::Upgrade {
+            at: 10,
+            module: record.spec.module.clone(),
+            abi: Some(to.to_owned()),
+        }];
+        self.s
+            .step(names::SPECS, self.specs - 1, at, &record.encode())
+            .unwrap()
+    }
+
     fn bind(&mut self, at: u64, id: &str, group: Option<&Group>, kinds: &[&str]) -> Vec<Record> {
         self.specs += 1;
         let record = bound_record(id, WorkloadState::Running, group.cloned(), None, kinds);
@@ -1344,6 +1360,29 @@ fn a_new_pin_moves_a_workload_off_a_node_of_another_abi() {
     // A pin dropped by a stop is forgotten.
     f.spec(6, "w", WorkloadState::Stopped);
     assert!(f.s.pinned.is_empty());
+}
+
+#[test]
+fn a_workload_that_switches_abi_goes_to_a_node_of_either() {
+    let mut f = mixed();
+    // Pinned to Y, switching to X: c is of Y, but a and b of X may take it
+    // too, and the least loaded does.
+    let out = f.switch(1, "w", "Y", "X");
+    assert_eq!(out, vec![f.assign("w", Some("a"))]);
+    assert_eq!(f.s.switches.get("w"), Some(&["X".to_owned()].into()));
+    // A node that cannot run where the workload is leaves it, and is
+    // passed over for the others.
+    let out = f.fact(
+        2,
+        NodeFact {
+            leaves: ["w".to_owned()].into(),
+            ..of_abi("a", "X")
+        },
+    );
+    assert_eq!(out, vec![f.assign("w", Some("b"))]);
+    // Pinned again with no switch, the switch is forgotten.
+    f.pin(3, "w", None, Some("Y"));
+    assert!(f.s.switches.is_empty());
 }
 
 #[test]

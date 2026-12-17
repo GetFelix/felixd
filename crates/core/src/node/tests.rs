@@ -281,6 +281,7 @@ fn needs<'a>(abi: Option<&'a str>, bound: &'a BTreeSet<String>) -> Needs<'a> {
     static NONE: Labels = Labels::new();
     Needs {
         abi,
+        upgrades: &[],
         bound,
         on: &NONE,
     }
@@ -309,6 +310,7 @@ fn a_node_takes_a_workload_only_if_it_has_every_label_its_spec_lists() {
     assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
     let on = |on: &'static Labels| Needs {
         abi: None,
+        upgrades: &[],
         bound: &none,
         on,
     };
@@ -387,4 +389,38 @@ fn an_entry_from_before_machines_reads_as_saying_none() {
     value["value"].as_object_mut().unwrap().remove("machine");
     let old = NodeInfo::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
     assert_eq!(old.machine, None);
+}
+
+#[test]
+fn a_node_takes_a_workload_that_switches_to_its_abi() {
+    let none = BTreeSet::new();
+    let info = |abi: Option<&str>| NodeInfo {
+        machine: None,
+        resources: Default::default(),
+        labels: Default::default(),
+        abi: abi.map(str::to_owned),
+        version: "0.0.0".into(),
+        max_workloads: 4,
+        held: 0,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        serves: BTreeSet::new(),
+        reads: READS,
+    };
+    let upgrades = [Upgrade {
+        at: 10,
+        module: "ab".repeat(32),
+        abi: Some("B".to_owned()),
+    }];
+    let switching = Needs {
+        abi: Some("A"),
+        upgrades: &upgrades,
+        bound: &none,
+        on: &Labels::new(),
+    };
+    assert!(info(Some("A")).takes(switching));
+    assert!(info(Some("B")).takes(switching));
+    assert!(!info(Some("C")).takes(switching));
+    assert!(!info(None).takes(switching));
 }

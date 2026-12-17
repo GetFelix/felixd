@@ -266,7 +266,12 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         effects: resolved.effects,
         skips,
         reads: 0,
-        abi: resolved.abi,
+        // An upgrade's `--abi` is the pin from its input on, not from the
+        // start.
+        abi: match (&submission.upgrade_at, kept) {
+            (Some(_), Some(kept)) => kept.abi.clone(),
+            _ => resolved.abi,
+        },
         on: resolved.on,
         render: resolved.render,
         record: None,
@@ -380,7 +385,14 @@ async fn modules_for(
         bail!("workload {id} does not exist, so there is no module to upgrade");
     };
     let running = previous.module_at(u64::MAX);
-    if running == hash {
+    // With `--abi`, the upgrade moves the workload to that determinism ABI
+    // at `at` (#62), with the module it names, which may be the same.
+    let abi = submission
+        .named
+        .abi
+        .clone()
+        .filter(|abi| previous.abi_at(u64::MAX) != Some(abi.as_str()));
+    if running == hash && abi.is_none() {
         bail!("workload {id} already runs module {hash}");
     }
     let (output, snapshots) = (&previous.output, names::snapshot_stream(id));
@@ -398,6 +410,7 @@ async fn modules_for(
     upgrades.push(Upgrade {
         at,
         module: hash.to_owned(),
+        abi,
     });
     let next = WorkloadSpec {
         upgrades,

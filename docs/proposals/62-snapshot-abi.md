@@ -1,7 +1,9 @@
 # Proposal: the determinism ABI in snapshots, and moving a workload to a new ABI (#62)
 
-Status: the header and the refusal are built; the switch is proposed, not
-built. The pin itself is built
+Status: the header, the refusal and the switch are built (option 3 below,
+with placement as docs/design.md describes: a node of either ABI may take
+the workload, and one whose ABI is not in force where it resumes leaves
+it). The pin itself is built
 ([#315](https://github.com/GetFelix/felixd/pull/315)): a spec's `abi` names the
 determinism ABI a workload runs under, and only nodes whose build implements it
 take the workload. What is left of the design's line "recorded in the spec, in

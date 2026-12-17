@@ -406,6 +406,9 @@ enum Command {
         /// runs to the same outputs whichever node holds it. Nodes of
         /// another build, or another instruction set, leave it alone. To
         /// move it to another build, run it again with that build's ABI.
+        /// With `--upgrade-at N`, inputs from N run under this ABI and every
+        /// earlier one under the pin before, so a live workload moves
+        /// without replaying history under another build (#62).
         /// Upgrade every node and admission before pinning: an older build
         /// drops the pin (#62). Unset runs on any node.
         #[arg(long, value_name = "ABI")]

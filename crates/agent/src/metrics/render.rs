@@ -87,7 +87,7 @@ impl Metrics {
             "counter",
             "Leases this node let go of for another node to take, by reason: drained, lost, degraded, returned or newer.",
         );
-        for (reason, count) in ["drained", "lost", "degraded", "returned", "newer"]
+        for (reason, count) in ["drained", "lost", "degraded", "returned", "newer", "abi"]
             .iter()
             .zip(&self.handoffs)
         {

@@ -48,6 +48,7 @@ use crate::runner::{
     Divergence, LostLease, ModuleMissing, Modules, NeedsOperator, Outcome, run_workload,
 };
 use crate::settings::{Settings, TokenSource};
+use crate::snapshots;
 use crate::specs;
 use crate::stuck::{self, Progress};
 
@@ -1402,6 +1403,7 @@ async fn own(
         node.reach.note(&claimed);
         let mut failed = false;
         let mut newer = false;
+        let mut other_abi = false;
         // A lease it won is in the cache, and named in its facts, before the
         // node can say it is draining.
         let named = matches!(claimed, Ok(Some(_))).then(|| Holds::start(&node.standing, &id));
@@ -1500,6 +1502,12 @@ async fn own(
                         tracing::warn!(workload = %id, %reason, ahead = %listed(&ahead), "released: a newer build wrote a record this build does not read, leaving it to a node that reads more");
                         newer = true;
                     }
+                    Ended::OtherAbi { reason } => {
+                        metrics::handoff(Handoff::Abi);
+                        lease::release(&node.felix, &held).await;
+                        tracing::info!(workload = %id, %reason, "released: leaving it to a node of that ABI");
+                        other_abi = true;
+                    }
                 }
             }
             Ok(None) => metrics::claim(Claim::Contended),
@@ -1514,6 +1522,14 @@ async fn own(
         if newer {
             let _leaves = Leaves::start(&node.standing, &id);
             if !while_ahead(&node.felix, &id, node.timing.ttl, &mut stop).await {
+                return;
+            }
+            continue;
+        }
+        if other_abi {
+            let _leaves = Leaves::start(&node.standing, &id);
+            let own = faults::abi();
+            if !while_other_abi(&node.felix, &id, &spec, &own, node.timing.ttl, &mut stop).await {
                 return;
             }
             continue;
@@ -1687,6 +1703,49 @@ async fn while_ahead(
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not read nodes to find one that reads more");
+            }
+        }
+    }
+}
+
+/// Waits, checking every `every`, while the input the workload `id` resumes
+/// at runs under another determinism ABI than `own`, this build's (#62).
+/// That is the input after its latest snapshot, which across a switch a
+/// holder of the ABI before writes just before the switch. Returns `false`
+/// to stop, `true` once it runs under `own`, or under none: the node then
+/// claims the workload again. A read that fails counts as no change.
+async fn while_other_abi(
+    felix: &Felix,
+    id: &str,
+    spec: &WorkloadSpec,
+    own: &str,
+    every: Duration,
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    let stream = names::snapshot_stream(id);
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(every) => {}
+            _ = stop.wait_for(|stop| *stop) => return false,
+        }
+        let latest = async {
+            let tail = felix.tail(&stream).await?;
+            snapshots::latest(felix, &stream, tail)
+                .await
+                .map_err(snapshots::ReadError::into_anyhow)
+        };
+        match latest.await {
+            Ok(latest) => {
+                let next = latest
+                    .snapshot
+                    .map_or(0, |s| s.taken().header.input_offset + 1);
+                if spec.runs_at(next, own) {
+                    tracing::info!(workload = %id, input = next, "the workload resumes under this build's ABI, taking it back");
+                    return true;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(workload = %id, error = %format!("{error:#}"), "could not read the snapshot stream");
             }
         }
     }
@@ -2163,6 +2222,12 @@ enum Ended {
         reason: String,
         ahead: Vec<(String, String)>,
     },
+    /// The workload's next input runs under another determinism ABI than
+    /// this build's (#62). The lease is to be released, and the node leaves
+    /// the workload until its next input runs under its own.
+    OtherAbi {
+        reason: String,
+    },
 }
 
 /// Runs the workload, and records its failure if it fails, while renewing the
@@ -2299,6 +2364,7 @@ async fn run_held(
             Outcome::Failed(message) => message,
             // Taken apart above. One inside another is never made.
             Outcome::Newer { reason, .. } => reason,
+            Outcome::OtherAbi(reason) => return Ended::OtherAbi { reason },
             Outcome::Diverged { reason, divergence } => {
                 let recorded = record_divergence(
                     node,
