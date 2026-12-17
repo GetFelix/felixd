@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::class::Failure;
+use crate::class::{Failure, OperatorReason};
 use crate::lease::Lease;
 use crate::output::{self, OutputHeader};
 use crate::snapshot::SnapshotHeader;
@@ -186,6 +186,41 @@ pub fn parked(last: &[u8], record: u64) -> Option<Parked> {
             detail: String::new(),
         }),
     }
+}
+
+/// Whether a node may pass over `last`, the last record on an output
+/// stream, once (#65): it records that spec record `record` needs an
+/// operator because an input could not be read, and a build that reads more
+/// than the one that wrote it may read that input. `before` are records
+/// just before `last`, oldest first. A node passes over it unless a node
+/// already ran the workload again after another such record and got no
+/// further: back from `last`, a claim comes before any record of a step,
+/// and back from that claim, another such record does. Other records, such
+/// as further claims and trims, are passed by. Then no node that is up
+/// reads the input.
+pub fn passes_over(last: &[u8], before: &[&[u8]], record: u64) -> bool {
+    let unreadable = |found: &output::Record<'_>| {
+        found.needs_operator_under(record) == Some(OperatorReason::InputUnreadable)
+    };
+    match output::decode(last) {
+        Ok(found) if unreadable(&found) => {}
+        _ => return false,
+    }
+    let mut claimed = false;
+    for payload in before.iter().rev() {
+        let Ok(found) = output::decode(payload) else {
+            return true;
+        };
+        match found {
+            output::Record::Output(..)
+            | output::Record::Rejection(..)
+            | output::Record::Request(..) => return true,
+            output::Record::Claim { .. } => claimed = true,
+            ref found if claimed && unreadable(found) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// What `last` says if it is a degraded record naming spec record `record`.

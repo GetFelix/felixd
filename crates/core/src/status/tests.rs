@@ -1,5 +1,5 @@
 use super::*;
-use crate::class::{ErrorClass, OperatorReason};
+use crate::class::ErrorClass;
 
 fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
     WorkloadSpec {
@@ -363,4 +363,45 @@ fn a_host_trap_record_for_this_spec_record_shows_as_degraded_until_the_next_clai
     assert_eq!(state(found(&claim)), State::Running);
     let older = output::encode_host_trap(2, 1, 17, "node-a", "x");
     assert_eq!(state(found(&older)), State::Running);
+}
+
+#[test]
+fn a_record_that_an_input_was_unreadable_is_passed_over_once() {
+    let unreadable = |epoch, spec| {
+        output::encode_needs_operator(epoch, spec, OperatorReason::InputUnreadable, "input 4 on s")
+    };
+    let first = unreadable(1, 7);
+    let claim = output::encode_claim(2, "newer");
+    let output = output::encode(
+        OutputHeader {
+            input_offset: 3,
+            index: 0,
+        },
+        1,
+        b"x",
+    );
+    // The first, after whatever came before it.
+    assert!(passes_over(&first, &[], 7));
+    assert!(passes_over(&first, &[&output, &claim], 7));
+    // Again straight after the claim that passed over it: no node up got
+    // further.
+    let again = unreadable(2, 7);
+    assert!(!passes_over(&again, &[&first, &claim], 7));
+    // A node that got further and met another: passed over once more.
+    assert!(passes_over(&again, &[&claim, &output], 7));
+    // Under another spec record, or for another reason: not this.
+    assert!(!passes_over(&first, &[], 8));
+    let missing = output::encode_needs_operator(1, 7, OperatorReason::ModuleMissing, "m");
+    assert!(!passes_over(&missing, &[], 7));
+    // An earlier one under another spec record does not count.
+    assert!(passes_over(&again, &[&unreadable(1, 6), &claim], 7));
+    // Records that are no step, such as a degraded record or a claim that
+    // got nowhere, are passed by.
+    let degraded = output::encode_degraded(2, 7, ErrorClass::Transient, "n", "stuck");
+    assert!(!passes_over(
+        &again,
+        &[&first, &degraded, &claim, &degraded],
+        7
+    ));
+    assert!(!passes_over(&again, &[&first, &claim, &claim], 7));
 }
