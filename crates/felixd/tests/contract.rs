@@ -700,13 +700,68 @@ async fn a_rendered_snapshot_reads_as_replay_reaches_it_without_the_module() {
     let (ok, replayed) = t.replay(&["--id", ID, "--to", &offsets[3]]);
     assert!(ok, "{replayed}");
     assert_eq!(latest, replayed);
-    let (ok, first, said) = at(&t, &["--input", &offsets[0]]);
+    let (ok, first, said) = at(&t, &["--to", &offsets[0]]);
     assert!(ok, "{said}");
     let (ok, replayed) = t.replay(&["--id", ID, "--to", &offsets[0]]);
     assert!(ok, "{replayed}");
     assert_eq!(first, replayed);
     assert_ne!(first, latest);
     diff_passes(&t, ID);
+}
+
+/// Now, as RFC 3339.
+fn now() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_reads_the_state_after_the_inputs_appended_before_it() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("faulty", &["--snapshot-every", "1", "--render"])
+        .await;
+    let _agent = t.start_agent();
+    let before = now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.publish_all(INPUT, inputs(&["chunks:4", "touch:1"])).await;
+    eventually("two snapshots", Duration::from_secs(60), || async {
+        (snapshot_layout(&t).await.matches('M').count() >= 2).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let between = now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.publish_all(INPUT, inputs(&["touch:1", "x"])).await;
+    eventually("four snapshots", Duration::from_secs(60), || async {
+        (snapshot_layout(&t).await.matches('M').count() >= 4).then_some(())
+    })
+    .await;
+    let offsets: Vec<String> = t
+        .read_all(INPUT)
+        .await
+        .iter()
+        .map(|(offset, _)| offset.to_string())
+        .collect();
+    // The state as of a time between the batches is that after the second
+    // input, as a replay to that time rebuilds it.
+    let (ok, then, said) = at(&t, &["--to", &between]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!("after input {}", offsets[1])),
+        "{said}"
+    );
+    let (ok, replayed) = t.replay(&["--id", ID, "--to", &between]);
+    assert!(ok, "{replayed}");
+    assert_eq!(then, replayed);
+    let (ok, latest, said) = at(&t, &["--to", &now()]);
+    assert!(ok, "{said}");
+    assert_ne!(then, latest);
+    // Before any input there is no state to read.
+    let (ok, printed, said) = at(&t, &["--to", &before]);
+    assert!(!ok);
+    assert_eq!(printed, "");
+    assert!(said.contains("appended before that time"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

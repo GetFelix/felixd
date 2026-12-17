@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use felix_client::ConditionalWrite;
-use felixd_core::class;
+use felix_client::{ConditionalWrite, StreamRecord};
 use felixd_core::output::{self, Abi, Diverged, OutputHeader, Reconciled, Record};
+use felixd_core::{class, status};
 
 use crate::faults;
 use crate::felix::{Felix, TooLarge};
@@ -436,6 +436,28 @@ async fn send(
     }
 }
 
+/// Whether a node passes over `last`, the last record on `stream`, once
+/// ([`status::passes_over`]): it records that spec record `record` needs an
+/// operator because an input was unreadable, and no node has run it again
+/// since without getting further.
+pub(crate) async fn passes_over(
+    felix: &Felix,
+    stream: &str,
+    last: &StreamRecord,
+    record: u64,
+) -> Result<bool> {
+    if output::decode(&last.payload)
+        .map_or(true, |found| found.needs_operator_under(record).is_none())
+    {
+        return Ok(false);
+    }
+    let (before, _) = felix
+        .read_back(stream, last.offset.saturating_sub(16), last.offset)
+        .await?;
+    let before: Vec<&[u8]> = before.iter().map(|r| r.payload.as_ref()).collect();
+    Ok(status::passes_over(&last.payload, &before, record))
+}
+
 impl<'a> OutputLog<'a> {
     pub(crate) fn new(
         felix: &'a Felix,
@@ -483,7 +505,15 @@ impl<'a> OutputLog<'a> {
         };
         let mut log = OutputLog::new(felix, stream, fence, (spec_version, spec_record), start);
         if let Some(last) = felix.last_record(stream, start).await? {
-            log.check_found(&last.payload, last.offset)?;
+            if passes_over(felix, stream, &last, spec_record).await? {
+                tracing::info!(
+                    stream,
+                    offset = last.offset,
+                    "running again past a record that an input was unreadable, which this build may read"
+                );
+            } else {
+                log.check_found(&last.payload, last.offset)?;
+            }
         }
         if from.is_none() {
             return Ok(log);

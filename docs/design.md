@@ -2136,8 +2136,20 @@ other nodes. With no such node up, the record is what it was before: an
 input stops the workload for an operator, and its own output or a snapshot
 fails it as poison. A node that leaves a workload checks once a lease TTL
 whether such a node is still up, and takes the workload back when none is.
-Not built: a node of a newer build passing over a needs-operator record that
-an older build wrote for a record the newer one reads.
+
+Built (#65, fourth part): a needs-operator record that an input was
+unreadable is passed over once. A node of a newer build may read the record
+that an older build could not, so a node that finds such a record last on
+the output stream, under the spec record it runs, claims and runs the
+workload instead of leaving it parked. If the input is still unreadable it
+writes the record again, and that one stays: a needs-operator record of the
+same reason and spec record with only a claim after it, and no output,
+rejection or effect request, means a node has already tried. So an upgrade
+resumes workloads that an older build parked, and a node of the same build
+runs at most once more before the workload waits for an operator. Other
+reasons are left for an operator, since a spec change is what clears them.
+`felixd ps` shows such a workload as needing an operator until a node runs
+it.
 
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every
@@ -3583,12 +3595,16 @@ that steps never calls `inspect`, so a node that renders steps the same as one
 that does not. A rendering that fails or is longer than 4 MiB is left out with
 a warning, since the snapshot is whole without it; the cost is a second
 restore per snapshot, in time and in memory while it lasts. `felixd at <id>`
-prints the latest snapshot's rendering, and `--input N` that of the latest
+prints the latest snapshot's rendering, and `--to N` that of the latest
 snapshot of input `N` or below, read from the snapshot stream alone. Retention
 keeps a rendering as long as its snapshot. A spec with `render` needs record
-level 3. Not built: the two tiers, runtimes kept per ABI, and reading a
-rendering from the output stream's view of time (`--to` a time, as `replay`
-takes).
+level 3. Built (#76, second part): `--to` also takes a time, as `replay` does.
+The state as of a time is after every input appended before it, so `at` asks
+Felix for the first input at or after the time, on the one input or the merge
+log, and prints the latest snapshot of an input before that. A snapshot can
+be older than the inputs it is read for, so `at` says which input the state is
+after; `replay --to` the same time runs the inputs in between. Not built: the
+two tiers and runtimes kept per ABI.
 
 Plan 9's dump showed each past day as a directory that `cat` could read years
 later, without the file server that wrote it. Fossil kept frequent local

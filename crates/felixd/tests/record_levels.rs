@@ -265,3 +265,71 @@ async fn a_node_leaves_a_record_it_cannot_read_to_a_node_that_reads_more() {
     let failure = t.failure().await;
     assert!(failure.contains("unknown record version"), "{failure}");
 }
+
+/// A record that an input was unreadable, which an earlier build wrote, is
+/// passed over once by a node of a build that may read it: here every input
+/// reads, so the workload runs on. One written again straight after the
+/// claim that passed over it stays.
+#[tokio::test]
+async fn a_node_runs_past_a_record_that_an_earlier_build_could_not_read_an_input() {
+    use felixd_core::class::OperatorReason;
+    use felixd_core::output;
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    t.submit("counter", &[]).await;
+    let record = t.spec_of(ID).await.record.unwrap();
+    let unreadable = |epoch| {
+        output::encode_needs_operator(
+            epoch,
+            record,
+            OperatorReason::InputUnreadable,
+            "input 0 on an input is not an output record this build reads",
+        )
+    };
+    t.publish_all(OUTPUT, [output::encode_claim(1, "older"), unreadable(1)])
+        .await;
+    t.publish_all(INPUT, (0..3u64).map(|i| i.to_be_bytes().to_vec()))
+        .await;
+    let _n = t.start_node("n", "");
+    eventually("the workload to run past the record", SOON, || async {
+        (t.outputs(OUTPUT).await.len() >= 3).then_some(())
+    })
+    .await;
+    assert_eq!(t.recorded_failure().await, None);
+}
+
+#[tokio::test]
+async fn a_record_that_an_input_was_unreadable_written_again_after_a_claim_stays() {
+    use felixd_core::class::OperatorReason;
+    use felixd_core::output;
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    t.submit("counter", &[]).await;
+    let record = t.spec_of(ID).await.record.unwrap();
+    let unreadable = |epoch| {
+        output::encode_needs_operator(
+            epoch,
+            record,
+            OperatorReason::InputUnreadable,
+            "input 0 on an input is not an output record this build reads",
+        )
+    };
+    t.publish_all(
+        OUTPUT,
+        [
+            output::encode_claim(1, "older"),
+            unreadable(1),
+            output::encode_claim(2, "newer"),
+            unreadable(2),
+        ],
+    )
+    .await;
+    t.publish_all(INPUT, (0..3u64).map(|i| i.to_be_bytes().to_vec()))
+        .await;
+    let _n = t.start_node("n", "");
+    tokio::time::sleep(LEASE_TTL * 5).await;
+    assert_eq!(holder(&t, ID).await, None, "n leaves it to an operator");
+    assert!(t.outputs(OUTPUT).await.is_empty());
+}

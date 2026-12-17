@@ -81,7 +81,11 @@ claim the workload while that record is last on the stream: its claim would read
 poison and fail the new spec, which never ran. A node that can read the record and holds the
 newer spec claims as usual. Any node whose spec
 names that record and that finds it last on the stream, before it claims or while claiming, leaves
-the workload alone, so it is written once per workload, spec record and reason. It is not a failure
+the workload alone, so it is written once per workload, spec record and reason. The exception
+is reason 7, which is passed over once, since a newer build may read the input: a node claims and
+runs past it. One written again with only a claim between it and an earlier one of the same reason
+and spec record, and no output, rejection or effect request, stays, so reason 7 is written at most
+twice in a row. It is not a failure
 and the spec stays `running`. A new spec record, which `felixd run` writes for any change, or
 removing the workload clears it. A stale spec is never recorded, since only the node holding it
 sees the problem, and a node checks for one before it records anything else. A spec record that a
