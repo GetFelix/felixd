@@ -226,6 +226,7 @@ async fn draining_the_last_node_leaves_its_workloads_waiting_until_it_returns() 
         "{warned}"
     );
     assert_eq!(t.lease(ID).await.map(|(l, _)| l), None);
+    let (last_read, _) = t.read_all(INPUT).await.pop().expect("ten inputs");
     t.publish_all(INPUT, (10..20).map(count)).await;
     // Several reads of the mark and chances to claim.
     tokio::time::sleep(Duration::from_secs(4) + LEASE_TTL).await;
@@ -236,11 +237,15 @@ async fn draining_the_last_node_leaves_its_workloads_waiting_until_it_returns() 
     let workload = &report.workloads[0];
     assert_eq!(workload.state, Some(State::Waiting), "{workload:?}");
     assert_eq!(workload.holder, None);
+    // Offsets, not records: an entry Raft appends for itself takes one too,
+    // so the lag over ten records can be more than ten.
+    let next = last_read + 1;
     assert_eq!(
         (workload.inputs[0].next, workload.inputs[0].lag()),
-        (t.felix.tail(INPUT).await.unwrap() - 10, 10),
+        (next, t.felix.tail(INPUT).await.unwrap() - next),
         "{workload:?}"
     );
+    assert!(workload.inputs[0].lag() >= 10, "{workload:?}");
     let node = report.nodes.iter().find(|n| n.id == "only").unwrap();
     assert!(
         node.draining && node.info.is_some() && node.leases == 0,
