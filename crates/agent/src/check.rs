@@ -2,6 +2,7 @@
 //! what is wrong with its output stream. Needs read grants only.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use anyhow::{Context, Result, bail};
 use felixd_core::check::{self, Expected, Finding};
@@ -16,6 +17,7 @@ use felixd_core::names;
 use felixd_core::spec::{RunsUnder, WorkloadSpec};
 use felixd_runtime::{Runtime, Workload};
 
+use crate::faults;
 use crate::felix::{Felix, Trimmed};
 use crate::module_store::{self, Fetched};
 use crate::settings::Settings;
@@ -35,6 +37,9 @@ pub struct Report {
     /// The input of the snapshot the check restored and started after, or
     /// `None` when it started at the first input.
     pub from_snapshot: Option<u64>,
+    /// The inputs it ran that ran under another determinism ABI than this
+    /// build's, each with that ABI ([`WorkloadSpec::other_abis`]).
+    pub other_abis: Vec<(Range<u64>, String)>,
     pub findings: Vec<Finding>,
 }
 
@@ -199,6 +204,7 @@ async fn check_one(
         );
     }
     let input_tail = felix.tail(feed.stream()).await?;
+    let other_abis = spec.other_abis(first, input_tail, &faults::abi());
     let mut expected = Vec::new();
     let mut next = first;
     'steps: while next < input_tail {
@@ -275,6 +281,7 @@ async fn check_one(
             .filter(|(_, payload)| !output::is_marker(payload))
             .count(),
         from_snapshot: start.map(|h| h.input_offset),
+        other_abis,
         findings,
     })
 }

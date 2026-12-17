@@ -276,4 +276,32 @@ async fn a_workload_moves_to_another_abi_at_the_input_its_spec_names() {
     // The node of the ABI before does not take it back.
     tokio::time::sleep(LEASE_TTL * 3).await;
     assert_eq!(holder(&t, ID).await.as_deref(), Some("other"));
+
+    // A check and a diff from a build of the ABI before pass, and say the
+    // inputs from the switch ran under the other and are replayed under
+    // theirs.
+    let note = format!(
+        "inputs {} below {} ran under determinism ABI {other}",
+        i0 + 8,
+        i0 + 12
+    );
+    for args in [
+        &["check", "--id", ID][..],
+        &["replay", "--id", ID, "--diff"],
+    ] {
+        let out = t
+            .felixd(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {said}");
+        assert!(said.contains(&note), "{args:?}: {said}");
+        assert_eq!(
+            said.matches("ran under determinism ABI").count(),
+            1,
+            "{said}"
+        );
+    }
 }

@@ -1,0 +1,1 @@
+- `felixd check` and `felixd replay` name on stderr the inputs they ran that ran under another determinism ABI than their build's, from the workload's pin and ABI switches, since they replay those under their own (#62).
