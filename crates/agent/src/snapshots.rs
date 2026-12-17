@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
+use felixd_core::DecodeError;
 use felixd_core::snapshot::{self, Manifest, Pending, Record, SnapshotHeader, Taken};
 use felixd_core::trim::Kept;
 
@@ -79,16 +80,14 @@ pub(crate) async fn latest(felix: &Felix, stream: &str, tail: u64) -> Result<Lat
             .map_err(ReadError::Felix)?;
         let (records, ended) = records;
         for record in records.iter().rev() {
-            let at = |e: &dyn std::fmt::Display| {
-                ReadError::Bad(format!("snapshot at {stream}:{}: {e}", record.offset))
-            };
-            let decoded = snapshot::decode(&record.payload).map_err(|e| at(&e))?;
+            let at = |e: DecodeError| unreadable(stream, record.offset, &e);
+            let decoded = snapshot::decode(&record.payload).map_err(at)?;
             if let Record::Upgrade(pending) = decoded {
                 latest.pending.push(pending);
                 continue;
             }
             latest.last_epoch.get_or_insert(decoded.epoch());
-            if let Some(found) = Snapshot::decode(&record.payload).map_err(|e| at(&e))? {
+            if let Some(found) = Snapshot::decode(&record.payload).map_err(at)? {
                 latest.snapshot = Some(found);
                 return Ok(latest);
             }
@@ -121,9 +120,8 @@ pub(crate) async fn newest(
             .map_err(ReadError::Felix)?;
         let (records, ended) = records;
         for record in records.iter().rev() {
-            let snapshot = Snapshot::decode(&record.payload).map_err(|e| {
-                ReadError::Bad(format!("snapshot at {stream}:{}: {e}", record.offset))
-            })?;
+            let snapshot = Snapshot::decode(&record.payload)
+                .map_err(|e| unreadable(stream, record.offset, &e))?;
             if let Some(snapshot) = snapshot {
                 let taken = snapshot.taken();
                 found.push(Kept {
@@ -231,6 +229,18 @@ pub(crate) enum ReadError {
     Felix(anyhow::Error),
     /// The stream holds something no node can restore from.
     Bad(String),
+    /// The stream holds a record of a version or kind this build does not
+    /// know, which a newer build may have written (#65).
+    Newer(String),
+}
+
+/// The record at `stream`:`offset` does not decode as `error` says.
+fn unreadable(stream: &str, offset: u64, error: &DecodeError) -> ReadError {
+    let message = format!("snapshot at {stream}:{offset}: {error}");
+    match crate::runner::from_newer(error) {
+        true => ReadError::Newer(message),
+        false => ReadError::Bad(message),
+    }
 }
 
 impl ReadError {
@@ -238,7 +248,7 @@ impl ReadError {
     pub(crate) fn into_anyhow(self) -> anyhow::Error {
         match self {
             ReadError::Felix(e) => e,
-            ReadError::Bad(message) => anyhow!(message),
+            ReadError::Bad(message) | ReadError::Newer(message) => anyhow!(message),
         }
     }
 }

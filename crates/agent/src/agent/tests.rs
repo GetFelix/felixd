@@ -246,6 +246,25 @@ fn a_fact_names_every_held_workload_even_past_max_workloads() {
     );
 }
 
+#[test]
+fn a_fact_names_what_the_node_leaves_to_a_newer_build_within_its_room() {
+    let owned = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<BTreeSet<_>>();
+    let standing = Standing::new();
+    let held = Holds::start(&standing, "a");
+    let leaves: Vec<_> = ["v", "w", "x"]
+        .iter()
+        .map(|n| Leaves::start(&standing, n))
+        .collect();
+    // Four places, one held: three names fit.
+    assert_eq!(fact_of(&standing).leaves, owned(&["v", "w", "x"]));
+    let fact = standing.fact("n", Duration::from_secs(1), 3, &AtomicUsize::new(1));
+    assert_eq!(fact.leaves, owned(&["v", "w"]));
+    // A name drops out of the facts once the node no longer leaves it.
+    drop(leaves);
+    drop(held);
+    assert!(fact_of(&standing).leaves.is_empty());
+}
+
 fn scheduler_output(offset: u64, change: felixd_core::schedule::Change) -> Vec<u8> {
     use felixd_core::output::{Addressed, OutputHeader, encode_addressed};
     let payload = felixd_core::schedule::Record { specs: 0, change }.encode();

@@ -12,7 +12,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{INPUT, LEASE_TTL, TestFelix, eventually, test_felix};
+use common::{ID, INPUT, LEASE_TTL, OUTPUT, SNAPSHOTS, TestFelix, eventually, test_felix};
 use felix_client::ConditionalWrite;
 use felixd_agent::executor;
 use felixd_core::names;
@@ -219,4 +219,49 @@ async fn a_node_before_renderings_holds_back_only_a_spec_that_renders() {
     );
     t.felix.cache_delete(names::NODES, "old").await.unwrap();
     assert!(t.run("rendered", &module, INPUT, &["--render"]).success());
+}
+
+/// A record of a version or kind this build does not know, which a newer
+/// build may have written, is left to a node whose build reads more while
+/// one is up, not failed; with none up, it fails the workload as before.
+#[tokio::test]
+async fn a_node_leaves_a_record_it_cannot_read_to_a_node_that_reads_more() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    t.submit("counter", &[]).await;
+    // b"junk" reads as a snapshot of a version this build does not know.
+    t.publish_all(SNAPSHOTS, [b"junk".to_vec()]).await;
+    let _n = t.start_node("n", "");
+    let n = eventually("n's entry in nodes", SOON, || async {
+        let value = t.felix.cache_get(names::NODES, "n").await.ok()??;
+        NodeInfo::decode(&value).ok()
+    })
+    .await;
+    // A node of a newer build, as its entry reads, up but never claiming:
+    // it stands for one that reads what this build cannot.
+    let newer = NodeInfo {
+        reads: READS + 1,
+        version: "9.0.0".into(),
+        ..n
+    };
+    t.felix
+        .cache_put(names::NODES, "newer", Bytes::from(newer.encode()))
+        .await
+        .unwrap();
+    // Its claim is on the output stream, and the lease it released is gone.
+    eventually("n to claim and let go of the workload", SOON, || async {
+        let claimed = t.felix.tail(OUTPUT).await.ok()? > 0;
+        (claimed && holder(&t, ID).await.is_none()).then_some(())
+    })
+    .await;
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, ID).await, None, "n leaves it to the newer node");
+    assert_eq!(t.recorded_failure().await, None, "nor is it failed");
+
+    // The newer node goes: n takes the workload back and fails it, as a
+    // build that cannot read the record does alone.
+    t.felix.cache_delete(names::NODES, "newer").await.unwrap();
+    let failure = t.failure().await;
+    assert!(failure.contains("unknown record version"), "{failure}");
 }

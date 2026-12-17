@@ -85,9 +85,9 @@ impl Metrics {
             &mut out,
             "felixd_lease_handoffs_total",
             "counter",
-            "Leases this node let go of for another node to take, by reason: drained, lost or degraded.",
+            "Leases this node let go of for another node to take, by reason: drained, lost, degraded, returned or newer.",
         );
-        for (reason, count) in ["drained", "lost", "degraded", "returned"]
+        for (reason, count) in ["drained", "lost", "degraded", "returned", "newer"]
             .iter()
             .zip(&self.handoffs)
         {

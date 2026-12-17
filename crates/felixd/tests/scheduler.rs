@@ -157,6 +157,7 @@ async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
 async fn fake_fact(t: &TestFelix, node: &str) {
     let fact = NodeFact {
         resources: Default::default(),
+        leaves: BTreeSet::new(),
         drained: Default::default(),
         machine: None,
         reads: None,
@@ -1219,6 +1220,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     // Past the forget window, with the stale node's facts landing all along.
     let stale = NodeFact {
         resources: Default::default(),
+        leaves: BTreeSet::new(),
         drained: Default::default(),
         machine: None,
         reads: None,

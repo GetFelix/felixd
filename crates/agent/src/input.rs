@@ -18,7 +18,7 @@ use felixd_core::spec::WorkloadSpec;
 use felixd_runtime::{Emit, Input, Stepped};
 
 use crate::felix::Felix;
-use crate::runner::{NeedsOperator, poison};
+use crate::runner::{NeedsOperator, newer, poison};
 
 /// One input record, owned, so a step can run on a blocking thread.
 pub(crate) struct StepInput {
@@ -68,9 +68,9 @@ impl StepInput {
                         "input {offset} on {stream} is not an output record this build reads: {error}"
                     );
                     return Err(match error {
-                        DecodeError::UnknownVersion(_) | DecodeError::UnknownKind(_) => {
-                            NeedsOperator::new(OperatorReason::InputUnreadable, detail).into()
-                        }
+                        DecodeError::UnknownVersion(_) | DecodeError::UnknownKind(_) => newer(
+                            NeedsOperator::new(OperatorReason::InputUnreadable, detail).into(),
+                        ),
                         _ => poison(detail),
                     });
                 }
@@ -111,7 +111,7 @@ impl StepInput {
                 );
                 return Err(match error {
                     DecodeError::UnknownVersion(_) | DecodeError::UnknownKind(_) => {
-                        NeedsOperator::new(OperatorReason::InputUnreadable, detail).into()
+                        newer(NeedsOperator::new(OperatorReason::InputUnreadable, detail).into())
                     }
                     _ => poison(detail),
                 });
@@ -250,13 +250,13 @@ async fn merged(
 }
 
 /// A merge log record this build cannot read. One of a version or kind it
-/// does not know was written by a newer build, and upgrading the node fixes
-/// it.
+/// does not know was written by a newer build: a node of that build may run
+/// the workload, and upgrading this node fixes it.
 pub(crate) fn merge_unreadable(stream: &str, at: u64, error: DecodeError) -> anyhow::Error {
     let detail = format!("{stream}:{at} is not a merge record this build reads: {error}");
     match error {
         DecodeError::UnknownVersion(_) | DecodeError::UnknownKind(_) => {
-            NeedsOperator::new(OperatorReason::InputUnreadable, detail).into()
+            newer(NeedsOperator::new(OperatorReason::InputUnreadable, detail).into())
         }
         _ => poison(detail),
     }

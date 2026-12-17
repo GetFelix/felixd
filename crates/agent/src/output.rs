@@ -11,7 +11,7 @@ use crate::lease::Fence;
 use crate::metrics::WorkloadMetrics;
 use crate::runner::{
     Divergence, FailedOnStream, LostLease, NeedsOperator, NeedsOperatorOnStream, Superseded,
-    diverged, poison,
+    diverged, from_newer, newer, poison,
 };
 use crate::specs;
 
@@ -558,8 +558,13 @@ impl<'a> OutputLog<'a> {
     }
 
     fn decode<'r>(&self, record: &'r [u8], offset: u64) -> Result<Record<'r>> {
-        output::decode(record)
-            .map_err(|e| poison(format!("output at {}:{offset}: {e}", self.stream)))
+        output::decode(record).map_err(|e| {
+            let unreadable = poison(format!("output at {}:{offset}: {e}", self.stream));
+            match from_newer(&e) {
+                true => newer(unreadable),
+                false => unreadable,
+            }
+        })
     }
 
     /// Decodes a record found while claiming. One from a later epoch means

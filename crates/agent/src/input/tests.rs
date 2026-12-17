@@ -3,7 +3,7 @@ use felixd_core::class::{ErrorClass, OperatorReason};
 use felixd_core::output::{self, Addressed, OutputHeader, Rejected};
 
 use super::StepInput;
-use crate::runner::{NeedsOperator, Poison};
+use crate::runner::{NeedsOperator, Newer, Poison};
 
 fn header(input_offset: u64, index: u32) -> OutputHeader {
     OutputHeader {
@@ -139,7 +139,8 @@ fn a_marker_with_a_code_this_build_does_not_know_is_passed_over() {
 }
 
 /// A version or kind this build does not know is the build's fault, not the
-/// workload's, so it needs an operator to upgrade the node.
+/// workload's: a newer build may read it, and to this build alone it needs
+/// an operator to upgrade the node.
 #[test]
 fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
     let mut kind = output::encode_claim(2, "node-a");
@@ -149,8 +150,9 @@ fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
             .err()
             .expect("an unknown record stops the reader");
         let problem = error
-            .downcast_ref::<NeedsOperator>()
-            .unwrap_or_else(|| panic!("not needs-operator: {error:#}"));
+            .downcast_ref::<Newer>()
+            .and_then(|newer| newer.otherwise().downcast_ref::<NeedsOperator>())
+            .unwrap_or_else(|| panic!("not newer, needing an operator: {error:#}"));
         assert_eq!(problem.reason, OperatorReason::InputUnreadable);
         assert!(problem.detail.contains("input 4 on wl.up.out"), "{problem}");
     }
@@ -250,8 +252,11 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
     let error = StepInput::read("wl.wl.resp", 5, 7, None, &Bytes::from(newer))
         .err()
         .unwrap();
+    let otherwise = error.downcast_ref::<Newer>().map(Newer::otherwise);
     assert_eq!(
-        error.downcast_ref::<NeedsOperator>().map(|n| n.reason),
+        otherwise
+            .and_then(|e| e.downcast_ref::<NeedsOperator>())
+            .map(|n| n.reason),
         Some(OperatorReason::InputUnreadable)
     );
     let error = StepInput::read("wl.wl.resp", 5, 7, None, &Bytes::from_static(b"\x01\x00"))

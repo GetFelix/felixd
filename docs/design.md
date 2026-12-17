@@ -2105,9 +2105,19 @@ whose build reads less leaves the workload, as it leaves one pinned to
 another ABI; its facts say its level, and the scheduler assigns such a spec
 only to nodes that read it. So a node that was down when the spec was
 written, or meets a spec from a newer build, leaves the workload rather than
-run it without a field it does not know. Not built: an unknown record kind or version on a workload's
-streams still fails it or holds it for an operator rather than leaving it to
-a node that reads it.
+run it without a field it does not know.
+
+Built (#65, third part): a holder that meets a record of a version or kind
+its build does not know, on an input, a response stream, the merge log, its
+own output or its snapshots, releases the lease and leaves the workload
+while a node whose build reads more is up, writing nothing to its streams.
+Its facts name the workloads it leaves, and the scheduler gives them to
+other nodes. With no such node up, the record is what it was before: an
+input stops the workload for an operator, and its own output or a snapshot
+fails it as poison. A node that leaves a workload checks once a lease TTL
+whether such a node is still up, and takes the workload back when none is.
+Not built: a node of a newer build passing over a needs-operator record that
+an older build wrote for a record the newer one reads.
 
 The control plane must not grow as nodes times workloads. Nodes hold one
 session lease each, and assignments (from the scheduler in #60) replace every
