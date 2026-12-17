@@ -3650,7 +3650,8 @@ issue and a rough shape.
 - **Guarded operator actions and a small operator surface** (#101). Operator
   actions become typed records with a precondition and a dry-run, and are
   refused when they would break a running workload. `felixd run --dry-run` is the
-  first of these. Fleet changes go one
+  first of these, and `felixd replay --skipped` runs the poison inputs an
+  operator skipped again, as a regression corpus for a new module. Fleet changes go one
   failure domain at a time and halt when `degraded` or `failed` counts rise.
   System records share one metadata, spec and status shape, and nothing
   extends the claim or fence path.
