@@ -1300,6 +1300,9 @@ there fails the workload, since the switch cannot be skipped.
 Upgrades are an operator action. `felixd run --upgrade-at` writes the spec
 directly and does not go through admission, which rejects a request that names
 upgrades. A rollback is a new upgrade to the old module at a later input.
+`felixd run --dry-run` makes the same checks against the live spec and history
+(the input not yet run, the snapshot layout, the settings carried over) and
+prints the spec it would write, without writing it, the module or any stream.
 There is no way yet to shadow-run the new module on live input before the
 switch (#102).
 
@@ -3643,7 +3646,8 @@ issue and a rough shape.
 
 - **Guarded operator actions and a small operator surface** (#101). Operator
   actions become typed records with a precondition and a dry-run, and are
-  refused when they would break a running workload. Fleet changes go one
+  refused when they would break a running workload. `felixd run --dry-run` is the
+  first of these. Fleet changes go one
   failure domain at a time and halt when `degraded` or `failed` counts rise.
   System records share one metadata, spec and status shape, and nothing
   extends the claim or fence path.

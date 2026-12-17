@@ -161,6 +161,30 @@ impl Named {
 /// `sys.specs` and writes it into `workloads` last, so an agent that sees the
 /// spec finds everything else. Returns the module's hash.
 pub async fn submit(settings: &Settings, submission: Submission) -> Result<String> {
+    Ok(write_or_plan(settings, submission, Write::Yes).await?.0)
+}
+
+/// The spec [`submit`] would write for `submission`, after every check it
+/// makes before its first write, writing nothing (#101): no stream, cache,
+/// module, dead letter, upgrade record or spec record. A submit that races
+/// this one, or a node that comes up reading a lower record level, can
+/// still refuse the real run.
+pub async fn plan(settings: &Settings, submission: Submission) -> Result<WorkloadSpec> {
+    Ok(write_or_plan(settings, submission, Write::No).await?.1)
+}
+
+/// Whether [`write_or_plan`] writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Yes,
+    No,
+}
+
+async fn write_or_plan(
+    settings: &Settings,
+    submission: Submission,
+    write: Write,
+) -> Result<(String, WorkloadSpec)> {
     names::validate_id(&submission.id)?;
     validate_inputs(&submission.id, &submission.inputs)?;
     if let Some(group) = &submission.named.group {
@@ -206,34 +230,25 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
     let kind = StreamKind {
         replication_factor: submission.replication_factor,
     };
-    admin::ensure_namespace(settings).await?;
-    for cache in [
-        names::WORKLOADS,
-        names::MODULES,
-        names::LEASES,
-        names::EPOCHS,
-        names::NODES,
-        names::DRAINS,
-    ] {
-        admin::ensure_cache(settings, cache, kind).await?;
+    if write == Write::Yes {
+        ensure_streams(settings, &submission, kind).await?;
     }
-    admin::ensure_stream(settings, names::SPECS, kind).await?;
-    // The scheduler's other input. Nodes append to it only while one runs.
-    admin::ensure_stream(settings, names::FACTS, kind).await?;
-    admin::ensure_stream(settings, names::INTAKE, kind).await?;
     let output = names::output_stream(&submission.id);
-    admin::ensure_stream(settings, &output, kind).await?;
-    admin::ensure_stream(settings, &names::snapshot_stream(&submission.id), kind).await?;
-    admin::ensure_stream(settings, &names::placed_stream(&submission.id), kind).await?;
-    if submission.inputs.len() > 1 {
-        admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
-    }
 
     let felix = Felix::connect(settings).await?;
     let hash = module::hash(&submission.module);
     let snap_stream = names::snapshot_stream(&submission.id);
-    module_store::put(&felix, &submission.module).await?;
-    let previous = previous_spec(&felix, &submission.id).await?;
+    if write == Write::Yes {
+        module_store::put(&felix, &submission.module).await?;
+    }
+    // A namespace no run has written to has no `workloads` cache, and a
+    // dry run creates none to read.
+    let previous = if write == Write::No && !admin::cache_exists(settings, names::WORKLOADS).await?
+    {
+        None
+    } else {
+        previous_spec(&felix, &submission.id).await?
+    };
     let (module, upgrades, checked) =
         modules_for(&felix, &submission, &hash, previous.as_ref()).await?;
     let (skips, letters) =
@@ -244,7 +259,7 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         .as_ref()
         .filter(|_| submission.upgrade_at.is_some() || !submission.skips.is_empty());
     let resolved = submission.named.over(kept);
-    if !resolved.effects.is_empty() {
+    if write == Write::Yes && !resolved.effects.is_empty() {
         // Its responses are merged into the input (#71).
         admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
         admin::ensure_stream(settings, &names::response_stream(&submission.id), kind).await?;
@@ -300,6 +315,9 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
             submission.id
         );
     }
+    if write == Write::No {
+        return Ok((hash, spec));
+    }
     if !letters.is_empty() {
         admin::ensure_stream(settings, &names::dead_letter_stream(&submission.id), kind).await?;
         skip::bury(&felix, &submission.id, &letters).await?;
@@ -322,7 +340,38 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
             names::SPECS
         );
     }
-    Ok(hash)
+    Ok((hash, spec))
+}
+
+/// Creates the caches and streams a workload needs, as far as they do not
+/// exist yet.
+async fn ensure_streams(
+    settings: &Settings,
+    submission: &Submission,
+    kind: StreamKind,
+) -> Result<()> {
+    admin::ensure_namespace(settings).await?;
+    for cache in [
+        names::WORKLOADS,
+        names::MODULES,
+        names::LEASES,
+        names::EPOCHS,
+        names::NODES,
+        names::DRAINS,
+    ] {
+        admin::ensure_cache(settings, cache, kind).await?;
+    }
+    admin::ensure_stream(settings, names::SPECS, kind).await?;
+    // The scheduler's other input. Nodes append to it only while one runs.
+    admin::ensure_stream(settings, names::FACTS, kind).await?;
+    admin::ensure_stream(settings, names::INTAKE, kind).await?;
+    admin::ensure_stream(settings, &names::output_stream(&submission.id), kind).await?;
+    admin::ensure_stream(settings, &names::snapshot_stream(&submission.id), kind).await?;
+    admin::ensure_stream(settings, &names::placed_stream(&submission.id), kind).await?;
+    if submission.inputs.len() > 1 {
+        admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
+    }
+    Ok(())
 }
 
 /// Refuses a spec that needs a record level some node that is up does not

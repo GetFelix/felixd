@@ -252,6 +252,17 @@ replaces that one setting. An upgrade cannot unset an optional setting; run
 the current module again without `--upgrade-at` for that, which writes every
 setting from the command.
 
+`--dry-run` runs every check `felixd run` makes and writes nothing: it prints
+the spec it would write, or the reason it refuses, and leaves the streams, the
+module store and the spec untouched. Try an upgrade with it first:
+
+```
+felixd run --id counter --input in --upgrade-at 20 --dry-run counter-changed.wasm
+```
+
+A new workload that goes through admission is admission's to decide, so a dry
+run of one only prints the spec it would send.
+
 `felixd run --snapshot-every 1000 --snapshot-every-ms 60000` snapshots a
 workload every 1000 inputs and at the first input of each minute, by the
 inputs' append times on the broker, whichever comes first, so a slow input
