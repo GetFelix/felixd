@@ -1,0 +1,1 @@
+- A node that meets a record of a version or kind its build does not know, on any stream a workload reads, leaves the workload to a node whose build reads more while one is up, rather than failing it or stopping it for an operator. Its facts name the workloads it leaves, the scheduler gives them to other nodes, and `felixd_lease_handoffs_total{reason="newer"}` counts them (#65).

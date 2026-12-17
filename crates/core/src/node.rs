@@ -179,6 +179,28 @@ pub fn behind<'a>(
     behind
 }
 
+/// The nodes among `entries`, a `nodes` cache read as id and value, whose
+/// build reads above `level`, in id order with what each runs. An entry
+/// whose format this build does not know is from a newer build, so it is
+/// ahead, named as such; one that does not decode at all is not.
+pub fn ahead<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    level: u32,
+) -> Vec<(String, String)> {
+    let mut ahead: Vec<(String, String)> = entries
+        .into_iter()
+        .filter_map(|(id, value)| match NodeInfo::decode(value) {
+            Ok(info) if info.reads > level => Some((id.to_owned(), info.version)),
+            Err(DecodeError::UnknownVersion(_)) => {
+                Some((id.to_owned(), "a newer entry format".to_owned()))
+            }
+            Ok(_) | Err(_) => None,
+        })
+        .collect();
+    ahead.sort();
+    ahead
+}
+
 impl NodeInfo {
     /// Whether the node would claim one more workload now: it has room, is
     /// not draining and can claim. Another node waits for an assignee only

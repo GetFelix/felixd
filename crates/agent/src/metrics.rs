@@ -175,6 +175,10 @@ pub(crate) enum Handoff {
     /// The scheduler sent the workload back to a node that drained meaning
     /// to come back (#82).
     Returned,
+    /// A record on one of its streams is of a version or kind this build
+    /// does not know, so the node left it to a node whose build reads more
+    /// (#65).
+    Newer,
 }
 
 /// The token a holder wrote its workload's streams with (#74).
@@ -411,7 +415,7 @@ pub(crate) struct Metrics {
     node_degraded_times: AtomicU64,
     leases_held: AtomicI64,
     claims: [AtomicU64; 3],
-    handoffs: [AtomicU64; 4],
+    handoffs: [AtomicU64; 5],
     holds: [AtomicU64; 2],
     needs_operator: [AtomicU64; REASONS.len()],
     degraded: [AtomicU64; CLASSES.len()],

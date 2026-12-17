@@ -120,6 +120,13 @@ pub struct NodeFact {
     /// `returning`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub drained: BTreeSet<String>,
+    /// Workloads it met a record on whose version or kind its build does
+    /// not know, while a node whose build reads more was up (#65). It leaves
+    /// them to such a node and is given none of them. Within
+    /// `max_workloads` together with `holding` and `drained`. Left out when
+    /// empty, and by a build before it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub leaves: BTreeSet<String>,
     /// The machine it runs on, as its `nodes` entry says it
     /// ([`crate::node::machine_id`], #82). The scheduler spreads a group's
     /// members over machines by it. Left out by a build before it, or a
@@ -160,6 +167,7 @@ pub fn worst_fact_bytes(
             memory_bytes: Some(u64::MAX),
         },
         drained: Default::default(),
+        leaves: Default::default(),
         machine: Some(crate::node::machine_id("")),
         node: node.to_owned(),
         every_ms: u64::MAX,
@@ -183,9 +191,9 @@ pub fn worst_fact_bytes(
     };
     let claim_bytes = serde_json::to_vec(&claim).map_or(0, |c| c.len());
     let per_workload = (names::MAX_ID_LEN + 3) + (names::MAX_ID_LEN + 4 + claim_bytes);
-    // A name in `drained` is one `holding` no longer has, and costs less
-    // than a held one, which `held_at` names too.
-    (bare.encode().len() + r#","holding":[],"held_at":{},"drained":[]"#.len())
+    // A name in `drained` or `leaves` is one `holding` does not have, and
+    // costs less than a held one, which `held_at` names too.
+    (bare.encode().len() + r#","holding":[],"held_at":{},"drained":[],"leaves":[]"#.len())
         .saturating_add(max_workloads.saturating_mul(per_workload))
 }
 
@@ -393,6 +401,9 @@ struct Heard {
     /// The record level its build reads, if it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     reads: Option<u32>,
+    /// The workloads it leaves to a node whose build reads more.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    leaves: BTreeSet<String>,
     /// The memory it says it may use, if it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_bytes: Option<u64>,
@@ -413,6 +424,8 @@ struct Taker {
     labels: Labels,
     /// The record level its build reads, if its facts say.
     reads: Option<u32>,
+    /// The workloads it leaves to a node whose build reads more.
+    leaves: BTreeSet<String>,
     memory_bytes: Option<u64>,
     machine: Option<String>,
 }
@@ -423,6 +436,7 @@ struct Taker {
 macro_rules! needs {
     ($s:expr, $id:expr) => {
         Needs {
+            id: $id,
             pin: $s.pinned.get($id),
             bound: $s.bound.get($id),
             on: $s.on.get($id),
@@ -431,10 +445,11 @@ macro_rules! needs {
     };
 }
 
-/// What a workload's spec asks of the node that runs it: the determinism
-/// ABI it is pinned to, the effect kinds it binds and the labels it lists,
-/// each if any, and the record level it needs, 0 if none.
+/// What workload `id`'s spec asks of the node that runs it: the
+/// determinism ABI it is pinned to, the effect kinds it binds and the labels
+/// it lists, each if any, and the record level it needs, 0 if none.
 struct Needs<'a> {
+    id: &'a str,
     pin: Option<&'a String>,
     bound: Option<&'a BTreeSet<String>>,
     on: Option<&'a Labels>,
@@ -464,10 +479,11 @@ impl Load {
 impl Taker {
     /// Whether it may run a workload that needs `needs`: its build
     /// implements the pin, its executor performs every kind, it has every
-    /// label and its build reads the level. A node whose facts name no level
-    /// is held back from none: its build is from before facts named one,
-    /// and `felixd run` checks the levels of nodes that are up before it
-    /// writes a spec.
+    /// label and its build reads the level, and it does not leave the
+    /// workload to a node whose build reads more. A node whose facts name no
+    /// level is held back from none: its build is from before facts named
+    /// one, and `felixd run` checks the levels of nodes that are up before
+    /// it writes a spec.
     fn runs(&self, needs: &Needs) -> bool {
         needs.pin.is_none_or(|pin| self.abi.as_ref() == Some(pin))
             && needs
@@ -477,6 +493,7 @@ impl Taker {
                 .on
                 .is_none_or(|on| crate::labels::matches(&self.labels, on))
             && self.reads.is_none_or(|reads| needs.reads <= reads)
+            && !self.leaves.contains(needs.id)
     }
 
     /// Whether, given `load`, it has room for one more workload whose
@@ -594,6 +611,7 @@ impl Scheduler {
                     serves: fact.serves,
                     labels: fact.labels,
                     reads: fact.reads,
+                    leaves: fact.leaves,
                     memory_bytes: fact.resources.memory_bytes,
                     machine: fact.machine,
                 };
@@ -765,6 +783,7 @@ impl Scheduler {
                     serves: h.serves.clone(),
                     labels: h.labels.clone(),
                     reads: h.reads,
+                    leaves: h.leaves.clone(),
                     memory_bytes: h.memory_bytes,
                     machine: h.machine.clone(),
                 };

@@ -59,6 +59,7 @@ fn bound_record(
 fn fact(node: &str) -> NodeFact {
     NodeFact {
         resources: Default::default(),
+        leaves: BTreeSet::new(),
         drained: Default::default(),
         machine: None,
         reads: None,
@@ -484,6 +485,7 @@ fn a_fact_never_exceeds_its_worst_case() {
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
         },
+        leaves: BTreeSet::new(),
         drained: Default::default(),
         machine: Some(crate::node::machine_id("boot")),
         reads: None,
@@ -527,6 +529,7 @@ fn a_fact_listing_what_it_let_go_for_a_drain_stays_within_its_worst_case() {
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
         },
+        leaves: BTreeSet::new(),
         drained: let_go.iter().cloned().collect(),
         machine: Some(crate::node::machine_id("boot")),
         reads: None,
@@ -2186,4 +2189,44 @@ fn a_scheduler_with_no_levelled_specs_snapshots_as_before() {
     assert!(json.contains(r#""reads":{"w":2}"#), "{json}");
     let restored = Scheduler::decode(&f.s.encode()).unwrap();
     assert_eq!(restored, f.s);
+}
+
+#[test]
+fn a_workload_a_node_leaves_to_a_newer_build_moves_to_another_node() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, fact("a"));
+    assert_eq!(f.run(1, "w"), vec![f.assign("w", Some("a"))]);
+    f.fact(2, fact("b"));
+    // a met a record its build does not read on w's streams: w goes to b,
+    // and a is given none of it while it says so.
+    let leaving = NodeFact {
+        leaves: BTreeSet::from(["w".to_owned()]),
+        ..fact("a")
+    };
+    assert_eq!(f.fact(3, leaving.clone()), vec![f.assign("w", Some("b"))]);
+    assert_eq!(f.fact(4, leaving), vec![]);
+    // A workload a leaves is not one it is kept from: v still goes to a,
+    // the least loaded.
+    assert_eq!(f.run(5, "v"), vec![f.assign("v", Some("a"))]);
+    // Both leave w: it is assigned nowhere rather than to one that never
+    // claims it.
+    let b_leaving = NodeFact {
+        leaves: BTreeSet::from(["w".to_owned()]),
+        ..fact("b")
+    };
+    assert_eq!(f.fact(6, b_leaving), vec![f.assign("w", None)]);
+    assert_eq!(f.s.assignments().get("w"), None);
+}
+
+#[test]
+fn a_fact_that_leaves_nothing_reads_as_before() {
+    let json = String::from_utf8(fact("a").encode()).unwrap();
+    assert!(!json.contains("leaves"), "{json}");
+    let leaving = NodeFact {
+        leaves: BTreeSet::from(["w".to_owned()]),
+        ..fact("a")
+    };
+    let json = String::from_utf8(leaving.encode()).unwrap();
+    assert!(json.contains(r#""leaves":["w"]"#), "{json}");
+    assert_eq!(NodeFact::decode(&leaving.encode()).unwrap(), leaving);
 }

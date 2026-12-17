@@ -227,6 +227,10 @@ struct Standing {
     /// output stream. Set after the workload is in `holding` and taken out
     /// before it leaves.
     held_at: std::sync::Mutex<BTreeMap<String, HeldClaim>>,
+    /// The workloads this node met a record on that its build cannot read,
+    /// while a node whose build reads more was up (#65): its facts say it
+    /// leaves them, so the scheduler gives them to another node.
+    leaves: std::sync::Mutex<BTreeSet<String>>,
     /// How many group members this node holds or waits to claim. While any
     /// is, it appends facts whether or not a scheduler is wanted (#271), so
     /// a fence lifts only on a fact that landed.
@@ -268,6 +272,7 @@ impl Standing {
             holding: std::sync::Mutex::new(BTreeSet::new()),
             drained: std::sync::Mutex::new(BTreeSet::new()),
             held_at: std::sync::Mutex::new(BTreeMap::new()),
+            leaves: std::sync::Mutex::new(BTreeSet::new()),
             group_members: watch::channel(0).0,
             blocked: AtomicBool::new(false),
             announce_now: Notify::new(),
@@ -405,6 +410,20 @@ impl Standing {
                 .collect(),
             false => BTreeSet::new(),
         };
+        // Within `max_workloads` with the two above. A workload this node
+        // leaves holds none of its places, so the set can be larger; the
+        // rest are left to the scheduler's next look and to the bound on
+        // how long other nodes wait for an assignee.
+        let room = max_workloads.saturating_sub(holding.len() + drained.len());
+        let leaves: BTreeSet<String> = self
+            .leaves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|id| !holding.contains(*id))
+            .take(room)
+            .cloned()
+            .collect();
         NodeFact {
             node: node_id.to_owned(),
             every_ms: u64::try_from(facts_every.as_millis()).unwrap_or(u64::MAX),
@@ -419,6 +438,7 @@ impl Standing {
             returning,
             reads: Some(node::READS),
             drained,
+            leaves,
             abi: Some(faults::abi()),
             serves: faults::serves(),
             // Set by the caller, which knows the node's labels and resources.
@@ -476,6 +496,25 @@ impl Drop for Holds<'_> {
         }
         let mut holding = self.0.holding.lock().unwrap_or_else(|e| e.into_inner());
         holding.remove(&self.1);
+    }
+}
+
+/// A workload this node leaves to a node whose build reads more, named in
+/// its facts while this lives.
+struct Leaves<'a>(&'a Standing, String);
+
+impl<'a> Leaves<'a> {
+    fn start(standing: &'a Standing, id: &str) -> Leaves<'a> {
+        let mut leaves = standing.leaves.lock().unwrap_or_else(|e| e.into_inner());
+        leaves.insert(id.to_owned());
+        Leaves(standing, id.to_owned())
+    }
+}
+
+impl Drop for Leaves<'_> {
+    fn drop(&mut self) {
+        let mut leaves = self.0.leaves.lock().unwrap_or_else(|e| e.into_inner());
+        leaves.remove(&self.1);
     }
 }
 
@@ -1362,6 +1401,7 @@ async fn own(
             lease::claim(&node.felix, &node.node_id, &id, node.timing, tokens, floor).await;
         node.reach.note(&claimed);
         let mut failed = false;
+        let mut newer = false;
         // A lease it won is in the cache, and named in its facts, before the
         // node can say it is draining.
         let named = matches!(claimed, Ok(Some(_))).then(|| Holds::start(&node.standing, &id));
@@ -1454,6 +1494,12 @@ async fn own(
                         metrics::handoff(Handoff::Lost);
                         backoff = Some(node.after_loss(&mut losses));
                     }
+                    Ended::Newer { reason, ahead } => {
+                        metrics::handoff(Handoff::Newer);
+                        lease::release(&node.felix, &held).await;
+                        tracing::warn!(workload = %id, %reason, ahead = %listed(&ahead), "released: a newer build wrote a record this build does not read, leaving it to a node that reads more");
+                        newer = true;
+                    }
                 }
             }
             Ok(None) => metrics::claim(Claim::Contended),
@@ -1465,6 +1511,13 @@ async fn own(
         }
         drop(slot);
         // Without its slot, so the wait takes none of this node's room.
+        if newer {
+            let _leaves = Leaves::start(&node.standing, &id);
+            if !while_ahead(&node.felix, &id, node.timing.ttl, &mut stop).await {
+                return;
+            }
+            continue;
+        }
         if failed {
             if !while_failed(&node.felix, &id, &spec, &mut stop).await {
                 return;
@@ -1587,6 +1640,56 @@ async fn recorded_end(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Op
     }
     let failed = crate::ps::failure_in(felix, id, spec, &last.payload).await?;
     Ok(failed.map(OnStream::Failed))
+}
+
+/// The nodes that are up and whose build reads above this one's level, as
+/// id and version (#65).
+async fn ahead(felix: &Felix) -> Result<Vec<(String, String)>> {
+    let entries = felix.entries(names::NODES).await?;
+    Ok(node::ahead(
+        entries
+            .iter()
+            .map(|(id, value)| (id.as_str(), value.as_ref())),
+        node::READS,
+    ))
+}
+
+/// The nodes `nodes`, as id and version, for a log line.
+fn listed(nodes: &[(String, String)]) -> String {
+    let named: Vec<String> = nodes
+        .iter()
+        .map(|(node, version)| format!("{node} ({version})"))
+        .collect();
+    named.join(", ")
+}
+
+/// Waits, checking every `every`, while a node whose build reads more than
+/// this one's is up, for the workload `id` this node leaves to such a node.
+/// Returns `false` to stop, `true` once none is: the node then claims the
+/// workload again and ends it as its own build would. A read of `nodes`
+/// that fails counts as one still up.
+async fn while_ahead(
+    felix: &Felix,
+    id: &str,
+    every: Duration,
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(every) => {}
+            _ = stop.wait_for(|stop| *stop) => return false,
+        }
+        match ahead(felix).await {
+            Ok(ahead) if ahead.is_empty() => {
+                tracing::info!(workload = %id, "no node that reads more is up, taking the workload back");
+                return true;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not read nodes to find one that reads more");
+            }
+        }
+    }
 }
 
 /// Waits while the output stream records that the workload failed under
@@ -2052,6 +2155,14 @@ enum Ended {
     Returned {
         offset: u64,
     },
+    /// A record on one of its streams is of a version or kind this build
+    /// does not know, and the nodes `ahead`, as id and version, read more.
+    /// The lease is to be released, and the node leaves the workload to
+    /// them while one is up.
+    Newer {
+        reason: String,
+        ahead: Vec<(String, String)>,
+    },
 }
 
 /// Runs the workload, and records its failure if it fails, while renewing the
@@ -2170,8 +2281,24 @@ async fn run_held(
         // any claim taken after.
         let mut at_epoch = epoch;
         let mut class = ErrorClass::Poison;
+        // A record a newer build may have written is left to a node whose
+        // build reads more while one is up, rather than failed or stopped
+        // for an operator on what that node may run (#65).
+        let outcome = match outcome {
+            Outcome::Newer { reason, otherwise } => match ahead(felix).await {
+                Ok(ahead) if !ahead.is_empty() => return Ended::Newer { reason, ahead },
+                Ok(_) => *otherwise,
+                Err(error) => {
+                    tracing::warn!(workload = %id, error = %format!("{error:#}"), "could not read nodes to find one that reads more");
+                    return Ended::Lost;
+                }
+            },
+            outcome => outcome,
+        };
         let reason = match outcome {
             Outcome::Failed(message) => message,
+            // Taken apart above. One inside another is never made.
+            Outcome::Newer { reason, .. } => reason,
             Outcome::Diverged { reason, divergence } => {
                 let recorded = record_divergence(
                     node,

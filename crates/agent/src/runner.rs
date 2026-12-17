@@ -180,6 +180,14 @@ pub(crate) enum Outcome {
         problem: NeedsOperator,
         recorded: bool,
     },
+    /// A record on one of its streams is of a version or kind this build
+    /// does not know, which a newer build may have written (#65). The
+    /// holder leaves the workload to a node whose build reads more while
+    /// one is up; with none, it ends as `otherwise`.
+    Newer {
+        reason: String,
+        otherwise: Box<Outcome>,
+    },
 }
 
 /// A workload no node of this build can run, through no fault of its
@@ -356,6 +364,44 @@ pub(crate) fn poison(message: impl fmt::Display) -> anyhow::Error {
     Poison(message.to_string()).into()
 }
 
+/// A record of a version or kind this build does not know (#65): a newer
+/// build may have written it, and a node of that build may get past it.
+/// `otherwise` is what it is to this build alone.
+#[derive(Debug)]
+pub(crate) struct Newer {
+    otherwise: anyhow::Error,
+}
+
+impl fmt::Display for Newer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.otherwise)
+    }
+}
+
+impl std::error::Error for Newer {}
+
+#[cfg(test)]
+impl Newer {
+    /// What the record is to this build alone.
+    pub(crate) fn otherwise(&self) -> &anyhow::Error {
+        &self.otherwise
+    }
+}
+
+/// `otherwise`, as an error a node whose build reads more may get past.
+pub(crate) fn newer(otherwise: anyhow::Error) -> anyhow::Error {
+    Newer { otherwise }.into()
+}
+
+/// Whether `error` decoding a record says a newer build may have written
+/// it: its version or kind is one this build does not know.
+pub(crate) fn from_newer(error: &felixd_core::DecodeError) -> bool {
+    matches!(
+        error,
+        felixd_core::DecodeError::UnknownVersion(_) | felixd_core::DecodeError::UnknownKind(_)
+    )
+}
+
 /// The step at `step` trapped in a way that can depend on the host.
 #[derive(Debug)]
 pub(crate) struct HostTrap {
@@ -430,6 +476,7 @@ fn read_error(error: ReadError) -> anyhow::Error {
     match error {
         ReadError::Felix(error) => error,
         ReadError::Bad(message) => poison(message),
+        ReadError::Newer(message) => newer(poison(message)),
     }
 }
 
@@ -469,6 +516,22 @@ pub(crate) async fn run_workload(
             Err(error) if error.is::<SnapshotSkipped>() => continue,
             Err(error) => break error,
         }
+    };
+    outcome(error)
+}
+
+/// What the error that ended a run means for the workload. `Err` is a
+/// problem with Felix.
+fn outcome(error: anyhow::Error) -> Result<Outcome> {
+    let error = match error.downcast::<Newer>() {
+        Ok(Newer { otherwise }) => {
+            let reason = format!("{otherwise:#}");
+            return Ok(Outcome::Newer {
+                reason,
+                otherwise: Box::new(outcome(otherwise)?),
+            });
+        }
+        Err(error) => error,
     };
     if let Some(Superseded(epoch)) = error.downcast_ref::<Superseded>() {
         return Ok(Outcome::Superseded(*epoch));

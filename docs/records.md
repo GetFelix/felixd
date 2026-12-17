@@ -552,7 +552,10 @@ nothing changes, `max_workloads`, `held`, how many workloads it holds, `holding`
 `max_workloads`, left out when empty), and the booleans `draining`, `blocked` (it cannot read
 its drain mark) and `returning` (it drains with `--return`, left out when false), `drained`, while
 `returning`, the ids of the workloads it let go since the mark was set and no longer holds (at
-most `max_workloads` with `holding`, left out when empty), and `relist`, a nonce the node sends after it starts and after each lift of its
+most `max_workloads` with `holding`, left out when empty), `leaves`, the ids of workloads it met
+a record on whose version or kind its build does not know while a node whose build reads more was
+up, which the scheduler gives to other nodes (at most `max_workloads` with `holding` and
+`drained`, left out when empty), and `relist`, a nonce the node sends after it starts and after each lift of its
 drain, while not draining, until it has read the scheduler's answer (left out when 0),
 `assignments`, the next `wl.scheduler.out` offset the node has not read (left out until it has
 read the scheduler's output once; it never goes down within one agent process), and `held_at`, an
@@ -729,6 +732,13 @@ reads it. That covers a node that was down when the spec was written, and a spec
 build newer than every node: a node never ignores a field it does not know because its spec
 needs a level it reads. `reads` needs no level of its own: a build before it ignores it, as it
 ignores the fields the level is for.
+
+A record of a version or kind a build does not know may be from a newer one. A holder that meets
+one on any stream its workload reads releases the lease and leaves the workload while some node
+that is up reads above its level, or has a `nodes` entry of a format it does not know, and names
+the workload in `leaves` in its facts. With no such node up, the record ends the workload as it
+would on a build alone: on an input, a response stream or the merge log it needs an operator, and
+on its own output or snapshot stream it fails as poison.
 
 Admission's module is a workload, not a node, so it says its level in each decision instead. Before
 it publishes a request, `felixd run` reads admission's latest decision and refuses a spec that needs

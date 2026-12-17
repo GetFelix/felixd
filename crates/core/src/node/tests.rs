@@ -260,6 +260,19 @@ fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
         ]
     );
     assert_eq!(behind([("b", old.as_slice())], 0), []);
+    // Ahead of a level: one that says it reads more, or an entry of a newer
+    // format. A garbled entry says nothing of its build.
+    assert_eq!(
+        ahead(entries, READS - 1),
+        [
+            ("c".to_owned(), format!("0.{READS}.0")),
+            ("d".to_owned(), "a newer entry format".to_owned()),
+        ]
+    );
+    assert_eq!(
+        ahead(entries, READS),
+        [("d".to_owned(), "a newer entry format".to_owned())]
+    );
 }
 
 /// What a workload pinned to `abi` that binds `bound` and lists no labels

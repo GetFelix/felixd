@@ -223,3 +223,39 @@ fn a_snapshot_of_another_abi_is_restored_only_with_no_output_after_it() {
     let whole = Snapshot::Whole(pinned_snapshot(None).taken(), Bytes::new());
     assert!(other_abi(&whole, "B", &past).is_none());
 }
+
+#[test]
+fn a_record_a_newer_build_may_have_written_says_what_it_is_otherwise() {
+    let unknown = felixd_core::DecodeError::UnknownKind(99);
+    assert!(from_newer(&unknown));
+    assert!(from_newer(&felixd_core::DecodeError::UnknownVersion(9)));
+    assert!(!from_newer(&felixd_core::DecodeError::Json("x".into())));
+    // Of its own output or a snapshot: poison to this build alone.
+    let error = newer(poison("output at wl.w.out:4: unknown record kind 99")).context("resuming");
+    assert_eq!(
+        outcome(error).unwrap(),
+        Outcome::Newer {
+            reason: "output at wl.w.out:4: unknown record kind 99".to_owned(),
+            otherwise: Box::new(Outcome::Failed(
+                "output at wl.w.out:4: unknown record kind 99".to_owned()
+            )),
+        }
+    );
+    // Of an input: an operator's to this build alone.
+    let problem = NeedsOperator::new(OperatorReason::InputUnreadable, "input 3 on s");
+    let Outcome::Newer { otherwise, .. } = outcome(newer(problem.clone().into())).unwrap() else {
+        panic!("not newer");
+    };
+    assert_eq!(
+        *otherwise,
+        Outcome::NeedsOperator {
+            problem,
+            recorded: false,
+        }
+    );
+    // Anything else is as before.
+    assert_eq!(
+        outcome(poison("bad")).unwrap(),
+        Outcome::Failed("bad".to_owned())
+    );
+}
