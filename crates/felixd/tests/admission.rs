@@ -263,6 +263,7 @@ async fn a_spec_written_around_admission_never_runs() {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        reads: 0,
         abi: None,
         record: None,
     };

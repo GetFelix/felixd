@@ -1,19 +1,23 @@
 //! Record levels (#65): a node says in `nodes` which record level its build
-//! reads, and `felixd run` refuses a spec that needs a level a node that is
-//! up reads below. An entry written by the test plays a node from before
-//! levels.
+//! reads, `felixd run` refuses a spec that needs a level a node that is up
+//! reads below, and a spec says the level it needs, so a node that reads
+//! less leaves it. An entry written by the test plays a node from before
+//! levels, and a spec record written by the test one from a newer build.
 //!
 //! Needs a Felix broker; see `common`.
 
 mod common;
 
+use std::process::Stdio;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{INPUT, eventually, test_felix};
+use common::{INPUT, LEASE_TTL, TestFelix, eventually, test_felix};
+use felix_client::ConditionalWrite;
 use felixd_agent::executor;
 use felixd_core::names;
 use felixd_core::node::{NodeInfo, READS};
+use felixd_core::spec::{SpecRecord, WorkloadSpec};
 
 const SOON: Duration = Duration::from_secs(90);
 
@@ -105,6 +109,84 @@ async fn a_node_one_level_behind_holds_back_only_node_labels() {
     );
     t.felix.cache_delete(names::NODES, "old").await.unwrap();
     assert!(t.run("placed", &module, INPUT, &on).success());
+}
+
+/// Writes `spec` for `id` as a newer build would: a spec record, then the
+/// `workloads` cache value naming it.
+async fn write_spec(t: &TestFelix, id: &str, mut spec: WorkloadSpec) {
+    spec.record = None;
+    let payload = SpecRecord::new(id, spec.clone()).encode();
+    let offset = loop {
+        let tail = t.felix.tail(names::SPECS).await.unwrap();
+        let sent = t
+            .felix
+            .publish_if(names::SPECS, vec![payload.clone()], tail);
+        if let ConditionalWrite::Written { offset } = sent.await.unwrap() {
+            break offset;
+        }
+    };
+    spec.record = Some(offset);
+    t.felix
+        .cache_put(names::WORKLOADS, id, Bytes::from(spec.encode()))
+        .await
+        .unwrap();
+}
+
+/// The node holding `id`'s lease once it has its epoch.
+async fn holder(t: &TestFelix, id: &str) -> Option<String> {
+    t.lease(id)
+        .await
+        .filter(|(lease, _)| lease.epoch > 0)
+        .map(|(lease, _)| lease.owner)
+}
+
+/// A spec from a newer build, which says it needs a level this build does
+/// not read, is left by every node of this build, and `felixd ps` says why;
+/// back at a level it reads, it runs again.
+#[tokio::test]
+async fn a_node_leaves_a_spec_that_needs_a_level_its_build_does_not_read() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let _n = t.start_node_with_args("n", "", LEASE_TTL, &["--label", "zone=a"]);
+    t.submit_as("w", "counter", &["--on", "zone=a"]).await;
+    // `felixd run` wrote the level labels need.
+    let spec = t.spec_of("w").await;
+    assert_eq!(spec.reads, 2);
+    eventually("w to be held by n", SOON, || async {
+        (holder(&t, "w").await.as_deref() == Some("n")).then_some(())
+    })
+    .await;
+
+    let mut ahead = spec.clone();
+    ahead.reads = READS + 1;
+    write_spec(&t, "w", ahead).await;
+    eventually("w to be released", SOON, || async {
+        holder(&t, "w").await.is_none().then_some(())
+    })
+    .await;
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, "w").await, None, "n never claims it again");
+    let out = t
+        .felixd(&["ps", "--id", "w"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        printed.contains(&format!(
+            "w: its spec needs record level {}, which no node that is up reads",
+            READS + 1
+        )),
+        "{printed}"
+    );
+
+    write_spec(&t, "w", spec).await;
+    eventually("w to be held by n again", SOON, || async {
+        (holder(&t, "w").await.as_deref() == Some("n")).then_some(())
+    })
+    .await;
 }
 
 /// A node of the build before renderings holds back a spec that renders its

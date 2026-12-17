@@ -12,6 +12,7 @@ use super::render;
 fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
     Workload {
         on: Default::default(),
+        reads: 0,
         max_memory: None,
         id: id.into(),
         state: Some(state),
@@ -728,6 +729,33 @@ fn a_workload_placed_on_labels_says_whether_a_node_up_has_them() {
         "{printed}"
     );
     assert!(!printed.contains("free: placed"), "{printed}");
+}
+
+#[test]
+fn a_workload_whose_spec_needs_a_level_no_node_up_reads_says_so() {
+    let mut read = workload("read", State::Running, Some(Lease::held("n", 1)));
+    read.reads = felixd_core::node::READS;
+    let mut ahead = workload("ahead", State::Waiting, None);
+    ahead.reads = felixd_core::node::READS + 1;
+    // A node that is down counts for nothing, whatever it reads.
+    let mut down = node("down", true, false, 0);
+    down.up = false;
+    down.info.as_mut().unwrap().reads = felixd_core::node::READS + 1;
+    let report = Report {
+        workloads: vec![read, ahead],
+        nodes: vec![node("n", true, false, 1), down],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains(&format!(
+            "ahead: its spec needs record level {}, which no node that is up reads\n",
+            felixd_core::node::READS + 1
+        )),
+        "{printed}"
+    );
+    assert!(!printed.contains("read: its spec"), "{printed}");
 }
 
 #[test]

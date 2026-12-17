@@ -151,6 +151,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
         resources: Default::default(),
         drained: Default::default(),
         machine: None,
+        reads: None,
         labels: Default::default(),
         abi: None,
         serves: Default::default(),
@@ -185,6 +186,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
             failure: None,
             effects: Default::default(),
             skips: Default::default(),
+            reads: 0,
             abi: None,
             record: None,
         };

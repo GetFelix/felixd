@@ -24,6 +24,7 @@ fn spec() -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        reads: 0,
         abi: None,
         record: None,
     }
@@ -680,4 +681,28 @@ fn a_group_says_its_spread_only_when_it_has_one() {
     let old: Group = serde_json::from_value(plain).unwrap();
     assert_eq!(old.spread, None);
     assert_eq!(serde_json::from_value::<Group>(json).unwrap(), spread);
+}
+
+#[test]
+fn a_spec_says_the_level_it_needs_and_only_a_node_that_reads_it_runs_it() {
+    let mut plain = spec();
+    plain.say_reads();
+    assert_eq!(plain.reads, 0);
+    assert!(plain.read_by(0));
+    assert!(!serde_json::to_string(&plain).unwrap().contains("reads"));
+    let mut on = spec();
+    on.on.insert("zone".into(), "a".into());
+    on.say_reads();
+    assert_eq!(on.reads, 2);
+    assert!(on.read_by(2) && on.read_by(3));
+    assert!(!on.read_by(1));
+    let json = serde_json::to_string(&on).unwrap();
+    assert!(json.contains(r#""reads":2"#), "{json}");
+    // Saying it again follows the fields, not what was said before.
+    on.on.clear();
+    on.say_reads();
+    assert_eq!(on.reads, 0);
+    // A spec from a build before the field needs none.
+    let old: WorkloadSpec = serde_json::from_str(&serde_json::to_string(&spec()).unwrap()).unwrap();
+    assert_eq!(old.reads, 0);
 }

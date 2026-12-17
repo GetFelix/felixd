@@ -172,6 +172,18 @@ pub(crate) fn render(report: &Report) -> String {
                 )
             });
         }
+        // A node up whose build reads a lower level never claims it (#65).
+        if w.reads > 0
+            && !report
+                .nodes
+                .iter()
+                .any(|n| n.up && n.info.as_ref().is_some_and(|info| info.reads >= w.reads))
+        {
+            details.push(format!(
+                "{}: its spec needs record level {}, which no node that is up reads",
+                w.id, w.reads
+            ));
+        }
         if let Some(cap) = w.max_memory {
             // The scheduler gives it no node it would not fit in, and a node
             // that says no memory is limited by count alone (#100).

@@ -669,6 +669,10 @@ pub async fn request(
     replication_factor: u32,
     within: Duration,
 ) -> Result<Submitted> {
+    // The spec says the level it needs, so a node that reads a lower one
+    // leaves it (#65).
+    let mut spec = spec;
+    spec.say_reads();
     let decisions = names::output_stream(names::ADMISSION);
     // Read before the request is published, so its decision and record are
     // after both.
@@ -847,6 +851,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        reads: 0,
         abi: None,
         on: Default::default(),
         render: false,

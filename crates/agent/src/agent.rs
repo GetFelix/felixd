@@ -417,6 +417,7 @@ impl Standing {
             assignments: None,
             held_at,
             returning,
+            reads: Some(node::READS),
             drained,
             abi: Some(faults::abi()),
             serves: faults::serves(),
@@ -1174,6 +1175,22 @@ fn apply(
             );
         }
         placed
+    });
+    // Nor one whose spec needs a record level its build does not read: it
+    // would ignore what the spec asks for, or refuse records the workload
+    // writes (#65).
+    let wanted = wanted.filter(|spec| {
+        let read = spec.read_by(node::READS);
+        if !read {
+            tracing::info!(
+                workload = %id,
+                needs = spec.reads,
+                reads = node::READS,
+                "leaving a workload whose spec needs a record level this build does not read \
+                 to nodes that read it"
+            );
+        }
+        read
     });
     if let Some(task) = tasks.get(&id) {
         // A changed spec restarts the task, which resumes under it.

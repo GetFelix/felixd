@@ -265,11 +265,13 @@ pub async fn submit(settings: &Settings, submission: Submission) -> Result<Strin
         failure: None,
         effects: resolved.effects,
         skips,
+        reads: 0,
         abi: resolved.abi,
         on: resolved.on,
         render: resolved.render,
         record: None,
     };
+    spec.say_reads();
     ready_for(&felix, &submission.id, &spec).await?;
     // A new workload has nothing to conflict with, and its streams, just
     // created, may refuse reads until their leader has committed.

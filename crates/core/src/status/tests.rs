@@ -20,6 +20,7 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         failure: None,
         effects: Default::default(),
         skips: Default::default(),
+        reads: 0,
         abi: None,
         record,
     }

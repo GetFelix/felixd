@@ -49,6 +49,7 @@ fn bound_record(
         failure: None,
         effects,
         skips: Default::default(),
+        reads: 0,
         abi: abi.map(str::to_owned),
         record: None,
     };
@@ -60,6 +61,7 @@ fn fact(node: &str) -> NodeFact {
         resources: Default::default(),
         drained: Default::default(),
         machine: None,
+        reads: None,
         labels: Default::default(),
         abi: None,
         node: node.into(),
@@ -484,6 +486,7 @@ fn a_fact_never_exceeds_its_worst_case() {
         },
         drained: Default::default(),
         machine: Some(crate::node::machine_id("boot")),
+        reads: None,
         labels: labels.clone(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),
@@ -526,6 +529,7 @@ fn a_fact_listing_what_it_let_go_for_a_drain_stays_within_its_worst_case() {
         },
         drained: let_go.iter().cloned().collect(),
         machine: Some(crate::node::machine_id("boot")),
+        reads: None,
         labels: Labels::new(),
         abi: Some("x".repeat(crate::spec::MAX_ABI_LEN)),
         node: "node-with-a-long-name".into(),
@@ -1051,6 +1055,7 @@ fn a_fact_from_before_the_new_fields_reads_as_not_known() {
     let fact = NodeFact::decode(old).unwrap();
     assert_eq!(fact.assignments, None);
     assert!(fact.held_at.is_empty());
+    assert_eq!(fact.reads, None);
     assert_eq!(fact, holding("a", &["w1"]));
 }
 
@@ -2102,4 +2107,83 @@ fn a_node_without_the_spread_label_shares_no_value() {
     f.run_in(1, "x", &g);
     let out = f.run_in(2, "y", &g);
     assert_eq!(out, vec![f.group("g", &[("x", "a"), ("y", "c")])]);
+}
+
+/// A fact of `node` whose build reads record level `reads`, or names none.
+fn reading(node: &str, reads: Option<u32>) -> NodeFact {
+    NodeFact {
+        reads,
+        ..fact(node)
+    }
+}
+
+impl Feed {
+    /// A running spec for `id` that says it needs record level `reads`.
+    fn level(&mut self, at: u64, id: &str, reads: u32) -> Vec<Record> {
+        let mut record = SpecRecord::decode(&spec_record(id, WorkloadState::Running)).unwrap();
+        record.spec.reads = reads;
+        self.specs += 1;
+        self.s
+            .step(names::SPECS, self.specs - 1, at, &record.encode())
+            .unwrap()
+    }
+}
+
+/// Node `a` reads level 2, `b` level 3 and `c` is from a build whose facts
+/// name no level, all heard at time 0.
+fn levelled() -> Feed {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, reading("a", Some(2)));
+    f.fact(0, reading("b", Some(3)));
+    f.fact(0, reading("c", None));
+    f
+}
+
+#[test]
+fn a_spec_that_needs_a_level_goes_only_to_a_node_that_reads_it() {
+    let mut f = levelled();
+    // a reads 2 and is least loaded.
+    assert_eq!(f.level(1, "w1", 2), vec![f.assign("w1", Some("a"))]);
+    // Level 3 is past a, and b is least loaded of the rest.
+    assert_eq!(f.level(2, "w2", 3), vec![f.assign("w2", Some("b"))]);
+    // A node that names no level is held back from none: b and c each
+    // hold one now, and c sorts after b.
+    assert_eq!(f.level(3, "w3", 3), vec![f.assign("w3", Some("c"))]);
+    assert_eq!(f.level(4, "w4", 3), vec![f.assign("w4", Some("b"))]);
+    assert_eq!(f.level(5, "w5", 3), vec![f.assign("w5", Some("c"))]);
+    // b and c are full, and a, which has room, reads below it.
+    assert_eq!(f.level(6, "w6", 3), vec![f.progress()]);
+    // No level goes anywhere.
+    assert_eq!(f.run(7, "w7"), vec![f.assign("w7", Some("a"))]);
+}
+
+#[test]
+fn a_spec_that_comes_to_need_a_higher_level_moves_off_a_node_that_reads_less() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, reading("a", Some(2)));
+    assert_eq!(f.level(1, "w", 2), vec![f.assign("w", Some("a"))]);
+    // Past every node that is heard: assigned nowhere rather than to one
+    // that never claims it.
+    assert_eq!(f.level(2, "w", 3), vec![f.assign("w", None)]);
+    // a comes back upgraded and gets it.
+    assert_eq!(
+        f.fact(3, reading("a", Some(3))),
+        vec![f.assign("w", Some("a"))]
+    );
+    // A level dropped by a stop is forgotten.
+    f.spec(4, "w", WorkloadState::Stopped);
+    assert!(f.s.reads.is_empty());
+}
+
+#[test]
+fn a_scheduler_with_no_levelled_specs_snapshots_as_before() {
+    let mut f = levelled();
+    f.run(1, "w");
+    let json = String::from_utf8(f.s.encode()).unwrap();
+    assert!(!json.contains(r#""reads":{"#), "{json}");
+    f.level(2, "w", 2);
+    let json = String::from_utf8(f.s.encode()).unwrap();
+    assert!(json.contains(r#""reads":{"w":2}"#), "{json}");
+    let restored = Scheduler::decode(&f.s.encode()).unwrap();
+    assert_eq!(restored, f.s);
 }

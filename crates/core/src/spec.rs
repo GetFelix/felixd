@@ -84,6 +84,14 @@ pub struct WorkloadSpec {
     /// history: once recorded it is never dropped.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub skips: BTreeSet<u64>,
+    /// The record level a node needs to run the workload as this spec says
+    /// (#65): [`WorkloadSpec::reads_needed`] when it was submitted, 0 for
+    /// none. A node whose build reads a lower one leaves the workload, and
+    /// the scheduler gives it only to nodes that read it, so a field this
+    /// build does not know is never ignored. A build before the field
+    /// ignores it, as it ignores the fields that need the level.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reads: u32,
     /// The determinism ABI the workload is pinned to (#62), as a build names
     /// its own: only a node whose build implements it claims the workload,
     /// and the scheduler assigns it only to such a node. Unset runs on any
@@ -301,6 +309,18 @@ impl WorkloadSpec {
             .into_iter()
             .zip(present)
             .find_map(|((level, field), present)| present.then_some((level, field)))
+    }
+
+    /// Sets [`WorkloadSpec::reads`] to the level this spec needs, so a
+    /// node that reads a lower one leaves it.
+    pub fn say_reads(&mut self) {
+        self.reads = self.reads_needed().map_or(0, |(level, _)| level);
+    }
+
+    /// Whether a node whose build reads record level `reads` may run the
+    /// workload: the spec needs no higher one (#65).
+    pub fn read_by(&self, reads: u32) -> bool {
+        self.reads <= reads
     }
 
     /// Whether the workload steps more than one stream, and so has a merge
@@ -757,3 +777,7 @@ impl History {
 
 #[cfg(test)]
 mod tests;
+
+fn is_zero(level: &u32) -> bool {
+    *level == 0
+}
