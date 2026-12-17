@@ -89,6 +89,20 @@ pub async fn ensure_cache(settings: &Settings, cache: &str, kind: StreamKind) ->
     .await
 }
 
+/// Whether the namespace has `cache`, asked of the control plane, which
+/// answers not found for a cache, or a namespace, it has never created. A
+/// broker answers a read of a cache it has not synced the same way, so it
+/// cannot rule one out. A reply that is neither is an error.
+pub async fn cache_exists(settings: &Settings, cache: &str) -> Result<bool> {
+    let path = format!("namespaces/{}/caches/{cache}", settings.namespace);
+    let (status, text) = call(settings, "GET", &path, None).await?;
+    match status {
+        200 => Ok(true),
+        404 => Ok(false),
+        _ => bail!("looking for {path} failed with HTTP {status}: {text}"),
+    }
+}
+
 /// Writes every rule of [`grants::policies`] the control plane does not hold,
 /// and the node's [`grants::trim_policies`] and
 /// [`grants::wide_publish_policies`] when `extras` asks, so running it again

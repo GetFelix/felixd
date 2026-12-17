@@ -16,7 +16,7 @@ use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
 use felixd_agent::replay::{Target, diff, other_abi_note, replay};
 use felixd_agent::settings::TokenSource;
-use felixd_agent::submit::{Named, Submission, submit};
+use felixd_agent::submit::{Named, Submission, plan, submit};
 use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
 use felixd_core::placement::{self, FirstClaimWins};
@@ -442,6 +442,13 @@ enum Command {
         /// in seconds, where admission runs.
         #[arg(long, default_value_t = 60)]
         wait_secs: u64,
+        /// Make every check the run makes and print the spec it would write,
+        /// as JSON, writing nothing: no stream, module, dead letter or spec
+        /// record. Exits with an error where the run would refuse. A new
+        /// workload where admission runs is decided by admission, which a
+        /// dry run does not ask; it prints the spec it would request.
+        #[arg(long)]
+        dry_run: bool,
         /// Replace the module of the existing workload `--id` with this one
         /// from this input on. Earlier inputs keep their old module, so the
         /// outputs on the stream stay reproducible. Settings not given keep
@@ -779,6 +786,7 @@ async fn felixd() -> Result<()> {
             render,
             replication_factor,
             wait_secs,
+            dry_run,
             upgrade_at,
             skips,
             module,
@@ -856,6 +864,14 @@ async fn felixd() -> Result<()> {
                     spec.abi = settings.abi;
                     spec.on = settings.on;
                     spec.render = settings.render;
+                    if dry_run {
+                        eprintln!(
+                            "workload {id}: a dry run; admission decides a new workload, and \
+                             nothing was sent to it"
+                        );
+                        println!("{}", String::from_utf8_lossy(&spec.encode()));
+                        return Ok(());
+                    }
                     let within = Duration::from_secs(wait_secs);
                     let submitted =
                         admission::request(&felix, &id, bytes, spec, replication_factor, within)
@@ -873,6 +889,12 @@ async fn felixd() -> Result<()> {
             submission.replication_factor = replication_factor;
             submission.upgrade_at = upgrade_at;
             submission.skips = skips.iter().copied().collect();
+            if dry_run {
+                let spec = plan(&settings, submission).await?;
+                eprintln!("workload {id}: a dry run; every check passed and nothing was written");
+                println!("{}", String::from_utf8_lossy(&spec.encode()));
+                return Ok(());
+            }
             let hash = submit(&settings, submission).await?;
             match upgrade_at {
                 Some(at) => println!("workload {id} runs module {hash} from input {at}"),

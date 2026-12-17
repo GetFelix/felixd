@@ -11,7 +11,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use common::{ID, INPUT, eventually, test_felix};
-use felixd_core::{output, snapshot};
+use felixd_core::spec::WorkloadSpec;
+use felixd_core::{names, output, snapshot};
 
 fn count(i: u64) -> Vec<u8> {
     i.to_be_bytes().to_vec()
@@ -206,4 +207,81 @@ async fn snapshot_from(t: &common::TestFelix, at: u64) {
         },
     )
     .await;
+}
+
+/// What `felixd run --dry-run` for `module` as workload `ID` printed, with
+/// `args`: whether it succeeded, stdout and stderr.
+fn dry_run(t: &common::TestFelix, module: &[u8], args: &[&str]) -> (bool, String, String) {
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.wasm", felixd_core::module::hash(module)));
+    std::fs::write(&path, module).unwrap();
+    let out = t
+        .felixd(&["run", "--id", ID, "--input", INPUT, "--dry-run"])
+        .args(["--replication-factor", "1"])
+        .args(args)
+        .arg(&path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_checks_an_upgrade_and_writes_nothing() {
+    let Some(t) = test_felix().await else { return };
+    let counter = felixd_testkit::workload("counter");
+    // A new workload: the spec it would get, and no spec written.
+    let (ok, printed, said) = dry_run(&t, &counter, &["--snapshot-every", "5"]);
+    assert!(ok, "{said}");
+    let planned = WorkloadSpec::decode(printed.as_bytes()).unwrap();
+    assert_eq!(planned.module, felixd_core::module::hash(&counter));
+    assert_eq!(planned.snapshot_every, 5);
+    assert!(said.contains("nothing was written"), "{said}");
+    assert_eq!(
+        t.felix.cache_get(names::WORKLOADS, ID).await.ok().flatten(),
+        None
+    );
+
+    t.submit("counter", &["--snapshot-every", "5"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    assert_eq!(written(&t, 5).await, totals(5, 20));
+    let before = t.spec().await;
+    let specs = t.read_all(names::SPECS).await.len();
+
+    // An upgrade behind what has run is refused as the run would refuse it.
+    let changed = felixd_testkit::workload_with("counter", &["changed"]);
+    let (ok, printed, said) = dry_run(&t, &changed, &["--upgrade-at", &(i0 + 2).to_string()]);
+    assert!(!ok);
+    assert_eq!(printed, "");
+    assert!(said.contains("choose a later input"), "{said}");
+
+    // One ahead passes and prints the upgrade, and changes nothing.
+    let (ok, printed, said) = dry_run(&t, &changed, &["--upgrade-at", &(i0 + 20).to_string()]);
+    assert!(ok, "{said}");
+    let planned = WorkloadSpec::decode(printed.as_bytes()).unwrap();
+    assert_eq!(planned.upgrades.len(), 1);
+    assert_eq!(planned.upgrades[0].at, i0 + 20);
+    assert_eq!(
+        planned.upgrades[0].module,
+        felixd_core::module::hash(&changed)
+    );
+    assert_eq!(planned.snapshot_every, 5);
+    assert_eq!(t.spec().await, before);
+    assert_eq!(t.read_all(names::SPECS).await.len(), specs);
+    assert_eq!(
+        t.felix
+            .cache_get(names::MODULES, &felixd_core::module::hash(&changed))
+            .await
+            .ok()
+            .flatten(),
+        None
+    );
 }
