@@ -756,3 +756,49 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
     assert!(!switched.runs_at(10, a));
     assert_eq!(switched.pins(), None);
 }
+
+#[test]
+fn a_replay_names_the_inputs_that_ran_under_another_abi() {
+    let (a, b, c) = (
+        "felixd-1/wasmtime-50.0.0/x86_64",
+        "felixd-2/wasmtime-50.0.0/x86_64",
+        "felixd-3/wasmtime-50.0.0/x86_64",
+    );
+    let mut switched = spec();
+    switched.abi = Some(a.to_owned());
+    switched.upgrades = vec![
+        Upgrade {
+            at: 10,
+            module: switched.module.clone(),
+            abi: Some(b.to_owned()),
+        },
+        // A module upgrade inside B's range does not split it.
+        Upgrade {
+            at: 20,
+            module: "cd".repeat(32),
+            abi: None,
+        },
+        Upgrade {
+            at: 30,
+            module: "cd".repeat(32),
+            abi: Some(c.to_owned()),
+        },
+    ];
+    // Under B: A's inputs and C's are the others.
+    assert_eq!(
+        switched.other_abis(0, 40, b),
+        vec![(0..10, a.to_owned()), (30..40, c.to_owned())]
+    );
+    // Under A, B's range runs through the module upgrade.
+    assert_eq!(
+        switched.other_abis(5, 35, a),
+        vec![(10..30, b.to_owned()), (30..35, c.to_owned())]
+    );
+    // A range inside one ABI's inputs, or empty, names at most that one.
+    assert_eq!(switched.other_abis(12, 18, b), vec![]);
+    assert_eq!(switched.other_abis(12, 18, a), vec![(12..18, b.to_owned())]);
+    assert_eq!(switched.other_abis(7, 7, b), vec![]);
+    // An unpinned workload runs anywhere until its switch.
+    switched.abi = None;
+    assert_eq!(switched.other_abis(0, 15, a), vec![(10..15, b.to_owned())]);
+}

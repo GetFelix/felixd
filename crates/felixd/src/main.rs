@@ -14,7 +14,7 @@ use felixd_agent::agent::AgentConfig;
 use felixd_agent::check::{Origin, check};
 use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
-use felixd_agent::replay::{Target, diff, replay};
+use felixd_agent::replay::{Target, diff, other_abi_note, replay};
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, submit};
 use felixd_core::grants::Extras;
@@ -579,6 +579,9 @@ async fn felixd() -> Result<()> {
             let reports = check(&connection.settings()?, &ids, complete, upstream, origin).await?;
             let mut found = false;
             for report in &reports {
+                for (range, abi) in &report.other_abis {
+                    eprintln!("{}: {}", report.output, other_abi_note(range, abi));
+                }
                 if report.findings.is_empty() {
                     let after = report.from_snapshot.map_or(String::new(), |input| {
                         format!(", checked after the snapshot of input {input}")
@@ -714,6 +717,9 @@ async fn felixd() -> Result<()> {
             let settings = connection.settings()?;
             let replayed = replay(&settings, &id, to, module.as_deref(), from_start).await?;
             eprintln!("started from {}", replayed.start);
+            for (range, abi) in &replayed.other_abis {
+                eprintln!("{}", other_abi_note(range, abi));
+            }
             eprintln!(
                 "ran {} more of the inputs below {}",
                 replayed.steps, replayed.end
@@ -734,6 +740,9 @@ async fn felixd() -> Result<()> {
             let settings = connection.settings()?;
             let diffed = diff(&settings, &id, from, to, module.as_deref(), all, from_start).await?;
             eprintln!("started from {}", diffed.start);
+            for (range, abi) in &diffed.other_abis {
+                eprintln!("{}", other_abi_note(range, abi));
+            }
             if let Some(divergence) = diffed.divergence {
                 println!("first divergence at {divergence}");
                 for divergence in diffed.more {

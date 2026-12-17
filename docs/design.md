@@ -2016,7 +2016,10 @@ failovers. Three rules hold that:
   it, as above. An upgrade's `abi` needs record level 4. As with a module
   upgrade, an output an owner of the spec before writes past N is replayed
   under B. `felixd check` and `felixd replay` run every input under the
-  build they are, since runtimes are not kept per ABI yet. Not built: pinning
+  build they are, since runtimes are not kept per ABI yet, and say so: each
+  names on stderr the ranges of the inputs it ran that ran under another ABI,
+  from the pin and the switches in the spec, so a check that passes there is
+  not taken for an exact replay. Not built: pinning
   by default, and taking the instruction set out of the identifier. The `cross-isa` CI jobs already replay the same inputs on x86_64
   and aarch64 and match ([Lessons from
   Barrelfish](#lessons-from-barrelfish)), but they leave out stack depth,

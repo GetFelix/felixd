@@ -88,8 +88,9 @@ has no ABI.
   exists. If none is left, the workload waits on an operator.
 - **Replay and check across a switch** need A's runtime for the inputs below N.
   Until runtimes are kept per ABI (design.md, History without recomputation), `felixd replay` and
-  `felixd check` would say that the range below the switch ran under another
-  ABI and is replayed under this one, rather than claim an exact replay.
+  `felixd check` say that the range below the switch ran under another
+  ABI and is replayed under this one, rather than claim an exact replay
+  (built).
 - **Pinning by default** (every new spec pinned to the ABI of the node that
   admitted it) would put every workload under these rules, so it should wait
   until the switch is built.

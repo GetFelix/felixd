@@ -3,6 +3,7 @@
 //! the record it came from, plus the state an owner writes.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -308,6 +309,36 @@ impl WorkloadSpec {
             .filter(|u| u.at <= offset)
             .find_map(|u| u.abi.as_deref())
             .or(self.abi.as_deref())
+    }
+
+    /// The ranges of the inputs in `from..end` that run under a determinism
+    /// ABI other than `own`, each with that ABI, in order (#62). A build
+    /// that replays them runs them under its own, so a replay of these
+    /// ranges is not the exact one their owners ran.
+    pub fn other_abis(&self, from: u64, end: u64, own: &str) -> Vec<(Range<u64>, String)> {
+        let mut bounds: Vec<u64> = self
+            .upgrades
+            .iter()
+            .filter(|u| u.abi.is_some() && u.at > from && u.at < end)
+            .map(|u| u.at)
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut ranges: Vec<(Range<u64>, String)> = Vec::new();
+        let mut start = from;
+        for stop in bounds.into_iter().chain([end]) {
+            if start >= stop {
+                continue;
+            }
+            if let Some(abi) = self.abi_at(start).filter(|abi| *abi != own) {
+                match ranges.last_mut() {
+                    Some((range, last)) if range.end == start && last == abi => range.end = stop,
+                    _ => ranges.push((start..stop, abi.to_owned())),
+                }
+            }
+            start = stop;
+        }
+        ranges
     }
 
     /// Whether a build that implements `abi` may run input `offset`: it

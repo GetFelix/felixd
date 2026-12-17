@@ -5,6 +5,7 @@
 //! snapshot when it declares it can read it.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use anyhow::{Context, Result, anyhow, bail};
 use felixd_core::check::Produced;
@@ -17,6 +18,7 @@ use felixd_core::spec::{RunsUnder, WorkloadSpec};
 use felixd_runtime::{Runtime, Workload};
 
 use crate::check::{judged, module_bytes, read_held};
+use crate::faults;
 use crate::felix::{Felix, Trimmed};
 use crate::input::{self, Feed};
 use crate::settings::Settings;
@@ -46,6 +48,9 @@ pub struct Replayed {
     pub steps: u64,
     /// What the workload's `inspect` returned.
     pub state: String,
+    /// The inputs it ran that ran under another determinism ABI than this
+    /// build's, each with that ABI ([`WorkloadSpec::other_abis`]).
+    pub other_abis: Vec<(Range<u64>, String)>,
 }
 
 /// What a diff compared, and the first divergence it found.
@@ -61,6 +66,22 @@ pub struct Diffed {
     pub divergence: Option<Divergence>,
     /// With `all`, every divergence after the first.
     pub more: Vec<Divergence>,
+    /// The inputs it ran that ran under another determinism ABI than this
+    /// build's, each with that ABI ([`WorkloadSpec::other_abis`]).
+    pub other_abis: Vec<(Range<u64>, String)>,
+}
+
+/// What to say of inputs `range`, which ran under determinism ABI `abi`
+/// and were replayed under this build's (#62): runtimes are not kept per
+/// ABI yet, so the replay is not the exact one their owner ran.
+pub fn other_abi_note(range: &Range<u64>, abi: &str) -> String {
+    format!(
+        "inputs {} below {} ran under determinism ABI {abi}; replayed under this build's {}, \
+         not as they ran",
+        range.start,
+        range.end,
+        faults::abi()
+    )
 }
 
 #[cfg(test)]
@@ -90,6 +111,7 @@ pub async fn replay(
     let (mut workload, start, kept, mut upgrades) =
         start(&felix, id, &spec, module, end, from_start).await?;
     let mut steps = 0;
+    let other_abis = spec.other_abis(replay::first_input(start.snapshot()), end, &faults::abi());
     run_inputs(
         &mut feed,
         (&mut workload, &mut upgrades),
@@ -110,6 +132,7 @@ pub async fn replay(
         start,
         steps,
         state,
+        other_abis,
     })
 }
 
@@ -165,6 +188,8 @@ pub async fn diff(
     let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
     let (mut workload, start, kept, mut upgrades) =
         start(&felix, id, &judged_spec, module, from, from_start).await?;
+    let other_abis =
+        judged_spec.other_abis(replay::first_input(start.snapshot()), end, &faults::abi());
     let mut matched = 0;
     let mut found_all = Vec::new();
     let first = run_inputs(
@@ -199,6 +224,7 @@ pub async fn diff(
         matched,
         divergence: found_all.next(),
         more: found_all.collect(),
+        other_abis,
     })
 }
 
