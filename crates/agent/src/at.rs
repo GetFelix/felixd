@@ -1,11 +1,15 @@
 //! What `felixd at` does: reads a workload's state as of a snapshot from the
 //! rendering written beside it (#76), without the module or a runtime.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use felixd_core::names;
+use felixd_core::replay;
 use felixd_core::snapshot::{self, Record};
+use felixd_core::spec::WorkloadSpec;
 
 use crate::felix::Felix;
+use crate::input::Feed;
+use crate::replay::Target;
 use crate::settings::Settings;
 
 /// A snapshot's state as the workload's `inspect` rendered it.
@@ -88,11 +92,45 @@ impl Finder {
     }
 }
 
-/// The state of workload `id` as of its latest snapshot of input `at` or
-/// below, or its latest snapshot, as rendered beside it.
-pub async fn rendering(settings: &Settings, id: &str, at: Option<u64>) -> Result<Rendered> {
+/// The last input a state as of a time includes, from what
+/// `offset_for_time` answered for it: the input before the first one
+/// appended at or after the time, or the last of all when none is that
+/// recent. `None` when no input was appended before the time.
+fn last_input_before(first_at_or_after: Option<u64>, input_tail: u64) -> Option<u64> {
+    replay::end_for_time(first_at_or_after, input_tail).checked_sub(1)
+}
+
+/// The last input the state `to` asks for includes: the input itself for
+/// an offset; for a time, the last one appended before it, on the stream
+/// whose offsets number the steps, the one input or the merge log. As a
+/// replay to the same time reads them.
+async fn last_input(felix: &Felix, id: &str, to: Target) -> Result<u64> {
+    let micros = match to {
+        Target::Offset(offset) => return Ok(offset),
+        Target::Time(micros) => micros,
+    };
+    let spec = felix
+        .cache_get(names::WORKLOADS, id)
+        .await?
+        .context("no such workload")?;
+    let spec = WorkloadSpec::decode(&spec)?;
+    let feed = Feed::new(felix, id, &spec);
+    let stream = feed.stream();
+    let tail = felix.tail(stream).await?;
+    let first = felix.offset_for_time(stream, micros).await?;
+    last_input_before(first, tail)
+        .with_context(|| format!("{stream} holds no input appended before that time"))
+}
+
+/// The state of workload `id` as of its latest snapshot of the input `to`
+/// names or below, or its latest snapshot, as rendered beside it.
+pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Result<Rendered> {
     names::validate_id(id)?;
     let felix = Felix::connect(settings).await?;
+    let at = match to {
+        Some(to) => Some(last_input(&felix, id, to).await?),
+        None => None,
+    };
     let stream = names::snapshot_stream(id);
     let mut finder = Finder::new(at);
     let mut end = felix.tail(&stream).await?;
@@ -120,9 +158,14 @@ pub async fn rendering(settings: &Settings, id: &str, at: Option<u64>) -> Result
         end = from;
         window = window.saturating_mul(8);
     }
-    match at {
-        Some(at) => bail!("{stream} holds no snapshot of input {at} or below"),
-        None => bail!("{stream} holds no snapshot"),
+    match (at, to) {
+        // A cluster's first offsets are markers, so the input before the
+        // first one may be none of the workload's.
+        (Some(_), Some(Target::Time(_))) => {
+            bail!("{stream} holds no snapshot of an input appended before that time")
+        }
+        (Some(at), _) => bail!("{stream} holds no snapshot of input {at} or below"),
+        (None, _) => bail!("{stream} holds no snapshot"),
     }
 }
 

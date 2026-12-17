@@ -264,9 +264,13 @@ enum Command {
         /// The workload's name.
         id: String,
         /// The state after the latest snapshot of this input or an earlier
-        /// one, rather than after the latest snapshot.
-        #[arg(long, value_name = "OFFSET")]
-        input: Option<u64>,
+        /// one, rather than after the latest snapshot: an input offset, or
+        /// an RFC 3339 time such as 2026-10-29T14:02:00Z for the last input
+        /// appended before it, as `replay --to` reads them. For a workload
+        /// with several inputs, an offset on its merge log, or a time
+        /// compared with when entries were merged.
+        #[arg(long, value_name = "OFFSET|TIME", value_parser = parse_target)]
+        to: Option<Target>,
     },
     /// Bring admission up: create the namespace and its system namespace,
     /// write the grants of felixd's roles there (see docs/design.md,
@@ -678,12 +682,8 @@ async fn felixd() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(500).min(left)).await;
             }
         }
-        Command::At {
-            connection,
-            id,
-            input,
-        } => {
-            let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, input).await?;
+        Command::At { connection, id, to } => {
+            let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, to).await?;
             eprintln!(
                 "workload {id}: the state after input {}, from the snapshot at {}:{}",
                 rendered.input,

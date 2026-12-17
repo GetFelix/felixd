@@ -182,8 +182,9 @@ grants on the streams it reads, as `felixd check` does.
 
 A workload run with `--render` writes its state beside each snapshot, as its
 `inspect` returns it then. `felixd at counter` prints the state after the
-latest snapshot, and `--input 41` the state after the latest snapshot of input
-41 or an earlier one, read from the snapshot stream alone: no module, no
+latest snapshot, `--to 41` the state after the latest snapshot of input 41 or
+an earlier one, and `--to 2026-10-29T14:02:00Z` that of the last input
+appended before that time. It reads the snapshot stream alone: no module, no
 runtime and no replay, so it reads state from before an upgrade as it was.
 
 To check an upgrade before it goes live, run the new version of a module over
