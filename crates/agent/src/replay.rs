@@ -228,6 +228,21 @@ pub async fn diff(
     })
 }
 
+/// Runs `module`, a component file or the hash of one in the `modules`
+/// cache, over the last `window` inputs workload `id` has run, as a shadow of
+/// an upgrade to it (#102): from the nearest snapshot before them, which the
+/// module must declare it can read, and comparing every output with the
+/// recorded one. An input that fails the module is an error. Outputs that
+/// differ are reported, not refused, since an upgrade may mean to change
+/// them. Writes nothing.
+pub async fn shadow(settings: &Settings, id: &str, module: &str, window: u64) -> Result<Diffed> {
+    let (felix, spec) = open(settings, id).await?;
+    let feed = Feed::new(&felix, id, &spec);
+    let tail = felix.tail(feed.stream()).await?;
+    let from = tail.saturating_sub(window);
+    diff(settings, id, from, None, Some(module), true, false).await
+}
+
 /// What a skipped input does when it is run again ([`skipped`]).
 #[derive(Debug)]
 pub struct Rerun {

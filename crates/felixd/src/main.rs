@@ -14,7 +14,9 @@ use felixd_agent::agent::AgentConfig;
 use felixd_agent::check::{Origin, check};
 use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
-use felixd_agent::replay::{Outcome, Target, diff, other_abi_note, replay, skipped};
+use felixd_agent::replay::{
+    Outcome, Target, diff, other_abi_note, replay, shadow as shadow_replay, skipped,
+};
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, plan, submit};
 use felixd_core::grants::Extras;
@@ -469,6 +471,14 @@ enum Command {
         /// needs the operator's token and does not go through admission.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         upgrade_at: Option<u64>,
+        /// Before an upgrade, run the new module over the last this many
+        /// inputs on the workload's input stream, as far as it has run them,
+        /// from the snapshot before them, and
+        /// refuse the upgrade if any input fails it. Outputs that differ from
+        /// the recorded ones are counted, not refused. Works with
+        /// `--dry-run`.
+        #[arg(long, requires = "upgrade_at", value_parser = clap::value_parser!(u64).range(1..))]
+        shadow: Option<u64>,
         /// Pass over this step of the existing workload `--id`, which has
         /// failed at it: the input's offset, or the merge log's for a
         /// workload with several inputs. Repeatable. The input is copied to
@@ -832,6 +842,7 @@ async fn felixd() -> Result<()> {
             wait_secs,
             dry_run,
             upgrade_at,
+            shadow,
             skips,
             module,
         } => {
@@ -926,6 +937,21 @@ async fn felixd() -> Result<()> {
                     }
                     return Ok(());
                 }
+            }
+            if let Some(window) = shadow {
+                let path = module.to_str().context("the module path is not UTF-8")?;
+                let shadowed = shadow_replay(&settings, &id, path, window)
+                    .await
+                    .context("the shadow run of the new module failed, so nothing was written")?;
+                for (range, abi) in &shadowed.other_abis {
+                    eprintln!("{}", other_abi_note(range, abi));
+                }
+                let differ = shadowed.more.len() + usize::from(shadowed.divergence.is_some());
+                eprintln!(
+                    "workload {id}: the new module ran inputs {} below {} from {}; \
+                     {} outputs match and {differ} differ",
+                    shadowed.from, shadowed.end, shadowed.start, shadowed.matched
+                );
             }
             let mut submission = Submission::new(&id, bytes, &inputs[0]);
             submission.inputs = inputs;
