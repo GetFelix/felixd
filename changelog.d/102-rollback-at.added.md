@@ -1,0 +1,1 @@
+- `felixd run --rollback-at N` rolls a workload back from input N to the module it ran before its latest upgrade, read from the `modules` cache, with the usual upgrade checks (#102).

@@ -263,6 +263,13 @@ felixd run --id counter --input in --upgrade-at 20 --dry-run counter-changed.was
 A new workload that goes through admission is admission's to decide, so a dry
 run of one only prints the spec it would send.
 
+`felixd run --id counter --input in --rollback-at 60` rolls back the latest
+upgrade: it switches the workload, from input 60 on, to the module it ran
+before, read from the `modules` cache, so you need no file. A rollback is an
+upgrade like any other and goes forward only. The old module must restore the
+current one's snapshot layout, or the rollback is refused; inputs before 60
+keep the module they ran.
+
 `felixd run --snapshot-every 1000 --snapshot-every-ms 60000` snapshots a
 workload every 1000 inputs and at the first input of each minute, by the
 inputs' append times on the broker, whichever comes first, so a slow input

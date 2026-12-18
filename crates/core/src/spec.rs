@@ -457,6 +457,18 @@ impl WorkloadSpec {
             .map_or(&self.module, |u| &u.module)
     }
 
+    /// The module a rollback of the latest upgrade returns to (#102): the
+    /// last one before the module the spec ends on that is not that module.
+    /// An upgrade that only moves the ABI keeps the module, so it is passed
+    /// over. `None` when the spec has run one module only.
+    pub fn rollback_module(&self) -> Option<&str> {
+        let modules: Vec<&str> = std::iter::once(self.module.as_str())
+            .chain(self.upgrades.iter().map(|u| u.module.as_str()))
+            .collect();
+        let last = *modules.last()?;
+        modules.into_iter().rev().find(|m| *m != last)
+    }
+
     /// The upgrades still ahead of a workload whose state is after input
     /// `taken`, or its initial state for `None`.
     pub fn upgrades_after(&self, taken: Option<u64>) -> &[Upgrade] {

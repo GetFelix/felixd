@@ -16,7 +16,7 @@ use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
 use felixd_agent::replay::{Outcome, Target, diff, other_abi_note, replay, skipped};
 use felixd_agent::settings::TokenSource;
-use felixd_agent::submit::{Named, Submission, plan, submit};
+use felixd_agent::submit::{Named, Submission, plan, rollback_module, submit};
 use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
 use felixd_core::placement::{self, FirstClaimWins};
@@ -478,10 +478,23 @@ enum Command {
         /// operator's token and does not go through admission.
         #[arg(long = "skip", value_name = "STEP")]
         skips: Vec<u64>,
+        /// Roll the existing workload `--id` back from this input on to the
+        /// module it ran before its latest upgrade, read from the `modules`
+        /// cache, so no module file is given. It is an upgrade like any other,
+        /// with the same checks: the old module must restore the current
+        /// one's snapshot layout, and earlier inputs keep the module they ran.
+        #[arg(
+            long,
+            conflicts_with_all = ["upgrade_at", "skips", "module"],
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        rollback_at: Option<u64>,
         /// The workload, a WebAssembly component of at most 64 MiB. One over
         /// 8 MiB is stored in the `modules` cache as 4 MiB chunks and a
-        /// manifest, and nodes join and check it when they run it.
-        module: PathBuf,
+        /// manifest, and nodes join and check it when they run it. Not given
+        /// with `--rollback-at`.
+        #[arg(required_unless_present = "rollback_at")]
+        module: Option<PathBuf>,
     },
 }
 
@@ -832,13 +845,23 @@ async fn felixd() -> Result<()> {
             wait_secs,
             dry_run,
             upgrade_at,
+            rollback_at,
             skips,
             module,
         } => {
-            // Runs once at startup, before any serving task exists.
-            let bytes =
-                std::fs::read(&module).with_context(|| format!("read {}", module.display()))?;
             let settings = connection.settings()?;
+            let (bytes, upgrade_at) = match (rollback_at, module) {
+                (Some(at), _) => {
+                    let (hash, bytes) = rollback_module(&settings, &id).await?;
+                    eprintln!("workload {id}: rolling back to module {hash}");
+                    (bytes, Some(at))
+                }
+                (None, Some(module)) => (
+                    std::fs::read(&module).with_context(|| format!("read {}", module.display()))?,
+                    upgrade_at,
+                ),
+                (None, None) => anyhow::bail!("give a module, or --rollback-at"),
+            };
             let restart_intensity =
                 max_takeovers
                     .zip(takeover_window_ms)
