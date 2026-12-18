@@ -1253,16 +1253,18 @@ nothing, needs no lease and needs the same grants as `replay`.
 The report starts with a summary and lists every changed input:
 
 ```
-admission-next.wasm over inputs 4120 below 9310 (started from the snapshot of input 4119):
-5190 inputs, 37 with a changed decision; 31 changed, 4 added, 2 removed
+module admission-next.wasm over inputs 4120 below 9310: 5190 inputs, 37 with a changed decision; 31 changed, 4 added, 2 removed
   out: 29 changed, 4 added
   rejection: 2 changed, 2 removed
+1 requests unanswered, 0 recorded responses withheld; changed decisions after the first are marked
 input 4188 output 0: changed
-  recorded:  rejection 3 "quota"
+  recorded:  rejection 3, "quota"
   candidate: out, key 7370656331, "accepted spec-c1"
 input 5032 output 1: added, unanswered
-  candidate: request felixd:time/now, no credential, empty body
+  candidate: request felixd:time/now@0.1.0, no credential, body empty
 ```
+
+Stderr says where the replay started, as for `--diff`.
 
 A decision shows its address (output name and key, rejection code, request
 kind and credential) and its bytes: UTF-8 text up to 120 characters, or
