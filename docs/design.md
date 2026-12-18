@@ -3669,8 +3669,10 @@ issue and a rough shape.
   record is written. Rollback writes the old module at a later offset from a
   state it can restore; it never replays over outputs already written.
   `felixd run --rollback-at` writes that rollback.
-  `felixd run --upgrade-at --shadow` covers recorded inputs; live ones up to
-  the switch are still open.
+  `felixd run --upgrade-at --shadow` covers recorded inputs, and
+  `--shadow-live` the next ones to arrive before the switch record is written.
+  A switch that is provisional on the shadow, written first and withdrawn on a
+  failure, is still open.
 - **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).
   Processes that own VMs, containers, network ports and volumes on one host,
   whose actions cannot be replayed. They keep the lease, add a fencing token

@@ -16,7 +16,8 @@ use felixd_agent::check::{Origin, check};
 use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
 use felixd_agent::replay::{
-    Outcome, Target, diff, other_abi_note, replay, shadow as shadow_replay, skipped,
+    Outcome, Target, diff, live_from, other_abi_note, replay, shadow as shadow_replay,
+    shadow_live as shadow_live_replay, skipped,
 };
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, plan, rollback_module, submit};
@@ -500,6 +501,17 @@ enum Command {
         /// `--dry-run` and `--rollback-at`.
         #[arg(long, requires = "upgrade", value_parser = clap::value_parser!(u64).range(1..))]
         shadow: Option<u64>,
+        /// Before an upgrade, wait for this many new inputs to arrive and the
+        /// workload to run them under its current module, then run the new
+        /// module over them as `--shadow` does over recorded ones, and refuse
+        /// the upgrade if any fails it. `--upgrade-at` must come at or after
+        /// the last of them. Works with `--shadow`, `--dry-run` and
+        /// `--rollback-at` (#102).
+        #[arg(long, requires = "upgrade", value_parser = clap::value_parser!(u64).range(1..))]
+        shadow_live: Option<u64>,
+        /// How long `--shadow-live` waits for its inputs, in seconds.
+        #[arg(long, default_value_t = 600, requires = "shadow_live")]
+        shadow_live_secs: u64,
         /// Pass over this step of the existing workload `--id`, which has
         /// failed at it: the input's offset, or the merge log's for a
         /// workload with several inputs. Repeatable. The input is copied to
@@ -907,6 +919,8 @@ async fn felixd() -> Result<()> {
             upgrade_at,
             rollback_at,
             shadow,
+            shadow_live,
+            shadow_live_secs,
             skips,
             module,
         } => {
@@ -1032,6 +1046,36 @@ async fn felixd() -> Result<()> {
                 let differ = shadowed.more.len() + usize::from(shadowed.divergence.is_some());
                 eprintln!(
                     "workload {id}: the new module ran inputs {} below {} from {}; \
+                     {} outputs match and {differ} differ",
+                    shadowed.from, shadowed.end, shadowed.start, shadowed.matched
+                );
+            }
+            if let (Some(window), Some(at)) = (shadow_live, upgrade_at) {
+                let from = live_from(&settings, &id).await?;
+                if at < from + window {
+                    anyhow::bail!(
+                        "workload {id}: the live shadow runs inputs {from} below {}, so the new \
+                         module cannot take over at {at}; choose input {} or later",
+                        from + window,
+                        from + window
+                    );
+                }
+                eprintln!(
+                    "workload {id}: waiting for live inputs {from} below {} for the shadow run",
+                    from + window
+                );
+                let within = Duration::from_secs(shadow_live_secs);
+                let shadowed = shadow_live_replay(&settings, &id, &candidate, from, window, within)
+                    .await
+                    .context(
+                        "the live shadow run of the new module failed, so nothing was written",
+                    )?;
+                for (range, abi) in &shadowed.other_abis {
+                    eprintln!("{}", other_abi_note(range, abi));
+                }
+                let differ = shadowed.more.len() + usize::from(shadowed.divergence.is_some());
+                eprintln!(
+                    "workload {id}: the new module ran live inputs {} below {} from {}; \
                      {} outputs match and {differ} differ",
                     shadowed.from, shadowed.end, shadowed.start, shadowed.matched
                 );

@@ -276,6 +276,13 @@ fails refuses the upgrade with the reason; outputs that differ from the
 recorded ones are counted, since an upgrade may mean to change them. With
 `--dry-run` it writes nothing either way.
 
+`--shadow-live 50` does the same over the next 50 inputs to arrive: it waits
+for the workload to run them under its current module, up to
+`--shadow-live-secs` (600 by default), then runs the new module over them. The
+upgrade must take over at or after the last of them, so pick `--upgrade-at`
+far enough ahead for the window and the spec to land before the workload
+reaches it.
+
 `felixd run --snapshot-every 1000 --snapshot-every-ms 60000` snapshots a
 workload every 1000 inputs and at the first input of each minute, by the
 inputs' append times on the broker, whichever comes first, so a slow input
