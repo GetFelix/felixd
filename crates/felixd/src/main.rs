@@ -3,6 +3,7 @@
 mod connection;
 mod placements;
 mod ps;
+mod stages;
 mod whatif;
 
 use std::path::PathBuf;
@@ -17,7 +18,8 @@ use felixd_agent::check::{Origin, check};
 use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
 use felixd_agent::replay::{
-    Outcome, Target, diff, other_abi_note, replay, shadow as shadow_replay, skipped,
+    LOWERED_WINDOW, Outcome, Target, diff, lowered, other_abi_note, replay,
+    shadow as shadow_replay, skipped,
 };
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, plan, rollback_module, submit};
@@ -265,11 +267,18 @@ enum Command {
     /// Mark a node as draining. It stops each workload it holds and releases
     /// the lease, so another node takes it over without waiting for the
     /// lease to expire, and claims nothing until `felixd undrain`.
+    ///
+    /// Given several nodes, it drains them in stages, one machine at a time
+    /// (the nodes of one machine together), waiting for each stage to finish
+    /// and then `--settle-secs`. It halts, exiting with 1, once a workload
+    /// that was not failed, needing an operator or degraded before the drain
+    /// is, and leaves the nodes of later stages alone (#101).
     Drain {
         #[command(flatten)]
         connection: Connection,
-        /// The node, by the id it runs with (`felixd agent --node-id`).
-        node: String,
+        /// The nodes, by the ids they run with (`felixd agent --node-id`).
+        #[arg(required = true, value_name = "NODE")]
+        nodes: Vec<String>,
         /// The node is to come back, as for an upgrade: once it is undrained
         /// and takes work, the scheduler sends back the workloads it held,
         /// and the nodes holding them let them go. Needs the `scheduler`
@@ -280,9 +289,15 @@ enum Command {
         /// claim nothing, or it is not up.
         #[arg(long)]
         wait: bool,
-        /// With `--wait`, give up after this many seconds and exit with 1.
-        #[arg(long, default_value_t = 300, requires = "wait")]
+        /// With `--wait`, or for each stage of several nodes, give up after
+        /// this many seconds and exit with 1.
+        #[arg(long, default_value_t = 300)]
         timeout_secs: u64,
+        /// With several nodes, how long to wait after each stage has drained
+        /// before comparing the workloads' states with those before the
+        /// drain, so a workload that fails on its new holder shows.
+        #[arg(long, default_value_t = 10)]
+        settle_secs: u64,
         /// Replicas of the `drains` cache, if this creates it.
         #[arg(long, default_value_t = felixd_agent::submit::DEFAULT_REPLICATION_FACTOR)]
         replication_factor: u32,
@@ -523,6 +538,14 @@ enum Command {
         /// operator's token and does not go through admission.
         #[arg(long = "skip", value_name = "STEP")]
         skips: Vec<u64>,
+        /// Run although the spec lowers the workload's fuel per call or
+        /// maximum memory below its current spec's. Without it, such a run
+        /// first replays the workload's last 500 inputs, from the snapshot
+        /// before them, under the new limits, and is refused if one fails.
+        /// A plain run that leaves out `--fuel` or `--max-memory` lowers them
+        /// back to the defaults (#101).
+        #[arg(long)]
+        lower_limits: bool,
         /// Roll the existing workload `--id` back from this input on to the
         /// module it ran before its latest upgrade, read from the `modules`
         /// cache, so no module file is given. It is an upgrade like any other,
@@ -700,20 +723,14 @@ async fn felixd() -> Result<()> {
         }
         Command::Drain {
             connection,
-            node,
+            nodes,
             returning,
             wait,
             timeout_secs,
+            settle_secs,
             replication_factor,
         } => {
             let settings = connection.settings()?;
-            drain::mark(&settings, &node, returning, replication_factor).await?;
-            match returning {
-                true => println!(
-                    "node {node} is draining, and gets its workloads back once it is undrained"
-                ),
-                false => println!("node {node} is draining"),
-            }
             let report = felixd_agent::ps::ps(&settings, &[]).await?;
             if returning && !report.scheduled {
                 eprintln!(
@@ -721,51 +738,43 @@ async fn felixd() -> Result<()> {
                      scheduler workload for --return to do more than a drain"
                 );
             }
-            if !report
-                .nodes
-                .iter()
-                .any(|n| n.id != node && n.up && !n.draining)
-            {
-                eprintln!(
-                    "no other node is up and not draining, so its workloads wait until one is"
-                );
-            }
-            if !wait {
-                return Ok(());
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-            let felix = felixd_agent::felix::Felix::connect(&settings).await?;
-            let mut last = None;
-            loop {
-                // Each read is bounded so the timeout holds; a failed one is
-                // tried again until then.
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                match tokio::time::timeout(left, drain::progress(&felix, &node)).await {
-                    Ok(Ok(progress)) if progress.done() => {
-                        println!("node {node} holds no leases and claims nothing");
-                        return Ok(());
-                    }
-                    Ok(Ok(progress)) => last = Some(progress),
-                    Ok(Err(error)) => eprintln!("reading the drain's progress: {error:#}"),
-                    Err(_) => {}
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    eprintln!("node {node} has not finished draining after {timeout_secs} s");
-                    if let Some(progress) = last {
-                        if !progress.held.is_empty() {
-                            eprintln!("it still holds {}", progress.held.join(", "));
-                        }
-                        if !progress.acknowledged {
-                            eprintln!(
-                                "it has not said it read this drain mark; a node of an older \
-                                 build, or one without read on the drains cache, never does"
-                            );
-                        }
-                    }
+            if let [node] = &nodes[..] {
+                mark_drain(&settings, node, returning, replication_factor).await?;
+                warn_if_alone(&settings, std::slice::from_ref(node)).await?;
+                if wait && !wait_drained(&settings, node, timeout_secs).await? {
                     std::process::exit(1);
                 }
-                tokio::time::sleep(Duration::from_millis(500).min(left)).await;
+                return Ok(());
             }
+            let stages = stages::stages(&nodes, &report);
+            let before = stages::troubled(&report);
+            for (index, stage) in stages.iter().enumerate() {
+                let n = format!("stage {} of {}", index + 1, stages.len());
+                for node in stage {
+                    mark_drain(&settings, node, returning, replication_factor).await?;
+                }
+                warn_if_alone(&settings, stage).await?;
+                for node in stage {
+                    if !wait_drained(&settings, node, timeout_secs).await? {
+                        eprintln!("halted at {n}; {}", left_alone(&stages[index + 1..]));
+                        std::process::exit(1);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(settle_secs)).await;
+                let after = stages::troubled(&felixd_agent::ps::ps(&settings, &[]).await?);
+                let worse = stages::worse(&before, &after);
+                if !worse.is_empty() {
+                    eprintln!(
+                        "halted after {n} ({}): {}; {}",
+                        stage.join(", "),
+                        worse.join(", "),
+                        left_alone(&stages[index + 1..])
+                    );
+                    std::process::exit(1);
+                }
+                println!("{n} drained: {}", stage.join(", "));
+            }
+            Ok(())
         }
         Command::At { connection, id, to } => {
             let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, to).await?;
@@ -943,6 +952,7 @@ async fn felixd() -> Result<()> {
             rollback_at,
             shadow,
             skips,
+            lower_limits,
             module,
         } => {
             let settings = connection.settings()?;
@@ -1015,6 +1025,30 @@ async fn felixd() -> Result<()> {
             }
             if let Some(labels) = &named.labels {
                 felixd_core::labels::validate_all(labels)?;
+            }
+            if upgrade_at.is_none() && skips.is_empty() && !lower_limits {
+                let limits = named.over(None).limits;
+                let checked = lowered(&settings, &id, limits, LOWERED_WINDOW)
+                    .await
+                    .context(
+                        "the check of the lower limits against the workload's latest inputs \
+                         failed, so nothing was written; pass --lower-limits to run it anyway",
+                    )?;
+                if let Some(checked) = checked {
+                    let what = checked.limits.join(" and ");
+                    if let Some((at, why)) = &checked.fails {
+                        anyhow::bail!(
+                            "workload {id}: the new spec lowers {what}, and input {at} fails \
+                             under it: {why}; nothing was written. Run it with limits its inputs \
+                             fit, or pass --lower-limits to run it anyway"
+                        );
+                    }
+                    eprintln!(
+                        "workload {id}: the new spec lowers {what}; inputs {} below {} still run \
+                         under it, from {}",
+                        checked.from, checked.end, checked.start
+                    );
+                }
             }
             if !names::is_system(&id) && upgrade_at.is_none() && skips.is_empty() {
                 let felix = Felix::connect(&settings).await?;
@@ -1207,6 +1241,90 @@ fn default_node_id() -> String {
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "node".to_owned());
     format!("{host}-{}", std::process::id())
+}
+
+/// Marks `node` as draining and says so.
+async fn mark_drain(
+    settings: &felixd_agent::settings::Settings,
+    node: &str,
+    returning: bool,
+    replication_factor: u32,
+) -> Result<()> {
+    drain::mark(settings, node, returning, replication_factor).await?;
+    match returning {
+        true => {
+            println!("node {node} is draining, and gets its workloads back once it is undrained")
+        }
+        false => println!("node {node} is draining"),
+    }
+    Ok(())
+}
+
+/// Warns when no node but `draining` is up and not draining.
+async fn warn_if_alone(
+    settings: &felixd_agent::settings::Settings,
+    draining: &[String],
+) -> Result<()> {
+    let report = felixd_agent::ps::ps(settings, &[]).await?;
+    if !report
+        .nodes
+        .iter()
+        .any(|n| !draining.contains(&n.id) && n.up && !n.draining)
+    {
+        eprintln!("no other node is up and not draining, so its workloads wait until one is");
+    }
+    Ok(())
+}
+
+/// Waits up to `timeout_secs` until no live lease names `node` and it has
+/// said it will claim nothing, or it is not up. Whether it got there.
+async fn wait_drained(
+    settings: &felixd_agent::settings::Settings,
+    node: &str,
+    timeout_secs: u64,
+) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let felix = felixd_agent::felix::Felix::connect(settings).await?;
+    let mut last = None;
+    loop {
+        // Each read is bounded so the timeout holds; a failed one is
+        // tried again until then.
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, drain::progress(&felix, node)).await {
+            Ok(Ok(progress)) if progress.done() => {
+                println!("node {node} holds no leases and claims nothing");
+                return Ok(true);
+            }
+            Ok(Ok(progress)) => last = Some(progress),
+            Ok(Err(error)) => eprintln!("reading the drain's progress: {error:#}"),
+            Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!("node {node} has not finished draining after {timeout_secs} s");
+            if let Some(progress) = last {
+                if !progress.held.is_empty() {
+                    eprintln!("it still holds {}", progress.held.join(", "));
+                }
+                if !progress.acknowledged {
+                    eprintln!(
+                        "it has not said it read this drain mark; a node of an older \
+                         build, or one without read on the drains cache, never does"
+                    );
+                }
+            }
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(500).min(left)).await;
+    }
+}
+
+/// What a halted drain says of the stages it did not reach.
+fn left_alone(later: &[Vec<String>]) -> String {
+    let nodes: Vec<&str> = later.iter().flatten().map(String::as_str).collect();
+    match nodes[..] {
+        [] => "no stage was left".to_owned(),
+        _ => format!("not drained: {}", nodes.join(", ")),
+    }
 }
 
 #[cfg(test)]

@@ -19,13 +19,13 @@ use felixd_core::schedule::{
     placements::{self, Moved, Placements},
 };
 use felixd_core::snapshot::SnapshotHeader;
-use felixd_core::spec::{RunsUnder, WorkloadSpec};
+use felixd_core::spec::{Limits, RunsUnder, WorkloadSpec};
 use felixd_core::whatif::{Decisions, Tracker, WhatIf};
 use felixd_runtime::{Runtime, Workload};
 
 use crate::check::{judged, module_bytes, read_held};
 use crate::faults;
-use crate::felix::{Felix, Trimmed};
+use crate::felix::{Felix, Lookup, Trimmed};
 use crate::input::{self, Feed};
 use crate::settings::Settings;
 use crate::snapshots::{self, Snapshot};
@@ -257,6 +257,107 @@ pub async fn shadow(settings: &Settings, id: &str, module: &str, window: u64) ->
         false,
     )
     .await
+}
+
+/// How many of a workload's latest inputs a run that lowers its limits is
+/// checked against ([`lowered`]).
+pub const LOWERED_WINDOW: u64 = 500;
+
+/// What a run that lowers a workload's limits would do to its latest inputs
+/// ([`lowered`]).
+#[derive(Debug)]
+pub struct Lowered {
+    /// Each limit lowered, as `name old -> new`.
+    pub limits: Vec<String>,
+    /// The inputs below `end` from `from` were checked, and every input
+    /// between the start and `from` too.
+    pub from: u64,
+    pub end: u64,
+    /// Where the check's state began: a snapshot or the initial state.
+    pub start: Start,
+    /// The first input that fails the workload under the new limits, and
+    /// why.
+    pub fails: Option<(u64, String)>,
+}
+
+/// Each of `new`'s limits that is lower than `old`'s, as `name old -> new`.
+/// `snapshot_fuel` is not counted: it bounds the snapshot export, which a
+/// replay does not call.
+pub fn lowered_limits(old: &Limits, new: &Limits) -> Vec<String> {
+    let mut lowered = Vec::new();
+    if new.fuel_per_call < old.fuel_per_call {
+        lowered.push(format!(
+            "fuel per call {} -> {}",
+            old.fuel_per_call, new.fuel_per_call
+        ));
+    }
+    if new.max_memory_bytes < old.max_memory_bytes {
+        lowered.push(format!(
+            "max memory {} -> {} bytes",
+            old.max_memory_bytes, new.max_memory_bytes
+        ));
+    }
+    lowered
+}
+
+/// Runs workload `id`'s own module over its last `window` inputs under
+/// `limits`, the ones a new spec would give it, when they are lower than its
+/// spec's (#101). Its spec's effects stay, so a failure is the limits'. It starts from the nearest
+/// snapshot before them, restored under the new limits, since memory a
+/// replay has grown stays grown. `None` when there is no such workload or
+/// nothing is lowered. Writes nothing.
+pub async fn lowered(
+    settings: &Settings,
+    id: &str,
+    new: Limits,
+    window: u64,
+) -> Result<Option<Lowered>> {
+    // A lookup, which needs no control plane token, unlike asking whether
+    // the cache exists: a submitter has none.
+    let felix = Felix::connect(settings).await?;
+    let Lookup::Value(Some(cached)) = felix.cache_lookup(names::WORKLOADS, id).await? else {
+        return Ok(None);
+    };
+    let latest = WorkloadSpec::decode(&cached)?;
+    let limits = lowered_limits(&latest.limits, &new);
+    if limits.is_empty() {
+        return Ok(None);
+    }
+    let (felix, mut spec) = open(settings, id).await?;
+    spec.limits = new;
+    spec.effects = latest.effects;
+    let mut feed = Feed::new(&felix, id, &spec);
+    let end = felix.tail(feed.stream()).await?;
+    let from = end.saturating_sub(window);
+    let (mut workload, start, _, mut upgrades) =
+        start(&felix, id, &spec, None, from, false).await?;
+    let fails = match run_inputs(
+        &mut feed,
+        (&mut workload, &mut upgrades),
+        &spec.skips,
+        &[],
+        replay::first_input(start.snapshot()),
+        end,
+        |_, _| None::<()>,
+    )
+    .await
+    {
+        Ok(_) => None,
+        Err(error) => match error.downcast_ref::<StepFailed>() {
+            Some(StepFailed(at)) => {
+                let why: Vec<String> = error.chain().skip(1).map(|e| e.to_string()).collect();
+                Some((*at, why.join(": ")))
+            }
+            None => return Err(error),
+        },
+    };
+    Ok(Some(Lowered {
+        limits,
+        from,
+        end,
+        start,
+        fails,
+    }))
 }
 
 /// Where a scheduler module would leave every workload ([`placements`]).

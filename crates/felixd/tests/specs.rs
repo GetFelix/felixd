@@ -286,3 +286,61 @@ async fn a_refused_claim_carries_the_floor_so_the_next_stale_node_refuses() {
     );
     assert!(first.alive(), "the first stale node exited");
 }
+
+/// `felixd run` for `module` as the test workload with `args`: whether it
+/// succeeded, and what it printed to stderr.
+fn run_capturing(t: &common::TestFelix, module: &[u8], args: &[&str]) -> (bool, String) {
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.wasm", module::hash(module)));
+    std::fs::write(&path, module).unwrap();
+    let out = t
+        .felixd(&["run", "--id", ID, "--input", INPUT])
+        .args([
+            "--replication-factor",
+            &common::replication_factor().to_string(),
+        ])
+        .args(args)
+        .arg(&path)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_lowers_limits_below_what_inputs_need_is_refused() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("counter", &["--fuel", "200000"]).await;
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, (0..3).map(count)).await;
+    eventually("output", Duration::from_secs(60), || async {
+        (t.outputs(OUTPUT).await.len() >= 3).then_some(())
+    })
+    .await;
+    let before = t.spec().await;
+
+    // Too little fuel for any of its inputs: refused, dry run or not.
+    for dry_run in [&["--dry-run"][..], &[]] {
+        let args = [&["--fuel", "7"][..], dry_run].concat();
+        let (ok, stderr) = run_capturing(&t, &module, &args);
+        assert!(!ok, "a run that starves its inputs was not refused");
+        assert!(stderr.contains("fuel per call 200000 -> 7"), "{stderr}");
+        assert!(stderr.contains("--lower-limits"), "{stderr}");
+        assert_eq!(t.spec().await, before, "a refused run wrote a spec");
+    }
+
+    // Lower, and still enough: it runs, saying so.
+    let (ok, stderr) = run_capturing(&t, &module, &["--fuel", "100000"]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("still run under it"), "{stderr}");
+    assert_eq!(t.spec().await.limits.fuel_per_call, 100_000);
+
+    // Asked for, it runs however low.
+    let (ok, stderr) = run_capturing(&t, &module, &["--fuel", "7", "--lower-limits"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(t.spec().await.limits.fuel_per_call, 7);
+}
