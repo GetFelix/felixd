@@ -247,6 +247,60 @@ pub async fn shadow(settings: &Settings, id: &str, module: &str, window: u64) ->
     diff(settings, id, from, None, Some(module), true, false).await
 }
 
+/// Where a live shadow of workload `id` starts ([`shadow_live`]): the next
+/// input to arrive, on its input stream or its merge log.
+pub async fn live_from(settings: &Settings, id: &str) -> Result<u64> {
+    let (felix, spec) = open(settings, id).await?;
+    let feed = Feed::new(&felix, id, &spec);
+    felix.tail(feed.stream()).await
+}
+
+/// Waits, up to `within`, until workload `id` has recorded what it made of
+/// `window` live inputs from `from`, as [`live_from`] gave it, then runs
+/// `module`, a component file or the hash of one in the `modules` cache,
+/// over them as [`shadow`] does over recorded ones (#102). An input that
+/// fails the module is an error, as is a workload that does not get through
+/// the window in time. Writes nothing.
+pub async fn shadow_live(
+    settings: &Settings,
+    id: &str,
+    module: &str,
+    from: u64,
+    window: u64,
+    within: std::time::Duration,
+) -> Result<Diffed> {
+    let (felix, spec) = open(settings, id).await?;
+    let end = from + window;
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let tail = felix.tail(&spec.output).await?;
+        let reached = crate::runner::last_output(&felix, &spec.output, tail)
+            .await?
+            .map_or(0, |(_, last)| last.header.input_offset + 1);
+        if reached >= end {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "workload {id} recorded {} of the {window} live inputs from {from} within {}s",
+                reached.saturating_sub(from),
+                within.as_secs()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    diff(
+        settings,
+        id,
+        from,
+        Some(Target::Offset(end - 1)),
+        Some(module),
+        true,
+        false,
+    )
+    .await
+}
+
 /// How many of a workload's latest inputs a run that lowers its limits is
 /// checked against ([`lowered`]).
 pub const LOWERED_WINDOW: u64 = 500;

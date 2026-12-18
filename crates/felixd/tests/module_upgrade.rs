@@ -397,3 +397,143 @@ async fn a_dry_run_checks_an_upgrade_and_writes_nothing() {
     );
     assert_eq!(t.spec().await, before);
 }
+
+/// Starts `felixd run --dry-run` for `module` as workload `ID` with `args`
+/// and returns once it says it is waiting for live inputs, or has exited.
+/// The child and what it has said so far on stderr, read on until it exits.
+fn start_live_shadow(
+    t: &common::TestFelix,
+    module: &[u8],
+    args: &[&str],
+) -> (
+    std::process::Child,
+    std::sync::mpsc::Receiver<String>,
+    String,
+) {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.wasm", felixd_core::module::hash(module)));
+    std::fs::write(&path, module).unwrap();
+    let mut child = t
+        .felixd(&["run", "--id", ID, "--input", INPUT, "--dry-run"])
+        .args(["--replication-factor", "1"])
+        .args(args)
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (lines, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut so_far = String::new();
+    while let Ok(line) = said.recv_timeout(Duration::from_secs(60)) {
+        so_far.push_str(&line);
+        so_far.push('\n');
+        if line.contains("waiting for live inputs") {
+            break;
+        }
+    }
+    (child, said, so_far)
+}
+
+/// Waits for the child `start_live_shadow` started: whether it succeeded,
+/// and everything it said on stderr.
+async fn finish_live_shadow(
+    mut child: std::process::Child,
+    said: std::sync::mpsc::Receiver<String>,
+    mut so_far: String,
+) -> (bool, String) {
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    while let Ok(line) = said.recv_timeout(Duration::from_secs(5)) {
+        so_far.push_str(&line);
+        so_far.push('\n');
+    }
+    (status.success(), so_far)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_shadow_runs_the_new_module_over_inputs_as_they_arrive() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("counter", &["--snapshot-every", "5"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    assert_eq!(written(&t, 5).await, totals(5, 20));
+    let before = t.spec().await;
+    let changed = felixd_testkit::workload_with("counter", &["changed"]);
+
+    // An upgrade inside the window it would wait for is refused at once.
+    let (ok, _, said) = dry_run(
+        &t,
+        &changed,
+        &["--upgrade-at", &(i0 + 7).to_string(), "--shadow-live", "3"],
+    );
+    assert!(!ok);
+    assert!(
+        said.contains(&format!("choose input {} or later", i0 + 8)),
+        "{said}"
+    );
+
+    // The next three inputs, run by the new module as they arrive.
+    let (child, lines, so_far) = start_live_shadow(
+        &t,
+        &changed,
+        &["--upgrade-at", &(i0 + 20).to_string(), "--shadow-live", "3"],
+    );
+    assert!(so_far.contains("waiting for live inputs"), "{so_far}");
+    t.publish_all(INPUT, (5..8).map(count)).await;
+    let (ok, said) = finish_live_shadow(child, lines, so_far).await;
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!("ran live inputs {} below {}", i0 + 5, i0 + 8))
+            && said.contains("3 outputs match and 0 differ"),
+        "{said}"
+    );
+
+    // An arriving input the new module fails refuses the upgrade.
+    let faulty = felixd_testkit::workload("faulty");
+    let (child, lines, so_far) = start_live_shadow(
+        &t,
+        &faulty,
+        &["--upgrade-at", &(i0 + 20).to_string(), "--shadow-live", "1"],
+    );
+    assert!(so_far.contains("waiting for live inputs"), "{so_far}");
+    t.publish_all(INPUT, [b"trap".to_vec()]).await;
+    let (ok, said) = finish_live_shadow(child, lines, so_far).await;
+    assert!(!ok);
+    assert!(
+        said.contains("the live shadow run of the new module failed")
+            && said.contains(&format!("input {} fails the workload", i0 + 8)),
+        "{said}"
+    );
+
+    // Inputs that do not arrive in time refuse it too.
+    let (ok, _, said) = dry_run(
+        &t,
+        &changed,
+        &[
+            "--upgrade-at",
+            &(i0 + 20).to_string(),
+            "--shadow-live",
+            "1",
+            "--shadow-live-secs",
+            "2",
+        ],
+    );
+    assert!(!ok);
+    assert!(said.contains("recorded 0 of the 1 live inputs"), "{said}");
+    assert_eq!(t.spec().await, before);
+}
