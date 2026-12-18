@@ -23,7 +23,7 @@ use felixd_runtime::{Runtime, Workload};
 
 use crate::check::{judged, module_bytes, read_held};
 use crate::faults;
-use crate::felix::{Felix, Trimmed};
+use crate::felix::{Felix, Lookup, Trimmed};
 use crate::input::{self, Feed};
 use crate::settings::Settings;
 use crate::snapshots::{self, Snapshot};
@@ -300,11 +300,10 @@ pub async fn lowered(
     new: Limits,
     window: u64,
 ) -> Result<Option<Lowered>> {
-    if !crate::admin::cache_exists(settings, names::WORKLOADS).await? {
-        return Ok(None);
-    }
+    // A lookup, which needs no control plane token, unlike asking whether
+    // the cache exists: a submitter has none.
     let felix = Felix::connect(settings).await?;
-    let Some(cached) = felix.cache_get(names::WORKLOADS, id).await? else {
+    let Lookup::Value(Some(cached)) = felix.cache_lookup(names::WORKLOADS, id).await? else {
         return Ok(None);
     };
     let latest = WorkloadSpec::decode(&cached)?;
