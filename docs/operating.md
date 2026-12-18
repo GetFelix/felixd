@@ -307,6 +307,12 @@ deleted from its output. An executor from before this reads `.resp` from offset 
 head, retrying every second, so upgrade every node before such a workload keeps a limited number of
 snapshots.
 
+**Lowering limits.** A `felixd run` whose `--fuel` or `--max-memory` is lower than the
+workload's spec first replays its last 500 inputs under the new limits, from the snapshot before
+them restored under them, and is refused if one fails, naming the input and why; `--dry-run` makes
+the same check. A plain run that leaves out `--fuel` or `--max-memory` lowers a raised limit back
+to the default, so it is checked too. `--lower-limits` runs it anyway (#101).
+
 **Modules.** A module can be up to 64 MiB; one over 8 MiB is stored in chunks
 ([design.md](design.md#modules)).
 

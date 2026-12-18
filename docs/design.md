@@ -3664,6 +3664,10 @@ issue and a rough shape.
   extends the claim or fence path. `felixd run --label` puts the operator's
   own labels on a spec and `felixd ps --label` selects by them; nothing
   places by them or passes them to the guest, so they need no record level.
+  A `felixd run` that lowers fuel per call or maximum memory first replays
+  the workload's last 500 inputs under the new limits, from the snapshot
+  before them restored under them, and is refused if one fails;
+  `--lower-limits` runs it anyway.
 - **Provisional module upgrades with forward-only rollback** (#102, #65). The
   new module shadow-replays live inputs for a stated window before the switch
   record is written. Rollback writes the old module at a later offset from a
