@@ -629,6 +629,48 @@ async fn a_replay_of_the_scheduler_gives_the_same_assignments() {
         matched >= recorded,
         "{matched} outputs match, of {recorded} recorded: {diffed}"
     );
+
+    // The same history as a simulator (#103): the scheduler's own module
+    // places everything as recorded, and another policy moves what it places
+    // differently, with the load on each node.
+    let (ok, same) = t.replay(&["--id", names::SCHEDULER, "--placements"]);
+    assert!(ok && same.contains("placed as recorded"), "{same}");
+    let policy = std::env::temp_dir().join(format!("felixd-{}-policy.wasm", t.settings.namespace));
+    std::fs::write(
+        &policy,
+        felixd_testkit::workload_with("scheduler", &["renamed-nodes"]),
+    )
+    .unwrap();
+    let (ok, simulated) = t.replay(&[
+        "--id",
+        names::SCHEDULER,
+        "--placements",
+        "--module",
+        policy.to_str().unwrap(),
+    ]);
+    assert!(ok, "{simulated}");
+    let moves: Vec<(&str, &str, &str)> = simulated
+        .lines()
+        .filter_map(|line| {
+            let (id, rest) = line.strip_prefix("  ")?.split_once(": ")?;
+            let (from, to) = rest.split_once(" -> ")?;
+            Some((id, from, to))
+        })
+        .collect();
+    assert!(moves.len() >= 3, "{simulated}");
+    for (id, from, to) in &moves {
+        assert!(id.starts_with("r-") && *id != "r-2", "{simulated}");
+        assert_eq!(*to, format!("moved-{from}"), "{simulated}");
+    }
+    assert!(
+        simulated.contains(&format!(
+            "{} of {} workloads placed elsewhere",
+            moves.len(),
+            moves.len()
+        )),
+        "{simulated}"
+    );
+    assert!(simulated.contains("RECORDED  CANDIDATE"), "{simulated}");
 }
 
 /// The trim records on the scheduler's output stream, in order.

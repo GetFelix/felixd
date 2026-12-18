@@ -3678,7 +3678,10 @@ issue and a rough shape.
 - **Scheduler replay as a simulator, and a measured envelope** (#103).
   `felixd replay --module` on the scheduler tests a placement policy over
   recorded node facts, and CI measures how far workloads, nodes, streams and
-  spec sizes scale.
+  spec sizes scale. `felixd replay --placements` is the first part: it folds
+  the recorded assignments and the policy's into where each leaves every
+  workload, from the same restored state, and lists what moves and the load
+  on each node. The envelope is still open.
 
 Requirements recorded for the native tier and NineLives, whose kernel, init and
 images are undecided:

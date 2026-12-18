@@ -13,6 +13,10 @@ use felixd_core::module::{self, ModuleInfo, SectionError, Unreadable};
 use felixd_core::names;
 use felixd_core::output;
 use felixd_core::replay::{self, Divergence, Initial, Recorded, Start};
+use felixd_core::schedule::{
+    self,
+    placements::{self, Moved, Placements},
+};
 use felixd_core::snapshot::SnapshotHeader;
 use felixd_core::spec::{RunsUnder, WorkloadSpec};
 use felixd_runtime::{Runtime, Workload};
@@ -241,6 +245,122 @@ pub async fn shadow(settings: &Settings, id: &str, module: &str, window: u64) ->
     let tail = felix.tail(feed.stream()).await?;
     let from = tail.saturating_sub(window);
     diff(settings, id, from, None, Some(module), true, false).await
+}
+
+/// Where a scheduler module would leave every workload ([`placements`]).
+#[derive(Debug)]
+pub struct Simulated {
+    /// The module's assignments for inputs in `from..end` were folded.
+    pub from: u64,
+    pub end: u64,
+    /// Where the module's state began: a snapshot or the initial state.
+    pub start: Start,
+    /// Where the recorded assignments leave each workload as of `end`.
+    pub recorded: Placements,
+    /// Where the module's assignments leave each workload as of `end`.
+    pub candidate: Placements,
+    /// Every workload the two place differently.
+    pub moved: Vec<Moved>,
+    /// How many inputs the module rejected, which the recorded scheduler
+    /// may have stepped.
+    pub rejected: u64,
+}
+
+/// Runs `module`, a scheduler component file or the hash of one in the
+/// `modules` cache, or the scheduler's own module when `None`, over the
+/// node facts and spec records the scheduler stepped from input `from`, and
+/// says which workloads it would place elsewhere than the recorded
+/// assignments did (#103). Before `from` both start from the recorded
+/// assignments. Writes nothing. An input that fails the module is an error;
+/// one it rejects is counted.
+pub async fn placements(settings: &Settings, module: Option<&str>, from: u64) -> Result<Simulated> {
+    let id = names::SCHEDULER;
+    let (felix, spec) = open(settings, id).await?;
+    let output_tail = felix.tail(&spec.output).await?;
+    let held = read_held(&felix, &spec.output, output_tail).await?;
+    let (records, cut) = (held.records, held.cut);
+    // Each recorded assignment, with the input that produced it.
+    let assignments: Vec<(u64, schedule::Record)> = records
+        .iter()
+        .filter_map(|r| match output::decode(&r.payload).ok()? {
+            output::Record::Output(written, addressed) => Some((
+                written.header.input_offset,
+                schedule::Record::decode(addressed.payload).ok()?,
+            )),
+            _ => None,
+        })
+        .collect();
+    // A cut head may have dropped assignments still in force, so the fold
+    // starts at the last full table kept before `from`.
+    let first = if cut {
+        assignments
+            .iter()
+            .rposition(|(at, r)| *at < from && matches!(r.change, schedule::Change::Table { .. }))
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}'s head was trimmed and it keeps no full assignment table before input \
+                     {from}; start later with --from",
+                    spec.output
+                )
+            })?
+    } else {
+        0
+    };
+    let mut feed = Feed::new(&felix, id, &spec);
+    let input_tail = felix.tail(feed.stream()).await?;
+    let end = end_of(&felix, feed.stream(), None, input_tail).await?;
+    let mut base = Placements::default();
+    let mut recorded = Placements::default();
+    for (at, record) in &assignments[first..] {
+        if *at < from {
+            base.fold(record);
+        }
+        if *at < end {
+            recorded.fold(record);
+        }
+    }
+    let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
+    let (mut workload, start, kept, mut upgrades) =
+        start(&felix, id, &judged_spec, module, from, false).await?;
+    let mut candidate = base;
+    let mut rejected = 0;
+    run_inputs(
+        &mut feed,
+        (&mut workload, &mut upgrades),
+        &judged_spec.skips,
+        &limits,
+        replay::first_input(start.snapshot()),
+        end,
+        |offset, outputs| {
+            if offset < from {
+                return None;
+            }
+            for produced in outputs {
+                match produced {
+                    Produced::Output { payload, .. } => {
+                        if let Ok(record) = schedule::Record::decode(payload) {
+                            candidate.fold(&record);
+                        }
+                    }
+                    Produced::Rejection { .. } => rejected += 1,
+                    _ => {}
+                }
+            }
+            None::<()>
+        },
+    )
+    .await
+    .map_err(|e| older_than_snapshots(e, &start, &kept, from, 1))?;
+    let moved = placements::moved(&recorded, &candidate);
+    Ok(Simulated {
+        from,
+        end,
+        start,
+        recorded,
+        candidate,
+        moved,
+        rejected,
+    })
 }
 
 /// What a skipped input does when it is run again ([`skipped`]).
