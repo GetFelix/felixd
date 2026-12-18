@@ -25,10 +25,10 @@
 //!
 //! The response stream fences the log, not the world: a holder frozen
 //! after its start landed can still act once it wakes. So each request is
-//! performed under a [`target::Token`], the workload and the holder's epoch,
+//! performed under a [`fencing::Token`], the workload and the holder's epoch,
 //! which its target checks, and on a claim, before it answers or performs
 //! anything, the executor raises every fenced target the node acts on to
-//! its epoch for the workload ([`target::Targets::fence`]). A stale holder's request then
+//! its epoch for the workload ([`fencing::Targets::fence`]). A stale holder's request then
 //! reaches a target that refuses it.
 //!
 //! The holder deletes the head of `.out` no further than the executor has
@@ -56,9 +56,9 @@ use crate::lease::Fence;
 use crate::metrics::{self, WorkloadMetrics};
 use crate::runner::{LostLease, Superseded};
 
-pub mod target;
+pub mod fencing;
 
-use target::{Fenced, Targets, Token};
+use fencing::{Fenced, Targets, Token};
 
 /// The current time: `ok` with the executor's clock, in microseconds since
 /// the Unix epoch, as 8 bytes big endian. It takes no body and no
@@ -67,7 +67,7 @@ use target::{Fenced, Targets, Token};
 pub const NOW: &str = "felixd:time/now@0.1.0";
 
 /// The kinds this build's executor performs. A node with a fenced test
-/// target also performs [`target::TEST_ACTUATE`].
+/// target also performs [`fencing::TEST_ACTUATE`].
 pub const SERVED: [&str; 1] = [NOW];
 
 /// The kinds safe to perform again, which the executor performs with no

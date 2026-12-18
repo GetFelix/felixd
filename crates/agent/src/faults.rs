@@ -31,9 +31,9 @@
 //!   request. It carries on at `SIGCONT`, as a holder out of a long pause
 //!   would, and performs it.
 //! - `test-target=1`: the executor also performs
-//!   [`TEST_ACTUATE`](crate::executor::target::TEST_ACTUATE) against the
+//!   [`TEST_ACTUATE`](crate::executor::fencing::TEST_ACTUATE) against the
 //!   fenced test target the nodes of the namespace share
-//!   ([`TestTarget::for_namespace`](crate::executor::target::TestTarget::for_namespace)),
+//!   ([`TestTarget::for_namespace`](crate::executor::fencing::TestTarget::for_namespace)),
 //!   and the node says it does.
 //! - `crash-after-effect-performed=N`: abort once the executor has performed
 //!   its Nth request, before it appends the response.
@@ -347,7 +347,7 @@ pub(crate) fn serves() -> BTreeSet<String> {
         .map(|kind| (*kind).to_owned())
         .collect();
     if test_target() {
-        kinds.insert(crate::executor::target::TEST_ACTUATE.to_owned());
+        kinds.insert(crate::executor::fencing::TEST_ACTUATE.to_owned());
     }
     kinds
 }
@@ -358,8 +358,8 @@ fn test_target() -> bool {
 
 /// The fenced targets the executor of a workload in `namespace` acts on:
 /// the namespace's test target with `test-target=1`, and none otherwise.
-pub(crate) fn targets(namespace: &str) -> crate::executor::target::Targets {
-    use crate::executor::target::{Targets, TestTarget};
+pub(crate) fn targets(namespace: &str) -> crate::executor::fencing::Targets {
+    use crate::executor::fencing::{Targets, TestTarget};
     if test_target() {
         Targets::with_test(TestTarget::for_namespace(namespace))
     } else {

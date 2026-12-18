@@ -17,7 +17,7 @@ use common::{
 };
 use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_agent::executor;
-use felixd_agent::executor::target::{Entry, TEST_ACTUATE, TestTarget};
+use felixd_agent::executor::fencing::{Entry, TEST_ACTUATE, TestTarget};
 use felixd_core::class::OperatorReason;
 use felixd_core::output::{self, EffectId, OutputHeader, Record, Rejected};
 use felixd_core::response;
