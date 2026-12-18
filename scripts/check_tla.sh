@@ -2,7 +2,7 @@
 # Model-check a module in specs/ under each configuration registered for it
 # below, and hold each to its outcome. `TLA_MODULE` picks the module:
 # Felixd (the default), FelixdTrimming, FelixdIntensity, FelixdSpecs, FelixdMerge, FelixdAdmission,
-# FelixdPlacement or FelixdAssignments.
+# FelixdPlacement, FelixdAssignments or FelixdActuation.
 #
 # A configuration expected to pass must pass. One expected to find a
 # violation must find exactly that invariant violated ("loses" names a
@@ -18,7 +18,8 @@
 # model, `TLA_MODULE=FelixdAdmission` the admission model,
 # `TLA_MODULE=FelixdPlacement` the placement groups model and
 # `TLA_MODULE=FelixdAssignments` the placement rules for ungrouped
-# workloads. `TLC_WORKERS=4` caps TLC's worker threads.
+# workloads and `TLA_MODULE=FelixdActuation` the fencing of an effect's
+# target. `TLC_WORKERS=4` caps TLC's worker threads.
 #
 # `TLC_SIMULATE=N` walks N random behaviours of up to `TLC_DEPTH` (default
 # 100) steps instead of checking every state. The nightly job runs
@@ -194,6 +195,12 @@ felixd_assignments_expectations=(
   "FelixdAssignmentsNoBound loses FreeIsClaimed"
 )
 
+felixd_actuation_expectations=(
+  "FelixdActuation pass"
+  "FelixdActuationNoFence violates NoActAfterAnswer"
+  "FelixdActuationNoToken violates NoActAfterAnswer"
+)
+
 MODULE="${TLA_MODULE:-Felixd}"
 named=()
 case "$MODULE" in
@@ -204,6 +211,7 @@ case "$MODULE" in
   FelixdMerge) expectations=("${felixd_merge_expectations[@]}") ;;
   FelixdAdmission) expectations=("${felixd_admission_expectations[@]}") ;;
   FelixdAssignments) expectations=("${felixd_assignments_expectations[@]}") ;;
+  FelixdActuation) expectations=("${felixd_actuation_expectations[@]}") ;;
   FelixdPlacement) expectations=("${felixd_placement_expectations[@]}"); named=("${felixd_placement_named[@]}") ;;
   *) echo "unknown TLA_MODULE: $MODULE" >&2; exit 1 ;;
 esac

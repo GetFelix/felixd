@@ -14,6 +14,9 @@ before it runs, and the `tla-admission` job checks it ([Admission](#admission)).
 ([Placement groups](#placement-groups)).
 `specs/FelixdAssignments.tla` models the placement rules for a workload in no group, and the
 `tla-assignments` job checks it ([Placement rules](#placement-rules)).
+`specs/FelixdActuation.tla` models an effect request that acts on a target outside Felix and the
+fence that keeps a stale holder from acting, and the `tla-actuation` job checks it
+([Effect targets](#effect-targets)).
 `Felixd.tla` and `FelixdMerge.tla` also model trimming and the deletion it allows
 ([Trimming](#trimming)).
 
@@ -26,6 +29,7 @@ TLA_MODULE=FelixdMerge scripts/check_tla.sh          # the merge log model
 TLA_MODULE=FelixdAdmission scripts/check_tla.sh      # the admission model
 TLA_MODULE=FelixdPlacement scripts/check_tla.sh      # the placement groups model
 TLA_MODULE=FelixdAssignments scripts/check_tla.sh    # the placement rules model
+TLA_MODULE=FelixdActuation scripts/check_tla.sh      # the effect target model
 ```
 
 ## What it checks
@@ -805,6 +809,36 @@ order claims; a lease lost by a live holder, which `Felixd.tla` covers; a trimme
 leaves the claim `unknown` and decides no output; and the tick rule, a scheduler input that only
 changes which records it writes, and the scheduler's replay, which [Placement
 groups](#placement-groups) checks as `ReplaySame`.
+
+## Effect targets
+
+`specs/FelixdActuation.tla` models one effect request whose kind acts on a target outside Felix,
+and the executors of the holders that may perform it (design.md, Effects; NineLives decision
+0013). A holder's executor claims `wl.<id>.resp`, fences the target at its epoch, answers
+`unknown` a request started and not answered, and otherwise appends a start, acts on the target
+and appends the response, `ok` or `fenced`. Every append is a `publish_if` that lands only while
+no record from a later epoch is on the stream; one that does not land stops the executor. The
+target keeps the highest epoch it has seen for the workload, refuses an action at a lower one and
+raises its own on a fence or an action at a higher one, each as one step. As elsewhere, leases
+are reduced to their epochs: any node may become the holder at any time, and a frozen holder is
+one that takes no steps for a while.
+
+| Invariant | Says |
+|---|---|
+| `AtMostOnce` | The target acts on the request at most once. |
+| `NoActAfterAnswer` | Once the request is answered, `unknown` included, the target never acts on it. |
+| `AnsweredOnce` | The request is answered at most once. |
+| `OkMeansActed` | An `ok` answer means the target acted. |
+
+| Configuration | Knobs | Outcome |
+|---|---|---|
+| `FelixdActuation` | four holders, both knobs on | passes, 6,872 distinct states |
+| `FelixdActuationNoFence` | no fence at the claim (`FenceAtClaim`) | `NoActAfterAnswer`: a holder frozen after its start acts after the next holder answered `unknown` |
+| `FelixdActuationNoToken` | no epoch on the action (`PassToken`) | `NoActAfterAnswer`: the fenced target cannot tell the stale holder's action apart |
+
+Not modelled: a target that acts and fails before it records the action (the executor answers
+`unknown`), lost answers from the target, kinds safe to perform again (they get no start, and
+`now` acts on nothing), and the request record itself, which `Felixd.tla` checks as an output.
 
 ## Not modelled
 
