@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::{ID, INPUT, OUTPUT, TestFelix, eventually, replication_factor, test_felix};
 use felixd_agent::admin::{StreamKind, ensure_stream};
-use felixd_agent::ps::{Report, ps};
+use felixd_agent::ps::{Report, labelled, ps};
 use felixd_core::class::OperatorReason;
 use felixd_core::output;
 use felixd_core::status::{Parked, State};
@@ -185,4 +185,64 @@ async fn ps_shows_each_input_of_a_merged_workload() {
     let steps = w.steps.as_ref().unwrap();
     assert_eq!(steps.stream, "wl.wl.merge");
     assert_eq!(steps.tail, t.felix.tail("wl.wl.merge").await.unwrap());
+}
+
+/// Labels an operator puts on a spec select workloads in `ps`, stay with an
+/// upgrade that names none, and change nothing about how the workload runs
+/// (#101).
+#[tokio::test(flavor = "multi_thread")]
+async fn ps_selects_workloads_by_the_labels_their_spec_carries() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "counter",
+        &["--label", "team=payments", "--label", "tier=gold"],
+    )
+    .await;
+    t.submit_as("other", "counter", &["--label", "team=search"])
+        .await;
+    let payments: felixd_core::labels::Labels = [("team".to_owned(), "payments".to_owned())].into();
+    assert_eq!(
+        t.spec().await.labels,
+        [
+            ("team".to_owned(), "payments".to_owned()),
+            ("tier".to_owned(), "gold".to_owned()),
+        ]
+        .into()
+    );
+    let picked = labelled(&t.settings, &[], &payments).await.unwrap();
+    let ids: Vec<&str> = picked.workloads.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(ids, [ID]);
+    let out = t
+        .felixd(&["ps", "--label", "team=search"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains("other: labelled team=search"), "{shown}");
+    assert!(!shown.contains(&format!("{ID}:")), "{shown}");
+
+    // The labelled workload runs as any other.
+    t.publish_all(INPUT, (0..10).map(count)).await;
+    let _agent = t.start_agent();
+    eventually(
+        "the labelled workload to catch up",
+        Duration::from_secs(60),
+        || async {
+            let w = report(&t).await?.workloads.into_iter().next()?;
+            (w.state == Some(State::Running) && w.inputs[0].lag() == 0).then_some(())
+        },
+    )
+    .await;
+
+    // An upgrade that names no labels keeps the spec's.
+    let at = t.felix.tail(INPUT).await.unwrap().to_string();
+    let next = felixd_testkit::workload_with("counter", &["layout-v2"]);
+    assert!(t.run(ID, &next, INPUT, &["--upgrade-at", &at]).success());
+    let upgraded = t.spec().await;
+    assert_eq!(upgraded.upgrades.len(), 1);
+    assert!(
+        felixd_core::labels::matches(&upgraded.labels, &payments),
+        "{upgraded:?}"
+    );
 }

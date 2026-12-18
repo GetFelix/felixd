@@ -31,6 +31,7 @@ fn kept() -> WorkloadSpec {
         max_outstanding: None,
     };
     spec.on = [("zone".to_owned(), "a".to_owned())].into();
+    spec.labels = [("team".to_owned(), "billing".to_owned())].into();
     spec
 }
 
@@ -46,6 +47,7 @@ fn a_run_with_nothing_to_keep_takes_the_defaults_for_what_it_leaves_out() {
     assert_eq!(settings.group, None);
     assert!(settings.effects.is_empty());
     assert!(settings.on.is_empty());
+    assert!(settings.labels.is_empty());
 }
 
 #[test]
@@ -61,6 +63,7 @@ fn an_upgrade_that_names_nothing_keeps_every_setting_of_the_spec_it_replaces() {
     assert_eq!(settings.group, kept.group);
     assert_eq!(settings.effects, kept.effects);
     assert_eq!(settings.on, kept.on);
+    assert_eq!(settings.labels, kept.labels);
 }
 
 #[test]
@@ -114,4 +117,22 @@ fn labels_named_on_an_upgrade_replace_the_whole_set() {
         ..Named::default()
     };
     assert!(cleared.over(Some(&kept)).on.is_empty());
+}
+
+#[test]
+fn operator_labels_named_on_an_upgrade_replace_the_whole_set_and_place_nothing() {
+    let kept = kept();
+    let named = Named {
+        labels: Some([("tier".to_owned(), "gold".to_owned())].into()),
+        ..Named::default()
+    };
+    let settings = named.over(Some(&kept));
+    assert_eq!(settings.labels, named.labels.unwrap());
+    // Where the workload runs stays as it was.
+    assert_eq!(settings.on, kept.on);
+    let cleared = Named {
+        labels: Some(Default::default()),
+        ..Named::default()
+    };
+    assert!(cleared.over(Some(&kept)).labels.is_empty());
 }

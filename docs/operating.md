@@ -537,6 +537,15 @@ Labels need record level 2, so `felixd run` refuses `--on` until every node that
 build; upgrade admission too, or it drops the labels and `felixd run` exits with an error saying
 the accepted spec differs.
 
+`felixd run --label team=payments` puts the operator's own labels on a workload's spec (#101), for
+`felixd ps --label team=payments` to show only the workloads that have them; repeat either for
+more. These place nothing and the workload never sees them, so they need no record level and a node
+of any build runs the workload as before. An upgrade or rollback keeps them unless it names
+`--label` again, which replaces them all. Changing them is a new spec record like any other, so the
+holder restarts the workload from its last snapshot. They take the same keys and values as node
+labels, up to 16. An older admission drops them, and `felixd run` then exits with the same error
+as for `--on`.
+
 A workload that binds effect kinds with `--effect` runs only on a node whose executor performs
 every one (#71). Each node says what its executor performs in its facts and `nodes` entry, and the
 scheduler assigns such a workload only to a node that performs them; this build performs

@@ -171,6 +171,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
     let spec = |id: &str, state| {
         let spec = WorkloadSpec {
             on: Default::default(),
+            labels: Default::default(),
             render: false,
             module: "ab".repeat(32),
             inputs: vec!["in".into()],

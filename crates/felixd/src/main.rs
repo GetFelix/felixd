@@ -232,6 +232,11 @@ enum Command {
         /// left out.
         #[arg(long = "id")]
         ids: Vec<String>,
+        /// Show only workloads whose spec has the label `KEY=VALUE`, as
+        /// `felixd run --label` set it. Repeat it for more: a workload needs
+        /// every one (#101).
+        #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
+        labels: Vec<(String, String)>,
     },
     /// Mark a node as draining. It stops each workload it holds and releases
     /// the lease, so another node takes it over without waiting for the
@@ -437,6 +442,12 @@ enum Command {
         /// (#100).
         #[arg(long = "on", value_name = "KEY=VALUE", value_parser = parse_label)]
         on: Vec<(String, String)>,
+        /// Label the workload `KEY=VALUE`, for `felixd ps --label` to pick
+        /// it by. Repeat it for more. Labels place nothing and the workload
+        /// never sees them. An upgrade or rollback that names none keeps the
+        /// spec's; one that names any replaces them all (#101).
+        #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
+        labels: Vec<(String, String)>,
         /// Write the state beside each snapshot as the workload's `inspect`
         /// returns it, for `felixd at` to read without the module. Each
         /// snapshot then also restores into a second instance on the node
@@ -652,8 +663,14 @@ async fn felixd() -> Result<()> {
             println!("{}", felixd_runtime::abi());
             Ok(())
         }
-        Command::Ps { connection, ids } => {
-            let report = felixd_agent::ps::ps(&connection.settings()?, &ids).await?;
+        Command::Ps {
+            connection,
+            ids,
+            labels,
+        } => {
+            let selector = labels.into_iter().collect();
+            let report =
+                felixd_agent::ps::labelled(&connection.settings()?, &ids, &selector).await?;
             print!("{}", ps::render(&report));
             Ok(())
         }
@@ -851,6 +868,7 @@ async fn felixd() -> Result<()> {
             max_outstanding,
             abi,
             on,
+            labels,
             render,
             replication_factor,
             wait_secs,
@@ -917,6 +935,7 @@ async fn felixd() -> Result<()> {
                 abi,
                 // Like the effects, any label names the whole set.
                 on: (!on.is_empty()).then(|| on.into_iter().collect()),
+                labels: (!labels.is_empty()).then(|| labels.into_iter().collect()),
                 render: render.then_some(true),
             };
             if let Some(effects) = &named.effects {
@@ -927,6 +946,9 @@ async fn felixd() -> Result<()> {
             }
             if let Some(on) = &named.on {
                 felixd_core::labels::validate_all(on)?;
+            }
+            if let Some(labels) = &named.labels {
+                felixd_core::labels::validate_all(labels)?;
             }
             if !names::is_system(&id) && upgrade_at.is_none() && skips.is_empty() {
                 let felix = Felix::connect(&settings).await?;
@@ -948,6 +970,7 @@ async fn felixd() -> Result<()> {
                     spec.effects = settings.effects;
                     spec.abi = settings.abi;
                     spec.on = settings.on;
+                    spec.labels = settings.labels;
                     spec.render = settings.render;
                     if dry_run {
                         eprintln!(

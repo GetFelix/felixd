@@ -5,6 +5,7 @@ use crate::spec::Limits;
 fn spec(id: &str) -> WorkloadSpec {
     WorkloadSpec {
         on: Default::default(),
+        labels: Default::default(),
         render: false,
         module: "ab".repeat(32),
         inputs: vec!["in".to_owned()],
@@ -354,6 +355,17 @@ fn a_request_cannot_name_module_upgrades() {
         abi: None,
     }];
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+}
+
+#[test]
+fn operator_labels_are_accepted_as_asked_and_checked_like_a_node_s() {
+    let mut asked = request("wl");
+    asked.spec.labels.insert("team".into(), "billing".into());
+    let decision = decided(&asked);
+    assert_eq!(decision.accepted(), Some(&asked.spec));
+    let mut bad = request("wl");
+    bad.spec.labels.insert("Team".into(), "billing".into());
+    assert_eq!(rejected(&decided(&bad)), Reason::InvalidSpec);
 }
 
 #[test]

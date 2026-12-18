@@ -4,6 +4,7 @@ use crate::class::{ErrorClass, Failure};
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
         on: Default::default(),
+        labels: Default::default(),
         render: false,
         module: "ab".repeat(32),
         inputs: vec!["sensors".into()],
@@ -655,6 +656,20 @@ fn a_spec_that_lists_labels_needs_level_2_and_reads_as_before_without() {
     assert!(on.placed_on(&zone_a));
     assert!(!on.placed_on(&zone_b));
     assert!(spec().placed_on(&Labels::new()));
+}
+
+#[test]
+fn operator_labels_need_no_record_level_and_place_nothing() {
+    let mut labelled = spec();
+    labelled.labels.insert("team".into(), "billing".into());
+    // An older node reads past them and runs the workload the same way.
+    assert_eq!(labelled.reads_needed(), None);
+    assert!(labelled.placed_on(&Labels::new()));
+    let json = serde_json::to_string(&labelled).unwrap();
+    assert!(json.contains(r#""labels":{"team":"billing"}"#), "{json}");
+    assert_eq!(WorkloadSpec::decode(json.as_bytes()).unwrap(), labelled);
+    // A spec without them encodes as it did before the field.
+    assert!(!serde_json::to_string(&spec()).unwrap().contains("labels"));
 }
 
 #[test]

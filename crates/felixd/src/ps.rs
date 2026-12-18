@@ -23,8 +23,8 @@ use felixd_core::{labels, node};
 /// pinned to a determinism ABI says so below the table, and whether any node
 /// that is up implements it, and one that binds an effect kind no node that
 /// is up performs names the kind. One whose memory cap is more than every
-/// node that is up may use says so. Nodes up on one machine are named below
-/// the nodes table.
+/// node that is up may use says so, and one the operator labelled names its
+/// labels. Nodes up on one machine are named below the nodes table.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -171,6 +171,10 @@ pub(crate) fn render(report: &Report) -> String {
                     w.id
                 )
             });
+        }
+        // The operator's own labels, which place nothing (#101).
+        if !w.labels.is_empty() {
+            details.push(format!("{}: labelled {}", w.id, labels::show(&w.labels)));
         }
         // A node up whose build reads a lower level never claims it (#65).
         if w.reads > 0

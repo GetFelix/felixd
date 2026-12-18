@@ -107,6 +107,14 @@ pub struct WorkloadSpec {
     /// change it, which moves the workload.
     #[serde(default, skip_serializing_if = "Labels::is_empty")]
     pub on: Labels,
+    /// The operator's own labels for the workload (#101), such as its team
+    /// or what it serves, for `felixd ps --label` to select by. Nothing
+    /// places, runs or passes them to the workload: the guest never sees
+    /// them. Changing them is a new spec record like any other, which
+    /// restarts the workload from its last snapshot. Empty, as every spec
+    /// was before the field; an older node reads past them.
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    pub labels: Labels,
     /// Whether each snapshot carries its state as the workload's `inspect`
     /// renders it, so a past state reads without the module (#76). Off, as
     /// every spec was before the field.

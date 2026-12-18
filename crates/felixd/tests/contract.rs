@@ -923,6 +923,7 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
         .unwrap();
     t.put_spec(&WorkloadSpec {
         on: Default::default(),
+        labels: Default::default(),
         render: false,
         module: hash,
         inputs: vec![INPUT.into()],
@@ -984,6 +985,7 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
     }
     let spec = WorkloadSpec {
         on: Default::default(),
+        labels: Default::default(),
         render: false,
         module: hash.clone(),
         inputs: vec![INPUT.into()],
