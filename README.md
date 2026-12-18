@@ -263,6 +263,12 @@ felixd run --id counter --input in --upgrade-at 20 --dry-run counter-changed.was
 A new workload that goes through admission is admission's to decide, so a dry
 run of one only prints the spec it would send.
 
+`--shadow 500` runs the new module over the last 500 inputs the workload has
+run, from the snapshot before them, before the upgrade is written. An input it
+fails refuses the upgrade with the reason; outputs that differ from the
+recorded ones are counted, since an upgrade may mean to change them. With
+`--dry-run` it writes nothing either way.
+
 `felixd run --snapshot-every 1000 --snapshot-every-ms 60000` snapshots a
 workload every 1000 inputs and at the first input of each minute, by the
 inputs' append times on the broker, whichever comes first, so a slow input

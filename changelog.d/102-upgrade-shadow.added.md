@@ -1,0 +1,1 @@
+- `felixd run --upgrade-at --shadow N` runs the new module over the last N recorded inputs before writing the upgrade, refuses it if any input fails the module, and counts the outputs that differ (#102).
