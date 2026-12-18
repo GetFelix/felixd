@@ -12,3 +12,8 @@ crate-type = ["cdylib"]
 [dependencies]
 felixd-core = { path = "../../crates/core" }
 wit-bindgen = { workspace = true }
+
+[features]
+# A stand-in for another placement policy, for tests of `felixd replay
+# --placements` (#103): every node it assigns is named `moved-<node>`.
+renamed-nodes = []

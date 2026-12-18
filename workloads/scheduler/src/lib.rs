@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use felixd_core::schedule::Scheduler;
+use felixd_core::schedule::{Record, Scheduler};
 
 wit_bindgen::generate!({
     path: "../../wit/0.2",
@@ -61,6 +61,7 @@ impl step::Guest for Component {
         })?;
         Ok(changed
             .into_iter()
+            .map(policy)
             .map(|r| {
                 Output::Record(Addressed {
                     name: "out".to_string(),
@@ -70,6 +71,39 @@ impl step::Guest for Component {
             })
             .collect())
     }
+}
+
+/// The records as the scheduler gives them.
+#[cfg(not(feature = "renamed-nodes"))]
+fn policy(record: Record) -> Record {
+    record
+}
+
+/// Every node renamed, so each assignment differs from the scheduler's.
+#[cfg(feature = "renamed-nodes")]
+fn policy(mut record: Record) -> Record {
+    use felixd_core::schedule::Change;
+    let rename = |node: &mut String| *node = format!("moved-{node}");
+    match &mut record.change {
+        Change::Assign {
+            node: Some(node), ..
+        }
+        | Change::Return { node, .. } => rename(node),
+        Change::Group { members, .. } => members.values_mut().for_each(rename),
+        Change::Table {
+            assignments,
+            groups,
+            ..
+        } => {
+            assignments.values_mut().for_each(rename);
+            groups
+                .values_mut()
+                .flat_map(|members| members.values_mut())
+                .for_each(rename);
+        }
+        Change::Assign { node: None, .. } | Change::Progress | Change::Relisted { .. } => {}
+    }
+    record
 }
 
 impl state::Guest for Component {

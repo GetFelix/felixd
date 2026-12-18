@@ -506,6 +506,13 @@ pair=a,b`, on every member) is placed whole by one scheduler record or, past
 `--group-bound-ms` (180 s), runs split; `ps` lists each group as waiting,
 together or split. See [Placement](docs/design.md#placement).
 
+The scheduler's history replays, so it doubles as a simulator for a new
+placement policy. `felixd replay --id scheduler --placements --module
+policy.wasm` runs the policy over the node facts and spec records the
+scheduler stepped, from `--from` on, and lists each workload it would put on
+another node than the recorded assignments did, with how many workloads each
+node would hold either way. It writes nothing.
+
 `felixd init admission.wasm` brings up admission, itself a felixd workload.
 From then on `felixd run` publishes a request on `sys.intake` and prints
 admission's decision, accepted or rejected with a reason code, and nodes run

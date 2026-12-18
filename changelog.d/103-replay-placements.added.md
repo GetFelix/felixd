@@ -1,0 +1,1 @@
+- `felixd replay --id scheduler --placements --module policy.wasm` runs a candidate placement policy over the node facts and spec records the scheduler stepped, and lists each workload it would place on another node than the recorded assignments, with how many workloads each node would hold either way. It writes nothing (#103).

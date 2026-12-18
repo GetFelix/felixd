@@ -1,6 +1,7 @@
 //! The felixd command line.
 
 mod connection;
+mod placements;
 mod ps;
 
 use std::path::PathBuf;
@@ -180,24 +181,33 @@ enum Command {
         #[arg(
             long,
             value_parser = parse_target,
-            required_unless_present_any = ["diff", "skipped"]
+            required_unless_present_any = ["diff", "skipped", "placements"]
         )]
         to: Option<Target>,
         /// Compare each output the replay produces with the one on the output
         /// stream and report the first divergence. Exits with 1 if it finds
         /// one.
-        #[arg(long)]
+        #[arg(long, group = "compares")]
         diff: bool,
+        /// For the scheduler only (`--id scheduler`): run `--module`, a
+        /// candidate placement policy, over the node facts and spec records
+        /// the scheduler stepped, and list each workload it would place on
+        /// another node than the recorded assignments, with how many each
+        /// node would hold (#103). Without `--module` it runs the
+        /// scheduler's own module, which places everything as recorded.
+        #[arg(long, group = "compares", conflicts_with_all = ["to", "from_start", "skipped"])]
+        placements: bool,
         /// With `--diff`, report every divergence, not only the first. For a
         /// workload whose outputs depend on their input alone, such as
         /// admission, with `--module` this lists every recorded request a
         /// policy change decides otherwise.
         #[arg(long, requires = "diff")]
         all: bool,
-        /// The first input a diff compares. The diff also begins from the
-        /// nearest snapshot before it, so the default 0, which has none,
-        /// replays from the initial state.
-        #[arg(long, default_value_t = 0, requires = "diff")]
+        /// The first input a diff compares, or `--placements` takes the
+        /// module's assignments from. Either also begins from the nearest
+        /// snapshot before it, so the default 0, which has none, replays from
+        /// the initial state.
+        #[arg(long, default_value_t = 0, requires = "compares")]
         from: u64,
         /// Run this module over the recorded inputs instead of the
         /// workload's own: a component file, or the sha256 of one in the
@@ -760,6 +770,27 @@ async fn felixd() -> Result<()> {
             } else {
                 println!("node {node} was not draining");
             }
+            Ok(())
+        }
+        Command::Replay {
+            connection,
+            id,
+            module,
+            from,
+            placements: true,
+            ..
+        } => {
+            if id != names::SCHEDULER {
+                anyhow::bail!(
+                    "--placements replays the scheduler; use --id {}",
+                    names::SCHEDULER
+                );
+            }
+            let settings = connection.settings()?;
+            let simulated =
+                felixd_agent::replay::placements(&settings, module.as_deref(), from).await?;
+            eprintln!("started from {}", simulated.start);
+            print!("{}", placements::render(&simulated, module.as_deref()));
             Ok(())
         }
         Command::Replay {

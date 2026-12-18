@@ -1450,5 +1450,7 @@ fn add_load_owned(
     }
 }
 
+pub mod placements;
+
 #[cfg(test)]
 mod tests;
