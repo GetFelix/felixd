@@ -127,6 +127,27 @@ async fn a_module_takes_over_at_the_input_the_spec_names() {
         t.run(ID, &by_one, INPUT, &["--upgrade-at", &offset(45)])
             .success()
     );
+    // A shadow run checks the module a rollback returns to, loaded by hash.
+    let out = t
+        .felixd(&[
+            "run",
+            "--id",
+            ID,
+            "--input",
+            INPUT,
+            "--rollback-at",
+            &offset(50),
+        ])
+        .args(["--replication-factor", "1", "--shadow", "5", "--dry-run"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && said.contains("outputs match"),
+        "{said}"
+    );
     let (ok, said) = rollback(&t, &offset(50));
     assert!(ok, "{said}");
     let changed_hash = felixd_core::module::hash(&changed);
@@ -342,4 +363,37 @@ async fn a_dry_run_checks_an_upgrade_and_writes_nothing() {
             .flatten(),
         None
     );
+
+    // A shadow run of the new module over the last three inputs: they run,
+    // and the changed build only differs from ten on (#102).
+    let (ok, _, said) = dry_run(
+        &t,
+        &changed,
+        &["--upgrade-at", &(i0 + 20).to_string(), "--shadow", "3"],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!("ran inputs {} below {}", i0 + 2, i0 + 5))
+            && said.contains("3 outputs match and 0 differ"),
+        "{said}"
+    );
+
+    // An input the new module fails refuses the upgrade before any check.
+    t.publish_all(INPUT, [b"trap".to_vec()]).await;
+    assert_eq!(written(&t, 6).await, totals(6, 20));
+    let faulty = felixd_testkit::workload("faulty");
+    let (ok, printed, said) = dry_run(
+        &t,
+        &faulty,
+        &["--upgrade-at", &(i0 + 20).to_string(), "--shadow", "2"],
+    );
+    assert!(!ok);
+    assert_eq!(printed, "");
+    assert!(
+        said.contains("the shadow run of the new module failed")
+            && said.contains(&format!("input {} fails the workload", i0 + 5))
+            && said.contains("wasm trap"),
+        "{said}"
+    );
+    assert_eq!(t.spec().await, before);
 }

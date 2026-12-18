@@ -270,6 +270,12 @@ upgrade like any other and goes forward only. The old module must restore the
 current one's snapshot layout, or the rollback is refused; inputs before 60
 keep the module they ran.
 
+`--shadow 500` runs the new module over the last 500 inputs the workload has
+run, from the snapshot before them, before the upgrade is written. An input it
+fails refuses the upgrade with the reason; outputs that differ from the
+recorded ones are counted, since an upgrade may mean to change them. With
+`--dry-run` it writes nothing either way.
+
 `felixd run --snapshot-every 1000 --snapshot-every-ms 60000` snapshots a
 workload every 1000 inputs and at the first input of each minute, by the
 inputs' append times on the broker, whichever comes first, so a slow input

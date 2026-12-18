@@ -1307,8 +1307,11 @@ cannot restore the new one's snapshots is refused.
 `felixd run --dry-run` makes the same checks against the live spec and history
 (the input not yet run, the snapshot layout, the settings carried over) and
 prints the spec it would write, without writing it, the module or any stream.
-There is no way yet to shadow-run the new module on live input before the
-switch (#102).
+`felixd run --upgrade-at --shadow N` runs the new module over the last N
+recorded inputs first, from the snapshot before them, and refuses the upgrade
+if any input fails it; outputs that differ are counted, not refused. There is
+no way yet to shadow-run the new module on live input after the command, up
+to the switch (#102).
 
 ## Grants
 
@@ -3664,6 +3667,8 @@ issue and a rough shape.
   record is written. Rollback writes the old module at a later offset from a
   state it can restore; it never replays over outputs already written.
   `felixd run --rollback-at` writes that rollback.
+  `felixd run --upgrade-at --shadow` covers recorded inputs; live ones up to
+  the switch are still open.
 - **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).
   Processes that own VMs, containers, network ports and volumes on one host,
   whose actions cannot be replayed. They keep the lease, add a fencing token
