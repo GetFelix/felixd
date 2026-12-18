@@ -488,6 +488,11 @@ workloads `waiting`, and the command says so. The node reads its mark every
 second and again before each claim, so a node drained while it was stopped
 does not take work back when it wakes.
 
+Naming several nodes, `felixd drain node-1 node-2 node-3` drains them one
+machine at a time, waits for each stage, and halts with exit code 1 if a
+workload ends up `failed`, `needs-operator` or `degraded` that was not before,
+leaving the later nodes alone.
+
 Placement is first claim wins unless a scheduler runs. `felixd run --id
 scheduler --input sys.specs --input sys.facts scheduler.wasm` starts one: a
 workload that reads spec records and the facts each node appends to
