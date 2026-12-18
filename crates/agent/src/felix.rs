@@ -129,6 +129,11 @@ pub enum Lookup {
 }
 
 impl Felix {
+    /// The namespace this handle's workload streams are in.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     pub async fn connect(settings: &Settings) -> Result<Felix> {
         names::validate_namespace(&settings.namespace)?;
         let quinn = crate::tls::broker_quic_config(

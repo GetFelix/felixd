@@ -2995,10 +2995,12 @@ settle #27 and are tracked in #71:
 - **Every response has a typed outcome**: `ok`, `error` with a code,
   `timeout`, or `unknown` when the executor was lost after it may have acted.
   The workload decides what `unknown` means for it. The runtime never guesses.
-- **Executors check epochs.** An executor refuses a request whose epoch is below
-  the highest it has seen for that workload. That only holds if a claim fences
-  the workload's streams before the new owner runs anything, so effects wait
-  for that fence.
+- **Targets check epochs.** Every actuation carries a fencing token, the
+  workload and the holder's epoch, and its target refuses a token below the
+  highest it has seen for that workload. The response stream's claim fences
+  the log; a holder frozen after its start landed can still reach the world
+  when it wakes, so the next holder raises every fenced target to its epoch
+  before it answers or performs anything (NineLives decision 0013).
 - **Guarantees are per effect kind**, and the kind's WIT type states which one:
   idempotent (the target dedupes on the effect id), fenced (the target refuses
   a lower epoch), at-most-once or at-least-once. Nothing promises "exactly
@@ -3092,6 +3094,19 @@ that lacks one. A node that performs a kind is the only one that runs a workload
 because a request answered `error` 1 for want of an executor is history that every replay keeps.
 `felixd ps` names a bound kind no node that is up performs. A node from before it says nothing,
 so the scheduler gives it none of these workloads, though it still claims one by first claim.
+Built (fencing, ninelives#260 and #261): the executor performs each request under a token, the
+workload as `namespace/id` and the holder's epoch, and hands it to the request's target. Once its
+claim on `.resp` lands, and before it answers a lost request `unknown` or performs one, it raises
+every fenced target the node acts on to its epoch for the workload; a target already past it has
+seen a later holder, so the executor stops as superseded. A holder frozen between its start and
+its action then wakes to a target that refuses it, answered `error` 3, and its response is
+refused by the stream. It fences every target, not only those of the kinds the spec binds now,
+because an upgrade can bind another. `now` acts on nothing. The only fenced target is the test
+target, which the `test-target` fault turns on: kind `felixd:test/actuate@0.1.0`, kept in a
+directory the nodes of a namespace share, which records each fence, action and refusal. A real
+target keeps its epoch in its own store and does the compare-and-raise atomically with the action.
+The token is not yet signed, so a target trusts the caller's identity for it; the deadline and the
+idempotency key the contract also names are not on the request record yet.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P

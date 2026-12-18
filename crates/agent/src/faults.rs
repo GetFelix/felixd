@@ -26,6 +26,15 @@
 //!   and before `workloads` names it. The record may have landed.
 //! - `crash-after-effect-started=N`: abort once the executor's Nth start
 //!   record has landed, before it performs the request.
+//! - `freeze-after-effect-started=N`: stop the process with `SIGSTOP` once
+//!   the executor's Nth start record has landed, before it performs the
+//!   request. It carries on at `SIGCONT`, as a holder out of a long pause
+//!   would, and performs it.
+//! - `test-target=1`: the executor also performs
+//!   [`TEST_ACTUATE`](crate::executor::target::TEST_ACTUATE) against the
+//!   fenced test target the nodes of the namespace share
+//!   ([`TestTarget::for_namespace`](crate::executor::target::TestTarget::for_namespace)),
+//!   and the node says it does.
 //! - `crash-after-effect-performed=N`: abort once the executor has performed
 //!   its Nth request, before it appends the response.
 //! - `hold-effect=N`: the executor never starts the Nth request it would
@@ -326,16 +335,36 @@ pub(crate) fn abi() -> String {
     }
 }
 
-/// The effect kinds this node says its executor performs: its build's, or
-/// none with `serve-no-effects=1`.
+/// The effect kinds this node says its executor performs: its build's,
+/// and the test target's with `test-target=1`, or none with
+/// `serve-no-effects=1`.
 pub(crate) fn serves() -> BTreeSet<String> {
     if fault("serve-no-effects").is_some_and(|on| on != 0) {
         return BTreeSet::new();
     }
-    crate::executor::SERVED
+    let mut kinds: BTreeSet<String> = crate::executor::SERVED
         .iter()
         .map(|kind| (*kind).to_owned())
-        .collect()
+        .collect();
+    if test_target() {
+        kinds.insert(crate::executor::target::TEST_ACTUATE.to_owned());
+    }
+    kinds
+}
+
+fn test_target() -> bool {
+    fault("test-target").is_some_and(|on| on != 0)
+}
+
+/// The fenced targets the executor of a workload in `namespace` acts on:
+/// the namespace's test target with `test-target=1`, and none otherwise.
+pub(crate) fn targets(namespace: &str) -> crate::executor::target::Targets {
+    use crate::executor::target::{Targets, TestTarget};
+    if test_target() {
+        Targets::with_test(TestTarget::for_namespace(namespace))
+    } else {
+        Targets::none()
+    }
 }
 
 /// Whether the node claims a workload whatever effect kinds it binds
@@ -355,6 +384,9 @@ pub(crate) fn after_effect_started() {
     let n = EFFECTS_STARTED.fetch_add(1, Ordering::Relaxed) + 1;
     if fault("crash-after-effect-started") == Some(n) {
         crash("crash-after-effect-started");
+    }
+    if fault("freeze-after-effect-started") == Some(n) {
+        freeze();
     }
 }
 

@@ -23,6 +23,14 @@
 //! response, so the next executor performs it again and answers it as usual.
 //! A start an older build wrote for one is still answered `unknown`.
 //!
+//! The response stream fences the log, not the world: a holder frozen
+//! after its start landed can still act once it wakes. So each request is
+//! performed under a [`target::Token`], the workload and the holder's epoch,
+//! which its target checks, and on a claim, before it answers or performs
+//! anything, the executor raises every fenced target the node acts on to
+//! its epoch for the workload ([`target::Targets::fence`]). A stale holder's request then
+//! reaches a target that refuses it.
+//!
 //! The holder deletes the head of `.out` no further than the executor has
 //! answered ([`Answered`]): a request deleted before it is answered would
 //! never be answered, by this holder or the next. It deletes the head of the
@@ -48,13 +56,18 @@ use crate::lease::Fence;
 use crate::metrics::{self, WorkloadMetrics};
 use crate::runner::{LostLease, Superseded};
 
+pub mod target;
+
+use target::{Fenced, Targets, Token};
+
 /// The current time: `ok` with the executor's clock, in microseconds since
 /// the Unix epoch, as 8 bytes big endian. It takes no body and no
 /// credential. Each request is answered once with the time it was performed,
 /// and a replay reads the recorded answer.
 pub const NOW: &str = "felixd:time/now@0.1.0";
 
-/// The kinds this build's executor performs.
+/// The kinds this build's executor performs. A node with a fenced test
+/// target also performs [`target::TEST_ACTUATE`].
 pub const SERVED: [&str; 1] = [NOW];
 
 /// The kinds safe to perform again, which the executor performs with no
@@ -118,16 +131,21 @@ impl Drop for Executor {
     }
 }
 
-/// Starts the executor of workload `id`, held under `fence`. It writes with
-/// `felix`, the holder's handle. It stops once the lease is lost or a later
-/// holder has claimed the response stream, and starts again after any other
-/// error. `workload` is where it counts what it does, with metrics on.
+/// Starts the executor of workload `id`, held under `fence`. It writes with `felix`, the holder's handle. It stops
+/// once the lease is lost or a later holder has claimed the response stream
+/// or fenced a target, and starts again after any other error. `workload` is
+/// where it counts what it does, with metrics on.
 pub(crate) fn start(
     felix: Felix,
     id: String,
     fence: Fence,
     workload: Option<Arc<WorkloadMetrics>>,
 ) -> Executor {
+    let targets = faults::targets(felix.namespace());
+    let token = Token {
+        domain: format!("{}/{id}", felix.namespace()),
+        epoch: fence.epoch(),
+    };
     let sampler = workload
         .clone()
         .map(|w| tokio::spawn(sample_queue(felix.clone(), names::output_stream(&id), w)));
@@ -135,7 +153,14 @@ pub(crate) fn start(
     let reached = answered.clone();
     let serving = tokio::spawn(async move {
         loop {
-            match serve(&felix, &id, &fence, workload.as_deref(), &reached).await {
+            let serving = Serving {
+                felix: &felix,
+                id: &id,
+                fence: &fence,
+                targets: &targets,
+                token: &token,
+            };
+            match serve(&serving, workload.as_deref(), &reached).await {
                 Ok(()) => return,
                 Err(error) if error.is::<LostLease>() || error.is::<Superseded>() => {
                     tracing::info!(workload = id, %error, "the executor stopped");
@@ -176,15 +201,25 @@ async fn sample_queue(felix: Felix, output: String, workload: Arc<WorkloadMetric
     }
 }
 
+/// What one run of the executor serves under.
+struct Serving<'a> {
+    felix: &'a Felix,
+    id: &'a str,
+    fence: &'a Fence,
+    targets: &'a Targets,
+    token: &'a Token,
+}
+
 async fn serve(
-    felix: &Felix,
-    id: &str,
-    fence: &Fence,
+    serving: &Serving<'_>,
     workload: Option<&WorkloadMetrics>,
     answered: &Answered,
 ) -> Result<()> {
+    let Serving {
+        felix, id, fence, ..
+    } = *serving;
     let stream = names::response_stream(id);
-    let mut writer = Writer::claim(felix, &stream, fence, workload).await?;
+    let mut writer = Writer::claim(serving, &stream, workload).await?;
     let output = names::output_stream(id);
     let from = felix.oldest_held(&output).await?;
     if let Some(w) = workload {
@@ -252,7 +287,7 @@ async fn serve(
             faults::after_effect_started();
         }
         let began = Instant::now();
-        let outcome = perform(&requested);
+        let outcome = perform(&requested, serving.token, serving.targets, &request);
         faults::after_effect_performed();
         let response = Response { request, outcome };
         writer
@@ -263,8 +298,14 @@ async fn serve(
     }
 }
 
-/// Performs `requested` and returns how it ended.
-pub fn perform(requested: &Requested<'_>) -> Outcome {
+/// Performs `requested`, the request `id`, under `token`, and returns how
+/// it ended. A kind that acts on a target hands the target the token.
+pub fn perform(
+    requested: &Requested<'_>,
+    token: &Token,
+    targets: &Targets,
+    id: &EffectId,
+) -> Outcome {
     match requested.kind {
         NOW if requested.credential.is_some() => Outcome::Error {
             code: NO_CREDENTIAL,
@@ -277,10 +318,33 @@ pub fn perform(requested: &Requested<'_>) -> Outcome {
                 .as_micros() as u64;
             Outcome::Ok(now.to_be_bytes().to_vec())
         }
+        kind if targets.serves(kind) => {
+            let action = format!(
+                "{}:{}:{}",
+                id.header.input_offset, id.header.index, id.epoch
+            );
+            targets.act(requested, token, &action)
+        }
         kind => Outcome::Error {
             code: NOT_SERVED,
             detail: format!("no executor on this node performs {kind}"),
         },
+    }
+}
+
+/// Raises every fenced target the node acts on to this holder's epoch for
+/// the workload, before its executor answers a lost request `unknown` or performs one: a
+/// stale holder that wakes after this has its requests refused there. A
+/// target already past the epoch has seen a later holder, so this one is
+/// [`Superseded`].
+fn fence_targets(serving: &Serving<'_>) -> Result<()> {
+    match serving
+        .targets
+        .fence(serving.token)
+        .context("fencing the workload's targets")?
+    {
+        Ok(()) => Ok(()),
+        Err(Fenced { at }) => Err(Superseded(at).into()),
     }
 }
 
@@ -303,13 +367,15 @@ struct Writer<'a> {
 impl<'a> Writer<'a> {
     /// Claims the stream at its tail, as the merge log is claimed, and reads
     /// what it already answers. A claim of this holder's already last, from
-    /// an earlier run under the same lease, is not written again.
+    /// an earlier run under the same lease, is not written again. Once the
+    /// claim is on, and before it answers anything, it fences the workload's
+    /// targets ([`Writer::fence_targets`]).
     async fn claim(
-        felix: &'a Felix,
+        serving: &Serving<'a>,
         stream: &'a str,
-        fence: &'a Fence,
         workload: Option<&'a WorkloadMetrics>,
     ) -> Result<Writer<'a>> {
+        let (felix, fence) = (serving.felix, serving.fence);
         loop {
             if !fence.held().await {
                 return Err(LostLease.into());
@@ -330,6 +396,7 @@ impl<'a> Writer<'a> {
             let head = felix.oldest_held(stream).await?;
             let last = writer.read(head, tail).await?;
             if last.is_some_and(|epoch| epoch == fence.epoch()) {
+                fence_targets(serving)?;
                 writer.lost().await?;
                 return Ok(writer);
             }
@@ -337,6 +404,7 @@ impl<'a> Writer<'a> {
             match felix.publish_if(stream, vec![claim], tail).await? {
                 ConditionalWrite::Written { offset } if offset == tail => {
                     writer.tail = tail + 1;
+                    fence_targets(serving)?;
                     writer.lost().await?;
                     return Ok(writer);
                 }

@@ -17,6 +17,7 @@ use common::{
 };
 use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_agent::executor;
+use felixd_agent::executor::target::{Entry, TEST_ACTUATE, TestTarget};
 use felixd_core::class::OperatorReason;
 use felixd_core::output::{self, EffectId, OutputHeader, Record, Rejected};
 use felixd_core::response;
@@ -461,6 +462,104 @@ async fn a_started_request_whose_executor_was_lost_is_answered_unknown() {
         "{payloads:?}"
     );
     assert_eq!(answered(&t).await, [request], "answered once");
+    diff_passes(&t, ID);
+}
+
+/// The holder is frozen after its executor's start for a request landed and
+/// before it acted on the target. The next holder claims the response
+/// stream, fences the target at its epoch and answers the request
+/// `unknown`. When the frozen holder wakes and acts, the target refuses its
+/// lower epoch: nothing acts twice, and nothing acts after the answer said
+/// it might have (ninelives#261).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_holder_cannot_act_on_a_target_after_the_next_holder_fences_it() {
+    let Some(t) = test_felix().await else { return };
+    let target = TestTarget::for_namespace(&t.settings.namespace);
+    let _ = std::fs::remove_dir_all(target.dir());
+    let domain = format!("{}/{ID}", t.settings.namespace);
+    t.submit(
+        "faulty",
+        &["--snapshot-every", "1000", "--effect", TEST_ACTUATE],
+    )
+    .await;
+    let frozen = t.start_agent_with_faults("test-target=1,freeze-after-effect-started=1");
+    let request = format!("request:{TEST_ACTUATE}::");
+    t.publish_all(INPUT, inputs(&["a", &request])).await;
+    eventually("the freeze", Duration::from_secs(60), || async {
+        frozen.stopped().then_some(())
+    })
+    .await;
+    let (stale, _) = t.lease(ID).await.expect("the frozen node's lease");
+    let [request] = started(&t).await[..] else {
+        panic!("one start on the response stream")
+    };
+    assert!(answered(&t).await.is_empty(), "nothing was answered");
+    // Its executor fenced the target on its claim and has not acted.
+    let first = Entry::Fenced {
+        domain: domain.clone(),
+        epoch: stale.epoch,
+    };
+    assert_eq!(target.log().unwrap(), std::slice::from_ref(&first));
+
+    let _next = t.start_agent_with_faults("test-target=1");
+    eventually(
+        "the next holder's answer",
+        Duration::from_secs(60),
+        || async { (answered(&t).await == [request]).then_some(()) },
+    )
+    .await;
+    let (owner, _) = t.lease(ID).await.expect("the next owner's lease");
+    assert!(owner.epoch > stale.epoch, "{owner:?} after {stale:?}");
+    assert_eq!(
+        target.log().unwrap(),
+        [
+            first,
+            Entry::Fenced {
+                domain: domain.clone(),
+                epoch: owner.epoch
+            }
+        ],
+        "the next holder fenced the target before it answered"
+    );
+
+    frozen.resume();
+    let refused = eventually(
+        "the frozen holder's attempt",
+        Duration::from_secs(60),
+        || async {
+            target
+                .log()
+                .unwrap()
+                .into_iter()
+                .find(|e| matches!(e, Entry::Refused { .. }))
+        },
+    )
+    .await;
+    let Entry::Refused { epoch, at, .. } = refused else {
+        unreachable!()
+    };
+    assert_eq!((epoch, at), (stale.epoch, owner.epoch));
+    assert!(
+        !target
+            .log()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Entry::Performed { .. })),
+        "the target acted: {:?}",
+        target.log()
+    );
+
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 4).await;
+    let want = format!("{}unknown", answer_prefix(&request));
+    let payloads = payloads(&t).await;
+    assert!(
+        payloads == ["a", &want, "b"] || payloads == ["a", "b", &want],
+        "{payloads:?}"
+    );
+    assert_eq!(answered(&t).await, [request], "answered once");
+    let (held, _) = t.lease(ID).await.expect("a live lease");
+    assert_eq!(held.owner, owner.owner);
     diff_passes(&t, ID);
 }
 
