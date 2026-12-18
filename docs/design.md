@@ -1230,6 +1230,91 @@ The new module runs every input of the replay, including ones after an upgrade
 the spec already holds. Without `--module`, a replay switches modules where the
 spec says.
 
+### What-if: every decision a module would change
+
+`--diff` answers "does the new module write the same records?" and stops at
+the first that differs. Before switching a controller (admission, the
+scheduler, any workload whose outputs are decisions) to another policy, the
+question is wider: over the last month, which decisions would it have made
+otherwise, and how? `--placements` answers that for the scheduler as a
+fleet-level fold. What-if answers it for any workload, record by record:
+
+```
+felixd replay --id admission --what-if --module admission-next.wasm --from 2026-11-18T00:00:00Z
+```
+
+It runs the module over the recorded inputs exactly as `--diff --module`
+does: the same snapshot rules, skips, limits and upgrades, and the same end,
+the last input with a recorded output. For each input it lines up the
+decisions the stream records (outputs, the rejection, effect requests) with
+the module's, by index, and keeps the input when any differ. It writes
+nothing, needs no lease and needs the same grants as `replay`.
+
+The report starts with a summary and lists every changed input:
+
+```
+module admission-next.wasm over inputs 4120 below 9310: 5190 inputs, 37 with a changed decision; 31 changed, 4 added, 2 removed
+  out: 29 changed, 4 added
+  rejection: 2 changed, 2 removed
+1 requests unanswered, 0 recorded responses withheld; changed decisions after the first are marked
+input 4188 output 0: changed
+  recorded:  rejection 3, "quota"
+  candidate: out, key 7370656331, "accepted spec-c1"
+input 5032 output 1: added, unanswered
+  candidate: request felixd:time/now@0.1.0, no credential, body empty
+```
+
+Stderr says where the replay started, as for `--diff`.
+
+A decision shows its address (output name and key, rejection code, request
+kind and credential) and its bytes: UTF-8 text up to 120 characters, or
+otherwise the first 16 bytes in hex with the length, and its sha256 in
+`--json`. `--json` prints one object with the range, the start, the summary
+and every changed input, for scripts, `fx` and mission control. The exit
+status is 0 whatever changed, as for `--placements`: a changed decision is
+the answer, not a failure. Use `--diff` to gate on "nothing changes".
+Without `--module` the workload's own modules run, upgrades included, and
+every decision matches, which checks the replay itself.
+
+`--from` and `--to` take an input offset or an RFC 3339 time, so "the last
+30 days" needs no offset lookup. `--from` takes a time for `--diff` and
+`--placements` too.
+
+**Effects are record-only.** Replay never calls an executor, and a what-if
+does not either. A recorded response is an answer to one request, so the
+module gets it only when it asked that same request at the same input and
+index: the same kind, credential and body, held or not as recorded. Then it
+reads the recorded answer, as on any replay. Otherwise:
+
+- A request the module asks that the stream does not record (a new prompt, a
+  different VM size, a request the old policy never made) is **unanswered**.
+  Nothing answers it; it stays outstanding for the rest of the replay, as it
+  would against an executor that never replied.
+- A recorded response whose request the module did not ask, or asked
+  differently, is **withheld**: the module does not step it.
+
+The report lists both, and marks every changed decision on an input after
+the first unanswered request or withheld response as `after an unanswered
+request`, since the module may be acting on answers the history cannot
+supply. Decisions before that point are exact.
+
+Two alternatives were set aside. Answering the module's new requests with a
+made-up outcome (`unknown` or `timeout`) keeps it going, but the report would
+then present decisions taken on an answer nobody gave as what the policy
+would do. Stopping at the first new request (the proposal in NineLives'
+inference-as-effect.md) is exact but ends a month-long what-if at the first
+changed prompt. Running on, marking what follows, keeps both the reach and
+the honesty.
+
+Not part of what-if:
+
+- Comparing models or anything else that needs the effect performed again.
+  That is a shadow evaluation: send the requests to an executor, write the
+  answers to a separate stream, then replay over them. It writes, so it is a
+  separate command.
+- Live inputs after the command (#365) and the switch itself, which stays
+  `felixd run --upgrade-at`, after `--shadow`.
+
 ### Switching to the new module
 
 Once the diff matches, make the new module the workload's at an input:
@@ -2995,10 +3080,12 @@ settle #27 and are tracked in #71:
 - **Every response has a typed outcome**: `ok`, `error` with a code,
   `timeout`, or `unknown` when the executor was lost after it may have acted.
   The workload decides what `unknown` means for it. The runtime never guesses.
-- **Executors check epochs.** An executor refuses a request whose epoch is below
-  the highest it has seen for that workload. That only holds if a claim fences
-  the workload's streams before the new owner runs anything, so effects wait
-  for that fence.
+- **Targets check epochs.** Every actuation carries a fencing token, the
+  workload and the holder's epoch, and its target refuses a token below the
+  highest it has seen for that workload. The response stream's claim fences
+  the log; a holder frozen after its start landed can still reach the world
+  when it wakes, so the next holder raises every fenced target to its epoch
+  before it answers or performs anything (NineLives decision 0013).
 - **Guarantees are per effect kind**, and the kind's WIT type states which one:
   idempotent (the target dedupes on the effect id), fenced (the target refuses
   a lower epoch), at-most-once or at-least-once. Nothing promises "exactly
@@ -3092,6 +3179,19 @@ that lacks one. A node that performs a kind is the only one that runs a workload
 because a request answered `error` 1 for want of an executor is history that every replay keeps.
 `felixd ps` names a bound kind no node that is up performs. A node from before it says nothing,
 so the scheduler gives it none of these workloads, though it still claims one by first claim.
+Built (fencing, ninelives#260 and #261): the executor performs each request under a token, the
+workload as `namespace/id` and the holder's epoch, and hands it to the request's target. Once its
+claim on `.resp` lands, and before it answers a lost request `unknown` or performs one, it raises
+every fenced target the node acts on to its epoch for the workload; a target already past it has
+seen a later holder, so the executor stops as superseded. A holder frozen between its start and
+its action then wakes to a target that refuses it, answered `error` 3, and its response is
+refused by the stream. It fences every target, not only those of the kinds the spec binds now,
+because an upgrade can bind another. `now` acts on nothing. The only fenced target is the test
+target, which the `test-target` fault turns on: kind `felixd:test/actuate@0.1.0`, kept in a
+directory the nodes of a namespace share, which records each fence, action and refusal. A real
+target keeps its epoch in its own store and does the compare-and-raise atomically with the action.
+The token is not yet signed, so a target trusts the caller's identity for it; the deadline and the
+idempotency key the contract also names are not on the request record yet.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P
@@ -3659,11 +3759,18 @@ issue and a rough shape.
   refused when they would break a running workload. `felixd run --dry-run` is the
   first of these, and `felixd replay --skipped` runs the poison inputs an
   operator skipped again, as a regression corpus for a new module. Fleet changes go one
-  failure domain at a time and halt when `degraded` or `failed` counts rise.
+  failure domain at a time and halt when `degraded` or `failed` counts rise:
+  `felixd drain` of several nodes does, by the machine each node's entry
+  names, and halts once a workload is newly failed, needing an operator or
+  degraded.
   System records share one metadata, spec and status shape, and nothing
   extends the claim or fence path. `felixd run --label` puts the operator's
   own labels on a spec and `felixd ps --label` selects by them; nothing
   places by them or passes them to the guest, so they need no record level.
+  A `felixd run` that lowers fuel per call or maximum memory first replays
+  the workload's last 500 inputs under the new limits, from the snapshot
+  before them restored under them, and is refused if one fails;
+  `--lower-limits` runs it anyway.
 - **Provisional module upgrades with forward-only rollback** (#102, #65). The
   new module shadow-replays live inputs for a stated window before the switch
   record is written. Rollback writes the old module at a later offset from a

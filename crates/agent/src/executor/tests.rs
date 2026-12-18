@@ -3,6 +3,24 @@ use felixd_core::response::Outcome;
 
 use super::*;
 
+fn token() -> Token {
+    Token {
+        domain: "ns/wl".to_owned(),
+        epoch: 1,
+    }
+}
+
+fn id() -> EffectId {
+    EffectId {
+        header: Default::default(),
+        epoch: 1,
+    }
+}
+
+fn run(requested: &Requested<'_>) -> Outcome {
+    perform(requested, &token(), &Targets::none(), &id())
+}
+
 fn requested<'a>(kind: &'a str, credential: Option<&'a str>) -> Requested<'a> {
     Requested {
         kind,
@@ -18,7 +36,7 @@ fn now_answers_with_the_time_in_microseconds() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_micros() as u64;
-    let Outcome::Ok(result) = perform(&requested(NOW, None)) else {
+    let Outcome::Ok(result) = run(&requested(NOW, None)) else {
         panic!("not ok");
     };
     let now = u64::from_be_bytes(result.try_into().unwrap());
@@ -28,14 +46,14 @@ fn now_answers_with_the_time_in_microseconds() {
 #[test]
 fn a_kind_no_executor_performs_or_a_credential_now_takes_none_of_is_an_error() {
     assert!(matches!(
-        perform(&requested("felixd:http/fetch@0.1.0", None)),
+        run(&requested("felixd:http/fetch@0.1.0", None)),
         Outcome::Error {
             code: NOT_SERVED,
             ..
         }
     ));
     assert!(matches!(
-        perform(&requested(NOW, Some("gh-token"))),
+        run(&requested(NOW, Some("gh-token"))),
         Outcome::Error {
             code: NO_CREDENTIAL,
             ..
