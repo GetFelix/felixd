@@ -16,7 +16,8 @@ use felixd_agent::check::{Origin, check};
 use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
 use felixd_agent::replay::{
-    Outcome, Target, diff, other_abi_note, replay, shadow as shadow_replay, skipped,
+    LOWERED_WINDOW, Outcome, Target, diff, lowered, other_abi_note, replay,
+    shadow as shadow_replay, skipped,
 };
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{Named, Submission, plan, rollback_module, submit};
@@ -509,6 +510,14 @@ enum Command {
         /// operator's token and does not go through admission.
         #[arg(long = "skip", value_name = "STEP")]
         skips: Vec<u64>,
+        /// Run although the spec lowers the workload's fuel per call or
+        /// maximum memory below its current spec's. Without it, such a run
+        /// first replays the workload's last 500 inputs, from the snapshot
+        /// before them, under the new limits, and is refused if one fails.
+        /// A plain run that leaves out `--fuel` or `--max-memory` lowers them
+        /// back to the defaults (#101).
+        #[arg(long)]
+        lower_limits: bool,
         /// Roll the existing workload `--id` back from this input on to the
         /// module it ran before its latest upgrade, read from the `modules`
         /// cache, so no module file is given. It is an upgrade like any other,
@@ -908,6 +917,7 @@ async fn felixd() -> Result<()> {
             rollback_at,
             shadow,
             skips,
+            lower_limits,
             module,
         } => {
             let settings = connection.settings()?;
@@ -980,6 +990,30 @@ async fn felixd() -> Result<()> {
             }
             if let Some(labels) = &named.labels {
                 felixd_core::labels::validate_all(labels)?;
+            }
+            if upgrade_at.is_none() && skips.is_empty() && !lower_limits {
+                let limits = named.over(None).limits;
+                let checked = lowered(&settings, &id, limits, LOWERED_WINDOW)
+                    .await
+                    .context(
+                        "the check of the lower limits against the workload's latest inputs \
+                         failed, so nothing was written; pass --lower-limits to run it anyway",
+                    )?;
+                if let Some(checked) = checked {
+                    let what = checked.limits.join(" and ");
+                    if let Some((at, why)) = &checked.fails {
+                        anyhow::bail!(
+                            "workload {id}: the new spec lowers {what}, and input {at} fails \
+                             under it: {why}; nothing was written. Run it with limits its inputs \
+                             fit, or pass --lower-limits to run it anyway"
+                        );
+                    }
+                    eprintln!(
+                        "workload {id}: the new spec lowers {what}; inputs {} below {} still run \
+                         under it, from {}",
+                        checked.from, checked.end, checked.start
+                    );
+                }
             }
             if !names::is_system(&id) && upgrade_at.is_none() && skips.is_empty() {
                 let felix = Felix::connect(&settings).await?;
