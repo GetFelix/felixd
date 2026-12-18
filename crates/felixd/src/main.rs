@@ -18,7 +18,7 @@ use felixd_agent::replay::{
     Outcome, Target, diff, other_abi_note, replay, shadow as shadow_replay, skipped,
 };
 use felixd_agent::settings::TokenSource;
-use felixd_agent::submit::{Named, Submission, plan, submit};
+use felixd_agent::submit::{Named, Submission, plan, rollback_module, submit};
 use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
 use felixd_core::placement::{self, FirstClaimWins};
@@ -469,15 +469,15 @@ enum Command {
         /// everything the workload has run; check the module first with
         /// `felixd replay --diff --module`. Writes the spec directly, so it
         /// needs the operator's token and does not go through admission.
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, group = "upgrade", value_parser = clap::value_parser!(u64).range(1..))]
         upgrade_at: Option<u64>,
         /// Before an upgrade, run the new module over the last this many
         /// inputs on the workload's input stream, as far as it has run them,
         /// from the snapshot before them, and
         /// refuse the upgrade if any input fails it. Outputs that differ from
         /// the recorded ones are counted, not refused. Works with
-        /// `--dry-run`.
-        #[arg(long, requires = "upgrade_at", value_parser = clap::value_parser!(u64).range(1..))]
+        /// `--dry-run` and `--rollback-at`.
+        #[arg(long, requires = "upgrade", value_parser = clap::value_parser!(u64).range(1..))]
         shadow: Option<u64>,
         /// Pass over this step of the existing workload `--id`, which has
         /// failed at it: the input's offset, or the merge log's for a
@@ -488,10 +488,24 @@ enum Command {
         /// operator's token and does not go through admission.
         #[arg(long = "skip", value_name = "STEP")]
         skips: Vec<u64>,
+        /// Roll the existing workload `--id` back from this input on to the
+        /// module it ran before its latest upgrade, read from the `modules`
+        /// cache, so no module file is given. It is an upgrade like any other,
+        /// with the same checks: the old module must restore the current
+        /// one's snapshot layout, and earlier inputs keep the module they ran.
+        #[arg(
+            long,
+            group = "upgrade",
+            conflicts_with_all = ["upgrade_at", "skips", "module"],
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        rollback_at: Option<u64>,
         /// The workload, a WebAssembly component of at most 64 MiB. One over
         /// 8 MiB is stored in the `modules` cache as 4 MiB chunks and a
-        /// manifest, and nodes join and check it when they run it.
-        module: PathBuf,
+        /// manifest, and nodes join and check it when they run it. Not given
+        /// with `--rollback-at`.
+        #[arg(required_unless_present = "rollback_at")]
+        module: Option<PathBuf>,
     },
 }
 
@@ -842,14 +856,30 @@ async fn felixd() -> Result<()> {
             wait_secs,
             dry_run,
             upgrade_at,
+            rollback_at,
             shadow,
             skips,
             module,
         } => {
-            // Runs once at startup, before any serving task exists.
-            let bytes =
-                std::fs::read(&module).with_context(|| format!("read {}", module.display()))?;
             let settings = connection.settings()?;
+            // The module's bytes, and what a shadow run loads it by: the file,
+            // or for a rollback its hash in the `modules` cache.
+            let (bytes, candidate, upgrade_at) = match (rollback_at, module) {
+                (Some(at), _) => {
+                    let (hash, bytes) = rollback_module(&settings, &id).await?;
+                    eprintln!("workload {id}: rolling back to module {hash}");
+                    (bytes, hash, Some(at))
+                }
+                (None, Some(module)) => (
+                    std::fs::read(&module).with_context(|| format!("read {}", module.display()))?,
+                    module
+                        .to_str()
+                        .context("the module path is not UTF-8")?
+                        .to_owned(),
+                    upgrade_at,
+                ),
+                (None, None) => anyhow::bail!("give a module, or --rollback-at"),
+            };
             let restart_intensity =
                 max_takeovers
                     .zip(takeover_window_ms)
@@ -939,8 +969,7 @@ async fn felixd() -> Result<()> {
                 }
             }
             if let Some(window) = shadow {
-                let path = module.to_str().context("the module path is not UTF-8")?;
-                let shadowed = shadow_replay(&settings, &id, path, window)
+                let shadowed = shadow_replay(&settings, &id, &candidate, window)
                     .await
                     .context("the shadow run of the new module failed, so nothing was written")?;
                 for (range, abi) in &shadowed.other_abis {

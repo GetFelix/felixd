@@ -70,6 +70,10 @@ async fn a_module_takes_over_at_the_input_the_spec_names() {
     let behind = t.run(ID, &changed, INPUT, &["--upgrade-at", &offset(10)]);
     assert!(!behind.success());
 
+    // One module has run, so there is nothing to roll back to.
+    let (ok, said) = rollback(&t, &offset(20));
+    assert!(!ok && said.contains("nothing to roll back to"), "{said}");
+
     // An upgrade names only the module, and keeps the cadence and limits
     // the workload was submitted with.
     assert!(
@@ -109,6 +113,81 @@ async fn a_module_takes_over_at_the_input_the_spec_names() {
         replayed(&offset(39)),
         format!(r#"{{"count":{}}}"#, totals(40, 20)[39])
     );
+
+    // A rollback to the plain build is refused: it cannot restore the
+    // changed build's snapshots, and rollback is forward-only (#102).
+    let (ok, said) = rollback(&t, &offset(45));
+    assert!(!ok && said.contains("cannot take over the state"), "{said}");
+
+    // After a further upgrade to a build that counts by one again, a
+    // rollback returns to the changed build at a later input, from the
+    // modules cache, with no file given.
+    let by_one = felixd_testkit::workload_with("counter", &["layout-v2"]);
+    assert!(
+        t.run(ID, &by_one, INPUT, &["--upgrade-at", &offset(45)])
+            .success()
+    );
+    // A shadow run checks the module a rollback returns to, loaded by hash.
+    let out = t
+        .felixd(&[
+            "run",
+            "--id",
+            ID,
+            "--input",
+            INPUT,
+            "--rollback-at",
+            &offset(50),
+        ])
+        .args(["--replication-factor", "1", "--shadow", "5", "--dry-run"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && said.contains("outputs match"),
+        "{said}"
+    );
+    let (ok, said) = rollback(&t, &offset(50));
+    assert!(ok, "{said}");
+    let changed_hash = felixd_core::module::hash(&changed);
+    assert!(
+        said.contains(&format!("rolling back to module {changed_hash}")),
+        "{said}"
+    );
+    let rolled = t.spec().await;
+    let last = rolled.upgrades.last().unwrap();
+    assert_eq!(
+        (last.at, last.module.as_str()),
+        (i0 + 50, changed_hash.as_str())
+    );
+    assert_eq!(rolled.snapshot_every, 5);
+    let _third = t.start_agent();
+    t.publish_all(INPUT, (40..55).map(count)).await;
+    let mut want = totals(45, 20);
+    for at in 45..55 {
+        let by = if at >= 50 { 2 } else { 1 };
+        want.push(want.last().unwrap() + by);
+    }
+    assert_eq!(written(&t, 55).await, want);
+    let (ok, report) = t.check(&["--id", ID, "--complete"]);
+    assert!(ok, "felixd check found problems:\n{report}");
+}
+
+/// What `felixd run --rollback-at at` for workload `ID` did: whether it
+/// succeeded, and its stderr.
+fn rollback(t: &common::TestFelix, at: &str) -> (bool, String) {
+    let out = t
+        .felixd(&["run", "--id", ID, "--input", INPUT, "--rollback-at", at])
+        .args(["--replication-factor", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+    )
 }
 
 /// The inputs of the snapshots on the stream.

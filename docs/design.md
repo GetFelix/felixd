@@ -1300,6 +1300,10 @@ there fails the workload, since the switch cannot be skipped.
 Upgrades are an operator action. `felixd run --upgrade-at` writes the spec
 directly and does not go through admission, which rejects a request that names
 upgrades. A rollback is a new upgrade to the old module at a later input.
+`felixd run --rollback-at` writes one without the old module's file: it takes
+the module the spec ran before its latest change of module from the
+`modules` cache, and runs the usual upgrade checks, so an old module that
+cannot restore the new one's snapshots is refused.
 `felixd run --dry-run` makes the same checks against the live spec and history
 (the input not yet run, the snapshot layout, the settings carried over) and
 prints the spec it would write, without writing it, the module or any stream.
@@ -3662,6 +3666,7 @@ issue and a rough shape.
   new module shadow-replays live inputs for a stated window before the switch
   record is written. Rollback writes the old module at a later offset from a
   state it can restore; it never replays over outputs already written.
+  `felixd run --rollback-at` writes that rollback.
   `felixd run --upgrade-at --shadow` covers recorded inputs; live ones up to
   the switch are still open.
 - **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).

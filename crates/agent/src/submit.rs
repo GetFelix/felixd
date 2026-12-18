@@ -528,6 +528,24 @@ async fn module_info(felix: &Felix, hash: &str) -> Result<ModuleInfo> {
     ModuleInfo::of(&bytes).map_err(|e| anyhow!("module {hash}: {e}"))
 }
 
+/// The module a rollback of workload `id`'s latest upgrade returns to, as
+/// its hash and bytes from the `modules` cache (#102): the module before the
+/// one its spec ends on ([`WorkloadSpec::rollback_module`]).
+pub async fn rollback_module(settings: &Settings, id: &str) -> Result<(String, Vec<u8>)> {
+    let felix = Felix::connect(settings).await?;
+    let spec = previous_spec(&felix, id)
+        .await?
+        .ok_or_else(|| anyhow!("no workload {id} to roll back"))?;
+    let hash = spec
+        .rollback_module()
+        .ok_or_else(|| {
+            anyhow!("workload {id} has run one module only, so there is nothing to roll back to")
+        })?
+        .to_owned();
+    let bytes = crate::check::module_bytes(&felix, &hash).await?;
+    Ok((hash, bytes))
+}
+
 /// The spec the `workloads` entry projects. Not the last record on
 /// `sys.specs`, which may be one that lost to a later one and never ran. The
 /// entry carries the spec, and agents run it only when its record agrees.

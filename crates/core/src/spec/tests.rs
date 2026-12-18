@@ -802,3 +802,31 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
     switched.abi = None;
     assert_eq!(switched.other_abis(0, 15, a), vec![(10..15, b.to_owned())]);
 }
+
+#[test]
+fn a_rollback_returns_to_the_module_before_the_last_one() {
+    assert_eq!(spec().rollback_module(), None);
+    let one = upgraded(&[10]);
+    assert_eq!(one.rollback_module(), Some(spec().module.as_str()));
+    let two = upgraded(&[10, 20]);
+    assert_eq!(two.rollback_module(), Some(two.upgrades[0].module.as_str()));
+    // An upgrade that only moves the ABI keeps the module it follows.
+    let mut abi_only = upgraded(&[10]);
+    abi_only.upgrades.push(Upgrade {
+        at: 20,
+        module: abi_only.upgrades[0].module.clone(),
+        abi: Some("2".to_owned()),
+    });
+    assert_eq!(abi_only.rollback_module(), Some(spec().module.as_str()));
+    // A rollback is itself an upgrade, so rolling it back goes forward again.
+    let mut back = upgraded(&[10]);
+    back.upgrades.push(Upgrade {
+        at: 20,
+        module: spec().module,
+        abi: None,
+    });
+    assert_eq!(
+        back.rollback_module(),
+        Some(back.upgrades[0].module.as_str())
+    );
+}

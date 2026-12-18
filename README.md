@@ -263,6 +263,13 @@ felixd run --id counter --input in --upgrade-at 20 --dry-run counter-changed.was
 A new workload that goes through admission is admission's to decide, so a dry
 run of one only prints the spec it would send.
 
+`felixd run --id counter --input in --rollback-at 60` rolls back the latest
+upgrade: it switches the workload, from input 60 on, to the module it ran
+before, read from the `modules` cache, so you need no file. A rollback is an
+upgrade like any other and goes forward only. The old module must restore the
+current one's snapshot layout, or the rollback is refused; inputs before 60
+keep the module they ran.
+
 `--shadow 500` runs the new module over the last 500 inputs the workload has
 run, from the snapshot before them, before the upgrade is written. An input it
 fails refuses the upgrade with the reason; outputs that differ from the
