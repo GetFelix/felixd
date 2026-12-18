@@ -128,6 +128,12 @@ impl StepInput {
         }))
     }
 
+    /// The response this input carries, when it is the workload's
+    /// response stream.
+    pub(crate) fn answer(&self) -> Option<&Response> {
+        self.response.as_ref()
+    }
+
     pub(crate) fn timestamp_micros(&self) -> u64 {
         self.timestamp_micros
     }

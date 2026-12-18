@@ -442,6 +442,32 @@ async fn a_replay_of_admission_matches_and_lists_what_a_policy_change_decides_ot
         )),
         "{report}"
     );
+    // The what-if lists the one decision the stricter policy changes, both
+    // ways, and counts every request it compared.
+    let (ok, report) = t.replay(&[
+        "--id",
+        names::ADMISSION,
+        "--what-if",
+        "--json",
+        "--module",
+        &hash,
+    ]);
+    assert!(ok, "the what-if failed: {report}");
+    let what_if: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(what_if["changed"], 1, "{report}");
+    assert_eq!(what_if["added"], 0, "{report}");
+    assert_eq!(what_if["removed"], 0, "{report}");
+    assert_eq!(what_if["changes"][0]["input"], hungry.request, "{report}");
+    let decision = &what_if["changes"][0]["decisions"][0];
+    assert_eq!(decision["change"], "changed", "{report}");
+    assert_ne!(
+        decision["recorded"]["sha256"], decision["candidate"]["sha256"],
+        "{report}"
+    );
+    assert_eq!(what_if["module"], hash.as_str(), "{report}");
+    let (ok, report) = t.replay(&["--id", names::ADMISSION, "--what-if"]);
+    assert!(ok, "the what-if failed: {report}");
+    assert!(report.ends_with("every decision as recorded"), "{report}");
 
     // A policy that lists other requesters decides every recorded request
     // differently. That the replay hands a policy each request's stored
@@ -473,6 +499,17 @@ async fn a_replay_of_admission_matches_and_lists_what_a_policy_change_decides_ot
             "{report}"
         );
     }
+    let (_, report) = t.replay(&[
+        "--id",
+        names::ADMISSION,
+        "--what-if",
+        "--json",
+        "--module",
+        &hash,
+    ]);
+    let what_if: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(what_if["changed_inputs"], all.len(), "{report}");
+    assert_eq!(what_if["inputs"], all.len(), "{report}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

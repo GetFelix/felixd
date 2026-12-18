@@ -46,6 +46,7 @@ pub mod snapshot;
 pub mod spec;
 pub mod status;
 pub mod trim;
+pub mod whatif;
 
 mod codec;
 

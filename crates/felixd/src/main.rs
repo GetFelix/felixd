@@ -3,6 +3,7 @@
 mod connection;
 mod placements;
 mod ps;
+mod whatif;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -181,7 +182,7 @@ enum Command {
         #[arg(
             long,
             value_parser = parse_target,
-            required_unless_present_any = ["diff", "skipped", "placements"]
+            required_unless_present_any = ["diff", "skipped", "placements", "what_if"]
         )]
         to: Option<Target>,
         /// Compare each output the replay produces with the one on the output
@@ -197,18 +198,31 @@ enum Command {
         /// scheduler's own module, which places everything as recorded.
         #[arg(long, group = "compares", conflicts_with_all = ["to", "from_start", "skipped"])]
         placements: bool,
+        /// Run `--module` over the recorded inputs and list every input
+        /// whose decisions (outputs, rejections, effect requests) differ from
+        /// the recorded ones, decoded both ways, with a summary. Effects are
+        /// record-only: the module gets a recorded response only when it
+        /// asked the same request; its new requests stay unanswered, and
+        /// changed decisions after the first are marked. Exits with 0
+        /// whatever changed.
+        #[arg(long, group = "compares", conflicts_with_all = ["from_start", "skipped"])]
+        what_if: bool,
+        /// With `--what-if`, print the report as one JSON object.
+        #[arg(long, requires = "what_if")]
+        json: bool,
         /// With `--diff`, report every divergence, not only the first. For a
         /// workload whose outputs depend on their input alone, such as
         /// admission, with `--module` this lists every recorded request a
         /// policy change decides otherwise.
         #[arg(long, requires = "diff")]
         all: bool,
-        /// The first input a diff compares, or `--placements` takes the
-        /// module's assignments from. Either also begins from the nearest
-        /// snapshot before it, so the default 0, which has none, replays from
-        /// the initial state.
-        #[arg(long, default_value_t = 0, requires = "compares")]
-        from: u64,
+        /// The first input a diff or `--what-if` compares, or `--placements`
+        /// takes the module's assignments from: an input offset, or an RFC
+        /// 3339 time for the first input appended at or after it. Each also
+        /// begins from the nearest snapshot before it, so the default 0,
+        /// which has none, replays from the initial state.
+        #[arg(long, default_value = "0", value_parser = parse_target, requires = "compares")]
+        from: Target,
         /// Run this module over the recorded inputs instead of the
         /// workload's own: a component file, or the sha256 of one in the
         /// `modules` cache. It starts from the workload's nearest snapshot if
@@ -791,6 +805,27 @@ async fn felixd() -> Result<()> {
                 felixd_agent::replay::placements(&settings, module.as_deref(), from).await?;
             eprintln!("started from {}", simulated.start);
             print!("{}", placements::render(&simulated, module.as_deref()));
+            Ok(())
+        }
+        Command::Replay {
+            connection,
+            id,
+            to,
+            from,
+            module,
+            what_if: true,
+            json,
+            ..
+        } => {
+            let settings = connection.settings()?;
+            let (report, start) =
+                felixd_agent::replay::what_if(&settings, &id, from, to, module.as_deref()).await?;
+            if json {
+                println!("{}", whatif::json(&report, &start, module.as_deref()));
+            } else {
+                eprintln!("started from {start}");
+                print!("{}", whatif::render(&report, module.as_deref()));
+            }
             Ok(())
         }
         Command::Replay {
