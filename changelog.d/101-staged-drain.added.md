@@ -1,0 +1,1 @@
+- `felixd drain` takes several nodes and drains them one machine at a time, halting with exit code 1 once a workload is newly failed, needing an operator or degraded (#101)

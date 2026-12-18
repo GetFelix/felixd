@@ -387,3 +387,91 @@ async fn a_drain_racing_a_failure_leaves_nothing_recorded_after_the_release() {
         .count();
     assert_eq!(failures, 0);
 }
+
+/// `felixd drain` of several nodes: the nodes of one machine go in one
+/// stage, and a stage after which a workload fails on its next holder halts
+/// the drain before the stages after it (#101).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_drain_halts_once_a_workload_fails_on_its_next_holder() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("counter", &[]).await;
+    t.publish_all(INPUT, (0..3).map(count)).await;
+    let _first = t.start_node("first", "");
+    held_by(&t, "first").await;
+    let _second = t.start_node("second", "");
+    // These test nodes share one machine, so they drain as one stage; then
+    // `third` holds the workload, and it fails it.
+    let _third = t.start_node("third", "fail-workload=1");
+    // Staged by the machines the nodes' entries name.
+    for node in ["second", "third"] {
+        eventually(
+            &format!("{node}'s entry"),
+            Duration::from_secs(30),
+            || async {
+                t.felix
+                    .cache_get(names::NODES, node)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|_| ())
+            },
+        )
+        .await;
+    }
+    let rf = replication_factor().to_string();
+    // `elsewhere` is not up, so its machine is not known: a stage of its own.
+    let args = [
+        "drain",
+        "first",
+        "second",
+        "elsewhere",
+        "--replication-factor",
+        &rf,
+        "--settle-secs",
+        "10",
+    ];
+    let (ok, stdout, stderr) = felixd_within(&t, &args, Duration::from_secs(120)).await;
+    assert!(!ok, "the drain went on past a failure: {stdout}{stderr}");
+    assert!(stdout.contains("node first is draining"), "{stdout}");
+    assert!(stdout.contains("node second is draining"), "{stdout}");
+    assert!(!stdout.contains("node elsewhere"), "{stdout}");
+    assert!(
+        stderr.contains("halted after stage 1 of 2 (first, second)")
+            && stderr.contains(&format!("{ID} is failed"))
+            && stderr.contains("not drained: elsewhere"),
+        "{stderr}"
+    );
+    undrain(&t, "first").await;
+    undrain(&t, "second").await;
+}
+
+/// With nothing getting worse, every stage drains in turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_drain_goes_through_every_stage() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("counter", &[]).await;
+    t.publish_all(INPUT, (0..3).map(count)).await;
+    let _first = t.start_node("first", "");
+    held_by(&t, "first").await;
+    let _next = t.start_node("next", "");
+    let rf = replication_factor().to_string();
+    let args = [
+        "drain",
+        "first",
+        "elsewhere",
+        "--replication-factor",
+        &rf,
+        "--settle-secs",
+        "2",
+    ];
+    let (ok, stdout, stderr) = felixd_within(&t, &args, Duration::from_secs(120)).await;
+    assert!(ok, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("stage 1 of 2 drained: first")
+            && stdout.contains("stage 2 of 2 drained: elsewhere"),
+        "{stdout}"
+    );
+    held_by(&t, "next").await;
+    undrain(&t, "first").await;
+    undrain(&t, "elsewhere").await;
+}

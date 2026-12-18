@@ -3659,7 +3659,10 @@ issue and a rough shape.
   refused when they would break a running workload. `felixd run --dry-run` is the
   first of these, and `felixd replay --skipped` runs the poison inputs an
   operator skipped again, as a regression corpus for a new module. Fleet changes go one
-  failure domain at a time and halt when `degraded` or `failed` counts rise.
+  failure domain at a time and halt when `degraded` or `failed` counts rise:
+  `felixd drain` of several nodes does, by the machine each node's entry
+  names, and halts once a workload is newly failed, needing an operator or
+  degraded.
   System records share one metadata, spec and status shape, and nothing
   extends the claim or fence path. `felixd run --label` puts the operator's
   own labels on a spec and `felixd ps --label` selects by them; nothing

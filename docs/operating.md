@@ -438,6 +438,14 @@ also what happens for a node of an older build, since it never acknowledges the 
 replace the binary, start it and `felixd undrain node-1`. Do the nodes one at a time, and let
 `ps` show every workload running before you move to the next.
 
+`felixd drain node-1 node-2 node-3` does the draining part of that in stages (#101): the nodes
+of one machine together, one machine at a time in the order named, each stage waited for as
+`--wait` does and then `--settle-secs` (10) more. If a workload that was not `failed`,
+`needs-operator` or `degraded` before the drain is one after a stage, it halts with exit code 1,
+names the workloads and the nodes it left alone, and drains nothing more. A node that is down,
+or of a build before #82, has no known machine and is a stage of its own. Undrain what it
+drained once the nodes are back.
+
 To have the node take back what it held, drain it with `felixd drain node-1 --return --wait`
 (#82). When it is undrained and the scheduler answers one of its facts, each workload it held that
 still runs moves back to it, once, and `felixd_lease_handoffs_total{reason="returned"}` counts the
