@@ -61,6 +61,11 @@ async fn a_spec_that_needs_a_newer_level_waits_for_every_node_up_to_read_it() {
     );
     // A spec that needs no level still goes in.
     assert!(t.run("plain2", &module, INPUT, &[]).success());
+    // Nor do the operator's own labels, which no node acts on (#101).
+    assert!(
+        t.run("labelled", &module, INPUT, &["--label", "team=a"])
+            .success()
+    );
 
     // Upgraded, or gone, it no longer holds the spec back.
     t.felix.cache_delete(names::NODES, "old").await.unwrap();

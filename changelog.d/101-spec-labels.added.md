@@ -1,0 +1,1 @@
+- `felixd run --label KEY=VALUE` puts the operator's own labels on a workload's spec, and `felixd ps --label KEY=VALUE` shows only the workloads that have them. They place nothing, never reach the workload, need no record level, and an upgrade or rollback keeps them unless it names `--label` again (#101).

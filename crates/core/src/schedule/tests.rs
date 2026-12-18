@@ -33,6 +33,7 @@ fn bound_record(
     };
     let spec = WorkloadSpec {
         on: Default::default(),
+        labels: Default::default(),
         render: false,
         module: "ab".repeat(32),
         inputs: vec!["in".into()],

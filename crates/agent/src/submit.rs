@@ -86,6 +86,9 @@ pub struct Named {
     /// The node labels the workload is placed on (#100). Named means the
     /// whole set, as for `effects`.
     pub on: Option<Labels>,
+    /// The operator's own labels (#101). Named means the whole set, as for
+    /// `on`.
+    pub labels: Option<Labels>,
     /// Render each snapshot beside it (#76). `None` or `Some(false)` was
     /// not asked for: a run then renders nothing, and an upgrade keeps the
     /// spec's.
@@ -105,6 +108,7 @@ pub struct Resolved {
     pub effects: Effects,
     pub abi: Option<String>,
     pub on: Labels,
+    pub labels: Labels,
     pub render: bool,
 }
 
@@ -151,6 +155,11 @@ impl Named {
                 .clone()
                 .or_else(|| kept.map(|k| k.on.clone()))
                 .unwrap_or_default(),
+            labels: self
+                .labels
+                .clone()
+                .or_else(|| kept.map(|k| k.labels.clone()))
+                .unwrap_or_default(),
             render: self.render.or(kept.map(|k| k.render)).unwrap_or_default(),
         }
     }
@@ -195,6 +204,9 @@ async fn write_or_plan(
     }
     if let Some(on) = &submission.named.on {
         felixd_core::labels::validate_all(on)?;
+    }
+    if let Some(labels) = &submission.named.labels {
+        felixd_core::labels::validate_all(labels)?;
     }
     if let Some(why) =
         module::size_problem(submission.module.len() as u64, module::MAX_MODULE_BYTES)
@@ -288,6 +300,7 @@ async fn write_or_plan(
             _ => resolved.abi,
         },
         on: resolved.on,
+        labels: resolved.labels,
         render: resolved.render,
         record: None,
     };

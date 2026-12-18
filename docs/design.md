@@ -3661,7 +3661,9 @@ issue and a rough shape.
   operator skipped again, as a regression corpus for a new module. Fleet changes go one
   failure domain at a time and halt when `degraded` or `failed` counts rise.
   System records share one metadata, spec and status shape, and nothing
-  extends the claim or fence path.
+  extends the claim or fence path. `felixd run --label` puts the operator's
+  own labels on a spec and `felixd ps --label` selects by them; nothing
+  places by them or passes them to the guest, so they need no record level.
 - **Provisional module upgrades with forward-only rollback** (#102, #65). The
   new module shadow-replays live inputs for a stated window before the switch
   record is written. Rollback writes the old module at a later offset from a

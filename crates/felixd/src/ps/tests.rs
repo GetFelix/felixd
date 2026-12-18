@@ -12,6 +12,7 @@ use super::render;
 fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
     Workload {
         on: Default::default(),
+        labels: Default::default(),
         reads: 0,
         max_memory: None,
         id: id.into(),
@@ -729,6 +730,29 @@ fn a_workload_placed_on_labels_says_whether_a_node_up_has_them() {
         "{printed}"
     );
     assert!(!printed.contains("free: placed"), "{printed}");
+}
+
+#[test]
+fn a_workload_the_operator_labelled_names_its_labels_apart_from_placement() {
+    let mut billing = workload("billing", State::Running, Some(Lease::held("n", 1)));
+    billing.labels = [
+        ("team".to_owned(), "payments".to_owned()),
+        ("tier".to_owned(), "gold".to_owned()),
+    ]
+    .into();
+    let report = Report {
+        workloads: vec![billing, workload("plain", State::Waiting, None)],
+        nodes: vec![node("n", true, false, 1)],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains("billing: labelled team=payments, tier=gold\n"),
+        "{printed}"
+    );
+    assert!(!printed.contains("billing: placed"), "{printed}");
+    assert!(!printed.contains("plain: labelled"), "{printed}");
 }
 
 #[test]

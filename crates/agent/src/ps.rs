@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use felixd_core::class::Failure;
-use felixd_core::labels::Labels;
+use felixd_core::labels::{self, Labels};
 use felixd_core::lease::Lease;
 use felixd_core::node::{self, Drain, NodeInfo};
 use felixd_core::placement::{Authority, PlacementRecord};
@@ -145,6 +145,8 @@ pub struct Workload {
     pub bound: BTreeSet<String>,
     /// The node labels the spec places the workload on (#100).
     pub on: Labels,
+    /// The operator's own labels on the spec (#101).
+    pub labels: Labels,
     /// The record level the spec says it needs, 0 for none (#65).
     pub reads: u32,
     /// The most linear memory the spec lets the workload grow to, which the
@@ -396,6 +398,13 @@ impl Node {
 /// Reports on the workloads in `ids`, or every workload when it is empty,
 /// and on every node that is up, holds a lease or is marked as draining.
 pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
+    labelled(settings, ids, &Labels::new()).await
+}
+
+/// [`ps`] of only the workloads whose spec has every label in `selector`,
+/// as `felixd run --label` sets them (#101). An empty selector picks every
+/// workload.
+pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) -> Result<Report> {
     let felix = Felix::connect(settings).await?;
     let leases: HashMap<String, Lease> = drain::leases(&felix).await?.into_iter().collect();
     let marks = drain::draining(&felix).await?;
@@ -447,6 +456,14 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
         if !ids.is_empty() && !ids.contains(&id) {
             continue;
         }
+        // A selector picks by the spec's own labels (#101); a spec that does
+        // not decode has none, so a selector leaves it out.
+        if !selector.is_empty()
+            && !WorkloadSpec::decode(&value)
+                .is_ok_and(|spec| labels::matches(&spec.labels, selector))
+        {
+            continue;
+        }
         let holder = leases.get(&id).cloned();
         let assigned = placed.remove(&id).or_else(|| {
             let group = declared.get(&id)?;
@@ -465,6 +482,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
             abi: None,
             bound: BTreeSet::new(),
             on: Labels::new(),
+            labels: Labels::new(),
             reads: 0,
             max_memory: None,
             claim_spec: None,
@@ -481,6 +499,7 @@ pub async fn ps(settings: &Settings, ids: &[String]) -> Result<Report> {
                 workload.abi = spec.abi.clone();
                 workload.bound = spec.effects.kinds.clone();
                 workload.on = spec.on.clone();
+                workload.labels = spec.labels.clone();
                 workload.reads = spec.reads;
                 workload.max_memory = Some(spec.limits.max_memory_bytes);
                 if let Err(error) = read_streams(&felix, &spec, &mut workload).await {

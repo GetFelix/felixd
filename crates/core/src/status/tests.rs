@@ -4,6 +4,7 @@ use crate::class::ErrorClass;
 fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
     WorkloadSpec {
         on: Default::default(),
+        labels: Default::default(),
         render: false,
         module: "m".into(),
         inputs: vec!["in".into()],

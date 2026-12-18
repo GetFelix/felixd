@@ -348,6 +348,9 @@ fn check(
     }
     // Labels too only narrow where the workload runs (#100).
     crate::labels::validate_all(&spec.on).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+    // The operator's own labels decide nothing, but stay as well formed as
+    // a node's (#101).
+    crate::labels::validate_all(&spec.labels).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     if !spec.upgrades.is_empty() {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }
