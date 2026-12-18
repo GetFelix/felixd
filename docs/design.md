@@ -1230,6 +1230,91 @@ The new module runs every input of the replay, including ones after an upgrade
 the spec already holds. Without `--module`, a replay switches modules where the
 spec says.
 
+### What-if: every decision a module would change
+
+`--diff` answers "does the new module write the same records?" and stops at
+the first that differs. Before switching a controller (admission, the
+scheduler, any workload whose outputs are decisions) to another policy, the
+question is wider: over the last month, which decisions would it have made
+otherwise, and how? `--placements` answers that for the scheduler as a
+fleet-level fold. What-if answers it for any workload, record by record:
+
+```
+felixd replay --id admission --what-if --module admission-next.wasm --from 2026-11-18T00:00:00Z
+```
+
+It runs the module over the recorded inputs exactly as `--diff --module`
+does: the same snapshot rules, skips, limits and upgrades, and the same end,
+the last input with a recorded output. For each input it lines up the
+decisions the stream records (outputs, the rejection, effect requests) with
+the module's, by index, and keeps the input when any differ. It writes
+nothing, needs no lease and needs the same grants as `replay`.
+
+The report starts with a summary and lists every changed input:
+
+```
+module admission-next.wasm over inputs 4120 below 9310: 5190 inputs, 37 with a changed decision; 31 changed, 4 added, 2 removed
+  out: 29 changed, 4 added
+  rejection: 2 changed, 2 removed
+1 requests unanswered, 0 recorded responses withheld; changed decisions after the first are marked
+input 4188 output 0: changed
+  recorded:  rejection 3, "quota"
+  candidate: out, key 7370656331, "accepted spec-c1"
+input 5032 output 1: added, unanswered
+  candidate: request felixd:time/now@0.1.0, no credential, body empty
+```
+
+Stderr says where the replay started, as for `--diff`.
+
+A decision shows its address (output name and key, rejection code, request
+kind and credential) and its bytes: UTF-8 text up to 120 characters, or
+otherwise the first 16 bytes in hex with the length, and its sha256 in
+`--json`. `--json` prints one object with the range, the start, the summary
+and every changed input, for scripts, `fx` and mission control. The exit
+status is 0 whatever changed, as for `--placements`: a changed decision is
+the answer, not a failure. Use `--diff` to gate on "nothing changes".
+Without `--module` the workload's own modules run, upgrades included, and
+every decision matches, which checks the replay itself.
+
+`--from` and `--to` take an input offset or an RFC 3339 time, so "the last
+30 days" needs no offset lookup. `--from` takes a time for `--diff` and
+`--placements` too.
+
+**Effects are record-only.** Replay never calls an executor, and a what-if
+does not either. A recorded response is an answer to one request, so the
+module gets it only when it asked that same request at the same input and
+index: the same kind, credential and body, held or not as recorded. Then it
+reads the recorded answer, as on any replay. Otherwise:
+
+- A request the module asks that the stream does not record (a new prompt, a
+  different VM size, a request the old policy never made) is **unanswered**.
+  Nothing answers it; it stays outstanding for the rest of the replay, as it
+  would against an executor that never replied.
+- A recorded response whose request the module did not ask, or asked
+  differently, is **withheld**: the module does not step it.
+
+The report lists both, and marks every changed decision on an input after
+the first unanswered request or withheld response as `after an unanswered
+request`, since the module may be acting on answers the history cannot
+supply. Decisions before that point are exact.
+
+Two alternatives were set aside. Answering the module's new requests with a
+made-up outcome (`unknown` or `timeout`) keeps it going, but the report would
+then present decisions taken on an answer nobody gave as what the policy
+would do. Stopping at the first new request (the proposal in NineLives'
+inference-as-effect.md) is exact but ends a month-long what-if at the first
+changed prompt. Running on, marking what follows, keeps both the reach and
+the honesty.
+
+Not part of what-if:
+
+- Comparing models or anything else that needs the effect performed again.
+  That is a shadow evaluation: send the requests to an executor, write the
+  answers to a separate stream, then replay over them. It writes, so it is a
+  separate command.
+- Live inputs after the command (#365) and the switch itself, which stays
+  `felixd run --upgrade-at`, after `--shadow`.
+
 ### Switching to the new module
 
 Once the diff matches, make the new module the workload's at an input:
