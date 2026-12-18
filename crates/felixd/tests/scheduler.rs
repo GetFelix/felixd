@@ -671,6 +671,31 @@ async fn a_replay_of_the_scheduler_gives_the_same_assignments() {
         "{simulated}"
     );
     assert!(simulated.contains("RECORDED  CANDIDATE"), "{simulated}");
+
+    // The what-if shows the same history as decisions: none change under the
+    // scheduler's own module, and the other policy changes at least the
+    // records behind each move.
+    let (ok, same) = t.replay(&["--id", names::SCHEDULER, "--what-if"]);
+    assert!(ok && same.ends_with("every decision as recorded"), "{same}");
+    let (ok, report) = t.replay(&[
+        "--id",
+        names::SCHEDULER,
+        "--what-if",
+        "--json",
+        "--module",
+        policy.to_str().unwrap(),
+    ]);
+    assert!(ok, "{report}");
+    let what_if: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let total: u64 = ["changed", "added", "removed"]
+        .iter()
+        .map(|k| what_if[k].as_u64().unwrap())
+        .sum();
+    assert!(total >= moves.len() as u64, "{report}");
+    assert!(
+        what_if["unanswered"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
 }
 
 /// The trim records on the scheduler's output stream, in order.
