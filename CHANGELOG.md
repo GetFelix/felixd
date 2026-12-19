@@ -148,7 +148,9 @@ A node that drains, stops or fails a workload releases its lease even when a ren
 - design.md no longer lists cross-ISA replay in CI as not built: the `cross-isa` jobs run it. What is left before the instruction set comes out of the determinism ABI is stack depth (#62).
 - A proposal for recording the determinism ABI in each snapshot and moving a workload to a new ABI at a recorded input, like a module upgrade, instead of refusing every snapshot of another ABI (#62). See `docs/proposals/62-snapshot-abi.md`.
 - `specs/FelixdActuation.tla` models an effect request that acts on a target outside Felix: a holder's executor fences the target at its epoch once its claim on the response stream lands, before it answers `unknown` or acts, and the target refuses a lower epoch. TLC checks that the target acts at most once and never after the request is answered, and finds a holder frozen after its start acting after the `unknown` answer when either the fence or the epoch on the action is taken away. The `tla-actuation` CI job checks it ([formal.md](docs/formal.md#effect-targets), NineLives decision 0013).
-Status badges in the README.
+- Status badges in the README.
+- A proposal for provisional module upgrades, written before the live shadow and withdrawn if it fails
+  ([docs/proposals/102-provisional-upgrades.md](docs/proposals/102-provisional-upgrades.md), #102).
 
 ## 0.1.0 - 2026-11-14
 
