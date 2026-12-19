@@ -32,6 +32,7 @@ fn bound_record(
         ..Default::default()
     };
     let spec = WorkloadSpec {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         render: false,

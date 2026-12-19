@@ -11,6 +11,7 @@ use super::render;
 
 fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
     Workload {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         reads: 0,
@@ -682,7 +683,7 @@ fn a_node_up_on_an_older_record_level_is_named() {
     assert!(
         printed.contains(&format!(
             "old: reads records up to level 0, below this build's {}: a spec with an \
-             upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
+             owner, an upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
              refused until it is upgraded\n",
             felixd_core::node::READS
         )),
@@ -690,9 +691,9 @@ fn a_node_up_on_an_older_record_level_is_named() {
     );
     assert!(
         printed.contains(
-            "last: reads records up to level 2, below this build's 6: a spec with an \
-             upgrade from the start, a provisional upgrade, an ABI switch or rendered \
-             snapshots is refused until it is upgraded\n"
+            "last: reads records up to level 2, below this build's 7: a spec with an \
+             owner, an upgrade from the start, a provisional upgrade, an ABI switch or \
+             rendered snapshots is refused until it is upgraded\n"
         ),
         "{printed}"
     );
@@ -731,6 +732,21 @@ fn a_workload_placed_on_labels_says_whether_a_node_up_has_them() {
         "{printed}"
     );
     assert!(!printed.contains("free: placed"), "{printed}");
+}
+
+#[test]
+fn a_workload_with_an_owner_names_it() {
+    let mut owned = workload("billing", State::Running, Some(Lease::held("n", 1)));
+    owned.owner = Some("p:alice".to_owned());
+    let report = Report {
+        workloads: vec![owned, workload("plain", State::Waiting, None)],
+        nodes: vec![node("n", true, false, 1)],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(printed.contains("billing: owned by p:alice\n"), "{printed}");
+    assert!(!printed.contains("plain: owned"), "{printed}");
 }
 
 #[test]
