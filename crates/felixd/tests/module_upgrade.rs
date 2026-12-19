@@ -416,7 +416,7 @@ fn start_live_shadow(
     let path = dir.join(format!("{}.wasm", felixd_core::module::hash(module)));
     std::fs::write(&path, module).unwrap();
     let mut child = t
-        .felixd(&["run", "--id", ID, "--input", INPUT, "--dry-run"])
+        .felixd(&["run", "--id", ID, "--input", INPUT])
         .args(["--replication-factor", "1"])
         .args(args)
         .arg(&path)
@@ -491,7 +491,13 @@ async fn a_live_shadow_runs_the_new_module_over_inputs_as_they_arrive() {
     let (child, lines, so_far) = start_live_shadow(
         &t,
         &changed,
-        &["--upgrade-at", &(i0 + 20).to_string(), "--shadow-live", "3"],
+        &[
+            "--dry-run",
+            "--upgrade-at",
+            &(i0 + 20).to_string(),
+            "--shadow-live",
+            "3",
+        ],
     );
     assert!(so_far.contains("waiting for live inputs"), "{so_far}");
     t.publish_all(INPUT, (5..8).map(count)).await;
@@ -508,7 +514,13 @@ async fn a_live_shadow_runs_the_new_module_over_inputs_as_they_arrive() {
     let (child, lines, so_far) = start_live_shadow(
         &t,
         &faulty,
-        &["--upgrade-at", &(i0 + 20).to_string(), "--shadow-live", "1"],
+        &[
+            "--dry-run",
+            "--upgrade-at",
+            &(i0 + 20).to_string(),
+            "--shadow-live",
+            "1",
+        ],
     );
     assert!(so_far.contains("waiting for live inputs"), "{so_far}");
     t.publish_all(INPUT, [b"trap".to_vec()]).await;
@@ -625,6 +637,104 @@ async fn a_provisional_upgrade_holds_its_input_until_confirmed_or_withdrawn() {
     assert_eq!(written(&t, 30).await, totals(30, 25));
     second.kill();
 
+    let (ok, report) = t.check(&["--id", ID, "--complete"]);
+    assert!(ok, "felixd check found problems:\n{report}");
+}
+
+/// `--shadow-live --provisional` writes the upgrade first, provisionally,
+/// and settles it on the shadow's result (#102): confirmed when every live
+/// input passes, so the upgrade can take the first input after the window,
+/// and withdrawn when one fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provisional_live_shadow_writes_the_upgrade_first_and_settles_it() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("counter", &["--snapshot-every", "5"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    assert_eq!(written(&t, 5).await, totals(5, 8));
+    let changed = felixd_testkit::workload_with("counter", &["changed"]);
+
+    let at = i0 + 8;
+    let (child, lines, so_far) = start_live_shadow(
+        &t,
+        &changed,
+        &[
+            "--upgrade-at",
+            &at.to_string(),
+            "--shadow-live",
+            "3",
+            "--provisional",
+        ],
+    );
+    assert!(so_far.contains("provisionally"), "{so_far}");
+    let pending = t.spec().await;
+    let upgrade = pending.upgrades.last().unwrap();
+    assert!(upgrade.provisional && upgrade.at == at, "{pending:?}");
+    t.publish_all(INPUT, (5..8).map(count)).await;
+    let (ok, said) = finish_live_shadow(child, lines, so_far).await;
+    assert!(ok, "{said}");
+    assert!(said.contains("3 outputs match and 0 differ"), "{said}");
+    let confirmed = t.spec().await;
+    let upgrade = confirmed.upgrades.last().unwrap();
+    assert!(!upgrade.provisional && upgrade.at == at, "{confirmed:?}");
+    t.publish_all(INPUT, (8..15).map(count)).await;
+    assert_eq!(written(&t, 15).await, totals(15, 8));
+
+    // A shadow the new module fails withdraws the upgrade it wrote: this
+    // build declares it reads the changed build's snapshots and traps
+    // restoring them.
+    let unreadable = felixd_testkit::workload_with("counter", &["unreadable"]);
+    let (child, lines, so_far) = start_live_shadow(
+        &t,
+        &unreadable,
+        &[
+            "--upgrade-at",
+            &(i0 + 16).to_string(),
+            "--shadow-live",
+            "1",
+            "--provisional",
+        ],
+    );
+    assert!(so_far.contains("provisionally"), "{so_far}");
+    t.publish_all(INPUT, [count(15)]).await;
+    let (ok, said) = finish_live_shadow(child, lines, so_far).await;
+    assert!(!ok);
+    assert!(
+        said.contains("the live shadow run of the new module failed, so the upgrade was withdrawn"),
+        "{said}"
+    );
+    assert_eq!(t.spec().await.upgrades, confirmed.upgrades);
+    t.publish_all(INPUT, (16..18).map(count)).await;
+    assert_eq!(written(&t, 18).await.len(), 18);
+
+    // A spec someone else writes while the shadow runs is never settled
+    // over: here the operator confirms the upgrade by hand first.
+    let by_one = felixd_testkit::workload_with("counter", &["layout-v2"]);
+    let (child, lines, so_far) = start_live_shadow(
+        &t,
+        &by_one,
+        &[
+            "--upgrade-at",
+            &(i0 + 19).to_string(),
+            "--shadow-live",
+            "1",
+            "--provisional",
+        ],
+    );
+    assert!(so_far.contains("provisionally"), "{so_far}");
+    let confirm = t
+        .felixd(&["run", "--id", ID, "--input", INPUT, "--confirm-upgrade"])
+        .args(["--replication-factor", "1"])
+        .status()
+        .unwrap();
+    assert!(confirm.success());
+    t.publish_all(INPUT, [count(18)]).await;
+    let (ok, said) = finish_live_shadow(child, lines, so_far).await;
+    assert!(!ok);
+    assert!(said.contains("another run wrote it meanwhile"), "{said}");
+    let upgrade = t.spec().await.upgrades.last().cloned().unwrap();
+    assert!(!upgrade.provisional && upgrade.at == i0 + 19, "{upgrade:?}");
     let (ok, report) = t.check(&["--id", ID, "--complete"]);
     assert!(ok, "felixd check found problems:\n{report}");
 }

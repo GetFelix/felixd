@@ -23,7 +23,7 @@ use felixd_agent::replay::{
 };
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{
-    Named, Settle, Submission, plan, provisional_module, rollback_module, submit,
+    Named, Settle, Submission, current_record, plan, provisional_module, rollback_module, submit,
 };
 use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
@@ -534,9 +534,14 @@ enum Command {
         /// Before an upgrade, wait for this many new inputs to arrive and the
         /// workload to run them under its current module, then run the new
         /// module over them as `--shadow` does over recorded ones, and refuse
-        /// the upgrade if any fails it. `--upgrade-at` must come at or after
-        /// the last of them. Works with `--shadow`, `--dry-run` and
-        /// `--rollback-at` (#102).
+        /// the upgrade if any fails it. `--upgrade-at` must come after the
+        /// last of them. Works with `--shadow`, `--dry-run` and
+        /// `--rollback-at` (#102). With `--provisional`, the upgrade is
+        /// written first, provisionally, so no node runs its input while the
+        /// shadow runs, and it is confirmed when every input passes and
+        /// withdrawn when one fails or they do not arrive in time. A spec
+        /// someone else writes meanwhile is never settled over: the run
+        /// stops and says so.
         #[arg(long, requires = "upgrade", value_parser = clap::value_parser!(u64).range(1..))]
         shadow_live: Option<u64>,
         /// How long `--shadow-live` waits for its inputs, in seconds.
@@ -573,8 +578,9 @@ enum Command {
         rollback_at: Option<u64>,
         /// Write the upgrade as provisional (#102): no node runs its input,
         /// under either module, until a later run confirms or withdraws it
-        /// with `--confirm-upgrade` or `--withdraw-upgrade`. Inputs before it
-        /// run as usual.
+        /// with `--confirm-upgrade` or `--withdraw-upgrade`, or, with
+        /// `--shadow-live`, this run does on the shadow's result. Inputs
+        /// before it run as usual.
         #[arg(long, requires = "upgrade")]
         provisional: bool,
         /// Confirm the existing workload `--id`'s provisional upgrade: its
@@ -1153,7 +1159,10 @@ async fn felixd() -> Result<()> {
                     shadowed.from, shadowed.end, shadowed.start, shadowed.matched
                 );
             }
-            if let (Some(window), Some(at)) = (shadow_live, upgrade_at) {
+            // With `--provisional`, the upgrade is written first and the
+            // live shadow settles it (#102); without, the shadow runs first.
+            let shadow_first = !provisional || dry_run;
+            if let (Some(window), Some(at), true) = (shadow_live, upgrade_at, shadow_first) {
                 let from = live_from(&settings, &id).await?;
                 if at < from + window {
                     anyhow::bail!(
@@ -1183,6 +1192,7 @@ async fn felixd() -> Result<()> {
                     shadowed.from, shadowed.end, shadowed.start, shadowed.matched
                 );
             }
+            let settle_with = (bytes.clone(), inputs.clone());
             let mut submission = Submission::new(&id, bytes, &inputs[0]);
             submission.inputs = inputs;
             submission.named = named;
@@ -1195,6 +1205,71 @@ async fn felixd() -> Result<()> {
                 let spec = plan(&settings, submission).await?;
                 eprintln!("workload {id}: a dry run; every check passed and nothing was written");
                 println!("{}", String::from_utf8_lossy(&spec.encode()));
+                return Ok(());
+            }
+            if let (Some(window), Some(at), false) = (shadow_live, upgrade_at, shadow_first) {
+                let from = live_from(&settings, &id).await?;
+                if at < from + window {
+                    anyhow::bail!(
+                        "workload {id}: the live shadow runs inputs {from} below {}, so the new \
+                         module cannot take over at {at}; choose input {} or later",
+                        from + window,
+                        from + window
+                    );
+                }
+                let hash = submit(&settings, submission).await?;
+                let written = current_record(&settings, &id)
+                    .await?
+                    .context("the provisional upgrade was written and its spec cannot be read")?;
+                eprintln!(
+                    "workload {id}: wrote the upgrade to module {hash} at input {at} \
+                     provisionally; waiting for live inputs {from} below {} for the shadow run",
+                    from + window
+                );
+                let within = Duration::from_secs(shadow_live_secs);
+                let shadowed =
+                    shadow_live_replay(&settings, &id, &candidate, from, window, within).await;
+                let (bytes, inputs) = settle_with;
+                let mut settling = Submission::new(&id, bytes, &inputs[0]);
+                settling.inputs = inputs;
+                settling.replication_factor = replication_factor;
+                settling.expected_record = Some(written);
+                let settled = |settle| {
+                    let mut settling = settling.clone();
+                    settling.settle = Some(settle);
+                    settling
+                };
+                let shadowed = match shadowed {
+                    Ok(shadowed) => shadowed,
+                    Err(error) => {
+                        let withdrawn = submit(&settings, settled(Settle::Withdraw)).await;
+                        let said = match withdrawn {
+                            Ok(_) => "the upgrade was withdrawn".to_owned(),
+                            Err(e) => format!(
+                                "withdrawing the upgrade failed too ({e:#}); withdraw it with \
+                                 --withdraw-upgrade"
+                            ),
+                        };
+                        return Err(error.context(format!(
+                            "the live shadow run of the new module failed, so {said}"
+                        )));
+                    }
+                };
+                for (range, abi) in &shadowed.other_abis {
+                    eprintln!("{}", other_abi_note(range, abi));
+                }
+                let differ = shadowed.more.len() + usize::from(shadowed.divergence.is_some());
+                eprintln!(
+                    "workload {id}: the new module ran live inputs {} below {} from {}; \
+                     {} outputs match and {differ} differ",
+                    shadowed.from, shadowed.end, shadowed.start, shadowed.matched
+                );
+                submit(&settings, settled(Settle::Confirm))
+                    .await
+                    .context("confirming the upgrade failed; confirm it with --confirm-upgrade")?;
+                println!(
+                    "workload {id} runs module {hash} from input {at}, confirmed by the live shadow"
+                );
                 return Ok(());
             }
             let hash = submit(&settings, submission).await?;
