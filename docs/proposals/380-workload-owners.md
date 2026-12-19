@@ -45,7 +45,8 @@ replay of admission can start anywhere today.
    `felixd run --upgrade-at` refuses the switch. `felixd run --upgrade-at N
    --from-start` makes it possible: the new module starts from the initial
    state and runs every input before N without writing any output, then takes
-   over at N. That is the same choice `felixd replay --from-start` makes.
+   over at N. That is the same choice `felixd replay --from-start` makes,
+   and the upgrade needs record level 6.
    It is refused when any input before N has been trimmed, and `sys.intake`
    is never trimmed, so admission can always rebuild. Rebuilt this way, every
    workload admission ever accepted gets the owner of its first accepted
