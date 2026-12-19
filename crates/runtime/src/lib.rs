@@ -14,7 +14,9 @@ mod workload;
 pub use felixd_core::response::{Outcome, Response};
 pub use felixd_core::spec::{Effects, Limits, RunsUnder};
 pub use limiter::HostResource;
-pub use runtime::{Compiled, DETERMINISM_REVISION, LoadError, Runtime, WASMTIME_VERSION, abi};
+pub use runtime::{
+    Compiled, DETERMINISM_REVISION, LoadError, Runtime, WASM_FEATURES, WASMTIME_VERSION, abi,
+};
 pub use workload::{
     Emit, Failure, FailureKind, Input, Output, Request, Stepped, Workload, WorkloadError,
 };
