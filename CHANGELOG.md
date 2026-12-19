@@ -10,8 +10,9 @@ The compose files pin the 0.8.0-preview.4 images and felixd builds against `feli
 0.8.0-preview.4.
 
 - New since 0.1.0: effect requests answered by an executor on the holding node, module
-  upgrades checked against recorded and live inputs with rollback, placement groups and
-  node labels, pinning a workload to a determinism ABI, and `felixd replay --what-if`.
+  upgrades checked against recorded and live inputs, held as provisional and rolled back,
+  placement groups and node labels, pinning a workload to a determinism ABI, and
+  `felixd replay --what-if`.
 - Three brokers and three agents settle 1000 workloads on preview.4: all running in 402.1 s
   and an agent's workloads moved in 17.6 s. When a broker dies, a node whose reads started
   from that broker waits for it to come back: the preview.4 client does not move them to
@@ -93,6 +94,11 @@ Each node says in its `nodes` entry which machine it runs on, as a hash of the k
 - `felixd run --render` writes a workload's state beside each snapshot, as its `inspect` returns it, and `felixd at <id> [--to N]` prints that state from the snapshot stream alone, without the module, a runtime or a replay (#76). Rendering restores each snapshot into a second instance, so it costs a restore per snapshot. A spec with `render` needs record level 3, which this build reads.
 - `felixd replay --what-if` runs a changed module or policy over the recorded inputs and lists every decision it would change (output, rejection or effect request), decoded and lined up with the recorded one, with a tally by output name; `--json` prints it for a script. Recorded effect responses go only to identical requests, so the replay calls nothing and lists the requests history never answered (ninelives#263).
 - `felixd replay --from` takes an RFC 3339 time as well as an input, for `--diff`, `--placements` and `--what-if`.
+- `felixd run --upgrade-at N --provisional` writes an upgrade that holds input N: no node runs
+  it, under either module, until `felixd run --confirm-upgrade` confirms the upgrade or
+  `--withdraw-upgrade` drops it, and inputs before N run as usual (#102). Only the last upgrade
+  can be provisional, and no other upgrade can be written until it is settled. A spec with a
+  provisional upgrade needs record level 5, which this build reads.
 
 ### Changed
 - The scheduler writes its whole table at ticks taken from `sys.facts` append times: the first fact, then the first fact past each ten-minute boundary of the largest fact time seen. Spec records no longer trigger a table, and a broker clock that steps back does not tick twice. Switch a running cluster with `felixd run --id scheduler --upgrade-at <offset> scheduler.wasm` (#100).

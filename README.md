@@ -39,9 +39,9 @@ A node agent that runs programs across a cluster with
 > drain`, Prometheus metrics, and an optional scheduler, itself a felixd
 > workload, whose assignments the nodes follow with first claim wins as the
 > fallback. Since 0.1.0: effect requests answered by an executor on the
-> holding node, module upgrades checked against recorded and live inputs with
-> rollback, placement groups and labels, and pinning a workload to a
-> determinism ABI. The plan is in
+> holding node, module upgrades checked against recorded and live inputs, held
+> as provisional and rolled back, placement groups and labels, and pinning a
+> workload to a determinism ABI. The plan is in
 > [docs/design.md](docs/design.md) and the work is tracked in
 > [milestones](https://github.com/GetFelix/felixd/milestones).
 
