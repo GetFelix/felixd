@@ -160,10 +160,11 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
     assert!(
         diff.contains(&format!(
             "; a divergence record at offset {} says node {} found this at epoch {} \
-             (contract 0.2.0, wasmtime 50.0.0, felixd {})",
+             (contract 0.2.0, wasmtime {}, felixd {})",
             d.offset,
             agent.node_id,
             d.epoch,
+            felixd_runtime::WASMTIME_VERSION,
             env!("CARGO_PKG_VERSION")
         )),
         "{diff}"
