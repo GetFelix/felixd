@@ -556,7 +556,13 @@ impl Projector {
         // here. A spec whose module is wrong is never recorded, so it never
         // runs; the skip record says so for good, so no later projector
         // records it once the module turns up.
-        if let Err(why) = module_matches(felix, &spec.module, module_bytes).await? {
+        let refused = match unowned_by_admission(felix, &id, &spec).await? {
+            Some(why) => Some(why),
+            None => module_matches(felix, &spec.module, module_bytes)
+                .await?
+                .err(),
+        };
+        if let Some(why) = refused {
             tracing::error!(workload = %id, decision = at, %why, "skipping an accepted spec");
             record.skipped = true;
         } else {
@@ -609,6 +615,56 @@ impl Projector {
         tracing::info!(workload = %id, decision = at, record = offset, "recorded an admitted spec");
         Ok(())
     }
+}
+
+/// Why an accepted spec naming an owner may not replace workload `id`'s
+/// current one, if it may not: the current one has no owner and an operator
+/// wrote it directly, not admission (#380). Admission learns of a workload
+/// only from requests, so it takes the first requester for such a workload
+/// as its creator; recording that would hand an operator's workload to
+/// whoever asked first. A workload admission created before it recorded
+/// owners has a decision, and admission rebuilt its owner from the requests.
+async fn unowned_by_admission(
+    felix: &Felix,
+    id: &str,
+    accepted: &WorkloadSpec,
+) -> Result<Option<String>> {
+    if accepted.owner.is_none() {
+        return Ok(None);
+    }
+    let Some(value) = felix.cache_get(names::WORKLOADS, id).await? else {
+        return Ok(None);
+    };
+    let Ok(current) = WorkloadSpec::decode(&value) else {
+        return Ok(None);
+    };
+    let Some(at) = current.record.filter(|_| current.owner.is_none()) else {
+        return Ok(None);
+    };
+    if specs::read_record(felix, id, at).await?.admitted.is_some() {
+        return Ok(None);
+    }
+    // An operator's direct change, such as an upgrade, of a workload
+    // admission created leaves a record with no decision. Any earlier record
+    // of it with one shows admission created it. This reads `sys.specs`
+    // through, which only a spec in this rare case costs.
+    let tail = felix.read_tail(names::SPECS).await?;
+    let mut next = 0;
+    while next < tail {
+        let (page, after) = felix.read_page(names::SPECS, next, tail).await?;
+        let admitted = page.iter().any(|r| {
+            SpecRecord::decode(&r.payload).is_ok_and(|r| r.id == id && r.admitted.is_some())
+        });
+        if admitted {
+            return Ok(None);
+        }
+        next = after;
+    }
+    Ok(Some(format!(
+        "workload {id} has no owner and an operator wrote every spec of it, the latest at \
+         {}:{at}, so admission may not hand it to a requester; an operator changes it directly",
+        names::SPECS
+    )))
 }
 
 /// Whether the `modules` cache holds a module hashing to `hash` of exactly
@@ -672,6 +728,9 @@ pub async fn request(
     // The spec says the level it needs, so a node that reads a lower one
     // leaves it (#65).
     let mut spec = spec;
+    // Admission records the owner (#380); a change built from the current
+    // spec carries it, and a request may not.
+    spec.owner = None;
     spec.say_reads();
     let decisions = names::output_stream(names::ADMISSION);
     // Read before the request is published, so its decision and record are
@@ -732,7 +791,12 @@ pub async fn request(
             // An admission module older than this build decodes the request
             // without the settings it does not know, such as bound effects
             // (#97), and accepts what it read. Its projector records that.
-            if spec != request.spec {
+            // Admission records the owner, and the level that needs, in
+            // the spec it accepts (#380); the rest is as asked.
+            let mut asked = spec.clone();
+            asked.owner = None;
+            asked.say_reads();
+            if asked != request.spec {
                 bail!(
                     "admission accepted the request at {decisions}:{decision_at} as a spec that \
                      leaves out settings this one asks for; its module is older than this \
@@ -756,7 +820,8 @@ pub async fn request(
                 bail!(
                     "admission accepted the request at {decisions}:{decision_at}, and its \
                      projector skipped it at {}:{record} for good: the module did not match \
-                     what was uploaded; submit it again",
+                     what was uploaded, so submit it again, or the workload has no owner and \
+                     an operator wrote its spec, so only an operator may change it",
                     names::SPECS
                 );
             }

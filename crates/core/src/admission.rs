@@ -5,7 +5,8 @@
 //! each request it outputs exactly one [`Decision`], keyed by the workload id,
 //! on `wl.admission.out`, so its decisions are written once, fail over and
 //! replay like any output. [`decide`] is the whole policy and reads nothing
-//! but the request and who published it, so a replay of the same module over
+//! but the request, who published it and [`Owners`], admission's state of
+//! who owns each workload it created, so a replay of the same module over
 //! the same requests decides the same way, and a replay of another module shows which past
 //! requests a policy change would decide differently.
 //!
@@ -13,6 +14,8 @@
 //! to `sys.specs` as a spec record naming the decision. Once admission's own
 //! record is there, agents run a spec record of any other workload only if
 //! the decision it names accepted exactly that spec ([`admits`]).
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -144,6 +147,9 @@ pub enum Reason {
     /// The spec binds an effect kind or a credential the policy does not
     /// allow (#97).
     EffectNotAllowed,
+    /// The workload exists and is owned by another principal, and the
+    /// requester is not an operator the policy names (#380).
+    NotOwner,
     /// A reason a newer build wrote. Readers of an older build see the
     /// rejection and not an error.
     #[serde(other)]
@@ -164,6 +170,7 @@ impl Reason {
             Reason::NoRequester => 8,
             Reason::NotPermitted => 9,
             Reason::EffectNotAllowed => 10,
+            Reason::NotOwner => 11,
             Reason::Unknown => 0,
         }
     }
@@ -182,6 +189,7 @@ impl std::fmt::Display for Reason {
             Reason::NoRequester => "no_requester",
             Reason::NotPermitted => "not_permitted",
             Reason::EffectNotAllowed => "effect_not_allowed",
+            Reason::NotOwner => "not_owner",
             Reason::Unknown => "unknown",
         })
     }
@@ -243,6 +251,10 @@ pub struct Policy {
     pub effect_kinds: &'static [&'static str],
     /// The credential names a spec may bind. Empty allows none.
     pub credentials: &'static [&'static str],
+    /// The principals that may change or stop any workload, whoever owns
+    /// it, exactly as the broker names them (#380). Empty means only each
+    /// workload's owner may.
+    pub operators: &'static [&'static str],
 }
 
 impl Default for Policy {
@@ -257,22 +269,69 @@ impl Default for Policy {
             requesters: &[],
             effect_kinds: &[],
             credentials: &[],
+            operators: &[],
         }
+    }
+}
+
+/// Who owns each workload admission has accepted a request for: the
+/// requester of the first one (#380). It is admission's whole state, so a
+/// snapshot of admission is this, encoded, under [`OWNERS_LAYOUT`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owners {
+    /// Workload id to the principal that owns it.
+    pub workloads: BTreeMap<String, String>,
+}
+
+/// The snapshot layout of [`Owners`], which a stateful admission module
+/// declares in its `felixd.snapshot` section ([`module::Layouts`]).
+pub const OWNERS_LAYOUT: &str = "felixd.admission.owners/1";
+
+impl Owners {
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("owners are always valid JSON")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Owners, DecodeError> {
+        serde_json::from_slice(bytes).map_err(|e| DecodeError::Json(e.to_string()))
+    }
+
+    /// The principal that owns workload `id`, if admission created it.
+    pub fn owner(&self, id: &str) -> Option<&str> {
+        self.workloads.get(id).map(String::as_str)
     }
 }
 
 /// Decides the request at `sys.intake` offset `offset`, published by
 /// `publisher`. Total and pure: every request gets exactly one decision, from
-/// its bytes, its publisher and `policy` alone.
-pub fn decide(policy: &Policy, offset: u64, publisher: Option<&str>, payload: &[u8]) -> Decision {
+/// its bytes, its publisher, `policy` and `owners` alone. A request for a
+/// workload `owners` does not know creates it, and its requester owns it from
+/// then on; one for a workload it knows is a change, accepted only from the
+/// owner or an operator. The accepted spec names the owner, so the spec
+/// record does too.
+pub fn decide(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    publisher: Option<&str>,
+    payload: &[u8],
+) -> Decision {
     let (id, outcome) = match Request::decode(payload) {
         Ok(request) => {
-            let outcome = match check(policy, publisher, &request) {
-                Ok(()) => Outcome::Accepted {
-                    spec: request.spec,
-                    module_bytes: request.module_bytes,
-                    replication_factor: request.replication_factor,
-                },
+            let outcome = match check(policy, publisher, &request)
+                .and_then(|requester| own(policy, owners, &request.id, requester))
+            {
+                Ok(owner) => {
+                    let mut spec = request.spec;
+                    spec.owner = Some(owner.clone());
+                    spec.say_reads();
+                    owners.workloads.insert(request.id.clone(), owner);
+                    Outcome::Accepted {
+                        spec,
+                        module_bytes: request.module_bytes,
+                        replication_factor: request.replication_factor,
+                    }
+                }
                 Err((reason, detail)) => Outcome::Rejected { reason, detail },
             };
             (request.id, outcome)
@@ -295,11 +354,35 @@ pub fn decide(policy: &Policy, offset: u64, publisher: Option<&str>, payload: &[
     }
 }
 
-fn check(
+/// The owner workload `id` has once `requester`'s request for it is
+/// accepted: `requester` for a workload admission has not created, else its
+/// owner, if `requester` is it or an operator.
+fn own(
     policy: &Policy,
-    publisher: Option<&str>,
+    owners: &Owners,
+    id: &str,
+    requester: &str,
+) -> Result<String, (Reason, String)> {
+    match owners.owner(id) {
+        None => Ok(requester.to_owned()),
+        Some(owner) if owner == requester || policy.operators.contains(&requester) => {
+            Ok(owner.to_owned())
+        }
+        Some(owner) => Err((
+            Reason::NotOwner,
+            format!(
+                "workload {id} is owned by {owner}; only it or an operator may change or stop it"
+            ),
+        )),
+    }
+}
+
+/// Checks the request against `policy`, and returns who asked.
+fn check<'a>(
+    policy: &Policy,
+    publisher: Option<&'a str>,
     request: &Request,
-) -> Result<(), (Reason, String)> {
+) -> Result<&'a str, (Reason, String)> {
     let spec = &request.spec;
     // An empty name is no one: treat it as unrecorded.
     let Some(requester) = publisher.filter(|p| !p.is_empty()) else {
@@ -432,7 +515,7 @@ fn check(
             ));
         }
     }
-    Ok(())
+    Ok(requester)
 }
 
 /// No admitted workload reads a system stream or one of admission's own.
