@@ -1,1 +1,0 @@
-A node drained with `--return` now gets back a workload it claimed just before the mark too. Its facts name what it let go for the drain, so the scheduler no longer misses a workload no earlier fact listed.

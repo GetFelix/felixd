@@ -1,1 +1,0 @@
-- CI replays the same inputs through the example workloads on x86_64 and aarch64 and fails unless every output, snapshot and failure matches, including a new `numeric` fixture whose floating point results cover NaNs, infinities and signed zeros (#62).

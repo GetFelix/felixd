@@ -1,1 +1,0 @@
-- A host trap is now retried on another node only while every node that is up reads record level 1. While a node from before record levels is up, the workload fails as poison at the first trap and the failure names that node, so an older node never meets a host trap record it cannot read (#65).

@@ -1,1 +1,0 @@
-- `felixd run --dry-run` makes every check a submit or upgrade makes, prints the spec it would write and writes nothing (#101).

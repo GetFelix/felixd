@@ -1,1 +1,0 @@
-The scheduler gives a node only work whose memory caps fit in the memory the node says it may use, together with what it already holds and is assigned. A node that says nothing is limited by `--max-workloads` alone. `felixd ps` names a workload whose memory cap is more than any node that is up may use.

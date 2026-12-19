@@ -1,1 +1,0 @@
-- Nodes say the cores and memory they may use, read when the agent starts and limited by its cgroup, in their facts and `nodes` entries, and `felixd ps` prints them as the CORES and MEMORY columns of its nodes table. The scheduler does not use them yet.

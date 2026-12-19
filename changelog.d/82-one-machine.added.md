@@ -1,1 +1,0 @@
-Each node says in its `nodes` entry which machine it runs on, as a hash of the kernel's boot id. An agent warns when another node is up on its machine, and `felixd ps` names nodes up on one machine as one failure domain.

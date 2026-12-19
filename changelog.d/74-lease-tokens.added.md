@@ -1,1 +1,0 @@
-- A holder writes its workload's streams with a lease token the brokers mint for its claim, when they mint them and leases live at least 10 s (#74). `felixd init` adds the lease templates to the node role; the node keeps its namespace-wide publish for now. New metric `felixd_holds_total{token}`.

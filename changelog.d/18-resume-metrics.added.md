@@ -1,1 +1,0 @@
-- Nodes report how long a takeover takes: `felixd_resume_duration_seconds` times each resume from the claim to the end of the replay, `felixd_replayed_steps_total` counts the steps run again, and `felixd_workload_resume_seconds` keeps each workload's last resume on the node (#18).

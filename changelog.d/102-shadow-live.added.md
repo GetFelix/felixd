@@ -1,1 +1,0 @@
-- `felixd run --upgrade-at --shadow-live N` waits for the next N inputs to arrive and run, then runs the new module over them and refuses the upgrade if one fails it (#102)

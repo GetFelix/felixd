@@ -1,1 +1,0 @@
-- Each node now says in its `nodes` entry which record level its build reads, and `felixd run` refuses a spec with a group, an ABI pin, effect bindings or skipped inputs while a node that is up reads a lower level, naming the nodes to upgrade first. A node from before levels reads level 0. `felixd ps` names each node that is up below this build's level (#65).
