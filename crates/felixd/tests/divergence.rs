@@ -114,7 +114,7 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
     assert_eq!((d.spec, d.header, d.snapshot), (record, header(0), None));
     assert_eq!(d.node, agent.node_id);
     assert_eq!(d.abi.0, "0.2.0");
-    assert_eq!(d.abi.1, "50.0.0");
+    assert_eq!(d.abi.1, felixd_runtime::WASMTIME_VERSION);
     assert_eq!(d.abi.2, env!("CARGO_PKG_VERSION"));
     assert_eq!(d.expected, compared_digest(&held));
     assert_eq!(d.actual, compared_digest(&output_record(0, 0, &count(1))));
@@ -160,10 +160,11 @@ async fn a_replay_that_differs_from_the_stream_is_recorded_before_the_failure() 
     assert!(
         diff.contains(&format!(
             "; a divergence record at offset {} says node {} found this at epoch {} \
-             (contract 0.2.0, wasmtime 50.0.0, felixd {})",
+             (contract 0.2.0, wasmtime {}, felixd {})",
             d.offset,
             agent.node_id,
             d.epoch,
+            felixd_runtime::WASMTIME_VERSION,
             env!("CARGO_PKG_VERSION")
         )),
         "{diff}"

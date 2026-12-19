@@ -67,7 +67,7 @@ pub enum LoadError {
 /// The wasmtime version this build links, pinned in the workspace manifest.
 /// A float or trap that differs across versions would differ on a replay,
 /// so a divergence record names it.
-pub const WASMTIME_VERSION: &str = "50.0.0";
+pub const WASMTIME_VERSION: &str = "50.0.5";
 
 /// The top-level functions a 0.1 workload exports.
 const CONTRACT_01: [&str; 4] = ["step", "snapshot", "restore", "inspect"];
