@@ -1,6 +1,6 @@
 # Proposal: workload owners in admission (#380)
 
-Status: proposed. Nothing below is built.
+Status: proposed. 1 of the order of work, `--upgrade-at N --from-start`, is #386.
 
 ## The problem
 
@@ -31,7 +31,7 @@ replay of admission can start anywhere today.
    accepts, to the owner from 1 for a change as well as a creation. The
    projector writes that spec, so the spec record, `workloads`, `felixd ps`,
    `check` and `replay` all show the owner, and `admits` compares it with the
-   rest of the spec. A spec with an owner needs record level 6, so a node
+   rest of the spec. A spec with an owner needs record level 7, so a node
    whose build reads less leaves the workload rather than run a spec it reads
    in part. Specs without an owner keep the level they had.
 4. **Admission's state.** Admission keeps one entry per workload it has
@@ -64,7 +64,7 @@ replay of admission can start anywhere today.
 
 - Admission's state grows by one entry per workload ever accepted: an id of at
   most 64 bytes and a principal name. 100,000 workloads is a few MiB.
-- A node of a build before level 6 stops running workloads whose spec names an
+- A node of a build before level 7 stops running workloads whose spec names an
   owner, which after the upgrade of admission is every workload changed or
   created from then on. A cluster upgrades its nodes before admission.
 - `--from-start` runs every input before N again, once, on the holder. For
@@ -82,7 +82,7 @@ replay of admission can start anywhere today.
 
 1. `--upgrade-at N --from-start`, useful on its own for any workload that
    changes its snapshot layout without a reader for the old one.
-2. The owner field and level 6, `ps`, `check` and `replay` showing it.
+2. The owner field and level 7, `ps`, `check` and `replay` showing it.
 3. `decide` with state, `operators`, `not_owner`, and the admission
    workloads keeping and snapshotting the map.
 4. The projector's refusal of a creation over an existing record (6), and
