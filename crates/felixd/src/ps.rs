@@ -176,6 +176,10 @@ pub(crate) fn render(report: &Report) -> String {
         if !w.labels.is_empty() {
             details.push(format!("{}: labelled {}", w.id, labels::show(&w.labels)));
         }
+        // Only the owner or an operator may change it through admission (#380).
+        if let Some(owner) = &w.owner {
+            details.push(format!("{}: owned by {owner}", w.id));
+        }
         // A node up whose build reads a lower level never claims it (#65).
         if w.reads > 0
             && !report

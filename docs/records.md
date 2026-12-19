@@ -681,7 +681,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   upgrade, which no other recorded upgrade allows. Absent once settled. An upgrade in `upgrades` has
   `from_start`, `true`, when its module builds its state by running every step before `at` from
   the initial state, its outputs dropped, instead of restoring the state of the module before it
-  (#380); absent otherwise. A spec that needs a record level has
+  (#380); absent otherwise. A spec admission created has `owner`, the principal whose request for
+  it admission first accepted, which admission sets and a request may not (#380); absent for a
+  workload admission did not create or created before it recorded owners. A spec that needs a record level has
   `reads`, the level, which `felixd run` writes as the highest that any of its fields needs (see
   [Record levels](#record-levels)); absent when it needs none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
@@ -732,10 +734,11 @@ without one is level 0.
 | 4 | An upgrade's `abi` in a spec, an ABI switch |
 | 5 | An upgrade's `provisional` in a spec |
 | 6 | An upgrade's `from_start` in a spec |
+| 7 | A spec's `owner` |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 6 when an
-upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 7 when it has
+an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its
 snapshots, level 2 when it lists node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so

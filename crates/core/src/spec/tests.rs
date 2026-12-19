@@ -3,6 +3,7 @@ use crate::class::{ErrorClass, Failure};
 
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         render: false,
@@ -942,4 +943,22 @@ fn an_upgrade_from_the_start_needs_level_6_and_is_written_only_when_set() {
             .contains("from_start")
     );
     assert_eq!(written.reads_needed(), None);
+}
+
+#[test]
+fn an_owner_needs_level_7_and_is_written_only_when_set() {
+    let mut written = spec();
+    assert!(
+        !String::from_utf8(written.encode())
+            .unwrap()
+            .contains("owner")
+    );
+    written.owner = Some("p:alice".to_owned());
+    assert_eq!(written.reads_needed(), Some((7, "an owner")));
+    assert!(
+        String::from_utf8(written.encode())
+            .unwrap()
+            .contains("\"owner\":\"p:alice\"")
+    );
+    assert_eq!(WorkloadSpec::decode(&written.encode()), Ok(written));
 }

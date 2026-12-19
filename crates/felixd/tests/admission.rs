@@ -246,6 +246,7 @@ async fn a_spec_written_around_admission_never_runs() {
     ensure_stream(&t.settings, OUTPUT, kind()).await.unwrap();
     ensure_stream(&t.settings, SNAPSHOTS, kind()).await.unwrap();
     let spec = WorkloadSpec {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         render: false,

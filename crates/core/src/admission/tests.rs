@@ -4,6 +4,7 @@ use crate::spec::Limits;
 
 fn spec(id: &str) -> WorkloadSpec {
     WorkloadSpec {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         render: false,
@@ -145,7 +146,10 @@ fn a_spec_a_submitter_may_not_write_is_rejected() {
     zero.spec.snapshot_every = 0;
     let mut no_fuel = request("wl");
     no_fuel.spec.snapshot_every_fuel = Some(0);
-    for request in [output, failed, recorded, module, zero, no_fuel] {
+    // Admission records the owner; a requester cannot name one (#380).
+    let mut owned = request("wl");
+    owned.spec.owner = Some("p:alice".to_owned());
+    for request in [output, failed, recorded, module, zero, no_fuel, owned] {
         assert_eq!(rejected(&decided(&request)), Reason::InvalidSpec);
     }
 }

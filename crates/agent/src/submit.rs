@@ -308,6 +308,7 @@ async fn write_or_plan(
         admin::ensure_stream(settings, &names::response_stream(&submission.id), kind).await?;
     }
     let mut spec = WorkloadSpec {
+        owner: None,
         module,
         inputs: submission.inputs,
         output,
