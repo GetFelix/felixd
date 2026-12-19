@@ -1,1 +1,0 @@
-- A node that can't reach Felix reports itself as degraded: `felixd_node_degraded` is 1 on its metrics, and its log says so, once a call to Felix has failed or hung and none has been answered for two thirds of the lease TTL. It marks nothing failed, and it is 0 again at Felix's next answer. `felixd_node_degraded_total` counts the times.

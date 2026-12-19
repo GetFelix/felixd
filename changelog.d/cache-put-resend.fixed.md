@@ -1,1 +1,0 @@
-- A cache write that sets or deletes a key outright (a module upload, a drain mark, a node's heartbeat) is sent again when the broker says it was not applied or may have been, as when the shard's leader changed before a quorum held it. `felixd run` on a cluster whose brokers had just come up could fail with "this broker does not lead the shard".

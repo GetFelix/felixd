@@ -1,1 +1,0 @@
-- design.md no longer lists cross-ISA replay in CI as not built: the `cross-isa` jobs run it. What is left before the instruction set comes out of the determinism ABI is stack depth (#62).

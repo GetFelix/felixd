@@ -1,1 +1,0 @@
-- A `felixd:time/now@0.1.0` request whose executor was lost before it answered is now performed again by the next holder's executor and answered `ok`, instead of `unknown`. `now` is safe to perform again, so the executor no longer writes a start for it (#71).

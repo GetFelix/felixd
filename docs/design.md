@@ -1970,6 +1970,13 @@ On Felix 0.7.2 (one run):
 |---|---|---|---|---|---|---|---|
 | 1000 | 2010 | 649 s | 655 s | 8.3 s | 460 MiB | 184 MiB | 29 s |
 
+On Felix 0.8.0-preview.4 (one run, with placement records, so three streams a
+workload):
+
+| Workloads | Streams | Create | All running | First output | Peak broker memory | Peak control plane memory | Agent failover | Broker failover |
+|---|---|---|---|---|---|---|---|---|
+| 1000 | 3010 | 397.9 s | 402.1 s | 5.1 s | 692 MiB | 148 MiB | 17.6 s | not within 300 s; 2 s after the broker restarted |
+
 A range is the lowest and highest of the runs for that count. One of the two
 1000-workload runs on 0.7.0-preview.2 had a submit fail with a lost
 connection (w895), which is part of its 1046 s.
@@ -2008,6 +2015,14 @@ What the numbers say:
   created its 3010 streams in 388.5 s (7.7 a second) and had all running at
   393.4 s, faster than the 0.7.2 run's 655 s at 3.1 a second, so the third
   stream per workload cost nothing measurable on the nightly images.
+- **1000 workloads settle on 0.8.0-preview.4,** all running at 402.1 s,
+  and an agent's workloads moved in 17.6 s. A broker failure did not end in
+  the 300 s window: the dead broker's leaders moved in 103.8 s, but outputs
+  came back only once it restarted, 2 s later. That matches the preview.4
+  client, whose reads keep dialling the broker they started from when it dies
+  ([felix#3959](https://github.com/GetFelix/felix/pull/3959), fixed after
+  preview.4); the same run on Felix main had outputs back 108.9 s after the
+  kill.
 - **Starting is slow on 0.7.0-preview.2.** Its 500-workload run took 282 s to
   first output, against 6.9 s on 0.6.2.
 - **1000 workloads settle on 0.7.2.** The run claimed exactly 1000 times

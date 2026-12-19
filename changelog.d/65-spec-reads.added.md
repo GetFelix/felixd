@@ -1,1 +1,0 @@
-- A spec says the record level it needs in `reads`, which `felixd run` writes. A node whose build reads a lower level leaves the workload to nodes that read it, nodes say their level in their facts, and the scheduler assigns such a workload only to nodes that read it. `felixd ps` says when no node that is up reads a workload's level (#65).

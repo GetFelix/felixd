@@ -1,1 +1,0 @@
-- `felixd ps` shows `trimmed` in ASSIGN_LAG when the assignment a claim acted on is below the oldest record `wl.scheduler.out` still holds, with a line under the table saying so, instead of an offset difference against a record that can no longer be read. HELD_AT still shows the offset (#100).

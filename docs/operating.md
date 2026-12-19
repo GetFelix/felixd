@@ -279,10 +279,11 @@ elsewhere in about one TTL, plus up to `--claim-delay-ms` and the replay since t
 capacity when one fails: the survivors must have room for its workloads, or they stay
 `waiting`. Keep the sum of the survivors' caps above the total.
 
-**Cluster size.** On Felix 0.7.2 a three-broker cluster carries about a thousand workloads,
-but a broker failure at that size leaves some without output until the broker is back. The
-numbers differ by Felix version, so read [Scale](design.md#scale) for yours before you go
-past a few hundred.
+**Cluster size.** On Felix 0.7.2 and 0.8.0-preview.4 a three-broker cluster carries about a
+thousand workloads, but a broker failure at that size leaves some without output until the
+broker is back. On 0.8.0-preview.4 the broker a node first connected to matters most: if it
+dies, the node's reads wait for it. The numbers differ by Felix version, so read
+[Scale](design.md#scale) for yours before you go past a few hundred.
 
 To see how a cluster with elections on behaves when a broker dies while the control plane is down, run the
 scale test with `cp_down` (`gh workflow run scale.yml -R GetFelix/felixd -f counts=200 -f election=on -f cp_down=true`).

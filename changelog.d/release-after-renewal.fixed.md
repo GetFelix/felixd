@@ -1,1 +1,0 @@
-A node that drains, stops or fails a workload releases its lease even when a renewal whose answer it never saw moved the lease to a newer version. It used to leave the lease to expire, so the next node waited out the TTL.

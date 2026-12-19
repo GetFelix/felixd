@@ -1,1 +1,0 @@
-- `felixd run` refuses a spec that lowers fuel per call or maximum memory below what the workload's last 500 inputs need, checked by replaying them under the new limits; `--lower-limits` runs it anyway (#101)
