@@ -15,6 +15,8 @@
 - serde 1.0.230 in place of 1.0.229, which was yanked, so felixd builds without its own lockfile.
 - serde_json 1.0.157 in place of 1.0.154, which fixes RUSTSEC-2026-0649, -0650 and -0659.
 - `felixd-runtime` reports wasmtime 50.0.4 in a divergence report.
+- The lockfile takes cookie 0.18.3 for GHSA-8wcq-xq25-7fhm. No build of felixd links cookie; only
+  the lockfile names it.
 
 ## 0.1.0 - 2026-11-14
 
