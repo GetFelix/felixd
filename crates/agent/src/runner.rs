@@ -931,6 +931,9 @@ async fn run(
 /// The most input records merged in one append.
 const MERGE_BATCH: usize = 256;
 
+/// How often a holder waiting on a provisional upgrade checks its lease.
+const PROVISIONAL_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Runs a workload with several inputs. Entries already on the merge log
 /// past the last step are stepped first: an earlier holder merged them and
 /// stopped before stepping them all, and the order it chose stands. Then the
@@ -1339,6 +1342,7 @@ impl Steps<'_> {
         if let Some(other) = other_abi_at(self.spec, offset, &faults::abi()) {
             return Err(self.switch_abi(other).await?.into());
         }
+        self.wait_on_provisional(offset).await?;
         self.reach_upgrades(offset).await?;
         let stamp = input.timestamp_micros();
         let interval = self
@@ -1444,6 +1448,32 @@ impl Steps<'_> {
             "the next input runs under another determinism ABI, leaving the workload to a node of it"
         );
         Ok(other)
+    }
+
+    /// Steps nothing at or past a provisional upgrade's input (#102): which
+    /// module runs it is not decided yet. The spec that confirms or drops the
+    /// upgrade restarts the holder; until then it keeps its lease and waits,
+    /// and stops once the lease is lost.
+    async fn wait_on_provisional(&self, offset: u64) -> Result<()> {
+        let Some(upgrade) = self
+            .upgrades
+            .last()
+            .filter(|u| u.provisional && u.at <= offset)
+        else {
+            return Ok(());
+        };
+        tracing::warn!(
+            workload = self.snap_stream,
+            input = upgrade.at,
+            module = upgrade.module,
+            "waiting on a provisional upgrade before stepping its input"
+        );
+        loop {
+            if !self.fence.held().await {
+                return Err(LostLease.into());
+            }
+            tokio::time::sleep(PROVISIONAL_POLL).await;
+        }
     }
 
     /// Hands the state to the module of the latest upgrade at or below

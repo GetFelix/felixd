@@ -22,7 +22,9 @@ use felixd_agent::replay::{
     shadow as shadow_replay, shadow_live as shadow_live_replay, skipped,
 };
 use felixd_agent::settings::TokenSource;
-use felixd_agent::submit::{Named, Submission, plan, rollback_module, submit};
+use felixd_agent::submit::{
+    Named, Settle, Submission, plan, provisional_module, rollback_module, submit,
+};
 use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
 use felixd_core::placement::{self, FirstClaimWins};
@@ -569,11 +571,28 @@ enum Command {
             value_parser = clap::value_parser!(u64).range(1..)
         )]
         rollback_at: Option<u64>,
+        /// Write the upgrade as provisional (#102): no node runs its input,
+        /// under either module, until a later run confirms or withdraws it
+        /// with `--confirm-upgrade` or `--withdraw-upgrade`. Inputs before it
+        /// run as usual.
+        #[arg(long, requires = "upgrade")]
+        provisional: bool,
+        /// Confirm the existing workload `--id`'s provisional upgrade: its
+        /// module runs from its input on. No module file is given.
+        #[arg(
+            long,
+            conflicts_with_all = ["upgrade", "skips", "module", "withdraw_upgrade"]
+        )]
+        confirm_upgrade: bool,
+        /// Withdraw the existing workload `--id`'s provisional upgrade: the
+        /// module before it runs on. No module file is given.
+        #[arg(long, conflicts_with_all = ["upgrade", "skips", "module"])]
+        withdraw_upgrade: bool,
         /// The workload, a WebAssembly component of at most 64 MiB. One over
         /// 8 MiB is stored in the `modules` cache as 4 MiB chunks and a
         /// manifest, and nodes join and check it when they run it. Not given
-        /// with `--rollback-at`.
-        #[arg(required_unless_present = "rollback_at")]
+        /// with `--rollback-at`, `--confirm-upgrade` or `--withdraw-upgrade`.
+        #[arg(required_unless_present_any = ["rollback_at", "confirm_upgrade", "withdraw_upgrade"])]
         module: Option<PathBuf>,
     },
 }
@@ -966,12 +985,24 @@ async fn felixd() -> Result<()> {
             shadow_live_secs,
             skips,
             lower_limits,
+            provisional,
+            confirm_upgrade,
+            withdraw_upgrade,
             module,
         } => {
             let settings = connection.settings()?;
+            let settle = match (confirm_upgrade, withdraw_upgrade) {
+                (true, _) => Some(Settle::Confirm),
+                (_, true) => Some(Settle::Withdraw),
+                _ => None,
+            };
             // The module's bytes, and what a shadow run loads it by: the file,
             // or for a rollback its hash in the `modules` cache.
             let (bytes, candidate, upgrade_at) = match (rollback_at, module) {
+                _ if settle.is_some() => {
+                    let (hash, bytes) = provisional_module(&settings, &id).await?;
+                    (bytes, hash, None)
+                }
                 (Some(at), _) => {
                     let (hash, bytes) = rollback_module(&settings, &id).await?;
                     eprintln!("workload {id}: rolling back to module {hash}");
@@ -1039,7 +1070,7 @@ async fn felixd() -> Result<()> {
             if let Some(labels) = &named.labels {
                 felixd_core::labels::validate_all(labels)?;
             }
-            if upgrade_at.is_none() && skips.is_empty() && !lower_limits {
+            if settle.is_none() && upgrade_at.is_none() && skips.is_empty() && !lower_limits {
                 let limits = named.over(None).limits;
                 let checked = lowered(&settings, &id, limits, LOWERED_WINDOW)
                     .await
@@ -1063,7 +1094,11 @@ async fn felixd() -> Result<()> {
                     );
                 }
             }
-            if !names::is_system(&id) && upgrade_at.is_none() && skips.is_empty() {
+            if !names::is_system(&id)
+                && settle.is_none()
+                && upgrade_at.is_none()
+                && skips.is_empty()
+            {
                 let felix = Felix::connect(&settings).await?;
                 if admission::runs(&felix).await? {
                     Runtime::new()
@@ -1154,6 +1189,8 @@ async fn felixd() -> Result<()> {
             submission.replication_factor = replication_factor;
             submission.upgrade_at = upgrade_at;
             submission.skips = skips.iter().copied().collect();
+            submission.provisional = provisional;
+            submission.settle = settle;
             if dry_run {
                 let spec = plan(&settings, submission).await?;
                 eprintln!("workload {id}: a dry run; every check passed and nothing was written");
@@ -1161,16 +1198,26 @@ async fn felixd() -> Result<()> {
                 return Ok(());
             }
             let hash = submit(&settings, submission).await?;
-            match upgrade_at {
-                Some(at) => println!("workload {id} runs module {hash} from input {at}"),
-                None if !skips.is_empty() => {
+            match (settle, upgrade_at) {
+                (Some(Settle::Confirm), _) => {
+                    println!("workload {id}: confirmed the upgrade to module {hash}")
+                }
+                (Some(Settle::Withdraw), _) => {
+                    println!("workload {id}: withdrew the upgrade to module {hash}")
+                }
+                (None, Some(at)) if provisional => println!(
+                    "workload {id} runs module {hash} from input {at} once the upgrade is \
+                     confirmed; nothing runs input {at} until it is confirmed or withdrawn"
+                ),
+                (None, Some(at)) => println!("workload {id} runs module {hash} from input {at}"),
+                (None, None) if !skips.is_empty() => {
                     let skipped: Vec<String> = skips.iter().map(u64::to_string).collect();
                     println!(
                         "workload {id} running module {hash}, passing over {}",
                         skipped.join(", ")
                     );
                 }
-                None => println!("workload {id} running module {hash}"),
+                (None, None) => println!("workload {id} running module {hash}"),
             }
             Ok(())
         }

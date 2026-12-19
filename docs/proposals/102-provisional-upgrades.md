@@ -1,8 +1,11 @@
 # Proposal: provisional module upgrades (#102)
 
-Status: proposed. `felixd run --upgrade-at N --shadow-live K` (#365) is built;
-this is the part of #102 the design still lists as open, "a switch that is
-provisional on the shadow, written first and withdrawn on a failure".
+Status: 1 to 3 and 5 below are built (#378): `--provisional`, the holder's
+wait, the lineage rule, `--confirm-upgrade` and `--withdraw-upgrade`. 4, the
+live shadow writing its upgrade provisional first, is not. `felixd run
+--upgrade-at N --shadow-live K` (#365) was already built; this is the part of
+#102 the design listed as open, "a switch that is provisional on the shadow,
+written first and withdrawn on a failure".
 
 ## The problem
 

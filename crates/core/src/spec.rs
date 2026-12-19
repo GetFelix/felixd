@@ -149,6 +149,11 @@ pub struct Upgrade {
     /// first run it. The module may be the one already running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<String>,
+    /// Written first and confirmed or withdrawn later (#102): no holder steps
+    /// input `at` under either module while it is set. Only the last upgrade
+    /// may be provisional.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
 }
 
 /// The restart intensity limit: more than `max_takeovers` takeovers within
@@ -269,7 +274,8 @@ fn default_snapshot_every() -> u64 {
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 7] = [
+pub const LEVELLED: [(u32, &str); 8] = [
+    (5, "a provisional upgrade"),
     (4, "an ABI switch"),
     (3, "rendered snapshots"),
     (2, "node labels"),
@@ -375,6 +381,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.upgrades.iter().any(|u| u.provisional),
             self.upgrades.iter().any(|u| u.abi.is_some()),
             self.render,
             !self.on.is_empty(),
@@ -442,7 +449,7 @@ impl WorkloadSpec {
         } else if !self.skips.is_subset(&next.skips) {
             // The workload ran on past a skipped step without it.
             Some("it drops a skipped input".to_owned())
-        } else if !next.upgrades.starts_with(&self.upgrades) {
+        } else if kept_upgrades(&self.upgrades, &next.upgrades).is_none() {
             // Inputs from an upgrade on ran its module, and a snapshot past
             // it holds that module's state.
             Some("it drops or changes an upgrade already recorded".to_owned())
@@ -498,10 +505,9 @@ impl WorkloadSpec {
         previous: &WorkloadSpec,
         stepped: Option<u64>,
     ) -> Option<String> {
-        let kept = previous.upgrades.len();
-        if self.upgrades.len() < kept || self.upgrades[..kept] != previous.upgrades[..] {
+        let Some(kept) = kept_upgrades(&previous.upgrades, &self.upgrades) else {
             return Some("it drops or changes an upgrade already recorded".to_owned());
-        }
+        };
         let first = self.upgrades.get(kept)?;
         stepped
             .filter(|&stepped| first.at <= stepped)
@@ -740,7 +746,26 @@ fn ascending_upgrades<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Upgr
         }
         after = upgrade.at;
     }
+    if upgrades.iter().rev().skip(1).any(|u| u.provisional) {
+        return Err(D::Error::custom("only the last upgrade may be provisional"));
+    }
     Ok(upgrades)
+}
+
+/// How many of `previous`'s upgrades `next` keeps as history, or `None` if
+/// it drops or changes one (#64). The last one may be confirmed, dropped or
+/// replaced while it is provisional (#102): no input at or past it has run.
+fn kept_upgrades(previous: &[Upgrade], next: &[Upgrade]) -> Option<usize> {
+    if next.starts_with(previous) {
+        return Some(previous.len());
+    }
+    let (last, settled) = previous.split_last()?;
+    if !last.provisional || !next.starts_with(settled) {
+        return None;
+    }
+    // Confirmed or dropped, it is checked again as a new upgrade would be,
+    // so one whose input has run is refused either way.
+    Some(settled.len())
 }
 
 /// The `workloads` value format this build writes and reads.
