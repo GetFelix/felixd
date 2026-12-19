@@ -42,6 +42,20 @@ pub struct Submission {
     /// Steps to pass over, for a workload that failed at one of them (#98).
     /// Their inputs are copied to the workload's dead-letter stream first.
     pub skips: BTreeSet<u64>,
+    /// Write the upgrade at `upgrade_at` as provisional (#102): no holder
+    /// steps its input until a later run confirms or withdraws it.
+    pub provisional: bool,
+    /// Confirm or withdraw the workload's provisional upgrade (#102).
+    pub settle: Option<Settle>,
+}
+
+/// What a run does with a workload's provisional upgrade (#102).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// The upgrade stands: its module runs from its input on.
+    Confirm,
+    /// The upgrade is dropped: the module before it runs on.
+    Withdraw,
 }
 
 impl Submission {
@@ -54,6 +68,8 @@ impl Submission {
             replication_factor: DEFAULT_REPLICATION_FACTOR,
             upgrade_at: None,
             skips: BTreeSet::new(),
+            provisional: false,
+            settle: None,
         }
     }
 }
@@ -239,6 +255,14 @@ async fn write_or_plan(
     if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
         bail!("skip an input and upgrade the module in two runs");
     }
+    if submission.provisional && submission.upgrade_at.is_none() {
+        bail!("only an upgrade can be provisional");
+    }
+    if submission.settle.is_some()
+        && (submission.upgrade_at.is_some() || !submission.skips.is_empty())
+    {
+        bail!("confirm or withdraw a provisional upgrade in a run of its own");
+    }
     let kind = StreamKind {
         replication_factor: submission.replication_factor,
     };
@@ -267,9 +291,10 @@ async fn write_or_plan(
         skip::skips_for(&felix, &submission.id, previous.as_ref(), &submission.skips).await?;
     // `modules_for` refuses an upgrade, and `skips_for` a skip, with no
     // spec to replace. Both keep the spec's settings.
+    let changes_history = submission.upgrade_at.is_some() || submission.settle.is_some();
     let kept = previous
         .as_ref()
-        .filter(|_| submission.upgrade_at.is_some() || !submission.skips.is_empty());
+        .filter(|_| changes_history || !submission.skips.is_empty());
     let resolved = submission.named.over(kept);
     if write == Write::Yes && !resolved.effects.is_empty() {
         // Its responses are merged into the input (#71).
@@ -295,8 +320,8 @@ async fn write_or_plan(
         reads: 0,
         // An upgrade's `--abi` is the pin from its input on, not from the
         // start.
-        abi: match (&submission.upgrade_at, kept) {
-            (Some(_), Some(kept)) => kept.abi.clone(),
+        abi: match kept {
+            Some(kept) if changes_history => kept.abi.clone(),
             _ => resolved.abi,
         },
         on: resolved.on,
@@ -433,6 +458,14 @@ async fn modules_for(
     previous: Option<&WorkloadSpec>,
 ) -> Result<(String, Vec<Upgrade>, Option<Checked>)> {
     let id = &submission.id;
+    if let Some(settle) = submission.settle {
+        let previous = previous.ok_or_else(|| anyhow!("workload {id} does not exist"))?;
+        return Ok((
+            previous.module.clone(),
+            settled(felix, id, previous, settle).await?,
+            None,
+        ));
+    }
     let Some(at) = submission.upgrade_at else {
         return Ok(match previous {
             Some(previous)
@@ -446,6 +479,12 @@ async fn modules_for(
     let Some(previous) = previous else {
         bail!("workload {id} does not exist, so there is no module to upgrade");
     };
+    if let Some(pending) = previous.upgrades.last().filter(|u| u.provisional) {
+        bail!(
+            "workload {id} has a provisional upgrade at input {}; confirm or withdraw it first",
+            pending.at
+        );
+    }
     let running = previous.module_at(u64::MAX);
     // With `--abi`, the upgrade moves the workload to that determinism ABI
     // at `at` (#62), with the module it names, which may be the same.
@@ -457,22 +496,15 @@ async fn modules_for(
     if running == hash && abi.is_none() {
         bail!("workload {id} already runs module {hash}");
     }
-    let (output, snapshots) = (&previous.output, names::snapshot_stream(id));
-    let mut stepped = last_output(felix, output, felix.tail(output).await?)
-        .await?
-        .map(|(_, last)| last.header.input_offset);
+    let snapshots = names::snapshot_stream(id);
     let snap_tail = felix.tail(&snapshots).await?;
-    let snapshot = snapshots::latest(felix, &snapshots, snap_tail)
-        .await
-        .map_err(snapshots::ReadError::into_anyhow)?
-        .snapshot
-        .map(|s| s.taken().header.input_offset);
-    stepped = stepped.max(snapshot);
+    let stepped = stepped(felix, id, previous, snap_tail).await?;
     let mut upgrades = previous.upgrades.clone();
     upgrades.push(Upgrade {
         at,
         module: hash.to_owned(),
         abi,
+        provisional: submission.provisional,
     });
     let next = WorkloadSpec {
         upgrades,
@@ -503,6 +535,65 @@ async fn modules_for(
         at,
     };
     Ok((previous.module.clone(), next.upgrades, Some(checked)))
+}
+
+/// The highest input workload `id`, under `previous`, has run, by its outputs and by its
+/// latest snapshot on the snapshot stream up to `snap_tail`.
+async fn stepped(
+    felix: &Felix,
+    id: &str,
+    previous: &WorkloadSpec,
+    snap_tail: u64,
+) -> Result<Option<u64>> {
+    let output = &previous.output;
+    let ran = last_output(felix, output, felix.tail(output).await?)
+        .await?
+        .map(|(_, last)| last.header.input_offset);
+    let snapshots = names::snapshot_stream(id);
+    let snapshot = snapshots::latest(felix, &snapshots, snap_tail)
+        .await
+        .map_err(snapshots::ReadError::into_anyhow)?
+        .snapshot
+        .map(|s| s.taken().header.input_offset);
+    Ok(ran.max(snapshot))
+}
+
+/// The upgrades of `previous` once its provisional upgrade is confirmed or
+/// withdrawn (#102). A confirmed one is checked again against the inputs the
+/// workload has run, as a new upgrade would be.
+async fn settled(
+    felix: &Felix,
+    id: &str,
+    previous: &WorkloadSpec,
+    settle: Settle,
+) -> Result<Vec<Upgrade>> {
+    let Some(pending) = previous.upgrades.last().filter(|u| u.provisional) else {
+        bail!("workload {id} has no provisional upgrade to confirm or withdraw");
+    };
+    let mut upgrades = previous.upgrades.clone();
+    match settle {
+        Settle::Confirm => {
+            if let Some(last) = upgrades.last_mut() {
+                last.provisional = false;
+            }
+        }
+        Settle::Withdraw => {
+            upgrades.pop();
+        }
+    }
+    let next = WorkloadSpec {
+        upgrades,
+        ..previous.clone()
+    };
+    let snap_tail = felix.tail(&names::snapshot_stream(id)).await?;
+    let stepped = stepped(felix, id, previous, snap_tail).await?;
+    if let Some(conflict) = next.upgrade_conflict(previous, stepped) {
+        bail!(
+            "workload {id}: {conflict}, though input {} was held for its provisional upgrade",
+            pending.at
+        );
+    }
+    Ok(next.upgrades)
 }
 
 /// An upgrade checked against the snapshot stream up to `snap_tail`.
@@ -539,6 +630,25 @@ async fn record_upgrade(felix: &Felix, checked: &Checked) -> Result<()> {
 async fn module_info(felix: &Felix, hash: &str) -> Result<ModuleInfo> {
     let bytes = crate::check::module_bytes(felix, hash).await?;
     ModuleInfo::of(&bytes).map_err(|e| anyhow!("module {hash}: {e}"))
+}
+
+/// The module of workload `id`'s provisional upgrade, as its hash and bytes
+/// from the `modules` cache, for a run that confirms or withdraws it (#102).
+pub async fn provisional_module(settings: &Settings, id: &str) -> Result<(String, Vec<u8>)> {
+    let felix = Felix::connect(settings).await?;
+    let spec = previous_spec(&felix, id)
+        .await?
+        .ok_or_else(|| anyhow!("workload {id} does not exist"))?;
+    let hash = spec
+        .upgrades
+        .last()
+        .filter(|u| u.provisional)
+        .map(|u| u.module.clone())
+        .ok_or_else(|| {
+            anyhow!("workload {id} has no provisional upgrade to confirm or withdraw")
+        })?;
+    let bytes = crate::check::module_bytes(&felix, &hash).await?;
+    Ok((hash, bytes))
 }
 
 /// The module a rollback of workload `id`'s latest upgrade returns to, as

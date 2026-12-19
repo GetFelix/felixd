@@ -1309,6 +1309,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
         at: 10,
         module: "bb".into(),
         abi: None,
+        provisional: false,
     }]);
     let claimed = HashMap::from([(0, spec(Vec::new())), (1, upgraded.clone())]);
     let records = [

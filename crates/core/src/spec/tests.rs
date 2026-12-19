@@ -152,12 +152,14 @@ fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
         at: 20,
         module: "cd".repeat(32),
         abi: None,
+        provisional: false,
     }];
     let mut next = old.clone();
     next.upgrades.push(Upgrade {
         at: 40,
         module: "ef".repeat(32),
         abi: None,
+        provisional: false,
     });
     assert_eq!(old.conflicts_with_history(&next), None);
     next.upgrades.clear();
@@ -332,6 +334,7 @@ fn upgraded(at: &[u64]) -> WorkloadSpec {
                 at,
                 module: format!("{at:02x}").repeat(32),
                 abi: None,
+                provisional: false,
             })
             .collect(),
         ..spec()
@@ -738,12 +741,14 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
             at: 10,
             module: switched.module.clone(),
             abi: Some(b.to_owned()),
+            provisional: false,
         },
         // A later module upgrade with no ABI keeps the one in force.
         Upgrade {
             at: 20,
             module: "cd".repeat(32),
             abi: None,
+            provisional: false,
         },
     ];
     assert_eq!(switched.abi_at(9), Some(a));
@@ -786,17 +791,20 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
             at: 10,
             module: switched.module.clone(),
             abi: Some(b.to_owned()),
+            provisional: false,
         },
         // A module upgrade inside B's range does not split it.
         Upgrade {
             at: 20,
             module: "cd".repeat(32),
             abi: None,
+            provisional: false,
         },
         Upgrade {
             at: 30,
             module: "cd".repeat(32),
             abi: Some(c.to_owned()),
+            provisional: false,
         },
     ];
     // Under B: A's inputs and C's are the others.
@@ -831,6 +839,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
         at: 20,
         module: abi_only.upgrades[0].module.clone(),
         abi: Some("2".to_owned()),
+        provisional: false,
     });
     assert_eq!(abi_only.rollback_module(), Some(spec().module.as_str()));
     // A rollback is itself an upgrade, so rolling it back goes forward again.
@@ -839,9 +848,58 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
         at: 20,
         module: spec().module,
         abi: None,
+        provisional: false,
     });
     assert_eq!(
         back.rollback_module(),
         Some(back.upgrades[0].module.as_str())
     );
+}
+
+#[test]
+fn a_provisional_upgrade_may_be_confirmed_or_dropped_but_not_once_settled() {
+    let upgrade = |at, provisional| Upgrade {
+        at,
+        module: "cd".repeat(32),
+        abi: None,
+        provisional,
+    };
+    let mut written = spec();
+    written.upgrades = vec![upgrade(10, false), upgrade(20, true)];
+    assert_eq!(written.reads_needed(), Some((5, "a provisional upgrade")));
+    assert_eq!(WorkloadSpec::decode(&written.encode()), Ok(written.clone()));
+
+    let mut confirmed = written.clone();
+    confirmed.upgrades[1].provisional = false;
+    let mut dropped = written.clone();
+    dropped.upgrades.pop();
+    for next in [&confirmed, &dropped, &written] {
+        assert_eq!(written.conflicts_with_history(next), None);
+        assert_eq!(next.upgrade_conflict(&written, Some(19)), None);
+    }
+    // Confirmed or dropped, the upgrade is checked again against the
+    // inputs that have run.
+    assert!(confirmed.upgrade_conflict(&written, Some(20)).is_some());
+    // A settled upgrade is history, as before.
+    let mut undone = confirmed.clone();
+    undone.upgrades.pop();
+    assert!(confirmed.conflicts_with_history(&undone).is_some());
+    assert!(undone.upgrade_conflict(&confirmed, Some(5)).is_some());
+    let mut reopened = confirmed.clone();
+    reopened.upgrades[1].provisional = true;
+    assert!(confirmed.conflicts_with_history(&reopened).is_some());
+    // The upgrade before a provisional one stays history.
+    let mut earlier = written.clone();
+    earlier.upgrades.remove(0);
+    assert!(written.conflicts_with_history(&earlier).is_some());
+}
+
+#[test]
+fn only_the_last_upgrade_may_be_provisional() {
+    let mut spec = upgraded(&[10, 20]);
+    spec.upgrades[0].provisional = true;
+    assert!(WorkloadSpec::decode(&spec.encode()).is_err());
+    spec.upgrades[0].provisional = false;
+    spec.upgrades[1].provisional = true;
+    assert_eq!(WorkloadSpec::decode(&spec.encode()), Ok(spec));
 }

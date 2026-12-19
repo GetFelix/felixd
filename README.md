@@ -312,6 +312,13 @@ upgrade must take over at or after the last of them, so pick `--upgrade-at`
 far enough ahead for the window and the spec to land before the workload
 reaches it.
 
+`--provisional` writes the upgrade first and holds its input: no node runs
+input N, under either module, until `felixd run --id counter --input in
+--confirm-upgrade` confirms it or `--withdraw-upgrade` drops it. Inputs before
+N run as usual, and those from N on wait. No other upgrade can be written
+while one is provisional. A provisional upgrade needs record level 5 on every
+node that is up.
+
 `felixd run --snapshot-every 1000 --snapshot-every-ms 60000` snapshots a
 workload every 1000 inputs and at the first input of each minute, by the
 inputs' append times on the broker, whichever comes first, so a slow input

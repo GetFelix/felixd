@@ -537,3 +537,94 @@ async fn a_live_shadow_runs_the_new_module_over_inputs_as_they_arrive() {
     assert!(said.contains("recorded 0 of the 1 live inputs"), "{said}");
     assert_eq!(t.spec().await, before);
 }
+
+/// `felixd run --upgrade-at N --provisional` (#102): no node runs input N
+/// until the upgrade is confirmed or withdrawn, and the confirm or the
+/// withdraw decides which module runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provisional_upgrade_holds_its_input_until_confirmed_or_withdrawn() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("counter", &["--snapshot-every", "5"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let offset = |i: u64| (i0 + i).to_string();
+    let mut agent = t.start_agent();
+    t.publish_all(INPUT, (0..12).map(count)).await;
+    assert_eq!(written(&t, 12).await, totals(12, 100));
+
+    let changed = felixd_testkit::workload_with("counter", &["changed"]);
+    let settle = |how: &str| {
+        t.felixd(&["run", "--id", ID, "--input", INPUT, how])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    };
+    // Nothing to confirm yet.
+    assert!(!settle("--confirm-upgrade").status.success());
+    assert!(
+        t.run(
+            ID,
+            &changed,
+            INPUT,
+            &["--upgrade-at", &offset(15), "--provisional"]
+        )
+        .success()
+    );
+    let written_spec = t.spec().await;
+    assert!(written_spec.upgrades[0].provisional);
+    assert_eq!(written_spec.reads, 5);
+    // Another upgrade waits for this one to be settled.
+    let later = t.run(ID, &changed, INPUT, &["--upgrade-at", &offset(30)]);
+    assert!(!later.success());
+
+    // Inputs before 15 run; 15 and on wait under either module.
+    t.publish_all(INPUT, (12..20).map(count)).await;
+    assert_eq!(written(&t, 15).await, totals(15, 100));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(t.outputs(common::OUTPUT).await.len(), 15);
+
+    // A takeover waits too.
+    agent.kill();
+    let mut second = t.start_agent();
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(t.outputs(common::OUTPUT).await.len(), 15);
+
+    // Withdrawn, the old module runs on from 15.
+    let out = settle("--withdraw-upgrade");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let withdrawn = t.spec().await;
+    assert!(withdrawn.upgrades.is_empty());
+    assert_eq!(written(&t, 20).await, totals(20, 100));
+    // A withdrawn upgrade is gone: there is nothing left to confirm.
+    assert!(!settle("--confirm-upgrade").status.success());
+
+    // A second provisional upgrade, confirmed: the new module runs its input.
+    assert!(
+        t.run(
+            ID,
+            &changed,
+            INPUT,
+            &["--upgrade-at", &offset(25), "--provisional"]
+        )
+        .success()
+    );
+    t.publish_all(INPUT, (20..30).map(count)).await;
+    assert_eq!(written(&t, 25).await, totals(25, 100));
+    let out = settle("--confirm-upgrade");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let confirmed = t.spec().await;
+    assert!(!confirmed.upgrades[0].provisional);
+    assert_eq!(written(&t, 30).await, totals(30, 25));
+    second.kill();
+
+    let (ok, report) = t.check(&["--id", ID, "--complete"]);
+    assert!(ok, "felixd check found problems:\n{report}");
+}
