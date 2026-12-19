@@ -153,6 +153,7 @@ fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
         module: "cd".repeat(32),
         abi: None,
         provisional: false,
+        from_start: false,
     }];
     let mut next = old.clone();
     next.upgrades.push(Upgrade {
@@ -160,6 +161,7 @@ fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
         module: "ef".repeat(32),
         abi: None,
         provisional: false,
+        from_start: false,
     });
     assert_eq!(old.conflicts_with_history(&next), None);
     next.upgrades.clear();
@@ -335,6 +337,7 @@ fn upgraded(at: &[u64]) -> WorkloadSpec {
                 module: format!("{at:02x}").repeat(32),
                 abi: None,
                 provisional: false,
+                from_start: false,
             })
             .collect(),
         ..spec()
@@ -742,6 +745,7 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
             module: switched.module.clone(),
             abi: Some(b.to_owned()),
             provisional: false,
+            from_start: false,
         },
         // A later module upgrade with no ABI keeps the one in force.
         Upgrade {
@@ -749,6 +753,7 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
             module: "cd".repeat(32),
             abi: None,
             provisional: false,
+            from_start: false,
         },
     ];
     assert_eq!(switched.abi_at(9), Some(a));
@@ -792,6 +797,7 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
             module: switched.module.clone(),
             abi: Some(b.to_owned()),
             provisional: false,
+            from_start: false,
         },
         // A module upgrade inside B's range does not split it.
         Upgrade {
@@ -799,12 +805,14 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
             module: "cd".repeat(32),
             abi: None,
             provisional: false,
+            from_start: false,
         },
         Upgrade {
             at: 30,
             module: "cd".repeat(32),
             abi: Some(c.to_owned()),
             provisional: false,
+            from_start: false,
         },
     ];
     // Under B: A's inputs and C's are the others.
@@ -840,6 +848,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
         module: abi_only.upgrades[0].module.clone(),
         abi: Some("2".to_owned()),
         provisional: false,
+        from_start: false,
     });
     assert_eq!(abi_only.rollback_module(), Some(spec().module.as_str()));
     // A rollback is itself an upgrade, so rolling it back goes forward again.
@@ -849,6 +858,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
         module: spec().module,
         abi: None,
         provisional: false,
+        from_start: false,
     });
     assert_eq!(
         back.rollback_module(),
@@ -863,6 +873,7 @@ fn a_provisional_upgrade_may_be_confirmed_or_dropped_but_not_once_settled() {
         module: "cd".repeat(32),
         abi: None,
         provisional,
+        from_start: false,
     };
     let mut written = spec();
     written.upgrades = vec![upgrade(10, false), upgrade(20, true)];
@@ -902,4 +913,33 @@ fn only_the_last_upgrade_may_be_provisional() {
     spec.upgrades[0].provisional = false;
     spec.upgrades[1].provisional = true;
     assert_eq!(WorkloadSpec::decode(&spec.encode()), Ok(spec));
+}
+
+#[test]
+fn an_upgrade_from_the_start_needs_level_6_and_is_written_only_when_set() {
+    let mut written = spec();
+    written.upgrades = vec![Upgrade {
+        at: 10,
+        module: "cd".repeat(32),
+        abi: None,
+        provisional: false,
+        from_start: true,
+    }];
+    assert_eq!(
+        written.reads_needed(),
+        Some((6, "an upgrade from the start"))
+    );
+    assert!(
+        String::from_utf8(written.encode())
+            .unwrap()
+            .contains("\"from_start\":true")
+    );
+    assert_eq!(WorkloadSpec::decode(&written.encode()), Ok(written.clone()));
+    written.upgrades[0].from_start = false;
+    assert!(
+        !String::from_utf8(written.encode())
+            .unwrap()
+            .contains("from_start")
+    );
+    assert_eq!(written.reads_needed(), None);
 }

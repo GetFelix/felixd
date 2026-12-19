@@ -819,6 +819,7 @@ async fn run(
     log.snapshot = restored;
     let mut steps = Steps {
         felix,
+        id,
         modules: runtime,
         spec,
         snap_stream: &snap_stream,
@@ -1252,6 +1253,7 @@ fn other_abi(
 
 struct Steps<'a> {
     felix: &'a Felix,
+    id: &'a str,
     modules: &'a Modules,
     spec: &'a WorkloadSpec,
     snap_stream: &'a str,
@@ -1479,42 +1481,93 @@ impl Steps<'_> {
     /// Hands the state to the module of the latest upgrade at or below
     /// `offset`, if one is due, through a snapshot and a restore. Every node
     /// does the same at the same input, so a failure is poison.
+    /// Switches to the module of each upgrade at or below `offset` not
+    /// reached yet, in order: restoring the state of the module before it,
+    /// or, for an upgrade from the start, building the state over every step
+    /// before it (#380).
     async fn reach_upgrades(&mut self, offset: u64) -> Result<()> {
-        let mut due = None;
         while self.upgrades.last().is_some_and(|u| u.at <= offset) {
-            due = self.upgrades.pop();
+            let Some(upgrade) = self.upgrades.pop() else {
+                break;
+            };
+            let compiled = self.modules.compiled(self.felix, &upgrade.module).await?;
+            let mut next = Some(
+                self.modules
+                    .runtime
+                    .instantiate(&compiled, self.spec.limits)
+                    .map_err(poison)?,
+            );
+            if let Some(next) = &mut next {
+                next.set_effects(self.spec.effects.clone());
+            }
+            if upgrade.from_start {
+                self.rebuild(&mut next, upgrade.at).await?;
+            } else {
+                let chunks = blocking(&self.modules.calls, &mut self.workload, Workload::snapshot)
+                    .await?
+                    .map_err(failed)?;
+                let outstanding = self.workload.as_ref().map_or(0, Workload::outstanding);
+                if let Some(next) = &mut next {
+                    next.set_outstanding(outstanding);
+                }
+                blocking(&self.modules.calls, &mut next, move |w| {
+                    let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
+                    w.restore(&chunks)
+                })
+                .await?
+                .map_err(failed)?;
+            }
+            tracing::info!(
+                workload = self.snap_stream,
+                input = offset,
+                module = upgrade.module,
+                from_start = upgrade.from_start,
+                "switched modules"
+            );
+            self.workload = next;
         }
-        let Some(upgrade) = due else {
-            return Ok(());
-        };
-        let compiled = self.modules.compiled(self.felix, &upgrade.module).await?;
-        let chunks = blocking(&self.modules.calls, &mut self.workload, Workload::snapshot)
+        Ok(())
+    }
+
+    /// Runs `next`, a fresh instance, over every step before `at` from the
+    /// first, a page at a time off the async threads, dropping its outputs.
+    /// A step that fails is poison: the module cannot build the state its
+    /// upgrade says it starts from, on any node.
+    async fn rebuild(&self, next: &mut Option<Workload>, at: u64) -> Result<()> {
+        let started = Instant::now();
+        let mut feed = Feed::new(self.felix, self.id, self.spec);
+        let mut position = 0;
+        while position < at {
+            if !self.fence.held().await {
+                return Err(LostLease.into());
+            }
+            let (page, after) = feed.page(position, at).await?;
+            let mut inputs = Vec::with_capacity(page.len());
+            for step in page {
+                if self.spec.skips(step.at) {
+                    continue;
+                }
+                if let Some(input) = step.input? {
+                    inputs.push((step.at, input));
+                }
+            }
+            blocking(&self.modules.calls, next, move |w| {
+                for (at, input) in &inputs {
+                    w.step(input.as_input())
+                        .map_err(|e| format!("step {at}: {e}"))?;
+                }
+                Ok::<_, String>(())
+            })
             .await?
-            .map_err(failed)?;
-        let mut next = Some(
-            self.modules
-                .runtime
-                .instantiate(&compiled, self.spec.limits)
-                .map_err(poison)?,
-        );
-        let outstanding = self.workload.as_ref().map_or(0, Workload::outstanding);
-        if let Some(next) = &mut next {
-            next.set_effects(self.spec.effects.clone());
-            next.set_outstanding(outstanding);
+            .map_err(|e| poison(format!("an upgrade from the start at input {at}: {e}")))?;
+            position = after;
         }
-        blocking(&self.modules.calls, &mut next, move |w| {
-            let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
-            w.restore(&chunks)
-        })
-        .await?
-        .map_err(failed)?;
         tracing::info!(
             workload = self.snap_stream,
-            input = offset,
-            module = upgrade.module,
-            "switched modules"
+            input = at,
+            seconds = started.elapsed().as_secs_f64(),
+            "built the new module's state from the start"
         );
-        self.workload = next;
         Ok(())
     }
 
