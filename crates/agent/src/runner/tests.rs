@@ -280,6 +280,7 @@ fn the_snapshot_before_an_abi_switch_restores_under_the_abi_after() {
         at: 10,
         module: switched.module.clone(),
         abi: Some("B".to_owned()),
+        provisional: false,
     }];
     let past = resuming(Some(12));
     assert!(other_abi(&pinned_snapshot(Some("A")), &switched, "B", &past).is_none());

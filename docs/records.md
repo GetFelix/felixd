@@ -675,7 +675,10 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   absent when it skips none. A spec placed on node labels has `on`, an object from each label's
   key to its value, every one of which a node must have to run it (#100); absent when it lists
   none. A spec that renders its snapshots has `render`, `true`, and each snapshot then has a
-  rendering beside it (#76); absent when it renders none. A spec that needs a record level has
+  rendering beside it (#76); absent when it renders none. An upgrade in `upgrades` has
+  `provisional`, `true`, while no node may step its input under either module (#102); only the
+  last upgrade may have it, and a later spec may confirm that one (drop the field) or drop the
+  upgrade, which no other recorded upgrade allows. Absent once settled. A spec that needs a record level has
   `reads`, the level, which `felixd run` writes as the highest that any of its fields needs (see
   [Record levels](#record-levels)); absent when it needs none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
@@ -724,9 +727,11 @@ without one is level 0.
 | 2 | A spec's `on`, and `labels` in facts and `nodes` |
 | 3 | A spec's `render`, and rendering records (kind 3) on snapshot streams |
 | 4 | An upgrade's `abi` in a spec, an ABI switch |
+| 5 | An upgrade's `provisional` in a spec |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 4 when an upgrade
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 5 when its last
+upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its
 snapshots, level 2 when it lists node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so

@@ -163,6 +163,7 @@ impl Feed {
             at: 10,
             module: record.spec.module.clone(),
             abi: Some(to.to_owned()),
+            provisional: false,
         }];
         self.s
             .step(names::SPECS, self.specs - 1, at, &record.encode())
