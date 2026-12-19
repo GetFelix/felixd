@@ -3781,7 +3781,8 @@ issue and a rough shape.
   `felixd run --upgrade-at --provisional` writes the upgrade first and holds its
   input: no holder steps it until `--confirm-upgrade` or `--withdraw-upgrade`
   settles it. Running the live shadow between the two by itself is still
-  open.
+  open; [proposals/102-provisional-upgrades.md](proposals/102-provisional-upgrades.md)
+  has the design.
 - **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).
   Processes that own VMs, containers, network ports and volumes on one host,
   whose actions cannot be replayed. They keep the lease, add a fencing token
