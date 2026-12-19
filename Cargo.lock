@@ -766,6 +766,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "wasmparser 0.262.0",
+ "wat",
 ]
 
 [[package]]

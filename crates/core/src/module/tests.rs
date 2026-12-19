@@ -475,3 +475,120 @@ fn the_size_message_names_the_range() {
         "the module is 11 bytes, not 1 to 10"
     );
 }
+
+/// A function body: its local declarations, as counts and value types, and
+/// its instructions without the final `end`.
+type Body = (Vec<(u32, u8)>, Vec<u8>);
+
+/// A core module of the given function bodies, all of type `[] -> []`.
+fn core_module(bodies: &[Body]) -> Vec<u8> {
+    fn section(id: u8, payload: Vec<u8>) -> Vec<u8> {
+        let mut out = vec![id];
+        out.extend(leb(payload.len()));
+        out.extend(payload);
+        out
+    }
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    out.extend(section(1, vec![1, 0x60, 0, 0]));
+    let mut functions = leb(bodies.len());
+    functions.extend(std::iter::repeat_n(0, bodies.len()));
+    out.extend(section(3, functions));
+    let mut code = leb(bodies.len());
+    for (locals, instructions) in bodies {
+        let mut body = leb(locals.len());
+        for (count, ty) in locals {
+            body.extend(leb(*count as usize));
+            body.push(*ty);
+        }
+        body.extend(instructions);
+        body.push(0x0b);
+        code.extend(leb(body.len()));
+        code.extend(body);
+    }
+    out.extend(section(10, code));
+    out
+}
+
+const I32: u8 = 0x7f;
+const I64: u8 = 0x7e;
+const NOP: u8 = 0x01;
+
+/// `depth` nested blocks, each closed.
+fn nested(depth: usize) -> Vec<u8> {
+    let mut ops = [0x02, 0x40].repeat(depth);
+    ops.extend(std::iter::repeat_n(0x0b, depth));
+    ops
+}
+
+#[test]
+fn the_example_shapes_of_code_pass() {
+    let module = core_module(&[
+        (
+            vec![(5_000, I32), (5_000, I64)],
+            nested(MAX_NESTING as usize),
+        ),
+        (vec![], vec![NOP; 1_000]),
+    ]);
+    assert_eq!(check_code(&module), Ok(()));
+}
+
+#[test]
+fn a_function_with_too_many_locals_is_refused_by_position() {
+    // The bound counts every declaration of the function together.
+    let module = core_module(&[
+        (vec![(1, I32)], vec![]),
+        (vec![(5_000, I32), (5_001, I64)], vec![]),
+    ]);
+    assert_eq!(check_code(&module), Err(CodeError::Locals(1)));
+}
+
+#[test]
+fn blocks_nested_too_deep_are_refused() {
+    let module = core_module(&[(vec![], nested(MAX_NESTING as usize + 1))]);
+    assert_eq!(check_code(&module), Err(CodeError::Nesting(0)));
+    // Loops and ifs nest the same way as blocks.
+    let mut ops = vec![0x41, 0x00];
+    ops.extend([0x04, 0x40, 0x03, 0x40].repeat(MAX_NESTING as usize / 2));
+    ops.extend([0x02, 0x40]);
+    ops.extend(std::iter::repeat_n(0x0b, MAX_NESTING as usize + 1));
+    assert_eq!(
+        check_code(&core_module(&[(vec![], ops)])),
+        Err(CodeError::Nesting(0))
+    );
+}
+
+#[test]
+fn sibling_blocks_do_not_add_up() {
+    let module = core_module(&[(vec![], nested(1).repeat(MAX_NESTING as usize * 2))]);
+    assert_eq!(check_code(&module), Ok(()));
+}
+
+#[test]
+fn too_many_bytes_of_code_are_refused() {
+    let module = core_module(&[(vec![], vec![NOP; MAX_CODE_BYTES as usize])]);
+    assert!(
+        matches!(check_code(&module), Err(CodeError::Bytes(n)) if n > MAX_CODE_BYTES),
+        "{:?}",
+        check_code(&module)
+    );
+}
+
+#[test]
+fn functions_are_counted_over_every_module_in_a_component() {
+    let half = MAX_FUNCTIONS / 2 + 1;
+    let module = |n: u64| format!("(core module {})", "(func)".repeat(n as usize));
+    let component =
+        wat::parse_str(format!("(component {} {})", module(half), module(half))).unwrap();
+    assert_eq!(check_code(&component), Err(CodeError::Functions(half * 2)));
+    let component =
+        wat::parse_str(format!("(component {} {})", module(half), module(half - 2))).unwrap();
+    assert_eq!(check_code(&component), Ok(()));
+}
+
+#[test]
+fn bytes_that_do_not_parse_are_reported_as_such() {
+    assert!(matches!(
+        check_code(b"\0asm\x01\0\0\0\x0a\xff"),
+        Err(CodeError::Module(_))
+    ));
+}
