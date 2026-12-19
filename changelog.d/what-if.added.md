@@ -1,0 +1,2 @@
+- `felixd replay --what-if` runs a changed module or policy over the recorded inputs and lists every decision it would change (output, rejection or effect request), decoded and lined up with the recorded one, with a tally by output name; `--json` prints it for a script. Recorded effect responses go only to identical requests, so the replay calls nothing and lists the requests history never answered (ninelives#263).
+- `felixd replay --from` takes an RFC 3339 time as well as an input, for `--diff`, `--placements` and `--what-if`.

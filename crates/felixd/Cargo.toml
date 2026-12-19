@@ -17,6 +17,7 @@ tracing-subscriber = { workspace = true }
 felix-client = { workspace = true }
 felixd-agent = { workspace = true }
 felixd-runtime = { workspace = true }
+serde_json = { workspace = true }
 time = { workspace = true }
 
 [dev-dependencies]
@@ -25,7 +26,6 @@ felixd-agent = { workspace = true, features = ["faults"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 felixd-testkit = { workspace = true }
-serde_json = { workspace = true }
 ureq = { workspace = true }
 time = { workspace = true, features = ["formatting"] }
 

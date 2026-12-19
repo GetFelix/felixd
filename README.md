@@ -229,6 +229,35 @@ unless `--from` says otherwise, and there is no snapshot before input 0, so
 pass a `--from` after a snapshot. [Checking an
 upgrade](docs/design.md#checking-an-upgrade) lists every case.
 
+`--diff` stops at the first difference and prints digests. `--what-if` runs
+the same range and lists every decision the new module would change, decoded,
+lined up with the recorded one by input and output index:
+
+```
+felixd replay --id counter --what-if --from 5 --module counter-changed.wasm
+```
+
+```
+module counter-changed.wasm over inputs 5 below 12: 7 inputs, 2 with a changed decision; 2 changed
+  out: 2 changed
+input 10 output 0: changed
+  recorded:  out, 000000000000000b (8 bytes)
+  candidate: out, 000000000000000c (8 bytes)
+input 11 output 0: changed
+  recorded:  out, 000000000000000c (8 bytes)
+  candidate: out, 000000000000000e (8 bytes)
+```
+
+A decision is an output, a rejection or an effect request, and each change is
+`changed`, `added` or `removed`, counted under the output's name, `rejection`
+or `request <kind>`. `--json` prints the same as one object for a script.
+`--what-if` exits with 0 whatever it finds, and `--from` takes an input or a
+time, as `--to` does. It writes nothing and calls no effect: a recorded
+response goes to the new module only when it asked the same request at the
+same place, and a request it makes that the history never answered is listed
+as unanswered, with the changed decisions after it marked. See
+[What-if](docs/design.md#what-if-every-decision-a-module-would-change).
+
 When the diff matches, switch the workload to the new module at an input it
 has not run yet:
 

@@ -13,12 +13,14 @@ use felixd_core::module::{self, ModuleInfo, SectionError, Unreadable};
 use felixd_core::names;
 use felixd_core::output;
 use felixd_core::replay::{self, Divergence, Initial, Recorded, Start};
+use felixd_core::response::Response;
 use felixd_core::schedule::{
     self,
     placements::{self, Moved, Placements},
 };
 use felixd_core::snapshot::SnapshotHeader;
 use felixd_core::spec::{Limits, RunsUnder, WorkloadSpec};
+use felixd_core::whatif::{Decisions, Tracker, WhatIf};
 use felixd_runtime::{Runtime, Workload};
 
 use crate::check::{judged, module_bytes, read_held};
@@ -152,13 +154,14 @@ pub async fn replay(
 pub async fn diff(
     settings: &Settings,
     id: &str,
-    from: u64,
+    from: Target,
     to: Option<Target>,
     module: Option<&str>,
     all: bool,
     from_start: bool,
 ) -> Result<Diffed> {
     let (felix, spec) = open(settings, id).await?;
+    let from = first_of(&felix, id, &spec, from).await?;
     // The output stream first, so every input a recorded output came from is
     // on the input stream when its tail is read.
     let output_tail = felix.tail(&spec.output).await?;
@@ -244,7 +247,16 @@ pub async fn shadow(settings: &Settings, id: &str, module: &str, window: u64) ->
     let feed = Feed::new(&felix, id, &spec);
     let tail = felix.tail(feed.stream()).await?;
     let from = tail.saturating_sub(window);
-    diff(settings, id, from, None, Some(module), true, false).await
+    diff(
+        settings,
+        id,
+        Target::Offset(from),
+        None,
+        Some(module),
+        true,
+        false,
+    )
+    .await
 }
 
 /// Where a live shadow of workload `id` starts ([`shadow_live`]): the next
@@ -428,9 +440,14 @@ pub struct Simulated {
 /// assignments did (#103). Before `from` both start from the recorded
 /// assignments. Writes nothing. An input that fails the module is an error;
 /// one it rejects is counted.
-pub async fn placements(settings: &Settings, module: Option<&str>, from: u64) -> Result<Simulated> {
+pub async fn placements(
+    settings: &Settings,
+    module: Option<&str>,
+    from: Target,
+) -> Result<Simulated> {
     let id = names::SCHEDULER;
     let (felix, spec) = open(settings, id).await?;
+    let from = first_of(&felix, id, &spec, from).await?;
     let output_tail = felix.tail(&spec.output).await?;
     let held = read_held(&felix, &spec.output, output_tail).await?;
     let (records, cut) = (held.records, held.cut);
@@ -516,6 +533,71 @@ pub async fn placements(settings: &Settings, module: Option<&str>, from: u64) ->
         moved,
         rejected,
     })
+}
+
+/// Runs `module`, a component file or the hash of one in the `modules`
+/// cache, or the workload's own modules when `None`, over workload `id`'s
+/// recorded inputs from `from` up to `to` or the last input with a recorded
+/// output, and lists every input whose decisions differ from the recorded
+/// ones, decoded. Effects are record-only ([`felixd_core::whatif`]): a
+/// recorded response is stepped only when the module asked the same request.
+/// Writes nothing. An input that fails the module is an error.
+pub async fn what_if(
+    settings: &Settings,
+    id: &str,
+    from: Target,
+    to: Option<Target>,
+    module: Option<&str>,
+) -> Result<(WhatIf, Start)> {
+    let (felix, spec) = open(settings, id).await?;
+    let from = first_of(&felix, id, &spec, from).await?;
+    // The output stream first, so every input a recorded output came from is
+    // on the input stream when its tail is read.
+    let output_tail = felix.tail(&spec.output).await?;
+    let held = read_held(&felix, &spec.output, output_tail).await?;
+    let (records, cut) = (held.records, held.cut);
+    let from = match held.trimmed {
+        Some(error) => {
+            let kept = records
+                .iter()
+                .rev()
+                .find_map(|r| output::decode(&r.payload).ok()?.trim());
+            let kept = kept.ok_or_else(|| Trimmed::explained(error, "felixd replay"))?;
+            from.max(kept.step + 1)
+        }
+        None => from,
+    };
+    let mut feed = Feed::new(&felix, id, &spec);
+    let input_tail = felix.tail(feed.stream()).await?;
+    let end = end_of(&felix, feed.stream(), to, input_tail).await?;
+    let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
+    let (mut workload, start, kept, mut upgrades) =
+        start(&felix, id, &judged_spec, module, from, false).await?;
+    let first = replay::first_input(start.snapshot());
+    // Every decision from the restored state on: requests asked before `from`
+    // decide which responses after it the module steps.
+    let recorded = Decisions::read(
+        records.iter().map(|r| (r.offset, r.payload.as_ref())),
+        first..end,
+    )
+    .map_err(|e| anyhow!("{} holds a record that does not decode: {e}", spec.output))?;
+    let end = end.min(recorded.end());
+    let tracker = std::cell::RefCell::new(Tracker::new(&recorded, from, first));
+    run_admitted(
+        &mut feed,
+        (&mut workload, &mut upgrades),
+        &judged_spec.skips,
+        &limits,
+        (first, end),
+        |at, response| tracker.borrow_mut().admit(at, response),
+        |at, outputs| {
+            tracker.borrow_mut().stepped(at, outputs);
+            None::<()>
+        },
+    )
+    .await
+    .map_err(|e| older_than_snapshots(e, &start, &kept, from, 1))?;
+    Ok((tracker.into_inner().finish(end.max(from)), start))
 }
 
 /// What a skipped input does when it is run again ([`skipped`]).
@@ -634,6 +716,22 @@ async fn end_of(felix: &Felix, stream: &str, to: Option<Target>, input_tail: u64
             felix.offset_for_time(stream, micros).await?,
             input_tail,
         )),
+    }
+}
+
+/// The first step a comparison from `from` takes: an offset as given, or the
+/// first step appended at or after a time, on the input or the merge log.
+async fn first_of(felix: &Felix, id: &str, spec: &WorkloadSpec, from: Target) -> Result<u64> {
+    match from {
+        Target::Offset(offset) => Ok(offset),
+        Target::Time(micros) => {
+            let feed = Feed::new(felix, id, spec);
+            let tail = felix.tail(feed.stream()).await?;
+            Ok(replay::end_for_time(
+                felix.offset_for_time(feed.stream(), micros).await?,
+                tail,
+            ))
+        }
     }
 }
 
@@ -836,6 +934,30 @@ async fn run_inputs<T>(
     limits: &[(u64, RunsUnder)],
     from: u64,
     end: u64,
+    each: impl FnMut(u64, &[Produced]) -> Option<T>,
+) -> Result<Option<T>> {
+    run_admitted(
+        feed,
+        (workload, upgrades),
+        skips,
+        limits,
+        (from, end),
+        |_, _| true,
+        each,
+    )
+    .await
+}
+
+/// [`run_inputs`], stepping a response only when `admit` says so, with its
+/// offset and the response. A response it refuses is passed over like a
+/// skipped input.
+async fn run_admitted<T>(
+    feed: &mut Feed<'_>,
+    (workload, upgrades): (&mut Workload, &mut Upgrades),
+    skips: &BTreeSet<u64>,
+    limits: &[(u64, RunsUnder)],
+    (from, end): (u64, u64),
+    mut admit: impl FnMut(u64, &Response) -> bool,
     mut each: impl FnMut(u64, &[Produced]) -> Option<T>,
 ) -> Result<Option<T>> {
     let mut limits = limits.iter().peekable();
@@ -854,6 +976,11 @@ async fn run_inputs<T>(
             let Some(input) = step.input? else {
                 continue;
             };
+            if let Some(response) = input.answer()
+                && !admit(step.at, response)
+            {
+                continue;
+            }
             let stepped = workload
                 .step(input.as_input())
                 .with_context(|| StepFailed(step.at))?;
