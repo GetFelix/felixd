@@ -3779,7 +3779,8 @@ issue and a rough shape.
   `felixd run --upgrade-at --shadow` covers recorded inputs, and
   `--shadow-live` the next ones to arrive before the switch record is written.
   A switch that is provisional on the shadow, written first and withdrawn on a
-  failure, is still open.
+  failure, is still open; [proposals/102-provisional-upgrades.md](proposals/102-provisional-upgrades.md)
+  proposes one.
 - **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).
   Processes that own VMs, containers, network ports and volumes on one host,
   whose actions cannot be replayed. They keep the lease, add a fencing token
