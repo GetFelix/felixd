@@ -236,7 +236,18 @@ async fn a_node_leaves_a_record_it_cannot_read_to_a_node_that_reads_more() {
     };
     t.submit("counter", &[]).await;
     // b"junk" reads as a snapshot of a version this build does not know.
-    t.publish_all(SNAPSHOTS, [b"junk".to_vec()]).await;
+    // The snapshot stream was created a moment ago, and a publish to it can
+    // come back with the connection lost and nothing said about whether it
+    // landed. A second copy reads the same, so it is sent again until the
+    // stream holds one.
+    eventually("the junk snapshot", SOON, || async {
+        if !t.read_all(SNAPSHOTS).await.is_empty() {
+            return Some(());
+        }
+        let _ = t.felix.publish(SNAPSHOTS, b"junk".to_vec()).await;
+        None
+    })
+    .await;
     let _n = t.start_node("n", "");
     let n = eventually("n's entry in nodes", SOON, || async {
         let value = t.felix.cache_get(names::NODES, "n").await.ok()??;
