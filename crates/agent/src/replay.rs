@@ -304,7 +304,7 @@ pub async fn shadow_live(
     diff(
         settings,
         id,
-        from,
+        Target::Offset(from),
         Some(Target::Offset(end - 1)),
         Some(module),
         true,
