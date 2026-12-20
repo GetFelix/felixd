@@ -354,6 +354,7 @@ fn a_request_cannot_name_module_upgrades() {
         module: "cd".repeat(32),
         abi: None,
         provisional: false,
+        from_start: false,
     }];
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
@@ -499,6 +500,7 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
         module: "cd".repeat(32),
         abi: None,
         provisional: false,
+        from_start: false,
     });
     // Decided at the upgrade's own input, by the new module.
     assert_eq!(decision.module_reads(&admission), Some(node::READS));
@@ -507,6 +509,7 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
         module: "ef".repeat(32),
         abi: None,
         provisional: false,
+        from_start: false,
     });
     assert_eq!(decision.module_reads(&admission), None);
 }

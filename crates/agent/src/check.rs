@@ -188,7 +188,7 @@ async fn check_one(
     }
     let first = first_input(start);
     let mut upgrades =
-        Upgrades::after(runtime, felix, &spec, start.map(|h| h.input_offset)).await?;
+        Upgrades::after(runtime, felix, id, &spec, start.map(|h| h.input_offset)).await?;
     let mut feed = Feed::new(felix, id, &spec);
     let mut findings = Vec::new();
     if spec.merged() {
@@ -217,7 +217,7 @@ async fn check_one(
             while let Some((_, applied)) = limits.next_if(|(from, _)| *from <= step.at) {
                 workload.run_under(&applied);
             }
-            if upgrades.reach(&mut workload, step.at).is_err() {
+            if upgrades.reach(&mut workload, step.at).await.is_err() {
                 break 'steps;
             }
             // An input that cannot be read or a step that fails ends the

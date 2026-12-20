@@ -738,3 +738,74 @@ async fn a_provisional_live_shadow_writes_the_upgrade_first_and_settles_it() {
     let (ok, report) = t.check(&["--id", ID, "--complete"]);
     assert!(ok, "felixd check found problems:\n{report}");
 }
+
+/// A module that cannot read the old one's snapshots takes over with
+/// `--from-start` (#380): each holder that reaches the upgrade runs it over
+/// every input before, so the count goes on where the old module left it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_that_cannot_restore_the_old_state_builds_it_from_the_start() {
+    let Some(t) = test_felix().await else { return };
+    t.submit("counter", &["--snapshot-every", "5"]).await;
+    let i0 = t.first_offset(INPUT).await;
+    let offset = |i: u64| (i0 + i).to_string();
+    let mut agent = t.start_agent();
+    t.publish_all(INPUT, (0..15).map(count)).await;
+    assert_eq!(written(&t, 15).await, (1..=15).collect::<Vec<u64>>());
+
+    // The `tally` build reads no counter snapshot.
+    let tally = felixd_testkit::workload_with("counter", &["foreign-layout"]);
+    let file = std::env::temp_dir().join(format!(
+        "felixd-tally-{}.wasm",
+        felixd_core::module::hash(&tally)
+    ));
+    std::fs::write(&file, &tally).unwrap();
+    let refused = t
+        .felixd(&["run", "--id", ID, "--input", INPUT])
+        .args(["--replication-factor", "1", "--upgrade-at", &offset(20)])
+        .arg(&file)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("--from-start builds its state"),
+        "{said}"
+    );
+    assert!(
+        t.run(
+            ID,
+            &tally,
+            INPUT,
+            &["--upgrade-at", &offset(20), "--from-start"]
+        )
+        .success()
+    );
+    let spec = t.spec().await;
+    assert!(spec.upgrades[0].from_start);
+    assert_eq!(spec.reads, 6);
+
+    t.publish_all(INPUT, (15..30).map(count)).await;
+    assert_eq!(written(&t, 30).await, (1..=30).collect::<Vec<u64>>());
+    snapshot_from(&t, i0 + 20).await;
+
+    // A node that resumes from a snapshot of the old module rebuilds at the
+    // upgrade too, and one that resumes after it restores the new module's.
+    agent.kill();
+    let mut second = t.start_agent();
+    t.publish_all(INPUT, (30..40).map(count)).await;
+    assert_eq!(written(&t, 40).await, (1..=40).collect::<Vec<u64>>());
+    second.kill();
+
+    let out = t
+        .felixd(&["replay", "--id", ID, "--to", &offset(39)])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"count":40}"#
+    );
+    let (ok, report) = t.check(&["--id", ID, "--complete"]);
+    assert!(ok, "felixd check found problems:\n{report}");
+}
