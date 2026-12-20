@@ -147,6 +147,8 @@ pub struct Workload {
     pub on: Labels,
     /// The operator's own labels on the spec (#101).
     pub labels: Labels,
+    /// Who owns the workload, by its spec (#380).
+    pub owner: Option<String>,
     /// The record level the spec says it needs, 0 for none (#65).
     pub reads: u32,
     /// The most linear memory the spec lets the workload grow to, which the
@@ -471,6 +473,7 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
         });
         let holder_draining = holder.as_ref().is_some_and(|l| draining.contains(&l.owner));
         let mut workload = Workload {
+            owner: None,
             id,
             state: None,
             assigned,
@@ -500,6 +503,7 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
                 workload.bound = spec.effects.kinds.clone();
                 workload.on = spec.on.clone();
                 workload.labels = spec.labels.clone();
+                workload.owner = spec.owner.clone();
                 workload.reads = spec.reads;
                 workload.max_memory = Some(spec.limits.max_memory_bytes);
                 if let Err(error) = read_streams(&felix, &spec, &mut workload).await {

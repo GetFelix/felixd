@@ -270,6 +270,7 @@ async fn spec_for(t: &common::TestFelix, module: &[u8]) -> WorkloadSpec {
         ensure_stream(&t.settings, stream, kind).await.unwrap();
     }
     WorkloadSpec {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         render: false,

@@ -1021,6 +1021,7 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
         .await
         .unwrap();
     t.put_spec(&WorkloadSpec {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         render: false,
@@ -1083,6 +1084,7 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
         ensure_stream(&t.settings, stream, kind).await.unwrap();
     }
     let spec = WorkloadSpec {
+        owner: None,
         on: Default::default(),
         labels: Default::default(),
         render: false,

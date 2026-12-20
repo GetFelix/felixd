@@ -360,6 +360,9 @@ fn check(
     if spec.record.is_some() || spec.failure.is_some() {
         return invalid("a request names no spec record and no failure");
     }
+    if spec.owner.is_some() {
+        return invalid("a request names no owner; admission records who asked first");
+    }
     if spec.state == WorkloadState::Failed {
         return invalid("a request asks for running or stopped");
     }

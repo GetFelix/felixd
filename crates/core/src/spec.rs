@@ -120,6 +120,13 @@ pub struct WorkloadSpec {
     /// every spec was before the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub render: bool,
+    /// Who owns the workload: the requester of the first request admission
+    /// accepted for it, which only that principal or an operator may change
+    /// (#380). Admission sets it in the spec it accepts; a request may not.
+    /// `None` for a workload admission did not create, or created before it
+    /// recorded owners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Why the workload failed. Set with [`WorkloadState::Failed`], which
     /// only builds before #238 write: a failure now stays on the output
     /// stream.
@@ -280,7 +287,8 @@ fn default_snapshot_every() -> u64 {
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 9] = [
+pub const LEVELLED: [(u32, &str); 10] = [
+    (7, "an owner"),
     (6, "an upgrade from the start"),
     (5, "a provisional upgrade"),
     (4, "an ABI switch"),
@@ -388,6 +396,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.owner.is_some(),
             self.upgrades.iter().any(|u| u.from_start),
             self.upgrades.iter().any(|u| u.provisional),
             self.upgrades.iter().any(|u| u.abi.is_some()),

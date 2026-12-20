@@ -326,6 +326,8 @@ async fn write_or_plan(
         admin::ensure_stream(settings, &names::response_stream(&submission.id), kind).await?;
     }
     let mut spec = WorkloadSpec {
+        // An operator's change keeps whoever owns the workload (#380).
+        owner: previous.as_ref().and_then(|p| p.owner.clone()),
         module,
         inputs: submission.inputs,
         output,
