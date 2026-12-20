@@ -29,6 +29,7 @@ use crate::specs;
 /// broker without losing an acknowledged write.
 pub const DEFAULT_REPLICATION_FACTOR: u32 = 3;
 
+#[derive(Clone, Debug)]
 pub struct Submission {
     pub id: String,
     pub module: Vec<u8>,
@@ -48,6 +49,10 @@ pub struct Submission {
     pub provisional: bool,
     /// Confirm or withdraw the workload's provisional upgrade (#102).
     pub settle: Option<Settle>,
+    /// Write only if the workload's current spec is still the spec record at
+    /// this `sys.specs` offset, so a run that wrote a provisional upgrade and
+    /// settles it later never settles a spec someone else wrote since.
+    pub expected_record: Option<u64>,
     /// The module of `upgrade_at` builds its state from the initial state
     /// over every step before it, instead of restoring the old module's
     /// (#380).
@@ -75,6 +80,7 @@ impl Submission {
             skips: BTreeSet::new(),
             provisional: false,
             settle: None,
+            expected_record: None,
             from_start: false,
         }
     }
@@ -291,6 +297,18 @@ async fn write_or_plan(
     } else {
         previous_spec(&felix, &submission.id).await?
     };
+    if let Some(expected) = submission.expected_record {
+        let current = previous.as_ref().and_then(|p| p.record);
+        if current != Some(expected) {
+            bail!(
+                "workload {}'s spec is no longer the one at {}:{expected} but {}; another run \
+                 wrote it meanwhile, so nothing was written",
+                submission.id,
+                names::SPECS,
+                current.map_or("none".to_owned(), |c| format!("the one at {c}"))
+            );
+        }
+    }
     let (module, upgrades, checked) =
         modules_for(&felix, &submission, &hash, previous.as_ref()).await?;
     let (skips, letters) =
@@ -724,6 +742,13 @@ pub async fn rollback_module(settings: &Settings, id: &str) -> Result<(String, V
 /// `sys.specs`, which may be one that lost to a later one and never ran. The
 /// entry carries the spec, and agents run it only when its record agrees.
 /// `None` for a workload with no entry, which no agent has run.
+/// The `sys.specs` offset of workload `id`'s current spec record, if it has
+/// a spec.
+pub async fn current_record(settings: &Settings, id: &str) -> Result<Option<u64>> {
+    let felix = Felix::connect(settings).await?;
+    Ok(previous_spec(&felix, id).await?.and_then(|s| s.record))
+}
+
 async fn previous_spec(felix: &Felix, id: &str) -> Result<Option<WorkloadSpec>> {
     let cached = felix.cache_get(names::WORKLOADS, id).await?;
     Ok(cached.and_then(|c| WorkloadSpec::decode(&c).ok()))

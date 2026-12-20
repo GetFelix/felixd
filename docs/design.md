@@ -3812,9 +3812,11 @@ issue and a rough shape.
   `--shadow-live` the next ones to arrive before the switch record is written.
   `felixd run --upgrade-at --provisional` writes the upgrade first and holds its
   input: no holder steps it until `--confirm-upgrade` or `--withdraw-upgrade`
-  settles it. Running the live shadow between the two by itself is still
-  open; [proposals/102-provisional-upgrades.md](proposals/102-provisional-upgrades.md)
-  has the design.
+  settles it. `--shadow-live --provisional` does both in one run: it writes
+  the upgrade provisionally, so N can be the first input after the window,
+  runs the live shadow, and confirms on a pass or withdraws on a failure or a
+  timeout, refusing to settle a spec someone else wrote meanwhile
+  ([proposals/102-provisional-upgrades.md](proposals/102-provisional-upgrades.md)).
 - **Driver workloads** (proposal, [driver-workloads.md](driver-workloads.md)).
   Processes that own VMs, containers, network ports and volumes on one host,
   whose actions cannot be replayed. They keep the lease, add a fencing token

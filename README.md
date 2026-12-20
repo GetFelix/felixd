@@ -323,6 +323,13 @@ N run as usual, and those from N on wait. No other upgrade can be written
 while one is provisional. A provisional upgrade needs record level 5 on every
 node that is up.
 
+`--shadow-live 50 --provisional` puts the two together. It writes the upgrade
+provisionally at once, so `--upgrade-at` can be the first input after the 50,
+runs the live shadow, and then confirms the upgrade if every input passes or
+withdraws it if one fails or they do not arrive in time. If another run writes
+the workload's spec while the shadow runs, it settles nothing and says so;
+settle the upgrade by hand then.
+
 `felixd run --snapshot-every 1000 --snapshot-every-ms 60000` snapshots a
 workload every 1000 inputs and at the first input of each minute, by the
 inputs' append times on the broker, whichever comes first, so a slow input
