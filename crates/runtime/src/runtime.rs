@@ -94,7 +94,7 @@ pub enum LoadError {
 /// The wasmtime version this build links, pinned in the workspace manifest.
 /// A float or trap that differs across versions would differ on a replay,
 /// so a divergence record names it.
-pub const WASMTIME_VERSION: &str = "50.0.0";
+pub const WASMTIME_VERSION: &str = "50.0.5";
 
 /// The revision of everything else in this crate that decides what a step
 /// produces: the engine settings in [`Runtime::new`], how fuel and memory
