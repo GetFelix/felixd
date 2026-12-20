@@ -640,3 +640,60 @@ async fn admission_is_refused_in_the_system_namespace() {
         assert!(forbidden(&error), "{stream}: {error:#}");
     }
 }
+
+/// The submitter owns the workload it created, so a request from another
+/// principal to stop it is refused, and its own is accepted (#380).
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_principal_that_created_a_workload_may_stop_it() {
+    let Some((t, roles)) = roles().await else {
+        return;
+    };
+    let (id, input, _agent) = submitted(&t, roles, &[]).await;
+    let module = felixd_testkit::workload("counter");
+    let mut stop = admission::running(&id, &felixd_core::module::hash(&module), vec![input]);
+    stop.state = felixd_core::spec::WorkloadState::Stopped;
+    let ask = |felix: Felix, spec| {
+        let (id, module) = (id.clone(), module.clone());
+        async move {
+            admission::request(
+                &felix,
+                &id,
+                module,
+                spec,
+                replication_factor(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let other = Felix::connect(&t.settings).await.unwrap();
+    match ask(other, stop.clone()).await {
+        admission::Submitted::Rejected { reason, detail, .. } => {
+            assert_eq!(reason, felixd_core::admission::Reason::NotOwner, "{detail}");
+            assert!(detail.contains("p:felixd-submitter"), "{detail}");
+        }
+        other => panic!("another principal's stop was not refused: {other}"),
+    }
+    let owner = Felix::connect(&roles.settings(&t, "submitter"))
+        .await
+        .unwrap();
+    let stopped = ask(owner, stop).await;
+    assert!(
+        matches!(stopped, admission::Submitted::Accepted { .. }),
+        "{stopped}"
+    );
+    let owners: Vec<Option<String>> = t
+        .read_all(names::SPECS)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| SpecRecord::decode(&r).ok())
+        .filter(|r| r.id == id && r.admitted.is_some())
+        .map(|r| r.spec.owner)
+        .collect();
+    assert_eq!(
+        owners,
+        vec![Some("p:felixd-submitter".to_owned()); 2],
+        "the spec records of {id}"
+    );
+}

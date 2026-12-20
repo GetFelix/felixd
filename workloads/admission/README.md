@@ -27,13 +27,23 @@ it: `felixd init` writes it.
   or one of admission's own; the output stream is `wl.<id>.out`; the
   state is `running` or `stopped`; snapshot settings are at least 1; fuel per call is at most ten
   times the default, memory at most 1 GiB, snapshot fuel at most ten times the default, the module
-  at most 64 MiB and the replication factor 1 to 7. A decision reads nothing but its request and
-  its publisher, so the same requests always get the same decisions, live and on replay.
-- **State:** none. A snapshot is empty.
+  at most 64 MiB and the replication factor 1 to 7. The request names no owner.
+- **Owners (#380):** the requester of the first request admission accepts for an id owns that
+  workload. A later request for it is a change, a stop included, accepted only from the owner or a
+  principal the policy lists as an operator (`Policy::operators`, empty by default); anyone else's
+  is rejected as `not_owner`, and the detail names the owner. The accepted spec names the owner in
+  `owner`, at record level 7, and a change keeps it. A decision reads nothing but its request,
+  its publisher and the owners, which earlier requests decided, so the same requests always get
+  the same decisions, live and on replay.
+- **State:** the owners, a JSON map from workload id to principal, in 1 MiB snapshot chunks under
+  the declared layout `felixd.admission.owners/1`.
 
 The node holding admission's lease records each accepted decision on `sys.specs`, after checking
 the module in `modules` has the hash and length the request gave and creating the workload's
-streams. A node runs a spec record written after admission's own only if it names an accepting
+streams. It skips, for good, an accepted spec that would give an owner to a workload that has
+none and whose every spec an operator wrote directly, such as one run before admission: admission
+learns of a workload only from requests, so it would take the first requester as its creator. An
+operator still changes such a workload directly. A node runs a spec record written after admission's own only if it names an accepting
 decision for exactly that spec.
 
 ## Allowing only some requesters
@@ -74,10 +84,26 @@ felixd replay --id admission --diff --all --module <hash of the new module in mo
 ```
 
 It prints each request the new policy decides otherwise. `admission-strict` is such a module,
-allowing no more than the default fuel per call; the tests use it. Admission keeps no state, so its
-snapshots are empty, and it declares no snapshot layout (see
-[contract.md](../../docs/contract.md#snapshot-layouts)). A replay with another module therefore
-always starts from the initial state, which costs nothing here.
+allowing no more than the default fuel per call; the tests use it. A module that keeps the owners
+the same way reads admission's snapshots ([contract.md](../../docs/contract.md#snapshot-layouts)),
+so a replay with it can start from one.
+
+## Moving from the admission of 0.2
+
+The admission of felixd 0.2 kept no state and declared no snapshot layout, so this one cannot
+restore its snapshots. Switch with an upgrade from the start, which builds the owners over every
+request before the input it names. `sys.intake` is never trimmed, so every workload admission ever
+accepted gets the owner of its first accepted request:
+
+```
+felixd run --id admission --input sys.intake --upgrade-at <an input ahead of the live one> \
+  --from-start admission.wasm
+```
+
+Check it first with `felixd replay --id admission --diff --all --from-start --module <hash>`: it
+lists each recorded change from someone other than the workload's first requester, which the new
+module would refuse. Upgrade every node to this build first; the specs admission accepts from
+then on need record level 7.
 
 ## Build
 

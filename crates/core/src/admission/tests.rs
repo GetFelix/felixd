@@ -1,4 +1,17 @@
 use super::*;
+
+/// `spec` as admission accepts it from `owner`: owned, at the level that
+/// needs.
+fn owned(mut spec: WorkloadSpec, owner: &str) -> WorkloadSpec {
+    spec.owner = Some(owner.to_owned());
+    spec.say_reads();
+    spec
+}
+
+/// A decision on a request with no history: every workload is new.
+fn decide(policy: &Policy, offset: u64, publisher: Option<&str>, payload: &[u8]) -> Decision {
+    super::decide(policy, &mut Owners::default(), offset, publisher, payload)
+}
 use crate::output::{self, Addressed, OutputHeader};
 use crate::spec::Limits;
 
@@ -51,7 +64,7 @@ fn a_valid_request_is_accepted_with_its_spec() {
     let decision = decided(&request("wl"));
     assert_eq!(decision.request, 7);
     assert_eq!(decision.id, "wl");
-    assert_eq!(decision.accepted(), Some(&spec("wl")));
+    assert_eq!(decision.accepted(), Some(&owned(spec("wl"), ALICE)));
     assert_eq!(Decision::decode(&decision.encode()).unwrap(), decision);
 }
 
@@ -216,9 +229,11 @@ fn on_stream(decision: &Decision) -> Vec<u8> {
 #[test]
 fn only_an_accepting_decision_for_exactly_the_spec_admits() {
     let accepted = on_stream(&decided(&request("wl")));
-    assert!(admits(&accepted, "wl", &spec("wl")).is_ok());
-    assert!(admits(&accepted, "other", &spec("wl")).is_err());
-    let mut changed = spec("wl");
+    assert!(admits(&accepted, "wl", &owned(spec("wl"), ALICE)).is_ok());
+    assert!(admits(&accepted, "other", &owned(spec("wl"), ALICE)).is_err());
+    // The spec as asked, without the owner admission recorded, is not it.
+    assert!(admits(&accepted, "wl", &spec("wl")).is_err());
+    let mut changed = owned(spec("wl"), ALICE);
     changed.limits.fuel_per_call += 1;
     assert!(admits(&accepted, "wl", &changed).is_err());
     let mut over = request("wl");
@@ -368,7 +383,7 @@ fn operator_labels_are_accepted_as_asked_and_checked_like_a_node_s() {
     let mut asked = request("wl");
     asked.spec.labels.insert("team".into(), "billing".into());
     let decision = decided(&asked);
-    assert_eq!(decision.accepted(), Some(&asked.spec));
+    assert_eq!(decision.accepted(), Some(&owned(asked.spec.clone(), ALICE)));
     let mut bad = request("wl");
     bad.spec.labels.insert("Team".into(), "billing".into());
     assert_eq!(rejected(&decided(&bad)), Reason::InvalidSpec);
@@ -477,7 +492,7 @@ fn a_decision_that_dropped_the_bindings_admits_no_spec_with_them() {
     let old = decide(&policy, 7, Some(ALICE), &serde_json::to_vec(&json).unwrap());
     assert!(admits(&on_stream(&old), "wl", &bound.spec).is_err());
     let new = decide(&policy, 7, Some(ALICE), &bound.encode());
-    assert!(admits(&on_stream(&new), "wl", &bound.spec).is_ok());
+    assert!(admits(&on_stream(&new), "wl", &owned(bound.spec.clone(), ALICE)).is_ok());
 }
 
 #[test]
@@ -516,4 +531,112 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
         from_start: false,
     });
     assert_eq!(decision.module_reads(&admission), None);
+}
+
+const BOB: &str = "p:bob";
+
+/// Decides each of `requests`, by its requester, in order, as one admission
+/// does, and returns the decisions.
+fn in_order(policy: &Policy, owners: &mut Owners, requests: &[(&str, &Request)]) -> Vec<Decision> {
+    requests
+        .iter()
+        .enumerate()
+        .map(|(at, (requester, request))| {
+            super::decide(
+                policy,
+                owners,
+                at as u64,
+                Some(requester),
+                &request.encode(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_first_requester_owns_a_workload_and_only_it_may_change_or_stop_it() {
+    let mut owners = Owners::default();
+    let mut stop = request("wl");
+    stop.spec.state = WorkloadState::Stopped;
+    let mut more_fuel = request("wl");
+    more_fuel.spec.limits.fuel_per_call += 1;
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[
+            (ALICE, &request("wl")),
+            (BOB, &stop),
+            (BOB, &more_fuel),
+            (ALICE, &more_fuel),
+            (ALICE, &stop),
+            (BOB, &request("other")),
+        ],
+    );
+    assert_eq!(
+        decisions[0].accepted().and_then(|s| s.owner.as_deref()),
+        Some(ALICE)
+    );
+    for refused in &decisions[1..3] {
+        assert_eq!(rejected(refused), Reason::NotOwner);
+        let Outcome::Rejected { detail, .. } = &refused.outcome else {
+            unreachable!()
+        };
+        assert!(detail.contains("owned by p:alice"), "{detail}");
+    }
+    // The owner's own change keeps it the owner.
+    for accepted in &decisions[3..5] {
+        assert_eq!(
+            accepted.accepted().and_then(|s| s.owner.as_deref()),
+            Some(ALICE)
+        );
+    }
+    assert_eq!(owners.owner("wl"), Some(ALICE));
+    assert_eq!(owners.owner("other"), Some(BOB));
+    assert_eq!(Reason::NotOwner.code(), 11);
+    assert_eq!(Reason::NotOwner.to_string(), "not_owner");
+}
+
+#[test]
+fn an_operator_may_change_any_workload_and_the_owner_stays() {
+    let policy = Policy {
+        operators: &["p:ops"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let mut stop = request("wl");
+    stop.spec.state = WorkloadState::Stopped;
+    let decisions = in_order(
+        &policy,
+        &mut owners,
+        &[(ALICE, &request("wl")), ("p:ops", &stop)],
+    );
+    let spec = decisions[1]
+        .accepted()
+        .expect("an operator's stop is accepted");
+    assert_eq!(spec.owner.as_deref(), Some(ALICE));
+    assert_eq!(spec.state, WorkloadState::Stopped);
+}
+
+#[test]
+fn a_refused_request_does_not_make_its_requester_the_owner() {
+    let mut owners = Owners::default();
+    let mut over = request("wl");
+    over.spec.limits.fuel_per_call = u64::MAX;
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[(BOB, &over), (ALICE, &request("wl"))],
+    );
+    assert_eq!(rejected(&decisions[0]), Reason::OverLimit);
+    assert_eq!(owners.owner("wl"), Some(ALICE));
+}
+
+#[test]
+fn owners_round_trip_and_decide_the_same_after_a_restore() {
+    let mut owners = Owners::default();
+    in_order(&Policy::default(), &mut owners, &[(ALICE, &request("wl"))]);
+    let mut restored = Owners::decode(&owners.encode()).unwrap();
+    assert_eq!(restored, owners);
+    let refused = in_order(&Policy::default(), &mut restored, &[(BOB, &request("wl"))]);
+    assert_eq!(rejected(&refused[0]), Reason::NotOwner);
 }

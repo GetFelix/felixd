@@ -948,3 +948,51 @@ async fn a_request_waits_for_admission_to_read_its_level() {
     .to_string();
     assert!(waited.contains("has not decided"), "{waited}");
 }
+
+/// A workload an operator wrote before admission ran has no owner, so a
+/// request for it is not allowed to make its requester the owner: the
+/// projector skips the accepted spec for good, and the workload runs on as
+/// the operator left it (#380).
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_does_not_hand_an_operator_s_workload_to_a_requester() {
+    let Some(t) = test_felix().await else { return };
+    ensure_stream(&t.settings, INPUT, kind()).await.unwrap();
+    let counter = felixd_testkit::workload("counter");
+    assert!(t.run("legacy", &counter, INPUT, &[]).success());
+    init(&t).await;
+    let _a = t.start_agent();
+
+    let more = (2 * Limits::default().fuel_per_call).to_string();
+    let status = t.run("legacy", &counter, INPUT, &["--fuel", &more]);
+    assert!(
+        !status.success(),
+        "a requester took over the operator's workload"
+    );
+    let recorded: Vec<SpecRecord> = records(&t)
+        .await
+        .into_iter()
+        .map(|(_, r)| r)
+        .filter(|r| r.id == "legacy")
+        .collect();
+    let [direct, skipped] = &recorded[..] else {
+        panic!("not two records of legacy: {recorded:?}");
+    };
+    assert!(direct.admitted.is_none() && direct.spec.owner.is_none());
+    assert!(skipped.admitted.is_some() && skipped.skipped, "{skipped:?}");
+    let cached = t.felix.cache_get(names::WORKLOADS, "legacy").await.unwrap();
+    let cached = WorkloadSpec::decode(&cached.unwrap()).unwrap();
+    assert_eq!(cached.owner, None);
+    assert_eq!(cached.limits.fuel_per_call, Limits::default().fuel_per_call);
+
+    // A workload admission creates is owned by whoever asked, and its owner
+    // may change it.
+    assert!(t.run("owned", &counter, INPUT, &[]).success());
+    assert!(
+        t.run("owned", &counter, INPUT, &["--fuel", &more])
+            .success()
+    );
+    let cached = t.felix.cache_get(names::WORKLOADS, "owned").await.unwrap();
+    let cached = WorkloadSpec::decode(&cached.unwrap()).unwrap();
+    assert!(cached.owner.is_some());
+    assert_eq!(cached.reads, 7);
+}
