@@ -154,6 +154,12 @@ pub struct Upgrade {
     /// may be provisional.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provisional: bool,
+    /// The module builds its state from the initial state, by running every
+    /// step before `at` with its outputs dropped, instead of restoring the
+    /// state the module before it had (#380). For a module that cannot read
+    /// its predecessor's snapshots, over an input history that is all there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_start: bool,
 }
 
 /// The restart intensity limit: more than `max_takeovers` takeovers within
@@ -274,7 +280,8 @@ fn default_snapshot_every() -> u64 {
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 8] = [
+pub const LEVELLED: [(u32, &str); 9] = [
+    (6, "an upgrade from the start"),
     (5, "a provisional upgrade"),
     (4, "an ABI switch"),
     (3, "rendered snapshots"),
@@ -381,6 +388,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.upgrades.iter().any(|u| u.from_start),
             self.upgrades.iter().any(|u| u.provisional),
             self.upgrades.iter().any(|u| u.abi.is_some()),
             self.render,

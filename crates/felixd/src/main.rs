@@ -577,6 +577,20 @@ enum Command {
         /// run as usual.
         #[arg(long, requires = "upgrade")]
         provisional: bool,
+        /// With `--upgrade-at N`, the new module builds its state from the
+        /// initial state instead of restoring the old one's: each node that
+        /// reaches N runs it over every input before N first, dropping its
+        /// outputs (#380). For a module that cannot read the old one's
+        /// snapshots. Refused when any input before N is no longer on Felix,
+        /// for a workload that binds effects or keeps a bounded number of
+        /// snapshots, and with the shadow flags; check the new module first
+        /// with `felixd replay --diff --from-start --module`.
+        #[arg(
+            long,
+            requires = "upgrade_at",
+            conflicts_with_all = ["shadow", "shadow_live", "rollback_at"]
+        )]
+        from_start: bool,
         /// Confirm the existing workload `--id`'s provisional upgrade: its
         /// module runs from its input on. No module file is given.
         #[arg(
@@ -986,6 +1000,7 @@ async fn felixd() -> Result<()> {
             skips,
             lower_limits,
             provisional,
+            from_start,
             confirm_upgrade,
             withdraw_upgrade,
             module,
@@ -1190,6 +1205,7 @@ async fn felixd() -> Result<()> {
             submission.upgrade_at = upgrade_at;
             submission.skips = skips.iter().copied().collect();
             submission.provisional = provisional;
+            submission.from_start = from_start;
             submission.settle = settle;
             if dry_run {
                 let spec = plan(&settings, submission).await?;
@@ -1208,6 +1224,10 @@ async fn felixd() -> Result<()> {
                 (None, Some(at)) if provisional => println!(
                     "workload {id} runs module {hash} from input {at} once the upgrade is \
                      confirmed; nothing runs input {at} until it is confirmed or withdrawn"
+                ),
+                (None, Some(at)) if from_start => println!(
+                    "workload {id} runs module {hash} from input {at}, on the state it builds \
+                     over every input before it"
                 ),
                 (None, Some(at)) => println!("workload {id} runs module {hash} from input {at}"),
                 (None, None) if !skips.is_empty() => {

@@ -1382,6 +1382,23 @@ the upgrade record does not hold back. The new module's in-memory snapshot at
 the switch is metered like any snapshot, and running out of snapshot fuel
 there fails the workload, since the switch cannot be skipped.
 
+A module that cannot restore the old one's state, because it changes the
+snapshot layout and declares no reader for the old one, can still take over
+with `felixd run --upgrade-at N --from-start` (#380). The new module builds
+its state instead: each holder that reaches N runs it from the initial state
+over every step before N, under the spec's skips, drops what it produces, and
+then steps N. A replay or check that reaches N does the same, so all of them
+agree. It is refused when any step before N is no longer on Felix (the input,
+the merge log or a source of it), for a workload that binds effects, whose
+recorded responses answer requests the new module never made, and for one
+that keeps a bounded number of snapshots, whose nodes may delete those inputs
+before every holder has rebuilt. A holder that rebuilds keeps its lease while
+it does, and a step that fails there is poison, as it would be on any node.
+Check the new module first with `felixd replay --diff --from-start --module`.
+The spec needs record level 6. Admission moving to owners
+([proposals/380-workload-owners.md](proposals/380-workload-owners.md)) is
+what it was built for: `sys.intake` is never trimmed.
+
 Upgrades are an operator action. `felixd run --upgrade-at` writes the spec
 directly and does not go through admission, which rejects a request that names
 upgrades. A rollback is a new upgrade to the old module at a later input.

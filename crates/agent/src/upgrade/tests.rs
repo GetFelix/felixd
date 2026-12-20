@@ -25,18 +25,23 @@ fn count(workload: &mut Workload) -> String {
 /// The counter adds one per input. The `changed` build adds two once the
 /// total reaches ten. Switching at input 12 leaves 12 from the first build
 /// and 2 per input from the second.
-#[test]
-fn state_carries_over_at_the_input_an_upgrade_names() {
+#[tokio::test]
+async fn state_carries_over_at_the_input_an_upgrade_names() {
     let runtime = Runtime::new().unwrap();
     let plain = felixd_testkit::workload("counter");
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
     let mut workload = runtime.load(&plain, Limits::default()).unwrap();
     let mut upgrades = Upgrades {
         runtime: runtime.clone(),
-        pending: vec![(12, changed)],
+        pending: vec![Pending {
+            at: 12,
+            bytes: changed,
+            from_start: false,
+        }],
+        history: None,
     };
     for offset in 0..15 {
-        upgrades.reach(&mut workload, offset).unwrap();
+        upgrades.reach(&mut workload, offset).await.unwrap();
         step(&mut workload, offset);
         if offset == 11 {
             assert_eq!(count(&mut workload), r#"{"count":12}"#);
@@ -45,22 +50,27 @@ fn state_carries_over_at_the_input_an_upgrade_names() {
     assert_eq!(count(&mut workload), r#"{"count":18}"#);
 }
 
-#[test]
-fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
+#[tokio::test]
+async fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
     let runtime = Runtime::new().unwrap();
     let plain = felixd_testkit::workload("counter");
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
     let mut workload = runtime.load(&plain, Limits::default()).unwrap();
     let mut upgrades = Upgrades {
         runtime,
-        pending: vec![(12, changed)],
+        pending: vec![Pending {
+            at: 12,
+            bytes: changed,
+            from_start: false,
+        }],
+        history: None,
     };
     for offset in 0..11 {
         step(&mut workload, offset);
     }
-    upgrades.reach(&mut workload, 11).unwrap();
+    upgrades.reach(&mut workload, 11).await.unwrap();
     // Input 12 was unreadable; 13 is the first stepped under the new module.
-    upgrades.reach(&mut workload, 13).unwrap();
+    upgrades.reach(&mut workload, 13).await.unwrap();
     step(&mut workload, 13);
     assert_eq!(count(&mut workload), r#"{"count":13}"#);
     step(&mut workload, 14);

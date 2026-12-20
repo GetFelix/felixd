@@ -668,7 +668,7 @@ pub async fn skipped(settings: &Settings, id: &str, module: Option<&str>) -> Res
             .into_iter()
             .find(|step| step.at == at)
             .with_context(|| format!("skipped input {at} is not on {}", feed.stream()))?;
-        upgrades.reach(&mut workload, at)?;
+        upgrades.reach(&mut workload, at).await?;
         let input = step
             .input?
             .with_context(|| format!("skipped offset {at} on {} is not an input", feed.stream()))?;
@@ -741,21 +741,21 @@ async fn first_of(felix: &Felix, id: &str, spec: &WorkloadSpec, from: Target) ->
 /// restores the recorded module's snapshot only when it declares it can
 /// ([`module::can_restore`]). Where the state began is returned, and the
 /// input offsets of the snapshots Felix holds.
-async fn start(
-    felix: &Felix,
+async fn start<'a>(
+    felix: &'a Felix,
     id: &str,
     spec: &WorkloadSpec,
     module: Option<&str>,
     before: u64,
     from_start: bool,
-) -> Result<(Workload, Start, Vec<u64>, Upgrades)> {
+) -> Result<(Workload, Start, Vec<u64>, Upgrades<'a>)> {
     let runtime = Runtime::new().map_err(|e| anyhow!("{e}"))?;
     // Another module runs every input, so the spec's upgrades do not apply.
     let rt = &runtime;
     let upgrades = |taken: Option<u64>| async move {
         match module {
             Some(_) => Ok(Upgrades::none(rt)),
-            None => Upgrades::after(rt, felix, spec, taken).await,
+            None => Upgrades::after(rt, felix, id, spec, taken).await,
         }
     };
     // The module that runs from the state at `taken`: the one that wrote
@@ -929,7 +929,7 @@ impl std::fmt::Display for StepFailed {
 
 async fn run_inputs<T>(
     feed: &mut Feed<'_>,
-    (workload, upgrades): (&mut Workload, &mut Upgrades),
+    (workload, upgrades): (&mut Workload, &mut Upgrades<'_>),
     skips: &BTreeSet<u64>,
     limits: &[(u64, RunsUnder)],
     from: u64,
@@ -953,7 +953,7 @@ async fn run_inputs<T>(
 /// skipped input.
 async fn run_admitted<T>(
     feed: &mut Feed<'_>,
-    (workload, upgrades): (&mut Workload, &mut Upgrades),
+    (workload, upgrades): (&mut Workload, &mut Upgrades<'_>),
     skips: &BTreeSet<u64>,
     limits: &[(u64, RunsUnder)],
     (from, end): (u64, u64),
@@ -972,7 +972,7 @@ async fn run_admitted<T>(
             while let Some((_, applied)) = limits.next_if(|(at, _)| *at <= step.at) {
                 workload.run_under(applied);
             }
-            upgrades.reach(workload, step.at)?;
+            upgrades.reach(workload, step.at).await?;
             let Some(input) = step.input? else {
                 continue;
             };
