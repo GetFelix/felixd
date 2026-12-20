@@ -25,7 +25,10 @@ depend on it. `felixd-testkit` is a dev-dependency, for building the example wor
 Every node must reach the same result for the same input, including where a workload fails. So:
 
 - A component may import nothing. `LoadError::Imports` names what it asked for.
-- NaN results are canonicalized, relaxed SIMD is off, and fuel metering is on.
+- NaN results are canonicalized and fuel metering is on.
+- The engine compiles WebAssembly 2.0 and the component model, and no other proposal
+  (`WASM_FEATURES`), whatever wasmtime's default. A module that uses another is
+  `LoadError::Invalid`.
 - A module over the code bounds in `felixd_core::module` (8 MiB of function bodies, 100,000
   functions, 10,000 locals or 10,000 nested blocks in one function) is `LoadError::TooMuchCode`,
   counted before the compiler sees it, so every node refuses it alike.

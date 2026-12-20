@@ -17,6 +17,7 @@ use felixd_runtime::Runtime;
 use crate::admin::{self, StreamKind};
 use crate::faults;
 use crate::felix::Felix;
+use crate::input::Feed;
 use crate::module_store;
 use crate::runner::last_output;
 use crate::settings::Settings;
@@ -47,6 +48,10 @@ pub struct Submission {
     pub provisional: bool,
     /// Confirm or withdraw the workload's provisional upgrade (#102).
     pub settle: Option<Settle>,
+    /// The module of `upgrade_at` builds its state from the initial state
+    /// over every step before it, instead of restoring the old module's
+    /// (#380).
+    pub from_start: bool,
 }
 
 /// What a run does with a workload's provisional upgrade (#102).
@@ -70,6 +75,7 @@ impl Submission {
             skips: BTreeSet::new(),
             provisional: false,
             settle: None,
+            from_start: false,
         }
     }
 }
@@ -505,6 +511,7 @@ async fn modules_for(
         module: hash.to_owned(),
         abi,
         provisional: submission.provisional,
+        from_start: submission.from_start,
     });
     let next = WorkloadSpec {
         upgrades,
@@ -524,10 +531,17 @@ async fn modules_for(
     if let Some(conflict) = next.upgrade_conflict(previous, stepped) {
         bail!("workload {id}: {conflict}; choose a later input");
     }
-    let old = module_info(felix, running).await?;
-    let new = ModuleInfo::of(&submission.module).map_err(|e| anyhow!("the new module: {e}"))?;
-    if let Err(why) = module::can_restore(&old, &new) {
-        bail!("the new module cannot take over the state of {running}: {why}");
+    if submission.from_start {
+        from_start_allowed(felix, id, &next).await?;
+    } else {
+        let old = module_info(felix, running).await?;
+        let new = ModuleInfo::of(&submission.module).map_err(|e| anyhow!("the new module: {e}"))?;
+        if let Err(why) = module::can_restore(&old, &new) {
+            bail!(
+                "the new module cannot take over the state of {running}: {why}; \
+                 --from-start builds its state from the first input instead"
+            );
+        }
     }
     let checked = Checked {
         snapshots,
@@ -535,6 +549,43 @@ async fn modules_for(
         at,
     };
     Ok((previous.module.clone(), next.upgrades, Some(checked)))
+}
+
+/// Whether workload `id`, under `spec`, may take an upgrade from the start:
+/// every step before it is still on Felix to run again, and will stay there
+/// until a holder has passed the upgrade. A workload that binds effects may
+/// not: the new module would be handed responses to requests it did not
+/// make. Nor may one that keeps a bounded number of snapshots, whose nodes
+/// may delete the inputs below the ones they keep before every holder has
+/// rebuilt.
+async fn from_start_allowed(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
+    if !spec.effects.is_empty() {
+        bail!(
+            "workload {id} binds effects, so an upgrade from the start would replay responses \
+             to requests the new module never made"
+        );
+    }
+    if let Some(keep) = spec.keep_snapshots {
+        bail!(
+            "workload {id} keeps {keep} snapshots, so nodes may delete the inputs an upgrade \
+             from the start runs again"
+        );
+    }
+    let feed = Feed::new(felix, id, spec);
+    let mut streams = vec![feed.stream().to_owned()];
+    if spec.merged() {
+        streams.extend(spec.sources());
+    }
+    for stream in streams {
+        let oldest = felix.oldest_held(&stream).await?;
+        if oldest > 0 {
+            bail!(
+                "{stream} holds nothing below {oldest}, so the new module cannot run every \
+                 input from the start"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The highest input workload `id`, under `previous`, has run, by its outputs and by its

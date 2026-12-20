@@ -1,7 +1,7 @@
 use felixd_core::module::{CodeError, check_code};
 use thiserror::Error;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, WasmFeatures};
 
 use crate::Limits;
 use crate::bindings::{Guest, Version};
@@ -17,6 +17,32 @@ pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 pub(crate) const MAX_INSTANCES: usize = 16;
 pub(crate) const MAX_TABLES: usize = 16;
 pub(crate) const MAX_MEMORIES: usize = 4;
+
+/// The Wasm proposals a workload may use, and the only ones the engine
+/// compiles: WebAssembly 2.0 (mutable globals, sign extension, saturating
+/// float-to-int, multi-value, bulk memory, reference types, fixed-width
+/// SIMD) and the component model. That is what a Rust toolchain emits for
+/// `wasm32-unknown-unknown`, with room for SIMD a workload opts into. Every
+/// other proposal is off, whatever wasmtime's default, so a module cannot
+/// reach compiler code no workload needs: tail calls, extended constants,
+/// typed function references, multiple memories, 64-bit memory, wide
+/// arithmetic, relaxed SIMD, threads, exceptions, GC and the component
+/// model's async and other additions. A module that uses one is refused
+/// when it is compiled, as [`LoadError::Invalid`].
+///
+/// GC types are left out as they are in a wasmtime built without GC; a
+/// funcref table still validates without them. Turning a proposal on or off
+/// changes which modules load, not what a loaded module outputs, so it does
+/// not raise [`DETERMINISM_REVISION`].
+pub const WASM_FEATURES: WasmFeatures = WasmFeatures::FLOATS
+    .union(WasmFeatures::MUTABLE_GLOBAL)
+    .union(WasmFeatures::SIGN_EXTENSION)
+    .union(WasmFeatures::SATURATING_FLOAT_TO_INT)
+    .union(WasmFeatures::MULTI_VALUE)
+    .union(WasmFeatures::BULK_MEMORY)
+    .union(WasmFeatures::REFERENCE_TYPES)
+    .union(WasmFeatures::SIMD)
+    .union(WasmFeatures::COMPONENT_MODEL);
 
 /// Compiles and instantiates workloads. Cloning it shares the engine.
 #[derive(Clone)]
@@ -113,7 +139,10 @@ impl Runtime {
         // NaN bit patterns are the one source of float nondeterminism in Wasm.
         config.cranelift_nan_canonicalization(true);
         config.consume_fuel(true);
-        config.wasm_relaxed_simd(false);
+        // Every proposal off, then the ones a workload may use on, so a new
+        // wasmtime default never widens what is compiled.
+        config.wasm_features(WasmFeatures::all(), false);
+        config.wasm_features(WASM_FEATURES, true);
         config.max_wasm_stack(MAX_WASM_STACK);
         Ok(Runtime {
             engine: Engine::new(&config)?,

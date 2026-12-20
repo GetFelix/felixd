@@ -190,3 +190,60 @@ fn the_abi_names_the_revision_wasmtime_and_the_instruction_set() {
     // A spec takes it as it is.
     felixd_core::spec::validate_abi(&abi).expect("a spec takes this build's ABI");
 }
+
+/// A component holding one core module with `body` as its fields.
+fn with_core(body: &str) -> String {
+    format!("(component (core module {body}))")
+}
+
+#[test]
+fn modules_using_the_proposals_a_workload_may_use_compile() {
+    // Each compiles and is then refused only for lacking the workload's
+    // exports, so the proposal itself was accepted.
+    for body in [
+        // Fixed-width SIMD.
+        "(func (result v128) (v128.const i64x2 1 2))",
+        // Bulk memory.
+        "(memory 1) (func (memory.fill (i32.const 0) (i32.const 0) (i32.const 1)))",
+        // Reference types: a second table and an indirect call through it.
+        "(table 1 funcref) (table $t 1 funcref) (type $f (func)) \
+         (func (call_indirect $t (type $f) (i32.const 0)))",
+        // Multi-value, sign extension, saturating float-to-int.
+        "(func (result i32 i32) (i32.extend8_s (i32.const 1)) \
+         (i32.trunc_sat_f32_s (f32.const 1)))",
+    ] {
+        let err = load_err(&with_core(body));
+        assert!(matches!(err, LoadError::NotAWorkload(_)), "{body}: {err}");
+    }
+}
+
+#[test]
+fn modules_using_any_other_proposal_are_refused_when_compiled() {
+    for (proposal, body) in [
+        ("tail calls", "(func (return_call 0))"),
+        (
+            "extended constants",
+            "(global i32 (i32.add (i32.const 1) (i32.const 2)))",
+        ),
+        ("multiple memories", "(memory 1) (memory 1)"),
+        ("64-bit memory", "(memory i64 1)"),
+        (
+            "relaxed SIMD",
+            "(func (param v128) (result v128) (i8x16.relaxed_swizzle (local.get 0) (local.get 0)))",
+        ),
+        ("threads", "(memory 1 1 shared)"),
+        (
+            "typed function references",
+            "(type $f (func)) (func (param (ref $f)))",
+        ),
+        (
+            "wide arithmetic",
+            "(func (param i64 i64 i64 i64) (result i64 i64) \
+            (i64.add128 (local.get 0) (local.get 1) (local.get 2) (local.get 3)))",
+        ),
+        ("exceptions", "(tag) (func (throw 0))"),
+    ] {
+        let err = load_err(&with_core(body));
+        assert!(matches!(err, LoadError::Invalid(_)), "{proposal}: {err}");
+    }
+}

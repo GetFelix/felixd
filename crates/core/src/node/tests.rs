@@ -413,6 +413,7 @@ fn a_node_takes_a_workload_that_switches_to_its_abi() {
         module: "ab".repeat(32),
         abi: Some("B".to_owned()),
         provisional: false,
+        from_start: false,
     }];
     let switching = Needs {
         abi: Some("A"),

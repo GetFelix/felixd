@@ -681,8 +681,8 @@ fn a_node_up_on_an_older_record_level_is_named() {
     let printed = render(&report);
     assert!(
         printed.contains(&format!(
-            "old: reads records up to level 0, below this build's {}: a spec with a \
-             provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
+            "old: reads records up to level 0, below this build's {}: a spec with an \
+             upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
              refused until it is upgraded\n",
             felixd_core::node::READS
         )),
@@ -690,9 +690,9 @@ fn a_node_up_on_an_older_record_level_is_named() {
     );
     assert!(
         printed.contains(
-            "last: reads records up to level 2, below this build's 5: a spec with a \
-             provisional upgrade, an ABI switch or rendered snapshots is refused until it is \
-             upgraded\n"
+            "last: reads records up to level 2, below this build's 6: a spec with an \
+             upgrade from the start, a provisional upgrade, an ABI switch or rendered \
+             snapshots is refused until it is upgraded\n"
         ),
         "{printed}"
     );

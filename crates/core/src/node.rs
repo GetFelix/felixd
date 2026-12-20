@@ -22,9 +22,9 @@ const DRAIN_FORMAT: u32 = 1;
 /// bindings and skipped inputs, the head trim of `.resp` and the `serves`
 /// fact; level 2 adds node labels and a spec's `on`; level 3 adds a spec's
 /// `render` and rendering records on snapshot streams; level 4 adds an
-/// upgrade's `abi`, an ABI switch; level 5 adds an upgrade's `provisional`
-/// (records.md, Record levels).
-pub const READS: u32 = 5;
+/// upgrade's `abi`, an ABI switch; level 5 adds an upgrade's `provisional`;
+/// level 6 adds an upgrade's `from_start` (records.md, Record levels).
+pub const READS: u32 = 6;
 
 /// What a workload needs of the node that runs it: the determinism ABI it
 /// is pinned to, if any (#62), the effect kinds it binds (#71) and the
