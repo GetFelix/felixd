@@ -36,6 +36,16 @@ which is unchanged. Anything else is refused ([0.1 workloads](#01-workloads)).
 Both versions run side by side on one node, and a replay of a workload uses the
 version its module was built against.
 
+The core modules inside a workload may use WebAssembly 2.0 and nothing
+newer: mutable globals, sign extension, saturating float-to-int, multi-value,
+bulk memory, reference types and fixed-width SIMD. That is what Rust emits for
+`wasm32-unknown-unknown`, plus SIMD a workload turns on with
+`-C target-feature=+simd128`. Any other proposal, such as tail calls, extended
+constants, multiple memories, 64-bit memory, relaxed SIMD, threads, exceptions
+or GC, is refused when the module is compiled, so `felixd run` refuses it
+before anything is written. The host keeps the compiler a module can reach to
+what workloads use ([#381](https://github.com/GetFelix/felixd/issues/381)).
+
 A minor version (0.3.x) may only add what an older guest never sees. Anything
 that changes a type a guest already uses is a new version, as the component
 model requires anyway: an added variant case or record field does not
