@@ -25,7 +25,10 @@ depend on it. `felixd-testkit` is a dev-dependency, for building the example wor
 Every node must reach the same result for the same input, including where a workload fails. So:
 
 - A component may import nothing. `LoadError::Imports` names what it asked for.
-- NaN results are canonicalized, relaxed SIMD is off, and fuel metering is on.
+- NaN results are canonicalized and fuel metering is on.
+- The engine compiles WebAssembly 2.0 and the component model, and no other proposal
+  (`WASM_FEATURES`), whatever wasmtime's default. A module that uses another is
+  `LoadError::Invalid`.
 - Each `step` and `inspect` call gets `limits.fuel_per_call` (50,000,000 by default). A whole
   snapshot or a whole restore shares `limits.snapshot_fuel` (500,000,000 by default).
 - Linear memory is capped at `limits.max_memory_bytes` (64 MiB by default).
