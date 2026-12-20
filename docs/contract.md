@@ -46,6 +46,14 @@ or GC, is refused when the module is compiled, so `felixd run` refuses it
 before anything is written. The host keeps the compiler a module can reach to
 what workloads use ([#381](https://github.com/GetFelix/felixd/issues/381)).
 
+A workload's code is bounded too, so that compiling it costs every node about
+the same, at most about 5 seconds and 600 MiB on one core. Over every core
+module in the file, it may hold at most 8 MiB of function bodies and 100,000
+functions, and one function at most 10,000 locals and 10,000 nested blocks,
+loops and ifs. The host counts these before it compiles anything, so every node
+and every replay refuses the same module, and `felixd run` refuses it before
+anything is written. The example workloads hold under 600 KiB of code.
+
 A minor version (0.3.x) may only add what an older guest never sees. Anything
 that changes a type a guest already uses is a new version, as the component
 model requires anyway: an added variant case or record field does not

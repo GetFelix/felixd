@@ -24,7 +24,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use wasmparser::{Parser, Payload};
+use wasmparser::{Operator, Parser, Payload};
 
 /// The size of a chunk of a module stored in chunks. A cache value can be at
 /// most 16 MiB; this leaves room for framing and several in flight.
@@ -44,6 +44,94 @@ pub const SNAPSHOT_SECTION: &str = "felixd.snapshot";
 pub const MAX_LAYOUT_ID_BYTES: usize = 128;
 /// The most layouts a module may list in `reads`.
 pub const MAX_READS: usize = 64;
+
+/// Bounds on the code a module hands the compiler. Cranelift's time and
+/// memory grow with how many functions it compiles, how many bytes of code,
+/// how many locals one function keeps live and how deep its blocks nest, and
+/// wasmtime bounds each of those only far above what a workload needs. These
+/// keep the worst a module can cost to about 5 seconds and 600 MiB on one
+/// core, while the example workloads are under 600 KiB of code. They are
+/// counted, not timed, so every node and every replay refuses the same
+/// modules ([`check_code`]).
+///
+/// The most bytes of function bodies, over every core module in the file.
+pub const MAX_CODE_BYTES: u64 = 8 << 20;
+/// The most functions defined, over every core module in the file.
+pub const MAX_FUNCTIONS: u64 = 100_000;
+/// The most locals one function declares, besides its parameters.
+pub const MAX_LOCALS: u64 = 10_000;
+/// The deepest one function nests blocks, loops and ifs.
+pub const MAX_NESTING: u32 = 10_000;
+
+/// Why a module holds more code than the compiler is given.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CodeError {
+    #[error("the module does not parse: {0}")]
+    Module(String),
+    #[error("the module holds {0} bytes of function code, more than {MAX_CODE_BYTES}")]
+    Bytes(u64),
+    #[error("the module defines {0} functions, more than {MAX_FUNCTIONS}")]
+    Functions(u64),
+    #[error("function {0} declares more than {MAX_LOCALS} locals")]
+    Locals(u64),
+    #[error("function {0} nests blocks more than {MAX_NESTING} deep")]
+    Nesting(u64),
+}
+
+/// Checks that component or module `bytes` stays within [`MAX_CODE_BYTES`],
+/// [`MAX_FUNCTIONS`], [`MAX_LOCALS`] and [`MAX_NESTING`], counting every
+/// core module nested in it. It reads each function body once, without
+/// validating it; the compiler validates what passes. A function is named by
+/// its position among all the bodies in the file, from 0.
+pub fn check_code(bytes: &[u8]) -> Result<(), CodeError> {
+    let parse = |e: wasmparser::BinaryReaderError| CodeError::Module(e.to_string());
+    let (mut code_bytes, mut functions, mut function) = (0u64, 0u64, 0u64);
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.map_err(parse)? {
+            Payload::CodeSectionStart { count, size, .. } => {
+                code_bytes += u64::from(size);
+                functions += u64::from(count);
+                if code_bytes > MAX_CODE_BYTES {
+                    return Err(CodeError::Bytes(code_bytes));
+                }
+                if functions > MAX_FUNCTIONS {
+                    return Err(CodeError::Functions(functions));
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut locals = 0u64;
+                let mut reader = body.get_locals_reader().map_err(parse)?;
+                for _ in 0..reader.get_count() {
+                    let (count, _) = reader.read().map_err(parse)?;
+                    locals += u64::from(count);
+                    if locals > MAX_LOCALS {
+                        return Err(CodeError::Locals(function));
+                    }
+                }
+                let mut depth = 0u32;
+                let mut operators = body.get_operators_reader().map_err(parse)?;
+                while !operators.eof() {
+                    match operators.read().map_err(parse)? {
+                        Operator::Block { .. }
+                        | Operator::Loop { .. }
+                        | Operator::If { .. }
+                        | Operator::TryTable { .. } => {
+                            depth += 1;
+                            if depth > MAX_NESTING {
+                                return Err(CodeError::Nesting(function));
+                            }
+                        }
+                        Operator::End => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                function += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// The key a module is stored under in the `modules` cache.
 pub fn hash(bytes: &[u8]) -> String {

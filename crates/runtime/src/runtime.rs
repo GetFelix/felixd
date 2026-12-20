@@ -1,3 +1,4 @@
+use felixd_core::module::{CodeError, check_code};
 use thiserror::Error;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, WasmFeatures};
@@ -66,6 +67,10 @@ impl Compiled {
 pub enum LoadError {
     #[error("the module is not a valid component: {0}")]
     Invalid(String),
+    /// The module holds more code than the compiler is given, by one of the
+    /// bounds in [`felixd_core::module`]. Every node refuses it alike.
+    #[error("the module is not compiled: {0}")]
+    TooMuchCode(CodeError),
     /// A workload gets nothing from the host, not even a clock or randomness.
     #[error("the component imports {}, but workloads may import nothing", .0.join(", "))]
     Imports(Vec<String>),
@@ -153,7 +158,13 @@ impl Runtime {
 
     /// Compiles `bytes` as a component and checks it imports nothing and
     /// exports the interfaces of contract 0.3 or 0.2. This is the slow part of [`Runtime::load`].
+    /// A module over the code bounds of [`check_code`] is refused before the
+    /// compiler sees it.
     pub fn compile(&self, bytes: &[u8]) -> Result<Compiled, LoadError> {
+        check_code(bytes).map_err(|e| match e {
+            CodeError::Module(e) => LoadError::Invalid(e),
+            e => LoadError::TooMuchCode(e),
+        })?;
         let component =
             Component::new(&self.engine, bytes).map_err(|e| LoadError::Invalid(e.to_string()))?;
         let imports: Vec<String> = component

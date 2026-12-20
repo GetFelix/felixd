@@ -29,6 +29,9 @@ Every node must reach the same result for the same input, including where a work
 - The engine compiles WebAssembly 2.0 and the component model, and no other proposal
   (`WASM_FEATURES`), whatever wasmtime's default. A module that uses another is
   `LoadError::Invalid`.
+- A module over the code bounds in `felixd_core::module` (8 MiB of function bodies, 100,000
+  functions, 10,000 locals or 10,000 nested blocks in one function) is `LoadError::TooMuchCode`,
+  counted before the compiler sees it, so every node refuses it alike.
 - Each `step` and `inspect` call gets `limits.fuel_per_call` (50,000,000 by default). A whole
   snapshot or a whole restore shares `limits.snapshot_fuel` (500,000,000 by default).
 - Linear memory is capped at `limits.max_memory_bytes` (64 MiB by default).

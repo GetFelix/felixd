@@ -53,6 +53,20 @@ fn a_component_without_the_workload_exports_is_rejected() {
 }
 
 #[test]
+fn a_module_over_the_code_bounds_is_refused_before_it_is_compiled() {
+    let depth = felixd_core::module::MAX_NESTING as usize + 1;
+    let body = format!("(func {}{})", "(block ".repeat(depth), ")".repeat(depth));
+    let err = load_err(&format!("(component (core module {body}))"));
+    assert!(
+        matches!(
+            &err,
+            LoadError::TooMuchCode(felixd_core::module::CodeError::Nesting(0))
+        ),
+        "{err}"
+    );
+}
+
+#[test]
 fn a_contract_01_component_is_refused_by_name() {
     let runtime = Runtime::new().unwrap();
     let err = runtime
