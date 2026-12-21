@@ -37,41 +37,70 @@ and failures. The agent checks every answer before it writes anything.
 | Granularity | Isolation | Cost |
 |---|---|---|
 | One worker per node (only the credentials move out) | Workloads still reach each other | One process |
-| **One per owner** | An escape reaches only workloads the same principal owns | One process per owner on the node, one compile per module per owner |
+| One per owner | An escape reaches every workload the same principal owns, including ones admitted with grants the escaping module was not given | One process per owner on the node |
+| **One per owner and admitted grant set** | An escape reaches only workloads with the same owner, module and grants | One process per distinct key on the node |
 | One per operator-defined trust class | As good as the class mapping; a class with two owners lets one reach the other | Fewer processes than per owner |
 | One per workload | Best | One engine and one copy of compiled code per workload, and more processes than a NineLives pool has slots |
 
-**Pick: one worker per owner.** The owner is the `owner` field a spec has
-since record level 7 (#380): the requester of the workload's first accepted
-request. A workload with no owner (created before admission ran, or written by
-an operator, as the system workloads are) gets a worker of its own, keyed by
-its id.
+**Pick: one worker per owner and admitted grant set.** Two workloads share
+a worker only when all of these are equal:
 
-Reasons:
+- the owner, the `owner` field a spec has since record level 7 (#380);
+- the module hash;
+- the effect kinds and credential names the spec binds;
+- the input streams it reads.
 
-- **It matches the authority that already exists.** An owner can replace,
-  upgrade or stop every workload it owns (#380). A module that escapes into
-  its owner's worker can make those workloads compute the wrong thing, which
-  the owner could already do by submitting another module. What it cannot do
-  is reach another owner's state, read anything outside its owner's inputs,
-  or touch Felix. The one thing it adds is nondeterminism, and a replay finds
-  that (see [What a hostile worker can still do](#what-a-hostile-worker-can-still-do)).
+The key is tagged, `owner:<name>` or `workload:<id>`, so an owner and a
+workload id that happen to be spelled the same (`billing`) never share. A
+workload with no owner (created before admission ran, or written by an
+operator, as the system workloads are) is keyed by its id and gets a worker
+of its own.
+
+Owner alone is not enough. An owner's workloads are not all equal in what
+they may do: an admission policy can allow a credential, an effect kind or an
+input only for one audited module, so a module that escapes into a worker it
+shares with that audited one gains grants admission never gave it. Every
+grant admission decides on is in the key for that reason, and the module hash
+is in it because a policy may tie a grant to the module. Any difference means
+a separate worker.
+
+Reasons for this granularity:
+
+- **It adds nothing admission did not grant.** A module that escapes into its
+  worker reaches only workloads that run the same module with the same
+  bindings and inputs for the same owner: copies of itself. It cannot reach
+  another owner's state, a credential or input it was not granted, or Felix.
+  What it can still do is listed under
+  [What a hostile worker can still do](#what-a-hostile-worker-can-still-do).
 - **It fits a slot pool.** NineLives' child pools (ninelives#344, decision
   0017) have a fixed number of slots, at most 256, and a node in the scale
-  test held 344 workloads. A node usually holds the workloads of far fewer owners than that.
-- **Compiled code is shared where it is safe to share.** Workloads of one
-  owner often run the same module, and a worker compiles each module once.
+  test held 344 workloads. Many workloads are instances of one module with
+  one binding, so a node usually needs far fewer keys than workloads. The
+  bench in step 7 counts keys per node on the scale test's workloads.
+- **Compiled code is shared where it is safe to share.** Every workload in a
+  worker runs the same module, so a worker compiles once.
 
-A trust class coarser than an owner is not offered: a class holding two
-owners lets either one reach the other. A spec flag asking for a worker
+**When the key changes.** A spec change can change the key: a new owner
+(`owner` can change through an operator write), an upgrade to another module,
+a new binding or another input. Running instances are not admitted again on
+their own, so the agent does it: when the spec record a workload runs under
+gives another key, the agent drops the instance from its worker and resumes
+the workload in the worker for the new key, from its newest snapshot, through
+the resume path. A module upgrade at input N moves at N. A worker no key on
+the node maps to any more exits. A grant revoked only in Felix, with no spec
+change, is outside felixd's view; the agent reads inputs with its own token,
+so the revocation takes effect on the agent's reads, not in the worker.
+
+A trust class coarser than this key is not offered: a class holding two
+owners, or two grant sets, lets either one reach the other. A spec flag asking for a worker
 of its own (per workload) is a possible later addition for an owner who runs
 a module it does not trust; it is not in this proposal.
 
-When a node has no free slot for an owner it has no worker for, it does not
+When a node has no free slot for a key it has no worker for, it does not
 claim that workload, as it does not claim past `--max-workloads`. It says how
 many slots it has free in its facts, so the scheduler can account for it
 later. A worker whose last workload leaves the node exits, and on NineLives
-the agent sends `reset` for the slot before another owner gets it.
+the agent sends `reset` for the slot before another key gets it.
 
 ### The channel
 
@@ -99,7 +128,8 @@ them today.
 | `run_under` | instance, `Limits` and `Effects` (kind and credential *names* only) |
 | `restore` | instance, chunk count, then one `chunk` frame per chunk (each at most 4 MiB) |
 | `step` | instance and the `Input` fields: stream name, incarnation, offset, timestamp, key, payload, publisher, response |
-| `snapshot` | instance |
+| `snapshot` | instance; starts a snapshot |
+| `next_chunk` | instance; asks for the next chunk of the snapshot in progress |
 | `inspect` | instance |
 | `set_outstanding` | instance and count |
 | `drop` | instance |
@@ -112,11 +142,19 @@ them today.
 | `compiled` | hash, contract version, or a `LoadError` |
 | `stepped` | `Outputs(emits)` or `Rejected { code, detail }`, plus `step_fuel` and `outstanding` |
 | `failed` | a `Failure { kind, message }` or `SnapshotOutOfFuel` |
-| `chunk` | a snapshot chunk, one per frame, then `chunks_done` |
+| `chunk` | one snapshot chunk, only in answer to `next_chunk`, or `chunks_done` |
 | `inspected` | the inspect string |
 
-Snapshots stream chunk by chunk because a snapshot can be up to 65,536 chunks
-of 4 MiB, far more than one frame should hold.
+Snapshots stream chunk by chunk, pulled by the agent, because a snapshot can
+be up to 65,536 chunks of 4 MiB. Today `Workload::snapshot` returns every
+chunk at once and `write_snapshot` holds them all; across a worker that would
+let a worker make the agent hold 256 GiB on a claim of its own. So the agent
+asks for one chunk, hashes it, appends it to `.snap` in the batches
+`write_snapshot` already makes (at most `MAX_WRITE_BYTES` a write, chunks
+inert until the manifest names them), and only then asks for the next. The
+manifest goes last as today. The agent never holds more than one write's
+worth of a snapshot, whatever the worker claims, and a worker that sends a
+chunk it was not asked for breaks the protocol.
 
 **Who checks what.** The worker is trusted until it reads its first frame,
 and untrusted from then on, since any frame may be the one that compromises
@@ -125,11 +163,15 @@ it. So:
 - The agent never parses module bytes. It fetches them, checks them against
   their hash as `module_store::fetch` does today, and sends them. `check_code`
   and the compiler both run in the worker.
-- The agent reads a frame's length first and refuses anything over the bound
-  for that frame kind before it allocates: a `stepped` frame over
+- The agent bounds every reply by its own figures, never by a number the
+  worker sends. It reads a frame's length first and refuses anything over
+  the bound for that frame kind before it allocates: a `stepped` frame over
   `MAX_WRITE_BYTES` (8 MiB) plus framing, a `chunk` over 4 MiB plus framing,
-  an `inspected` over a fixed cap, any `call` it has not sent, any kind it did
-  not ask for.
+  an `inspected`, a rejection's detail or a failure or `LoadError` message
+  over a fixed cap, any `call` it has not sent, any kind it did not ask for.
+  Each call has at most one reply frame outstanding (chunks are pulled one at
+  a time), so the bytes a worker can make the agent hold are at most its
+  calls in flight times the largest frame.
 - It checks every answer as it would a guest's: output names by
   `validate_name`, requests by `validate_request` against the `Effects` of the
   spec the step runs under (the runtime checks this too, but the worker's
@@ -159,10 +201,13 @@ that report is honest. Then:
 - **seccomp**, default action kill process, applied after start so the loader
   and allocator have done their opens. An allowlist, per architecture
   (x86_64 and aarch64): `read`, `write`, `readv`, `writev`, `recvmsg`,
-  `sendmsg` on the channel; `mmap`, `munmap`, `mprotect` (wasmtime maps and
-  protects code and guard pages), `madvise`, `mremap`, `brk`; `futex`,
-  `sched_yield`, `sched_getaffinity`; `clone3` and `clone` only with
-  `CLONE_THREAD` and no `CLONE_NEW*` flag; `rt_sigaction`,
+  `sendmsg` on the channel; `close`, `fcntl`, and `prctl` (only the options
+  the runtime uses, found in log mode); `mmap`, `munmap`, `mprotect`
+  (wasmtime maps and protects code and guard pages), `madvise`, `mremap`,
+  `brk`; `futex`, `sched_yield`, `sched_getaffinity`; `clone` only with
+  `CLONE_THREAD` set and no `CLONE_NEW*` flag. seccomp cannot read the flags
+  of `clone3`, which sit in a struct in memory, so `clone3` returns `ENOSYS`
+  and the C library falls back to `clone`. Then `rt_sigaction`,
   `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack` (wasmtime turns traps into
   signals); `membarrier` (code publication on aarch64); `getrandom`,
   `clock_gettime`, `gettid`, `getpid`, `set_robust_list`, `rseq`, `exit`,
@@ -173,6 +218,20 @@ that report is honest. Then:
   `userfaultfd` and every `io_uring` call. The exact list comes from running
   the test suite under the filter with `SECCOMP_RET_LOG` first, then switching
   to kill, as step 5 of the order of work says.
+- **Order.** Landlock and seccomp both apply per thread, so the worker
+  applies them on its main thread before it starts any other, and installs
+  the filter with `SECCOMP_FILTER_FLAG_TSYNC` so a thread started early by a
+  library cannot be left out.
+- **File descriptors and environment.** The agent starts the worker with
+  a cleared environment (nothing of its own, so no `FELIX_*_FILE` paths and
+  no broker addresses), stdin and stdout on `/dev/null`, stderr on a pipe of
+  its own that the agent reads as the worker's log, rate-limited, and the
+  channel at fd 3. The worker calls `close_range(4, ~0)` before anything
+  else, so it holds no fd the agent leaked by mistake. The agent drops any
+  `SCM_RIGHTS` that arrive from a worker, and if `memfd` payloads are added,
+  checks the seals of any that flow back before it maps one.
+- **Parent death.** The worker sets `PR_SET_PDEATHSIG` to `SIGKILL` before it
+  reads anything, and also exits on EOF on the channel.
 - **A uid and a cgroup per worker**, where the platform gives them (see
   [Platforms](#platforms)). The cgroup's `memory.max` is the sum of its
   instances' `max_memory_bytes` plus a fixed allowance for the engine and the
@@ -190,10 +249,14 @@ many threads to run in `hello`.
 
 `compile` runs `check_code` and `Component::new` in the worker, under the
 worker's memory limit. The agent's per-node compile cache (`Once<Compiled>`)
-becomes a per-worker one, keyed by hash, so a module two owners run is
-compiled twice, once in each worker. A compile bomb, or a module that crashes
-the compiler, costs that owner's worker and nothing else. The compile
-semaphore stays in the agent and still bounds compiles per node.
+becomes a per-worker one, so a module run under two keys is compiled twice,
+once in each worker. A compile bomb, or a module that crashes
+the compiler, costs that key's worker and nothing else. The compile
+semaphore stays in the agent and still bounds compiles per node, but permits
+go round-robin across keys with a compile waiting, and a key holds at most
+one at a time while another key waits. One owner submitting many large
+modules then delays another owner's compile by at most one compile per
+key ahead of it, not by its whole queue.
 
 `felixd run` still compiles the module on the submitter's machine to refuse a
 bad one early; that is the submitter's own module and own machine.
@@ -211,15 +274,23 @@ has a valid answer, so a step whose worker died wrote nothing.
 | Worker hangs | a call past its deadline | The agent kills the worker (`cgroup.kill` where it has a cgroup, else the pidfd) and treats it as a crash. |
 | Answer breaks the protocol | a frame over its bound, an unknown call or kind, an answer that fails a check | Kill the worker. The workload whose answer it was gets a needs-operator record, reason `worker_protocol`, naming the input. The others resume as after a crash. |
 | Lease lost during a call | the agent's fence | The answer is dropped when it comes, and the instance with it. |
-| Agent crashes | the worker reads EOF | The worker exits. On NineLives the restarted agent learns which slots still run from the launcher's `slots` message and kills them before it uses a slot. |
+| Agent crashes | the worker reads EOF, or gets its parent-death signal | The worker exits. At start the agent also kills whatever is left in its delegated worker groups with `cgroup.kill` before it starts a worker. On NineLives the restarted agent learns which slots still run from the launcher's `slots` message and kills them before it uses a slot. |
 
-**Deadlines.** Fuel already bounds how long a call runs, so the deadline is
-there for a worker that stopped answering, not for a slow step. Defaults:
-30 s for a step, inspect or snapshot call, 120 s for a compile, settable with
-`--worker-call-timeout-ms`. Today a step that hung in the host would hold a
-blocking thread for good; with workers it costs one restart.
+**Deadlines.** Fuel already bounds how much a call computes, so the deadline
+is there for a worker that stopped answering, not for a slow step. It scales
+with the fuel the call may spend: the call's fuel (`fuel_per_call`, or
+`snapshot_fuel` for a snapshot or restore) times a per-node bound on time per
+unit of fuel, times four, and at least 5 s. The bound is measured at start on
+the `faulty` workload's busy loop and can be set with
+`--worker-ns-per-fuel`; at 50,000,000 fuel and 25 ns that is 5 s. A compile
+gets 120 s. Today a step that hung in the host would hold a blocking thread
+for good; with workers it costs one restart.
 
-**Repeat crashes.** After a crash, the agent resumes the workloads that had a
+**Repeat crashes.** Hangs do not count here: whether a call misses its
+deadline depends on the machine's load, so a hang never leads to poison. A
+workload whose calls hang three times in a row on this node is released the
+way a stuck one is (a degraded record and the lease deleted), so another node
+tries it. After a crash, the agent resumes the workloads that had a
 call in flight one at a time, each the only call in flight in the new worker,
 before it lets the rest run in parallel again. A second crash is then
 attributable to one workload and one input. A step that crashes its worker
@@ -239,17 +310,32 @@ size as tokio's blocking threads, so a stack overflow happens at the same
 depth. No record format changes, `DETERMINISM_REVISION` stays, and a workload
 moves freely between a node that runs workers and one that does not. A crash
 is a transient error inside a held run, which resume already handles; replay,
-`check` and `replay --diff` read the recorded outputs as before.
+`check` and `replay --diff` read the recorded outputs as before. None of this
+helps against a worker that lies: see the next section for what a replay
+does and does not catch.
 
 ### What a hostile worker can still do
 
-For the workloads of its own owner on this node: write wrong outputs, and
-requests within the kinds and credential names their spec binds. Any later
-replay finds wrong outputs as a divergence: the next holder's resume, or
-`felixd check`. It can use CPU and memory up to its cgroup's limits, and make
-the agent read frames up to their bounds.
+For the workloads that share its key on this node:
 
-It cannot read another owner's inputs, state or snapshots, see any token or
+- **Write wrong outputs.** A replay from before them finds these as a
+  divergence: the next holder's resume, or `felixd check`.
+- **Write a wrong snapshot.** A replay does not find this. The next holder
+  restores the newest snapshot and replays only the inputs after it, and
+  `felixd check` checks a snapshot's header and chunk hashes, not that its
+  state is what the inputs before it produce. Outputs after a tampered
+  snapshot are then computed from tampered state, consistently on every
+  node. To find it, `felixd check --snapshots` (step 8) replays from an
+  earlier snapshot or from the start, takes a snapshot at each recorded
+  snapshot's input, and compares the bytes with the recorded chunks.
+- **Ask for effects** within the kinds and credential names the spec binds.
+  These are performed when the executor reads them, before any replay could
+  find that the output asking for them was wrong. The target's checks under
+  [Credentials and effects](#credentials-and-effects) are what bounds them.
+- Use CPU and memory up to its cgroup's limits, and make the agent read
+  frames up to their bounds.
+
+It cannot read the inputs, state or snapshots of a workload with another key, see any token or
 key, write to Felix, claim or renew a lease, reach the executor, a target,
 the network or the file system, or start a process.
 
@@ -272,7 +358,7 @@ where:
 
 | Field | Comes from | Checked by |
 |---|---|---|
-| tenant | the agent, from the spec's `owner` (or the workload id when it has none) | the target, against the resource |
+| tenant | the agent, from the spec's `owner` (or the workload id when it has none), never from the worker | the target, against the resource |
 | idempotency key | the agent: the effect id, from the output header | the target, for dedupe |
 | fencing token | the agent: the workload and its epoch | the target, against the highest it has seen |
 | deadline | the agent, from the spec and the kind's default, as a duration so every holder writes the same record | the executor service |
@@ -302,17 +388,17 @@ job, in-process against worker:
 - `crates/felixd/tests/throughput.rs`, skipped unless `FELIXD_THROUGHPUT` is
   set, like the scale harness: one counter workload with 100,000 inputs
   already on its stream against a local broker, run to the tail, and the same
-  with eight workloads of one owner and eight of eight owners. Reports steps
+  with eight workloads of one key and eight of eight keys. It also counts the keys per node on the scale test's workloads. Reports steps
   per second and `felixd_step_duration_seconds`.
 - The idle memory of a worker with one counter instance, which with the slot
-  count decides how many owners a node can host.
+  count decides how many keys a node can host.
 
 The decision rule: workers go on by default once the end-to-end steps per
 second with workers are within 5% of in process at 4 KiB inputs, and within
 20% at 1 MiB. If large payloads miss that, payloads over 64 KiB move to a
 sealed `memfd` passed over the socket before the default changes. The copy
-cost is the same per step whichever granularity is chosen; what per owner
-against per workload changes is the memory per process and the duplicated
+cost is the same per step whichever granularity is chosen; what the key
+against one worker per workload changes is the memory per process and the duplicated
 compiles, which the third measurement covers.
 
 ### Platforms
@@ -357,7 +443,9 @@ compiles, which the third measurement covers.
   for some owners is a later change.
 - `felixd check` and `felixd replay` run modules too, on an operator's
   machine that holds an operator token. They use a worker under the same flag,
-  from step 8 below.
+  from step 8 below. Until then, and on macOS after it, they run the module
+  in the same process as the operator's read token, unsandboxed, and the docs
+  for both commands say so.
 
 ## Is a formal model needed
 
@@ -379,14 +467,21 @@ decoder and the escape probes below test better than a model would.
    `replay.rs` call only the seam. Tests: the existing unit and integration
    suites, unchanged, since nothing behaves differently.
 2. **The frame codec**, in `felixd_core::worker`: frames, per-kind bounds, and
-   the checks on each answer. Tests: a round trip of every frame; a refusal
-   for each bound and each check (an invalid output name, an unbound effect
-   kind or credential, a chunk over 4 MiB, more than 65,536 chunks, fuel over
-   the call's, an outstanding count that disagrees, an unknown call); a fuzz
+   the checks on each answer, and `write_snapshot` taking chunks as they are
+   pulled instead of a whole `Vec<Vec<u8>>`. Tests: a round trip of every
+   frame; a refusal for each bound and each check (an invalid output name, an
+   unbound effect kind or credential, a chunk over 4 MiB, a chunk not asked
+   for, more than 65,536 chunks, fuel over the call's, an outstanding count
+   that disagrees, an unknown call); a snapshot of many chunks written with
+   the agent's memory staying under one write's worth; a fuzz
    target on the agent-side decoder, run in CI for a fixed time.
 3. **The worker and the pool, unsandboxed.** `felixd worker`, the pool in the
-   agent (start, `hello`/`ready` with the ABI and build check, one worker per
-   owner, call ids, deadlines, exit on EOF), and `--workers on|off`. Tests:
+   agent (start with the cleared environment and fds, `hello`/`ready` with the
+   ABI and build check, one worker per key, moving an instance when its key
+   changes, call ids, compile fairness, deadlines, exit on EOF), and
+   `--workers on|off`. Tests: a key change (owner, module upgrade, binding,
+   input) moves the workload to another worker and `felixd check` passes;
+   two keys that differ only in tag never share; and
    the runtime's `example_workloads`, `limits`, `contract` and
    `snapshot_layouts` tests run against both implementations and compare
    every output, rejection, failure, fuel count and snapshot byte for byte;
@@ -398,8 +493,9 @@ decoder and the escape probes below test better than a model would.
    `worker-garbage-at=N`. Tests, with a broker: a worker killed mid-step,
    after which `felixd check` passes and the output stream has no second
    claim; a crash at the same input twice ending in the host-trap path; a hang
-   killed after the deadline; garbage ending in needs operator for that
-   workload only; and in every case a second owner's workload on the same
+   killed after the deadline that never leads to poison; garbage ending in
+   needs operator for that workload only; and in every case a workload of
+   another key on the same
    node keeps stepping without a gap.
 5. **The Linux sandbox.** `no_new_privs`, Landlock, the seccomp allowlist for
    both architectures, `oom_score_adj`, and `PR_SET_DUMPABLE` on the agent,
@@ -407,14 +503,17 @@ decoder and the escape probes below test better than a model would.
    filter in log mode over the whole integration suite. Tests: a probe built
    only with the `faults` feature that, inside a sandboxed worker, tries
    `socket`, `connect`, `execve`, `openat`, `ptrace` and `kill` on the agent,
-   and `process_vm_readv`, and must be killed or refused for each; a CI job
+   `process_vm_readv`, `clone` with a namespace flag and `clone3`, from the
+   main thread and from a second thread, and must be killed or refused for
+   each, and finds no fd above 3 and no `FELIX_` variable; a CI job
    that runs the integration suite with `required`.
 6. **Cgroups and uids.** The delegated-cgroup backend (`memory.max` per
    worker, `cgroup.kill` for a hang) and the NineLives pool backend (start
    through the launcher's `start` with the socket as the fd, `slots` after an
-   agent restart, `reset` when a slot changes owner). Tests: a fault that
+   agent restart, `reset` when a slot changes key, and killing leftover
+   workers in the delegated groups at agent start). Tests: a fault that
    makes a worker allocate past its `memory.max`, after which only that
-   owner's workloads resume and the agent's memory is untouched; on a
+   key's workloads resume and the agent's memory is untouched; on a
    NineLives test image, the probe from #344 run as a worker, showing it
    cannot signal the agent or another worker or leave its group.
 7. **Measure and decide.** The `round_trip` bench, the throughput harness and
@@ -422,9 +521,12 @@ decoder and the escape probes below test better than a model would.
    [design.md](../design.md#scale) and the decision on the default recorded
    there. Add `felixd_workers`, `felixd_worker_restarts_total{reason}` and
    `felixd_worker_bytes_total{direction}` to [metrics.md](../metrics.md).
-8. **`check` and `replay` through workers**, under the same flag. Tests:
-   `check` and `replay --diff` give the same report in both modes on the
-   example workloads.
+8. **`check` and `replay` through workers**, under the same flag, and
+   `felixd check --snapshots`, which compares each recorded snapshot with one
+   taken at the same input by a replay from an earlier point. Tests: `check`
+   and `replay --diff` give the same report in both modes on the example
+   workloads; a snapshot whose chunks were rewritten with valid hashes but
+   other state is reported by `--snapshots` and passes plain `check`.
 9. **The executor's fields (with #382).** The agent fills tenant, deadline
    and idempotency key as the table under Credentials and effects says, in a new request
    record level. Tests: two holders of the same workload write byte-identical
@@ -443,9 +545,11 @@ decoder and the escape probes below test better than a model would.
   of them (it was created before #380), that may use slots fast. An operator
   could set an owner on them by writing their specs; whether `felixd` should
   offer a command for it is open.
-- **A worker per workload on request**, for an owner who runs a module it
-  does not trust, needs a spec field, so a record level, and the scheduler
-  to count slots.
+- **Slots under many keys.** With the key including module, bindings and
+  inputs, a node may need more workers than one per owner. If step 7 shows
+  nodes running out of slots, the options are fewer workloads per node, more
+  slots per pool, or letting the scheduler count keys, which needs a fact
+  field.
 - **Plain Linux without uids.** Workers there share the agent's uid, and only
   seccomp stands between a worker and the agent's process. Whether felixd
   should ship a small setuid-free helper for that case, or point operators at
