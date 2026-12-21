@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.0-preview.2 - 2026-12-21
+
+A preview on Felix 0.8.0-preview.4, with security fixes: patched wasmtime, serde and
+serde_json, workload owners in admission, and bounds on what a module may compile.
+Move admission with `--from-start` as the Security entries describe.
+
 ### Security
 - wasmtime 50.0.5 in place of 50.0.0, as 0.1.1 took on `release/0.1` (#373), which fixes 29 RustSec
   advisories in the host that runs workloads. Among them, a component's instantiation can corrupt
@@ -13,6 +19,52 @@
 - serde 1.0.230 in place of 1.0.229, which was yanked, so felixd builds without its own lockfile.
 - serde_json 1.0.157 in place of 1.0.154, which fixes RUSTSEC-2026-0649, -0650 and -0659.
 - The lockfile takes pin-project-lite 0.2.19 in place of the yanked 0.2.17.
+- Admission records who owns each workload, the requester of its first accepted request, and
+  rejects a change or stop from anyone else as `not_owner` (code 11) unless the policy lists them
+  in `operators` (#380). Before this any principal allowed to ask could replace or stop any
+  workload. The accepted spec names the owner, and a projector skips, for good, a spec that would
+  give an owner to a workload an operator wrote directly. Admission now keeps state and declares
+  the snapshot layout `felixd.admission.owners/1`; move from the admission of 0.2 with
+  `felixd run --id admission --upgrade-at N --from-start` (workloads/admission/README.md).
+- A module is counted before it is compiled and refused, as `LoadError::TooMuchCode`, when it
+  holds more than 8 MiB of function bodies or 100,000 functions, or one function declares more
+  than 10,000 locals or nests blocks more than 10,000 deep (#381). That keeps the worst a module
+  can cost the compiler to about 5 seconds and 600 MiB on one core, where wasmtime's own limits
+  allow many times that. The bounds are counted, not timed, so every node and every replay
+  refuses the same modules, and `felixd run` refuses one before anything is written.
+- The engine compiles only the Wasm proposals a workload may use, WebAssembly 2.0 and the
+  component model, and turns every other one off explicitly instead of taking wasmtime's
+  defaults (#381). A module that uses tail calls, extended constants, multiple memories,
+  64-bit memory, typed function references, wide arithmetic, relaxed SIMD, threads,
+  exceptions or GC is refused when it is compiled, so `felixd run` refuses it before
+  anything is written. Rust workloads built for `wasm32-unknown-unknown` are unaffected.
+  The determinism revision stays 1: no module that loads produces other outputs.
+
+### Added
+- `felixd run --upgrade-at N --shadow-live K --provisional` writes the upgrade provisionally
+  first, runs the live shadow, and confirms the upgrade when every input passes or withdraws it
+  when one fails or the inputs do not arrive in time (#102). N can be the first input after the
+  window, since no node runs it until the upgrade is settled. A spec another run writes meanwhile
+  is never settled over: the run stops and says so.
+- A spec may carry `owner`, the principal who owns the workload, at record level 7, and
+  `felixd ps` names it (#380). Admission refuses a request that names one, since admission
+  records who asked first; recording owners and refusing changes from anyone else come next.
+- `felixd run --upgrade-at N --from-start` upgrades to a module that cannot restore the old one's
+  state (#380). Each holder that reaches N runs the new module from the initial state over every
+  step before N, dropping its outputs, and replays and checks do the same. It is refused when a
+  step before N is no longer on Felix, for a workload that binds effects or keeps a bounded number
+  of snapshots, and with the shadow flags. The spec needs record level 6, which this build reads.
+
+### Changed
+- A holder, a replay or a check that reaches several upgrades at once, with the inputs between
+  them passed over, now switches through each module in turn instead of going straight to the
+  last, so each new module restores the state of the one it replaces, as `felixd run` checked.
+
+### Documentation
+- A proposal for workload owners in admission (#380): the requester of a workload's first
+  accepted request owns it, and only the owner or a listed operator may change or stop it.
+  It needs admission to keep state and `felixd run --upgrade-at --from-start` to move to it
+  ([docs/proposals/380-workload-owners.md](docs/proposals/380-workload-owners.md)).
 
 ## 0.2.0-preview.1 - 2026-12-19
 
