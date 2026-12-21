@@ -3835,7 +3835,9 @@ Requirements recorded for the native tier and NineLives, whose kernel, init and
 images are undecided:
 
 - A process boundary between tenants on a node, so a sandbox escape in one
-  tenant's workload does not reach the tokens of another's.
+  tenant's workload does not reach the tokens of another's. Proposed in
+  [proposals/379-credential-free-workers.md](proposals/379-credential-free-workers.md):
+  Wasm runs in worker processes, one per owner and grant set, that hold no credentials.
 - A restart policy for native workloads in the spec: restart type and
   intensity, the first restart in place and the next on another node, counted
   on the log like the Wasm limit above.
