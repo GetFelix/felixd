@@ -50,8 +50,11 @@ a worker only when all of these are equal:
 - the effect kinds and credential names the spec binds;
 - the input streams it reads.
 
-The key is tagged, `owner:<name>` or `workload:<id>`, so an owner and a
-workload id that happen to be spelled the same (`billing`) never share. A
+The key is a structured value, compared field by field and never joined into
+a string: `Key { principal, module, effects, inputs }`, where `principal` is
+`Owner(name)` or `Unowned(workload id)`. An owner and a workload id spelled
+the same (`billing`) are different variants, so they never share, and no
+choice of names can make two keys collide. A
 workload with no owner (created before admission ran, or written by an
 operator, as the system workloads are) is keyed by its id and gets a worker
 of its own.
@@ -90,6 +93,8 @@ the resume path. A module upgrade at input N moves at N. A worker no key on
 the node maps to any more exits. A grant revoked only in Felix, with no spec
 change, is outside felixd's view; the agent reads inputs with its own token,
 so the revocation takes effect on the agent's reads, not in the worker.
+Stopping a revoked grant from reaching running workloads is
+[#394](https://github.com/GetFelix/felixd/issues/394).
 
 A trust class coarser than this key is not offered: a class holding two
 owners, or two grant sets, lets either one reach the other. A spec flag asking for a worker
@@ -231,7 +236,12 @@ that report is honest. Then:
   `SCM_RIGHTS` that arrive from a worker, and if `memfd` payloads are added,
   checks the seals of any that flow back before it maps one.
 - **Parent death.** The worker sets `PR_SET_PDEATHSIG` to `SIGKILL` before it
-  reads anything, and also exits on EOF on the channel.
+  reads anything, and also exits on EOF on the channel. The signal fires when
+  the thread that forked the worker exits, not the process, so the agent
+  starts every worker from one spawner thread that lives as long as the
+  agent, never from a tokio blocking thread, which the runtime retires when
+  idle. On NineLives the slot launcher is the parent, so the signal does not
+  apply there and EOF plus `cgroup.kill` do the work.
 - **A uid and a cgroup per worker**, where the platform gives them (see
   [Platforms](#platforms)). The cgroup's `memory.max` is the sum of its
   instances' `max_memory_bytes` plus a fixed allowance for the engine and the
@@ -476,7 +486,7 @@ decoder and the escape probes below test better than a model would.
    the agent's memory staying under one write's worth; a fuzz
    target on the agent-side decoder, run in CI for a fixed time.
 3. **The worker and the pool, unsandboxed.** `felixd worker`, the pool in the
-   agent (start with the cleared environment and fds, `hello`/`ready` with the
+   agent (start from the one spawner thread with the cleared environment and fds, `hello`/`ready` with the
    ABI and build check, one worker per key, moving an instance when its key
    changes, call ids, compile fairness, deadlines, exit on EOF), and
    `--workers on|off`. Tests: a key change (owner, module upgrade, binding,
