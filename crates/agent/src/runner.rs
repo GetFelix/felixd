@@ -17,10 +17,11 @@ use felixd_core::snapshot::{self, Manifest, SnapshotHeader, Taken};
 use felixd_core::spec::{Upgrade, WorkloadSpec};
 use felixd_core::trim::{self, Deleted, Owned, Trim};
 use felixd_core::{MAX_WRITE_BYTES, names};
-use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, Runtime, Workload, WorkloadError};
-use tokio::sync::{OnceCell, Semaphore, mpsc};
+use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, WorkloadError};
+use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 
+use crate::engine::{Engine, Instance};
 use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
@@ -36,23 +37,17 @@ use crate::snapshots::{self, ReadError, Snapshot};
 use crate::specs;
 use crate::stuck::Progress;
 
-/// A node's runtime, the modules it has compiled, by hash, and the limits on
-/// blocking work.
+/// A node's engine and the modules it has compiled, by hash.
 pub(crate) struct Modules {
-    pub(crate) runtime: Runtime,
+    engine: Engine,
     compiled: Once<Compiled>,
-    compiles: Semaphore,
-    calls: Semaphore,
 }
 
 impl Modules {
-    pub(crate) fn new(runtime: Runtime) -> Modules {
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    pub(crate) fn new(engine: Engine) -> Modules {
         Modules {
-            runtime,
+            engine,
             compiled: Once::default(),
-            compiles: Semaphore::new(cores),
-            calls: Semaphore::new(cores),
         }
     }
 
@@ -67,22 +62,20 @@ impl Modules {
                     Fetched::Missing(what) => return Err(ModuleMissing(what).into()),
                     Fetched::Corrupt(corrupt) => return Err(poison(corrupt)),
                 };
-                let _permit = self.compiles.acquire().await?;
-                let runtime = self.runtime.clone();
-                tokio::task::spawn_blocking(move || {
-                    faults::during_compile();
-                    runtime.compile(&bytes)
-                })
-                .await?
-                .map_err(|error| match error {
-                    // A newer felixd may run it: upgrading this node is the fix.
-                    LoadError::Contract01 | LoadError::UnknownContract(_) => NeedsOperator::new(
-                        OperatorReason::ModuleRefused,
-                        format!("module {hash}: {error}"),
-                    )
-                    .into(),
-                    error => poison(error),
-                })
+                self.engine
+                    .compile(bytes)
+                    .await?
+                    .map_err(|error| match error {
+                        // A newer felixd may run it: upgrading this node is the fix.
+                        LoadError::Contract01 | LoadError::UnknownContract(_) => {
+                            NeedsOperator::new(
+                                OperatorReason::ModuleRefused,
+                                format!("module {hash}: {error}"),
+                            )
+                            .into()
+                        }
+                        error => poison(error),
+                    })
             })
             .await
     }
@@ -114,32 +107,6 @@ impl<T: Clone> Once<T> {
         };
         cell.get_or_try_init(build).await.cloned()
     }
-}
-
-/// Runs `call` on the value in `slot` on a blocking thread, taking one of
-/// `permits`. A step can run for as long as its fuel allows, and run inline it
-/// would hold a runtime worker that other workloads' lease renewals need.
-/// The slot is empty only if an earlier call panicked or was cancelled.
-pub(crate) async fn blocking<W, T>(
-    permits: &Semaphore,
-    slot: &mut Option<W>,
-    call: impl FnOnce(&mut W) -> T + Send + 'static,
-) -> Result<T>
-where
-    W: Send + 'static,
-    T: Send + 'static,
-{
-    let _permit = permits.acquire().await?;
-    let mut value = slot
-        .take()
-        .context("the workload was lost by an earlier call")?;
-    let (value, out) = tokio::task::spawn_blocking(move || {
-        let out = call(&mut value);
-        (value, out)
-    })
-    .await?;
-    *slot = Some(value);
-    Ok(out)
 }
 
 /// How [`run_workload`] ended. It only returns when the workload cannot go on
@@ -747,15 +714,11 @@ async fn run(
     let compiled = runtime
         .compiled(felix, spec.module_at(taken.unwrap_or(0)))
         .await?;
-    let mut workload = Some(
-        runtime
-            .runtime
-            .instantiate(&compiled, spec.limits)
-            .map_err(poison)?,
-    );
-    if let Some(workload) = &mut workload {
-        workload.set_effects(spec.effects.clone());
-    }
+    let mut workload = runtime
+        .engine
+        .instantiate(&compiled, spec.runs_under())
+        .await?
+        .map_err(poison)?;
     let mut upgrades = spec.upgrades_after(taken).to_vec();
     upgrades.reverse();
     match &merge {
@@ -776,13 +739,7 @@ async fn run(
             .await
             .map_err(read_error)?;
         let outstanding = snapshot.taken().header.outstanding;
-        blocking(&runtime.calls, &mut workload, move |w| {
-            let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_ref()).collect();
-            w.restore(&chunks)?;
-            w.set_outstanding(outstanding);
-            Ok(())
-        })
-        .await?
+        workload.restore(chunks, outstanding).await?
         .map_err(|error| match error {
             WorkloadError::Failed(Failure {
                 kind: FailureKind::OutOfFuel,
@@ -1264,7 +1221,7 @@ struct Steps<'a> {
     /// input on the old module. The spec naming the upgrade restarts it.
     held_for_upgrade: bool,
     fence: &'a Fence,
-    workload: Option<Workload>,
+    workload: Instance,
     /// Upgrades not reached yet, the next one last.
     upgrades: Vec<Upgrade>,
     resume: Resume,
@@ -1360,11 +1317,11 @@ impl Steps<'_> {
             .into());
         }
         let started = self.metrics.is_some().then(Instant::now);
-        let stepped = blocking(&self.modules.calls, &mut self.workload, move |w| {
-            w.step(input.as_input())
-        })
-        .await?
-        .map_err(|error| step_failed(offset, error))?;
+        let stepped = self
+            .workload
+            .step(input)
+            .await?
+            .map_err(|error| step_failed(offset, error))?;
         if let (Some(m), Some(started)) = (&self.metrics, started) {
             m.step(started.elapsed());
         }
@@ -1408,7 +1365,7 @@ impl Steps<'_> {
         }
 
         self.since_snapshot += 1;
-        let fuel = self.workload.as_ref().map_or(0, Workload::step_fuel);
+        let fuel = self.workload.step_fuel();
         self.fuel_since_snapshot = self.fuel_since_snapshot.saturating_add(fuel);
         let due = interval
             || self.since_snapshot >= self.spec.snapshot_every
@@ -1491,31 +1448,19 @@ impl Steps<'_> {
                 break;
             };
             let compiled = self.modules.compiled(self.felix, &upgrade.module).await?;
-            let mut next = Some(
-                self.modules
-                    .runtime
-                    .instantiate(&compiled, self.spec.limits)
-                    .map_err(poison)?,
-            );
-            if let Some(next) = &mut next {
-                next.set_effects(self.spec.effects.clone());
-            }
+            let mut next = self
+                .modules
+                .engine
+                .instantiate(&compiled, self.spec.runs_under())
+                .await?
+                .map_err(poison)?;
             if upgrade.from_start {
                 self.rebuild(&mut next, upgrade.at).await?;
             } else {
-                let chunks = blocking(&self.modules.calls, &mut self.workload, Workload::snapshot)
+                let chunks = self.workload.snapshot().await?.map_err(failed)?;
+                next.restore(chunks, self.workload.outstanding())
                     .await?
                     .map_err(failed)?;
-                let outstanding = self.workload.as_ref().map_or(0, Workload::outstanding);
-                if let Some(next) = &mut next {
-                    next.set_outstanding(outstanding);
-                }
-                blocking(&self.modules.calls, &mut next, move |w| {
-                    let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
-                    w.restore(&chunks)
-                })
-                .await?
-                .map_err(failed)?;
             }
             tracing::info!(
                 workload = self.snap_stream,
@@ -1533,7 +1478,7 @@ impl Steps<'_> {
     /// first, a page at a time off the async threads, dropping its outputs.
     /// A step that fails is poison: the module cannot build the state its
     /// upgrade says it starts from, on any node.
-    async fn rebuild(&self, next: &mut Option<Workload>, at: u64) -> Result<()> {
+    async fn rebuild(&self, next: &mut Instance, at: u64) -> Result<()> {
         let started = Instant::now();
         let mut feed = Feed::new(self.felix, self.id, self.spec);
         let mut position = 0;
@@ -1551,15 +1496,11 @@ impl Steps<'_> {
                     inputs.push((step.at, input));
                 }
             }
-            blocking(&self.modules.calls, next, move |w| {
-                for (at, input) in &inputs {
-                    w.step(input.as_input())
-                        .map_err(|e| format!("step {at}: {e}"))?;
-                }
-                Ok::<_, String>(())
-            })
-            .await?
-            .map_err(|e| poison(format!("an upgrade from the start at input {at}: {e}")))?;
+            next.step_all(inputs).await?.map_err(|(step, e)| {
+                poison(format!(
+                    "an upgrade from the start at input {at}: step {step}: {e}"
+                ))
+            })?;
             position = after;
         }
         tracing::info!(
@@ -1580,38 +1521,37 @@ impl Steps<'_> {
             return Err(LostLease.into());
         }
         let started = Instant::now();
-        let chunks =
-            match blocking(&self.modules.calls, &mut self.workload, Workload::snapshot).await? {
-                Ok(chunks) => chunks,
-                Err(WorkloadError::SnapshotOutOfFuel) => {
-                    // Nothing has been written, so the previous snapshot is still
-                    // the latest. Fuel is metered deterministically, so every
-                    // replica skips the same snapshots.
-                    metrics::snapshot(None);
-                    let skipped = SNAPSHOTS_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                    tracing::warn!(
-                        workload = self.snap_stream,
-                        input = input_offset,
-                        skipped,
-                        "a snapshot ran out of snapshot_fuel and was abandoned"
-                    );
-                    *self.hold = input_offset + self.spec.snapshot_every.max(1);
-                    return Err(SnapshotSkipped.into());
-                }
-                Err(error) => return Err(failed(error)),
-            };
+        let chunks = match self.workload.snapshot().await? {
+            Ok(chunks) => chunks,
+            Err(WorkloadError::SnapshotOutOfFuel) => {
+                // Nothing has been written, so the previous snapshot is still
+                // the latest. Fuel is metered deterministically, so every
+                // replica skips the same snapshots.
+                metrics::snapshot(None);
+                let skipped = SNAPSHOTS_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
+                    workload = self.snap_stream,
+                    input = input_offset,
+                    skipped,
+                    "a snapshot ran out of snapshot_fuel and was abandoned"
+                );
+                *self.hold = input_offset + self.spec.snapshot_every.max(1);
+                return Err(SnapshotSkipped.into());
+            }
+            Err(error) => return Err(failed(error)),
+        };
         let taken = Taken {
             header: SnapshotHeader {
                 input_offset,
                 output_tail: self.log.tail(),
-                outstanding: self.workload.as_ref().map_or(0, Workload::outstanding),
+                outstanding: self.workload.outstanding(),
             },
             epoch: self.fence.epoch(),
         };
-        let (chunks, rendering) = if self.spec.render {
-            self.render(input_offset, chunks).await?
+        let rendering = if self.spec.render {
+            self.render(input_offset, &chunks).await?
         } else {
-            (chunks, None)
+            None
         };
         faults::before_snapshot_write();
         let manifest = match self
@@ -1824,40 +1764,30 @@ impl Steps<'_> {
     /// epoch means this owner is superseded. Chunks that land without their
     /// manifest are inert.
     /// What the workload's `inspect` returns for the state `chunks` hold,
-    /// for a spec that renders its snapshots (#76), with the chunks back. It
+    /// for a spec that renders its snapshots (#76). It
     /// runs in a fresh instance restored from them, so the instance that
     /// steps never calls `inspect` and every node steps the same however it
     /// renders. A rendering that cannot be had, or is longer than
     /// [`snapshot::MAX_RENDERING_BYTES`], is left out with a warning: it is
     /// for reading the state, and the snapshot is whole without it.
-    async fn render(
-        &self,
-        input_offset: u64,
-        chunks: Vec<Vec<u8>>,
-    ) -> Result<(Vec<Vec<u8>>, Option<String>)> {
+    async fn render(&self, input_offset: u64, chunks: &[Bytes]) -> Result<Option<String>> {
         let compiled = self
             .modules
             .compiled(self.felix, self.spec.module_at(input_offset))
             .await?;
-        let fresh = match self
+        let mut fresh = match self
             .modules
-            .runtime
-            .instantiate(&compiled, self.spec.limits)
+            .engine
+            .instantiate(&compiled, self.spec.runs_under())
+            .await?
         {
             Ok(fresh) => fresh,
             Err(error) => {
                 tracing::warn!(workload = self.snap_stream, input = input_offset, %error, "could not render a snapshot");
-                return Ok((chunks, None));
+                return Ok(None);
             }
         };
-        let mut slot = Some((fresh, chunks));
-        let rendered = blocking(&self.modules.calls, &mut slot, |(fresh, chunks)| {
-            let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
-            fresh.restore(&refs)?;
-            fresh.inspect()
-        })
-        .await?;
-        let (_, chunks) = slot.expect("blocking puts the value back");
+        let rendered = fresh.restore_and_inspect(chunks.to_vec()).await?;
         let rendering = match rendered {
             Ok(text) if text.len() <= snapshot::MAX_RENDERING_BYTES => Some(text),
             Ok(text) => {
@@ -1875,7 +1805,7 @@ impl Steps<'_> {
                 None
             }
         };
-        Ok((chunks, rendering))
+        Ok(rendering)
     }
 
     /// Writes the snapshot `chunks` hold, then its manifest, and `rendering`
@@ -1883,10 +1813,10 @@ impl Steps<'_> {
     async fn write_snapshot(
         &mut self,
         taken: Taken,
-        chunks: &[Vec<u8>],
+        chunks: &[Bytes],
         rendering: Option<&str>,
     ) -> Result<Manifest> {
-        let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+        let refs: Vec<&[u8]> = chunks.iter().map(|c| c.as_ref()).collect();
         let plan = snapshot::plan(self.previous.as_ref(), &refs);
         let records: Vec<Vec<u8>> = plan
             .write

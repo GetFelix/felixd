@@ -28,7 +28,6 @@ use felixd_core::placement::{
 use felixd_core::schedule::{FORGET_INTERVALS, HeldClaim, NodeFact};
 use felixd_core::spec::{Group, WorkloadSpec, WorkloadState};
 use felixd_core::{names, output, snapshot, status};
-use felixd_runtime::Runtime;
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -36,6 +35,7 @@ use tokio::task::JoinHandle;
 use crate::admission::{self, Gate};
 use crate::assignments::{self, Assignments};
 use crate::drain;
+use crate::engine::Engine;
 use crate::faults;
 use crate::felix::Felix;
 use crate::lease::{self, Confirmer, Fence, Held, Losses, Strain};
@@ -614,7 +614,7 @@ pub async fn run(
         felix,
         gate: Gate::default(),
         projector,
-        modules: Modules::new(Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?),
+        modules: Modules::new(Engine::new()?),
         node_id: config.node_id,
         timing: config.lease,
         max_workloads: config.placement.max_workloads,

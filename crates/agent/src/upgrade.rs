@@ -4,16 +4,16 @@
 //! step before it.
 
 use anyhow::{Context, Result};
-use felixd_core::spec::WorkloadSpec;
-use felixd_runtime::{Runtime, Workload};
+use felixd_core::spec::{RunsUnder, WorkloadSpec};
 
 use crate::check::module_bytes;
+use crate::engine::{Engine, Instance};
 use crate::felix::Felix;
 use crate::input::Feed;
 
 /// The upgrades a replay has yet to reach.
 pub(crate) struct Upgrades<'a> {
-    runtime: Runtime,
+    engine: Engine,
     /// The upgrades not reached yet, the next one last.
     pending: Vec<Pending>,
     /// Where an upgrade from the start reads the steps before it.
@@ -38,7 +38,7 @@ impl<'a> Upgrades<'a> {
     /// `taken`, or the initial state for `None`, with their modules read
     /// from the cache.
     pub(crate) async fn after(
-        runtime: &Runtime,
+        engine: &Engine,
         felix: &'a Felix,
         id: &str,
         spec: &WorkloadSpec,
@@ -54,7 +54,7 @@ impl<'a> Upgrades<'a> {
         }
         pending.reverse();
         Ok(Upgrades {
-            runtime: runtime.clone(),
+            engine: engine.clone(),
             pending,
             history: Some(History {
                 felix,
@@ -65,9 +65,9 @@ impl<'a> Upgrades<'a> {
     }
 
     /// No upgrades: one module runs every input.
-    pub(crate) fn none(runtime: &Runtime) -> Upgrades<'a> {
+    pub(crate) fn none(engine: &Engine) -> Upgrades<'a> {
         Upgrades {
-            runtime: runtime.clone(),
+            engine: engine.clone(),
             pending: Vec::new(),
             history: None,
         }
@@ -75,7 +75,7 @@ impl<'a> Upgrades<'a> {
 
     /// Switches `workload` to the module of each upgrade at or below input
     /// `at` it has not reached yet, in order.
-    pub(crate) async fn reach(&mut self, workload: &mut Workload, at: u64) -> Result<()> {
+    pub(crate) async fn reach(&mut self, workload: &mut Instance, at: u64) -> Result<()> {
         while self.pending.last().is_some_and(|p| p.at <= at) {
             let Some(upgrade) = self.pending.pop() else {
                 break;
@@ -83,12 +83,12 @@ impl<'a> Upgrades<'a> {
             // An upgrade from the start runs under the spec's limits, as a
             // node's does, not under whatever an earlier input ran under.
             let history = self.history.as_ref().filter(|_| upgrade.from_start);
-            let limits = history.map_or(workload.limits(), |h| h.spec.limits);
+            let RunsUnder { limits, effects } = workload.runs_under()?;
+            let limits = history.map_or(limits, |h| h.spec.limits);
             let mut next = self
-                .runtime
-                .load(&upgrade.bytes, limits)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            next.set_effects(workload.effects().clone());
+                .engine
+                .load(upgrade.bytes.into(), RunsUnder { limits, effects })
+                .await?;
             if upgrade.from_start {
                 let history =
                     history.context("an upgrade from the start needs the workload's steps")?;
@@ -107,20 +107,20 @@ impl<'a> Upgrades<'a> {
                     )
                 })?;
             } else {
-                let chunks = workload.snapshot().with_context(|| {
+                let chunks = workload.snapshot().await?.with_context(|| {
                     format!(
                         "snapshot the state to hand to the module of input {}",
                         upgrade.at
                     )
                 })?;
-                next.set_outstanding(workload.outstanding());
-                let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
-                next.restore(&chunks).with_context(|| {
-                    format!(
-                        "the module of input {} could not restore the state",
-                        upgrade.at
-                    )
-                })?;
+                next.restore(chunks, workload.outstanding())
+                    .await?
+                    .with_context(|| {
+                        format!(
+                            "the module of input {} could not restore the state",
+                            upgrade.at
+                        )
+                    })?;
             }
             *workload = next;
         }
@@ -137,7 +137,7 @@ pub(crate) async fn rebuild(
     felix: &Felix,
     id: &str,
     spec: &WorkloadSpec,
-    workload: &mut Workload,
+    workload: &mut Instance,
     at: u64,
 ) -> Result<()> {
     let mut feed = Feed::new(felix, id, spec);
@@ -152,7 +152,8 @@ pub(crate) async fn rebuild(
                 continue;
             };
             workload
-                .step(input.as_input())
+                .step(input)
+                .await?
                 .with_context(|| format!("step {} failed", step.at))?;
         }
         next = after;

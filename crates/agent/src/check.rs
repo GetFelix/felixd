@@ -15,8 +15,8 @@ use crate::input::{self, Feed};
 use felix_client::StreamRecord;
 use felixd_core::names;
 use felixd_core::spec::{RunsUnder, WorkloadSpec};
-use felixd_runtime::{Runtime, Workload};
 
+use crate::engine::{CallLost, Engine, Instance};
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
 use crate::module_store::{self, Fetched};
@@ -71,7 +71,7 @@ pub async fn check(
     origin: Origin,
 ) -> Result<Vec<Report>> {
     let felix = Felix::connect(settings).await?;
-    let runtime = Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let engine = Engine::inline()?;
     let mut ids = if ids.is_empty() {
         workload_ids(&felix).await?
     } else {
@@ -98,7 +98,7 @@ pub async fn check(
     }
     let mut reports = Vec::new();
     for id in check::upstream_first(&inputs) {
-        let report = check_one(&felix, &runtime, &id, complete, origin)
+        let report = check_one(&felix, &engine, &id, complete, origin)
             .await
             .map_err(|e| Trimmed::explained(e, "felixd check"))
             .with_context(|| format!("check workload {id}"))?;
@@ -109,7 +109,7 @@ pub async fn check(
 
 async fn check_one(
     felix: &Felix,
-    runtime: &Runtime,
+    engine: &Engine,
     id: &str,
     complete: bool,
     origin: Origin,
@@ -164,10 +164,7 @@ async fn check_one(
     let mut limits = limits.into_iter().peekable();
     // A check from a snapshot starts on the module that wrote it.
     let bytes = module_bytes(felix, spec.module_at(trim.as_ref().map_or(0, |t| t.step))).await?;
-    let mut workload = runtime
-        .load(&bytes, spec.limits)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    workload.set_effects(spec.effects.clone());
+    let mut workload = engine.load(bytes.into(), spec.runs_under()).await?;
     // From the trim's floor, or from the oldest snapshot Felix holds: the
     // snapshot stream's head is deleted below the last trim.
     let (snapshots, _) = felix
@@ -188,7 +185,7 @@ async fn check_one(
     }
     let first = first_input(start);
     let mut upgrades =
-        Upgrades::after(runtime, felix, id, &spec, start.map(|h| h.input_offset)).await?;
+        Upgrades::after(engine, felix, id, &spec, start.map(|h| h.input_offset)).await?;
     let mut feed = Feed::new(felix, id, &spec);
     let mut findings = Vec::new();
     if spec.merged() {
@@ -215,9 +212,13 @@ async fn check_one(
                 continue;
             }
             while let Some((_, applied)) = limits.next_if(|(from, _)| *from <= step.at) {
-                workload.run_under(&applied);
+                workload.run_under(applied).await?;
             }
-            if upgrades.reach(&mut workload, step.at).await.is_err() {
+            if let Err(error) = upgrades.reach(&mut workload, step.at).await {
+                // Not the workload's failure, so not where it ends.
+                if error.is::<CallLost>() {
+                    return Err(error);
+                }
                 break 'steps;
             }
             // An input that cannot be read or a step that fails ends the
@@ -228,7 +229,7 @@ async fn check_one(
             let Some(input) = read else {
                 continue;
             };
-            let Ok(stepped) = workload.step(input.as_input()) else {
+            let Ok(stepped) = workload.step(input).await? else {
                 break 'steps;
             };
             for (index, produced) in input::produced(stepped).into_iter().enumerate() {
@@ -348,7 +349,7 @@ async fn restore_oldest_kept(
     stream: &str,
     snapshots: &[StreamRecord],
     trim: &Trim,
-    workload: &mut Workload,
+    workload: &mut Instance,
 ) -> Result<SnapshotHeader> {
     let record = snapshots
         .iter()
