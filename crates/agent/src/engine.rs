@@ -3,17 +3,17 @@
 //! [`Instance`]s. Today they run wasmtime in this process.
 //!
 //! A call returns two results. The outer error says the call did not run to
-//! its end, which says nothing about the workload ([`call_lost`]). The inner
+//! its end, which says nothing about the workload ([`CallLost`]). The inner
 //! one is the workload's or the module's own failure, the same on every node
 //! unless [`felixd_runtime::FailureKind`] says otherwise.
 
+use std::fmt;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use felixd_runtime::{Compiled, LoadError, RunsUnder, Runtime, Stepped, Workload, WorkloadError};
 use tokio::sync::Semaphore;
-use tokio::task::JoinError;
 
 use crate::faults;
 use crate::input::StepInput;
@@ -45,7 +45,8 @@ impl Engine {
             faults::during_compile();
             runtime.compile(&bytes)
         })
-        .await?)
+        .await
+        .map_err(|e| CallLost(e.to_string()))?)
     }
 
     /// An instance of `compiled` in its initial state, whose calls run under
@@ -134,6 +135,21 @@ impl Instance {
         .await
     }
 
+    /// [`Instance::restore`] and [`Instance::inspect`] in one call, so an
+    /// instance made only to render a state is not kept waiting for a turn
+    /// with the state in memory.
+    pub(crate) async fn restore_and_inspect(
+        &mut self,
+        chunks: Vec<Bytes>,
+    ) -> Result<Result<String, WorkloadError>> {
+        self.call(move |w| {
+            let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_ref()).collect();
+            w.restore(&chunks)?;
+            w.inspect()
+        })
+        .await
+    }
+
     /// The state as JSON.
     pub(crate) async fn inspect(&mut self) -> Result<Result<String, WorkloadError>> {
         self.call(Workload::inspect).await
@@ -141,13 +157,16 @@ impl Instance {
 
     /// Runs later calls under `under`.
     pub(crate) async fn run_under(&mut self, under: RunsUnder) -> Result<()> {
-        self.workload.as_mut().context(LOST)?.run_under(&under);
+        self.workload
+            .as_mut()
+            .ok_or_else(CallLost::earlier)?
+            .run_under(&under);
         Ok(())
     }
 
     /// What calls run under now.
     pub(crate) fn runs_under(&self) -> Result<RunsUnder> {
-        let workload = self.workload.as_ref().context(LOST)?;
+        let workload = self.workload.as_ref().ok_or_else(CallLost::earlier)?;
         Ok(RunsUnder {
             limits: workload.limits(),
             effects: workload.effects().clone(),
@@ -172,14 +191,25 @@ impl Instance {
     }
 }
 
-const LOST: &str = "the workload was lost by an earlier call";
+/// A call that did not run to its end, such as one that panicked in the
+/// host, or a call on an instance an earlier one lost. A caller that takes a
+/// failure as the workload's own tells them apart by it.
+#[derive(Debug)]
+pub(crate) struct CallLost(String);
 
-/// Whether `error` is a call that did not run to its end, such as a panic in
-/// the host, so a caller that takes a failure as the workload's own can tell
-/// them apart.
-pub(crate) fn call_lost(error: &anyhow::Error) -> bool {
-    error.is::<JoinError>()
+impl CallLost {
+    fn earlier() -> CallLost {
+        CallLost("the workload was lost by an earlier call".to_owned())
+    }
 }
+
+impl fmt::Display for CallLost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CallLost {}
 
 /// Runs `call` on the value in `slot` on a blocking thread, taking one of
 /// `permits`. A step can run for as long as its fuel allows, and run inline it
@@ -195,12 +225,13 @@ where
     T: Send + 'static,
 {
     let _permit = permits.acquire().await?;
-    let mut value = slot.take().context(LOST)?;
+    let mut value = slot.take().ok_or_else(CallLost::earlier)?;
     let (value, out) = tokio::task::spawn_blocking(move || {
         let out = call(&mut value);
         (value, out)
     })
-    .await?;
+    .await
+    .map_err(|e| CallLost(e.to_string()))?;
     *slot = Some(value);
     Ok(out)
 }

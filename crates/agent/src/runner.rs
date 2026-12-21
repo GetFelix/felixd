@@ -1787,10 +1787,7 @@ impl Steps<'_> {
                 return Ok(None);
             }
         };
-        let rendered = match fresh.restore(chunks.to_vec(), 0).await? {
-            Ok(()) => fresh.inspect().await?,
-            Err(error) => Err(error),
-        };
+        let rendered = fresh.restore_and_inspect(chunks.to_vec()).await?;
         let rendering = match rendered {
             Ok(text) if text.len() <= snapshot::MAX_RENDERING_BYTES => Some(text),
             Ok(text) => {

@@ -16,7 +16,7 @@ use felix_client::StreamRecord;
 use felixd_core::names;
 use felixd_core::spec::{RunsUnder, WorkloadSpec};
 
-use crate::engine::{Engine, Instance, call_lost};
+use crate::engine::{CallLost, Engine, Instance};
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
 use crate::module_store::{self, Fetched};
@@ -215,7 +215,7 @@ async fn check_one(
                 workload.run_under(applied).await?;
             }
             if let Err(error) = upgrades.reach(&mut workload, step.at).await {
-                if call_lost(&error) {
+                if error.is::<CallLost>() {
                     return Err(error);
                 }
                 break 'steps;

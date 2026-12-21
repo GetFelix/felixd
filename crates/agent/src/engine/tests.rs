@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use anyhow::Context;
+
 use super::*;
 
 /// On a single runtime thread a blocking call made inline would stop the
@@ -70,7 +72,7 @@ async fn a_dropped_call_runs_to_its_end_and_takes_the_workload_with_it() {
     running.recv().unwrap();
     assert!(instance.workload.is_none());
     let error = instance.step(input(1)).await.unwrap_err();
-    assert_eq!(error.to_string(), LOST);
+    assert!(error.is::<CallLost>());
     assert!(instance.run_under(RunsUnder::default()).await.is_err());
     go.send(()).unwrap();
     assert!(ended.recv_timeout(Duration::from_secs(10)).unwrap());
@@ -86,8 +88,9 @@ async fn a_call_that_panics_is_lost_and_not_the_workload_failing() {
         .await
         .context("around it")
         .unwrap_err();
-    assert!(call_lost(&error));
-    assert!(!call_lost(&anyhow::anyhow!("the module failed")));
+    assert!(error.is::<CallLost>());
+    let error = instance.step(input(0)).await.unwrap_err();
+    assert!(error.is::<CallLost>());
 }
 
 /// A run hands a snapshot on without copying the state: the chunks a render
@@ -106,4 +109,9 @@ async fn a_restore_leaves_the_callers_chunks_and_carries_the_outstanding_count()
         instance.inspect().await.unwrap().unwrap()
     );
     assert_eq!(fresh.snapshot().await.unwrap().unwrap(), chunks);
+    let mut fresh = counter().await;
+    assert_eq!(
+        fresh.restore_and_inspect(chunks).await.unwrap().unwrap(),
+        instance.inspect().await.unwrap().unwrap()
+    );
 }
