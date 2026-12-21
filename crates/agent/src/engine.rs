@@ -19,27 +19,51 @@ use crate::faults;
 use crate::input::StepInput;
 
 /// Compiles modules and makes instances of them. Clones share the limits on
-/// blocking work: at most one compile and one call per core at a time.
+/// blocking work.
 #[derive(Clone)]
 pub(crate) struct Engine {
     runtime: Runtime,
-    compiles: Arc<Semaphore>,
-    calls: Arc<Semaphore>,
+    /// `None` runs everything on the caller's thread.
+    permits: Option<Arc<Permits>>,
+}
+
+/// One compile and one call per core at a time.
+struct Permits {
+    compiles: Semaphore,
+    calls: Semaphore,
 }
 
 impl Engine {
+    /// A node's engine. It compiles and calls on blocking threads, since the
+    /// runtime's own threads also renew leases.
     pub(crate) fn new() -> Result<Engine> {
-        let runtime = Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?;
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let permits = Permits {
+            compiles: Semaphore::new(cores),
+            calls: Semaphore::new(cores),
+        };
         Ok(Engine {
-            runtime,
-            compiles: Arc::new(Semaphore::new(cores)),
-            calls: Arc::new(Semaphore::new(cores)),
+            permits: Some(Arc::new(permits)),
+            ..Engine::inline()?
+        })
+    }
+
+    /// The engine of a command that steps one workload at a time and holds no
+    /// lease. It runs on the caller's thread, because handing each input to
+    /// another thread doubles the time of a replay of cheap steps. A panic in
+    /// the host unwinds into the caller.
+    pub(crate) fn inline() -> Result<Engine> {
+        Ok(Engine {
+            runtime: Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?,
+            permits: None,
         })
     }
 
     pub(crate) async fn compile(&self, bytes: Bytes) -> Result<Result<Compiled, LoadError>> {
-        let _permit = self.compiles.acquire().await?;
+        let Some(permits) = &self.permits else {
+            return Ok(self.runtime.compile(&bytes));
+        };
+        let _permit = permits.compiles.acquire().await?;
         let runtime = self.runtime.clone();
         Ok(tokio::task::spawn_blocking(move || {
             faults::during_compile();
@@ -62,7 +86,7 @@ impl Engine {
             .map(|mut workload| {
                 workload.set_effects(under.effects);
                 Instance {
-                    calls: self.calls.clone(),
+                    permits: self.permits.clone(),
                     workload: Some(workload),
                 }
             }))
@@ -81,11 +105,12 @@ impl Engine {
     }
 }
 
-/// A running workload. Calls take `&mut self`, so they never overlap. If a
-/// call's future is dropped, the call still runs to its end on its thread,
-/// which then drops the workload, and every later call here is an error.
+/// A running workload. Calls take `&mut self`, so they never overlap. If the
+/// future of a call on a blocking thread is dropped, the call still runs to
+/// its end there, which then drops the workload, and every later call here is
+/// an error.
 pub(crate) struct Instance {
-    calls: Arc<Semaphore>,
+    permits: Option<Arc<Permits>>,
     workload: Option<Workload>,
 }
 
@@ -187,13 +212,19 @@ impl Instance {
         &mut self,
         call: impl FnOnce(&mut Workload) -> T + Send + 'static,
     ) -> Result<T> {
-        blocking(&self.calls, &mut self.workload, call).await
+        match &self.permits {
+            Some(permits) => blocking(&permits.calls, &mut self.workload, call).await,
+            None => {
+                let workload = self.workload.as_mut().ok_or_else(CallLost::earlier)?;
+                Ok(call(workload))
+            }
+        }
     }
 }
 
-/// A call that did not run to its end, such as one that panicked in the
-/// host, or a call on an instance an earlier one lost. A caller that takes a
-/// failure as the workload's own tells them apart by it.
+/// A call that did not run to its end, such as one that panicked on a
+/// blocking thread, or a call on an instance an earlier one lost. A caller
+/// that takes a failure as the workload's own tells them apart by it.
 #[derive(Debug)]
 pub(crate) struct CallLost(String);
 

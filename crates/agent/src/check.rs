@@ -71,7 +71,7 @@ pub async fn check(
     origin: Origin,
 ) -> Result<Vec<Report>> {
     let felix = Felix::connect(settings).await?;
-    let engine = Engine::new()?;
+    let engine = Engine::inline()?;
     let mut ids = if ids.is_empty() {
         workload_ids(&felix).await?
     } else {
@@ -215,6 +215,7 @@ async fn check_one(
                 workload.run_under(applied).await?;
             }
             if let Err(error) = upgrades.reach(&mut workload, step.at).await {
+                // Not the workload's failure, so not where it ends.
                 if error.is::<CallLost>() {
                     return Err(error);
                 }

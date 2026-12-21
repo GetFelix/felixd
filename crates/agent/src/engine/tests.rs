@@ -36,7 +36,10 @@ async fn a_blocking_call_leaves_the_runtime_free() {
 }
 
 async fn counter() -> Instance {
-    let engine = Engine::new().unwrap();
+    counter_on(Engine::new().unwrap()).await
+}
+
+async fn counter_on(engine: Engine) -> Instance {
     let bytes = felixd_testkit::workload("counter");
     engine
         .load(bytes.into(), RunsUnder::default())
@@ -114,4 +117,22 @@ async fn a_restore_leaves_the_callers_chunks_and_carries_the_outstanding_count()
         fresh.restore_and_inspect(chunks).await.unwrap().unwrap(),
         instance.inspect().await.unwrap().unwrap()
     );
+}
+
+/// A replay makes one call per input, so a hand-off to another thread on each
+/// is most of its time when the steps are cheap.
+#[tokio::test]
+async fn an_inline_call_stays_on_the_callers_thread() {
+    let mut instance = counter_on(Engine::inline().unwrap()).await;
+    let ran_on = instance.call(|_| std::thread::current().id()).await;
+    assert_eq!(ran_on.unwrap(), std::thread::current().id());
+    instance.step(input(0)).await.unwrap().unwrap();
+    assert_eq!(instance.inspect().await.unwrap().unwrap(), r#"{"count":1}"#);
+}
+
+#[tokio::test]
+#[should_panic(expected = "injected")]
+async fn an_inline_panic_reaches_the_caller() {
+    let mut instance = counter_on(Engine::inline().unwrap()).await;
+    let _ = instance.call::<()>(|_| panic!("injected")).await;
 }

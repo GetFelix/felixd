@@ -750,7 +750,7 @@ async fn start<'a>(
     before: u64,
     from_start: bool,
 ) -> Result<(Instance, Start, Vec<u64>, Upgrades<'a>)> {
-    let engine = Engine::new()?;
+    let engine = Engine::inline()?;
     // Another module runs every input, so the spec's upgrades do not apply.
     let engine = &engine;
     let upgrades = |taken: Option<u64>| async move {

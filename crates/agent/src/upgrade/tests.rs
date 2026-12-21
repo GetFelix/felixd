@@ -25,7 +25,7 @@ async fn count(workload: &mut Instance) -> String {
 /// and 2 per input from the second.
 #[tokio::test]
 async fn state_carries_over_at_the_input_an_upgrade_names() {
-    let engine = Engine::new().unwrap();
+    let engine = Engine::inline().unwrap();
     let plain = felixd_testkit::workload("counter");
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
     let mut workload = load(&engine, plain).await;
@@ -50,7 +50,7 @@ async fn state_carries_over_at_the_input_an_upgrade_names() {
 
 #[tokio::test]
 async fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
-    let engine = Engine::new().unwrap();
+    let engine = Engine::inline().unwrap();
     let plain = felixd_testkit::workload("counter");
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
     let mut workload = load(&engine, plain).await;

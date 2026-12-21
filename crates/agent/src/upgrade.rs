@@ -144,28 +144,17 @@ pub(crate) async fn rebuild(
     let mut next = 0;
     while next < at {
         let (page, after) = feed.page(next, at).await?;
-        let mut inputs = Vec::with_capacity(page.len());
-        let mut unreadable = None;
         for step in page {
             if spec.skips(step.at) {
                 continue;
             }
-            match step.input {
-                Ok(Some(input)) => inputs.push((step.at, input)),
-                Ok(None) => {}
-                // Only once the steps before it have run: one may fail first.
-                Err(error) => {
-                    unreadable = Some(error);
-                    break;
-                }
-            }
-        }
-        workload
-            .step_all(inputs)
-            .await?
-            .map_err(|(at, e)| anyhow::Error::new(e).context(format!("step {at} failed")))?;
-        if let Some(error) = unreadable {
-            return Err(error);
+            let Some(input) = step.input? else {
+                continue;
+            };
+            workload
+                .step(input)
+                .await?
+                .with_context(|| format!("step {} failed", step.at))?;
         }
         next = after;
     }
