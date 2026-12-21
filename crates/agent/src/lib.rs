@@ -17,6 +17,7 @@
 //! - [`lease`]: claims, renews and releases a workload's lease.
 //! - [`reach`]: whether this node can reach Felix, and its local `degraded`
 //!   state when it can't.
+//! - [`engine`]: the one place a workload's module is compiled and called.
 //! - [`runner`]: runs one workload: resume, then step, append and snapshot.
 //! - [`output`]: appends a step's outputs exactly once.
 //! - [`merge`]: appends to the merge log of a workload with several inputs.
@@ -53,6 +54,7 @@ pub mod settings;
 pub mod submit;
 pub mod tls;
 
+mod engine;
 mod faults;
 mod input;
 mod intensity;

@@ -1,25 +1,23 @@
-use felixd_core::spec::Limits;
-use felixd_runtime::Input;
+use bytes::Bytes;
 
 use super::*;
+use crate::input::StepInput;
 
-fn step(workload: &mut Workload, offset: u64) {
-    workload
-        .step(Input {
-            stream: "in",
-            incarnation: 0,
-            offset,
-            timestamp_micros: 0,
-            key: None,
-            payload: &[],
-            publisher: None,
-            response: None,
-        })
-        .unwrap();
+async fn load(engine: &Engine, bytes: Vec<u8>) -> Instance {
+    engine
+        .load(bytes.into(), RunsUnder::default())
+        .await
+        .unwrap()
 }
 
-fn count(workload: &mut Workload) -> String {
-    workload.inspect().unwrap()
+async fn step(workload: &mut Instance, offset: u64) {
+    let input = StepInput::read("in", offset, 0, None, &Bytes::new());
+    let input = input.unwrap().unwrap();
+    workload.step(input).await.unwrap().unwrap();
+}
+
+async fn count(workload: &mut Instance) -> String {
+    workload.inspect().await.unwrap().unwrap()
 }
 
 /// The counter adds one per input. The `changed` build adds two once the
@@ -27,12 +25,12 @@ fn count(workload: &mut Workload) -> String {
 /// and 2 per input from the second.
 #[tokio::test]
 async fn state_carries_over_at_the_input_an_upgrade_names() {
-    let runtime = Runtime::new().unwrap();
+    let engine = Engine::new().unwrap();
     let plain = felixd_testkit::workload("counter");
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
-    let mut workload = runtime.load(&plain, Limits::default()).unwrap();
+    let mut workload = load(&engine, plain).await;
     let mut upgrades = Upgrades {
-        runtime: runtime.clone(),
+        engine,
         pending: vec![Pending {
             at: 12,
             bytes: changed,
@@ -42,22 +40,22 @@ async fn state_carries_over_at_the_input_an_upgrade_names() {
     };
     for offset in 0..15 {
         upgrades.reach(&mut workload, offset).await.unwrap();
-        step(&mut workload, offset);
+        step(&mut workload, offset).await;
         if offset == 11 {
-            assert_eq!(count(&mut workload), r#"{"count":12}"#);
+            assert_eq!(count(&mut workload).await, r#"{"count":12}"#);
         }
     }
-    assert_eq!(count(&mut workload), r#"{"count":18}"#);
+    assert_eq!(count(&mut workload).await, r#"{"count":18}"#);
 }
 
 #[tokio::test]
 async fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
-    let runtime = Runtime::new().unwrap();
+    let engine = Engine::new().unwrap();
     let plain = felixd_testkit::workload("counter");
     let changed = felixd_testkit::workload_with("counter", &["changed"]);
-    let mut workload = runtime.load(&plain, Limits::default()).unwrap();
+    let mut workload = load(&engine, plain).await;
     let mut upgrades = Upgrades {
-        runtime,
+        engine,
         pending: vec![Pending {
             at: 12,
             bytes: changed,
@@ -66,13 +64,13 @@ async fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
         history: None,
     };
     for offset in 0..11 {
-        step(&mut workload, offset);
+        step(&mut workload, offset).await;
     }
     upgrades.reach(&mut workload, 11).await.unwrap();
     // Input 12 was unreadable; 13 is the first stepped under the new module.
     upgrades.reach(&mut workload, 13).await.unwrap();
-    step(&mut workload, 13);
-    assert_eq!(count(&mut workload), r#"{"count":13}"#);
-    step(&mut workload, 14);
-    assert_eq!(count(&mut workload), r#"{"count":15}"#);
+    step(&mut workload, 13).await;
+    assert_eq!(count(&mut workload).await, r#"{"count":13}"#);
+    step(&mut workload, 14).await;
+    assert_eq!(count(&mut workload).await, r#"{"count":15}"#);
 }

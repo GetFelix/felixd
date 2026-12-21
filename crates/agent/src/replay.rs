@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use felixd_core::check::Produced;
 use felixd_core::module::{self, ModuleInfo, SectionError, Unreadable};
 use felixd_core::names;
@@ -21,9 +22,9 @@ use felixd_core::schedule::{
 use felixd_core::snapshot::SnapshotHeader;
 use felixd_core::spec::{Limits, RunsUnder, WorkloadSpec};
 use felixd_core::whatif::{Decisions, Tracker, WhatIf};
-use felixd_runtime::{Runtime, Workload};
 
 use crate::check::{judged, module_bytes, read_held};
+use crate::engine::{Engine, Instance};
 use crate::faults;
 use crate::felix::{Felix, Lookup, Trimmed};
 use crate::input::{self, Feed};
@@ -132,7 +133,7 @@ pub async fn replay(
     )
     .await
     .map_err(|e| older_than_snapshots(e, &start, &kept, end.saturating_sub(1), 0))?;
-    let state = workload.inspect().context("inspect")?;
+    let state = workload.inspect().await?.context("inspect")?;
     Ok(Replayed {
         end,
         start,
@@ -672,7 +673,7 @@ pub async fn skipped(settings: &Settings, id: &str, module: Option<&str>) -> Res
         let input = step
             .input?
             .with_context(|| format!("skipped offset {at} on {} is not an input", feed.stream()))?;
-        let outcome = match workload.step(input.as_input()) {
+        let outcome = match workload.step(input).await? {
             Ok(stepped) => Outcome::Runs {
                 outputs: input::produced(stepped).len(),
             },
@@ -748,14 +749,14 @@ async fn start<'a>(
     module: Option<&str>,
     before: u64,
     from_start: bool,
-) -> Result<(Workload, Start, Vec<u64>, Upgrades<'a>)> {
-    let runtime = Runtime::new().map_err(|e| anyhow!("{e}"))?;
+) -> Result<(Instance, Start, Vec<u64>, Upgrades<'a>)> {
+    let engine = Engine::new()?;
     // Another module runs every input, so the spec's upgrades do not apply.
-    let rt = &runtime;
+    let engine = &engine;
     let upgrades = |taken: Option<u64>| async move {
         match module {
-            Some(_) => Ok(Upgrades::none(rt)),
-            None => Upgrades::after(rt, felix, id, spec, taken).await,
+            Some(_) => Ok(Upgrades::none(engine)),
+            None => Upgrades::after(engine, felix, id, spec, taken).await,
         }
     };
     // The module that runs from the state at `taken`: the one that wrote
@@ -766,8 +767,8 @@ async fn start<'a>(
             Some(module) => candidate(felix, module).await?,
             None => (recorded.clone(), module_bytes(felix, &recorded).await?),
         };
-        let mut workload = rt.load(&bytes, spec.limits).map_err(|e| anyhow!("{e}"))?;
-        workload.set_effects(spec.effects.clone());
+        let bytes = Bytes::from(bytes);
+        let workload = engine.load(bytes.clone(), spec.runs_under()).await?;
         Ok::<_, anyhow::Error>((workload, hash, bytes, recorded))
     };
     if from_start {
@@ -856,15 +857,14 @@ pub(crate) async fn restore(
     felix: &Felix,
     stream: &str,
     snapshot: &Snapshot,
-    workload: &mut Workload,
+    workload: &mut Instance,
     swapped: bool,
 ) -> Result<SnapshotHeader> {
     let header = snapshot.taken().header;
     let chunks = snapshots::chunks(felix, stream, snapshot)
         .await
         .map_err(snapshots::ReadError::into_anyhow)?;
-    let chunks: Vec<&[u8]> = chunks.iter().map(|c| c.as_ref()).collect();
-    workload.restore(&chunks).map_err(|e| {
+    workload.restore(chunks, header.outstanding).await?.map_err(|e| {
         let offset = header.input_offset;
         if swapped {
             anyhow!("snapshot not readable by the new module: restoring the snapshot of input {offset} failed: {e}")
@@ -872,7 +872,6 @@ pub(crate) async fn restore(
             anyhow!(e).context(format!("restore the snapshot of input {offset}"))
         }
     })?;
-    workload.set_outstanding(header.outstanding);
     Ok(header)
 }
 
@@ -929,7 +928,7 @@ impl std::fmt::Display for StepFailed {
 
 async fn run_inputs<T>(
     feed: &mut Feed<'_>,
-    (workload, upgrades): (&mut Workload, &mut Upgrades<'_>),
+    (workload, upgrades): (&mut Instance, &mut Upgrades<'_>),
     skips: &BTreeSet<u64>,
     limits: &[(u64, RunsUnder)],
     from: u64,
@@ -953,7 +952,7 @@ async fn run_inputs<T>(
 /// skipped input.
 async fn run_admitted<T>(
     feed: &mut Feed<'_>,
-    (workload, upgrades): (&mut Workload, &mut Upgrades<'_>),
+    (workload, upgrades): (&mut Instance, &mut Upgrades<'_>),
     skips: &BTreeSet<u64>,
     limits: &[(u64, RunsUnder)],
     (from, end): (u64, u64),
@@ -970,7 +969,7 @@ async fn run_admitted<T>(
                 continue;
             }
             while let Some((_, applied)) = limits.next_if(|(at, _)| *at <= step.at) {
-                workload.run_under(applied);
+                workload.run_under(applied.clone()).await?;
             }
             upgrades.reach(workload, step.at).await?;
             let Some(input) = step.input? else {
@@ -982,7 +981,8 @@ async fn run_admitted<T>(
                 continue;
             }
             let stepped = workload
-                .step(input.as_input())
+                .step(input)
+                .await?
                 .with_context(|| StepFailed(step.at))?;
             let outputs = input::produced(stepped);
             if let Some(found) = each(step.at, &outputs) {
