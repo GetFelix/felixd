@@ -1,0 +1,23 @@
+# libFuzzer targets, outside the workspace: cargo-fuzz builds them with a
+# nightly toolchain and sanitizer flags the workspace does not use.
+[package]
+name = "felixd-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+felixd-core = { path = "../crates/core" }
+libfuzzer-sys = "=0.4.13"
+
+[[bin]]
+name = "worker_frames"
+path = "fuzz_targets/worker_frames.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
