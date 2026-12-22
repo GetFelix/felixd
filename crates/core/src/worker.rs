@@ -157,7 +157,7 @@ impl Kind {
             Kind::RestoreChunk | Kind::Chunk => MAX_CHUNK_BYTES,
             Kind::Step => MAX_INPUT_BYTES + MAX_TEXT_BYTES + SLACK,
             Kind::Snapshot | Kind::NextChunk | Kind::Inspect | Kind::Drop => 8,
-            Kind::TooMuchOutput => 8,
+            Kind::TooMuchOutput => 24,
             Kind::Instantiated | Kind::ChunksDone | Kind::Done => 0,
             Kind::NotLoaded | Kind::Failed | Kind::Inspected => MAX_TEXT_BYTES + SLACK,
             Kind::Stepped => MAX_WRITE_BYTES + SLACK,
@@ -379,9 +379,13 @@ pub enum Answer {
     Instantiated,
     NotLoaded(LoadError),
     Stepped(StepAnswer),
-    /// The step's records would take `bytes`, more than one write holds.
+    /// The step's records would take `bytes`, more than one write holds. The
+    /// step ran: its fuel and the outstanding count after it come with it,
+    /// for a caller that drops the outputs, as a rebuild does.
     TooMuchOutput {
         bytes: u64,
+        step_fuel: u64,
+        outstanding: u64,
     },
     Failed(WorkloadError),
     Chunk(Vec<u8>),
@@ -498,7 +502,15 @@ pub fn encode_answer(call: u64, answer: &Answer) -> Result<Vec<u8>, FrameError> 
         Answer::Instantiated | Answer::ChunksDone | Answer::Done => {}
         Answer::NotLoaded(error) => w.load_error(error),
         Answer::Stepped(step) => w.step_answer(step)?,
-        Answer::TooMuchOutput { bytes } => w.u64(*bytes),
+        Answer::TooMuchOutput {
+            bytes,
+            step_fuel,
+            outstanding,
+        } => {
+            w.u64(*bytes);
+            w.u64(*step_fuel);
+            w.u64(*outstanding);
+        }
         Answer::Failed(WorkloadError::Failed(failure)) => {
             w.u8(0);
             w.u8(failure_kind_byte(failure.kind));
@@ -611,7 +623,11 @@ pub fn decode_answer(header: &Header, body: Vec<u8>) -> Result<Answer, FrameErro
                 Kind::Done => Answer::Done,
                 Kind::NotLoaded => Answer::NotLoaded(get_load_error(&mut r)?),
                 Kind::Stepped => Answer::Stepped(get_step_answer(&mut r)?),
-                Kind::TooMuchOutput => Answer::TooMuchOutput { bytes: r.u64()? },
+                Kind::TooMuchOutput => Answer::TooMuchOutput {
+                    bytes: r.u64()?,
+                    step_fuel: r.u64()?,
+                    outstanding: r.u64()?,
+                },
                 Kind::Failed => Answer::Failed(match r.u8()? {
                     0 => {
                         let kind = failure_kind(r.u8()?)?;
@@ -687,7 +703,7 @@ pub fn check_answer(call: Kind, answer: &Answer) -> Result<(), FrameError> {
         Answer::Failed(WorkloadError::SnapshotOutOfFuel) if call != Kind::Snapshot => Err(invalid(
             format!("a {call:?} call cannot run out of snapshot fuel"),
         )),
-        Answer::TooMuchOutput { bytes } if *bytes <= MAX_WRITE_BYTES as u64 => Err(invalid(
+        Answer::TooMuchOutput { bytes, .. } if *bytes <= MAX_WRITE_BYTES as u64 => Err(invalid(
             format!("a step's {bytes} bytes of records are said not to fit in one write"),
         )),
         _ => Ok(()),

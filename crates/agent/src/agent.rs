@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
@@ -146,6 +146,19 @@ pub struct AgentConfig {
     /// The labels an operator gives this node, such as its failure domain
     /// (#100). The node adds its instruction set as `arch`.
     pub labels: Labels,
+    /// Where Wasm runs (#379).
+    pub workers: Workers,
+}
+
+/// Where a node runs Wasm (#379).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workers {
+    /// In the agent's process.
+    #[default]
+    Off,
+    /// In a worker process that holds no credentials: the `felixd` binary
+    /// the agent runs, as `felixd worker`. Not sandboxed yet.
+    On,
 }
 
 /// Admission's credential on a node that holds it: what admission's
@@ -614,7 +627,15 @@ pub async fn run(
         felix,
         gate: Gate::default(),
         projector,
-        modules: Modules::new(Engine::new()?),
+        modules: Modules::new(match config.workers {
+            Workers::Off => Engine::new()?,
+            Workers::On => {
+                let exe = std::env::current_exe().context("finding this binary to run workers")?;
+                let engine = Engine::in_worker(&exe).await?;
+                tracing::info!("workloads run in a worker process, unsandboxed");
+                engine
+            }
+        }),
         node_id: config.node_id,
         timing: config.lease,
         max_workloads: config.placement.max_workloads,
@@ -2796,8 +2817,8 @@ async fn record_divergence(
     // Compiled already, since the workload ran. An empty name is a module the
     // node can no longer read, which the record still describes.
     let contract = match node.modules.compiled(&node.felix, &spec.module).await {
-        Ok(compiled) => compiled.contract(),
-        Err(_) => "",
+        Ok(compiled) => compiled.contract().to_owned(),
+        Err(_) => String::new(),
     };
     let abi = Abi {
         contract: contract.as_bytes(),

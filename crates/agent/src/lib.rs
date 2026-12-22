@@ -53,6 +53,7 @@ pub mod replay;
 pub mod settings;
 pub mod submit;
 pub mod tls;
+pub mod worker;
 
 mod engine;
 mod faults;

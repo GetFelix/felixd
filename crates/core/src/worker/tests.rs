@@ -180,6 +180,8 @@ fn answers() -> Vec<Answer> {
         }),
         Answer::TooMuchOutput {
             bytes: MAX_WRITE_BYTES as u64 + 1,
+            step_fuel: 5,
+            outstanding: 1,
         },
         Answer::Failed(WorkloadError::Failed(Failure {
             kind: FailureKind::StackOverflow,
@@ -419,7 +421,11 @@ fn only_a_snapshot_runs_out_of_snapshot_fuel() {
 
 #[test]
 fn too_much_output_must_be_too_much() {
-    let at = |bytes| Answer::TooMuchOutput { bytes };
+    let at = |bytes| Answer::TooMuchOutput {
+        bytes,
+        step_fuel: 0,
+        outstanding: 0,
+    };
     assert!(check_answer(Kind::Step, &at(MAX_WRITE_BYTES as u64)).is_err());
     assert_eq!(
         check_answer(Kind::Step, &at(MAX_WRITE_BYTES as u64 + 1)),
@@ -689,7 +695,7 @@ fn bodies_are_decoded_strictly() {
     };
     // Bytes after the last field.
     assert!(refuse(Kind::Snapshot, &[0; 9]).is_err());
-    assert!(refuse(Kind::TooMuchOutput, &[0xff; 9]).is_err());
+    assert!(refuse(Kind::TooMuchOutput, &[0xff; 25]).is_err());
     // A field past the end.
     assert!(refuse(Kind::SetOutstanding, &[0; 15]).is_err());
     // A flag that is not 0 or 1, unknown sandbox bits, an unknown tag.

@@ -17,11 +17,11 @@ use felixd_core::snapshot::{self, Manifest, SnapshotHeader, Taken};
 use felixd_core::spec::{Upgrade, WorkloadSpec};
 use felixd_core::trim::{self, Deleted, Owned, Trim};
 use felixd_core::{MAX_WRITE_BYTES, names};
-use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, WorkloadError};
+use felixd_runtime::{Failure, FailureKind, LoadError, WorkloadError};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 
-use crate::engine::{Chunks, Engine, Instance};
+use crate::engine::{Chunks, Compiled, Engine, Instance, TooMuchOutput};
 use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
@@ -420,6 +420,14 @@ fn other_abi_at(spec: &WorkloadSpec, step: u64, own: &str) -> Option<OtherAbi> {
         abi: abi.to_owned(),
         own: own.to_owned(),
     })
+}
+
+/// A step whose records take `bytes`, more than one write holds: poison,
+/// since every node produces as much.
+fn too_much_output(offset: u64, bytes: u64) -> anyhow::Error {
+    poison(format!(
+        "input {offset} produced {bytes} bytes of output, more than the {MAX_WRITE_BYTES} one write may hold"
+    ))
 }
 
 /// How the step at `step` failed: a stack overflow is a [`HostTrap`], and
@@ -1317,11 +1325,13 @@ impl Steps<'_> {
             .into());
         }
         let started = self.metrics.is_some().then(Instant::now);
-        let stepped = self
-            .workload
-            .step(input)
-            .await?
-            .map_err(|error| step_failed(offset, error))?;
+        let stepped = match self.workload.step(input).await {
+            Err(error) if error.is::<TooMuchOutput>() => {
+                let bytes = error.downcast_ref::<TooMuchOutput>().map_or(0, |t| t.bytes);
+                return Err(too_much_output(offset, bytes));
+            }
+            stepped => stepped?.map_err(|error| step_failed(offset, error))?,
+        };
         if let (Some(m), Some(started)) = (&self.metrics, started) {
             m.step(started.elapsed());
         }
@@ -1343,9 +1353,7 @@ impl Steps<'_> {
         }
         let bytes: usize = batch.iter().map(Vec::len).sum();
         if bytes > MAX_WRITE_BYTES {
-            return Err(poison(format!(
-                "input {offset} produced {bytes} bytes of output, more than the {MAX_WRITE_BYTES} one write may hold"
-            )));
+            return Err(too_much_output(offset, bytes as u64));
         }
         let wrote = !batch.is_empty();
         self.log.append(batch).await?;

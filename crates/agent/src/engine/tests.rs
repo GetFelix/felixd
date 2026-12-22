@@ -73,7 +73,10 @@ async fn a_dropped_call_runs_to_its_end_and_takes_the_workload_with_it() {
             .is_err()
     );
     running.recv().unwrap();
-    assert!(instance.workload.is_none());
+    assert!(matches!(
+        instance.inner,
+        Inner::Local { workload: None, .. }
+    ));
     let error = instance.step(input(1)).await.unwrap_err();
     assert!(error.is::<CallLost>());
     assert!(instance.run_under(RunsUnder::default()).await.is_err());
@@ -154,4 +157,166 @@ async fn an_inline_call_stays_on_the_callers_thread() {
 async fn an_inline_panic_reaches_the_caller() {
     let mut instance = counter_on(Engine::inline().unwrap()).await;
     let _ = instance.call::<()>(|_| panic!("injected")).await;
+}
+
+/// A worker served on a thread of this process, over a socket pair, as
+/// `felixd worker` serves one over its stdin.
+async fn worker_engine() -> Engine {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    std::thread::spawn(move || crate::worker::serve(theirs));
+    Engine::on(Worker::connect(ours, None, 2).await.unwrap())
+}
+
+fn under(max_outstanding: Option<u32>) -> RunsUnder {
+    let mut under = RunsUnder::default();
+    under
+        .effects
+        .kinds
+        .insert("felixd:http/fetch@0.1.0".to_owned());
+    under.effects.max_outstanding = max_outstanding;
+    under
+}
+
+fn input_of(offset: u64, payload: &[u8]) -> StepInput {
+    StepInput::read(
+        "in",
+        offset,
+        1_000 * offset,
+        Some("tenant"),
+        &Bytes::copy_from_slice(payload),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// Everything a run of `inputs` shows: each step's result, fuel and
+/// outstanding count, then the snapshot's chunks and the rendering.
+async fn run(engine: &Engine, module: &str, under: RunsUnder, inputs: &[&[u8]]) -> Vec<String> {
+    let bytes = felixd_testkit::workload(module);
+    let mut instance = engine.load(bytes.into(), under).await.unwrap();
+    let mut seen = Vec::new();
+    for (offset, payload) in inputs.iter().enumerate() {
+        let stepped = instance.step(input_of(offset as u64, payload)).await;
+        seen.push(format!(
+            "{:?} fuel {} outstanding {}",
+            stepped.map_err(|e| e.to_string()),
+            instance.step_fuel(),
+            instance.outstanding()
+        ));
+    }
+    match instance.snapshot().await.unwrap() {
+        Ok(chunks) => seen.push(format!("{:?}", chunks.all().await.unwrap())),
+        Err(error) => seen.push(format!("snapshot: {error:?}")),
+    }
+    seen.push(format!("{:?}", instance.inspect().await.unwrap()));
+    seen
+}
+
+/// The same module stepped in process and in a worker gives the same
+/// outputs, rejections, failures, fuel, outstanding counts, snapshot bytes
+/// and renderings.
+#[tokio::test]
+async fn a_worker_runs_every_workload_as_this_process_does() {
+    let local = Engine::new().unwrap();
+    let remote = worker_engine().await;
+    let cases: Vec<(&str, RunsUnder, Vec<&[u8]>)> = vec![
+        (
+            "counter",
+            RunsUnder::default(),
+            vec![b"1", b"2", b"x", b"4"],
+        ),
+        (
+            "window",
+            RunsUnder::default(),
+            vec![b"1", b"2", b"3", b"4", b"5"],
+        ),
+        (
+            "faulty",
+            under(Some(1)),
+            vec![
+                b"split:abc",
+                b"reject:7",
+                b"named:audit:k:v",
+                b"meta",
+                b"publisher",
+                b"request",
+                b"request",
+                b"chunks:3",
+                b"touch:1",
+                b"x",
+            ],
+        ),
+        ("faulty", RunsUnder::default(), vec![b"x", b"poison", b"x"]),
+        ("faulty", RunsUnder::default(), vec![b"trap"]),
+        ("faulty", RunsUnder::default(), vec![b"recurse"]),
+        ("faulty", RunsUnder::default(), vec![b"named:Bad Name::v"]),
+        ("faulty", RunsUnder::default(), vec![b"big-chunk"]),
+    ];
+    for (module, under, inputs) in cases {
+        let here = run(&local, module, under.clone(), &inputs).await;
+        let there = run(&remote, module, under, &inputs).await;
+        assert_eq!(here, there, "{module} {inputs:?}");
+    }
+}
+
+/// A step whose records do not fit in one write is told apart in a worker,
+/// where the outputs are not sent; a rebuild drops outputs and carries on.
+#[tokio::test]
+async fn a_worker_reports_a_step_too_large_to_write() {
+    let remote = worker_engine().await;
+    let bytes = felixd_testkit::workload("faulty");
+    let mut instance = remote
+        .load(bytes.clone().into(), RunsUnder::default())
+        .await
+        .unwrap();
+    let error = instance.step(input_of(0, b"huge")).await.unwrap_err();
+    let too_much = error.downcast_ref::<TooMuchOutput>().unwrap();
+    assert!(too_much.bytes > felixd_core::MAX_WRITE_BYTES as u64);
+    let mut rebuilt = remote
+        .load(bytes.into(), RunsUnder::default())
+        .await
+        .unwrap();
+    let inputs = vec![(0, input_of(0, b"huge")), (1, input_of(1, b"x"))];
+    rebuilt.step_all(inputs).await.unwrap().unwrap();
+}
+
+/// A worker that answers what was never asked is lost with every call on
+/// it, and is never taken at its word.
+#[tokio::test]
+async fn a_worker_that_breaks_the_protocol_loses_its_calls() {
+    use std::io::{Read, Write};
+
+    use felixd_core::worker::{self, Answer, HEADER_BYTES, Header, Sandbox};
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    std::thread::spawn(move || {
+        let mut head = [0; HEADER_BYTES];
+        theirs.read_exact(&mut head).unwrap();
+        let header = Header::read(&head).unwrap();
+        let mut body = vec![0; header.body];
+        theirs.read_exact(&mut body).unwrap();
+        let ready = Answer::Ready {
+            abi: felixd_runtime::abi(),
+            build: crate::worker::build_id(),
+            sandbox: Sandbox::default(),
+        };
+        theirs
+            .write_all(&worker::encode_answer(header.call, &ready).unwrap())
+            .unwrap();
+        // Answers a call that was never sent.
+        theirs
+            .write_all(&worker::encode_answer(77, &Answer::Done).unwrap())
+            .unwrap();
+        // Keeps the channel open, so the loss is the answer's doing.
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    let worker = Worker::connect(ours, None, 1).await.unwrap();
+    let engine = Engine::on(worker);
+    let error = engine
+        .compile(felixd_testkit::workload("counter").into())
+        .await
+        .err()
+        .unwrap();
+    assert!(error.is::<CallLost>(), "{error:#}");
+    assert!(error.to_string().contains("not in flight"), "{error:#}");
 }
