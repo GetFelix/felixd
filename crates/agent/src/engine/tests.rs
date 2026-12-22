@@ -96,6 +96,17 @@ async fn a_call_that_panics_is_lost_and_not_the_workload_failing() {
     assert!(error.is::<CallLost>());
 }
 
+/// Chunks come out one at a time, in order, and then no more.
+#[tokio::test]
+async fn a_snapshots_chunks_are_taken_one_at_a_time() {
+    let mut chunks = Chunks::from(vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
+    assert_eq!(chunks.next().await.unwrap(), Some(Bytes::from_static(b"a")));
+    assert_eq!(chunks.all().await.unwrap(), [Bytes::from_static(b"b")]);
+    let mut none = Chunks::default();
+    assert_eq!(none.next().await.unwrap(), None);
+    assert_eq!(none.next().await.unwrap(), None);
+}
+
 /// A run hands a snapshot on without copying the state: the chunks a render
 /// restores are the ones the snapshot write then uses.
 #[tokio::test]
@@ -103,7 +114,14 @@ async fn a_restore_leaves_the_callers_chunks_and_carries_the_outstanding_count()
     let mut instance = counter().await;
     let inputs = (0..3).map(|offset| (offset, input(offset))).collect();
     instance.step_all(inputs).await.unwrap().unwrap();
-    let chunks = instance.snapshot().await.unwrap().unwrap();
+    let chunks = instance
+        .snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .all()
+        .await
+        .unwrap();
     let mut fresh = counter().await;
     fresh.restore(chunks.clone(), 2).await.unwrap().unwrap();
     assert_eq!(fresh.outstanding(), 2);
@@ -111,7 +129,8 @@ async fn a_restore_leaves_the_callers_chunks_and_carries_the_outstanding_count()
         fresh.inspect().await.unwrap().unwrap(),
         instance.inspect().await.unwrap().unwrap()
     );
-    assert_eq!(fresh.snapshot().await.unwrap().unwrap(), chunks);
+    let again = fresh.snapshot().await.unwrap().unwrap();
+    assert_eq!(again.all().await.unwrap(), chunks);
     let mut fresh = counter().await;
     assert_eq!(
         fresh.restore_and_inspect(chunks).await.unwrap().unwrap(),
