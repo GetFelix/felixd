@@ -139,7 +139,7 @@ The agent's own flags, all optional:
 | `--metrics-max-workloads` | 100 | Workloads that get their own metric series |
 | `--admission-token-file` (`FELIXD_ADMISSION_TOKEN_FILE`) | the node's own token | Broker token of admission's credential, for a node that runs admission |
 | `--refresh-token-file` (`FELIXD_REFRESH_TOKEN_FILE`) | off | Refresh token for the node token. With it the agent [refreshes its own token](#refreshing-the-node-token) |
-| `--workers` (`FELIXD_WORKERS`) | `off` | `on` runs Wasm in a worker process, `felixd worker`, which the agent starts from its own binary with an empty environment and which holds no token, key or connection to Felix. It is not sandboxed yet, and one worker serves every workload on the node, so it is a step toward the [proposal](proposals/379-credential-free-workers.md), not its isolation |
+| `--workers` (`FELIXD_WORKERS`) | `off` | `on` runs Wasm in a worker process, `felixd worker`, which the agent starts from its own binary with an empty environment and which holds no token, key or connection to Felix. Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. Workers are not sandboxed yet, so this is a step toward the [proposal](proposals/379-credential-free-workers.md), not its isolation |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
 

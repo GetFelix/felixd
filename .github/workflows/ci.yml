@@ -60,6 +60,35 @@ jobs:
         if: failure()
         run: docker compose -f tests/felix/compose.yaml logs --no-color
 
+  # The integration suite again with every agent running Wasm in worker
+  # processes (#379), so `--workers on` stays as correct as the default.
+  integration-workers:
+    runs-on: ubuntu-latest
+    env:
+      FELIXD_REQUIRE_FELIX: "1"
+      FELIXD_WORKERS: "on"
+      FELIX_BROKERS: 127.0.0.1:5000
+      FELIX_AUTH_TENANT: dev
+      FELIX_AUTH_TOKEN_FILE: /tmp/felix/client.jwt
+      FELIX_CA_FILE: /tmp/felix/broker-cert.pem
+      FELIX_CONTROLPLANE_URL: http://127.0.0.1:8443
+      FELIX_CONTROLPLANE_TOKEN_FILE: /tmp/felix/controlplane.jwt
+      FELIXD_RESTRICTED_TOKEN_FILE: /tmp/felix/restricted-node.jwt
+      FELIXD_GRANTS_DIR: /tmp/felix
+      FELIXD_SECRETS_ADMISSION_TOKEN_FILE: /tmp/felix/admission-client.jwt
+      FELIXD_TEST_REFRESH_TOKEN_FILE: /tmp/felix/felixd-refresher-refresh.jwt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Start Felix
+        run: |
+          docker compose -f tests/felix/compose.yaml up -d --wait
+          tests/felix/credentials.sh /tmp/felix
+      - run: cargo test --workspace --test '*' --locked -- --test-threads=1
+      - name: Felix logs
+        if: failure()
+        run: docker compose -f tests/felix/compose.yaml logs --no-color
+
   # Three brokers and three-replica Quorum streams, so failover and Felix's
   # generation-start records are exercised.
   cluster:
@@ -324,6 +353,15 @@ jobs:
           name: cross-isa-components
           path: components
       - run: cargo run --locked -p felixd-runtime --example determinism -- digest components > digest-${{ matrix.arch }}.txt
+      # The same replay through a worker (#379) must give the same lines.
+      - run: |
+          set -euo pipefail
+          cargo run --locked -p felixd-runtime --example determinism -- digest-worker components > worker-${{ matrix.arch }}.txt
+          if ! diff -u digest-${{ matrix.arch }}.txt worker-${{ matrix.arch }}.txt > diff.txt; then
+            echo "::error::a worker replayed the inputs differently from this process"
+            head -n 60 diff.txt
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cross-isa-digest-${{ matrix.arch }}

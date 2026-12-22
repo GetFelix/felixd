@@ -159,12 +159,30 @@ async fn an_inline_panic_reaches_the_caller() {
     let _ = instance.call::<()>(|_| panic!("injected")).await;
 }
 
-/// A worker served on a thread of this process, over a socket pair, as
-/// `felixd worker` serves one over its stdin.
+/// A pool whose workers are served on threads of this process, over socket
+/// pairs, as `felixd worker` serves one over its stdin.
 async fn worker_engine() -> Engine {
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    std::thread::spawn(move || crate::worker::serve(theirs));
-    Engine::on(Worker::connect(ours, None, 2).await.unwrap())
+    Engine::pooled_by(Start::Thread)
+}
+
+fn key(owner: &str, module: &[u8]) -> Key {
+    Key {
+        principal: felixd_core::worker::Principal::Owner(owner.to_owned()),
+        module: felixd_core::module::hash(module),
+        kinds: Default::default(),
+        credentials: Default::default(),
+        inputs: vec!["in".to_owned()],
+    }
+}
+
+/// An instance of `bytes`, for owner `owner` when the engine has workers.
+async fn load_as(engine: &Engine, owner: &str, bytes: Vec<u8>, under: RunsUnder) -> Instance {
+    let compiled = engine
+        .compile_for(&key(owner, &bytes), bytes.into())
+        .await
+        .unwrap()
+        .unwrap();
+    engine.instantiate(&compiled, under).await.unwrap().unwrap()
 }
 
 fn under(max_outstanding: Option<u32>) -> RunsUnder {
@@ -193,7 +211,7 @@ fn input_of(offset: u64, payload: &[u8]) -> StepInput {
 /// outstanding count, then the snapshot's chunks and the rendering.
 async fn run(engine: &Engine, module: &str, under: RunsUnder, inputs: &[&[u8]]) -> Vec<String> {
     let bytes = felixd_testkit::workload(module);
-    let mut instance = engine.load(bytes.into(), under).await.unwrap();
+    let mut instance = load_as(engine, "tenant", bytes, under).await;
     let mut seen = Vec::new();
     for (offset, payload) in inputs.iter().enumerate() {
         let stepped = instance.step(input_of(offset as u64, payload)).await;
@@ -265,17 +283,11 @@ async fn a_worker_runs_every_workload_as_this_process_does() {
 async fn a_worker_reports_a_step_too_large_to_write() {
     let remote = worker_engine().await;
     let bytes = felixd_testkit::workload("faulty");
-    let mut instance = remote
-        .load(bytes.clone().into(), RunsUnder::default())
-        .await
-        .unwrap();
+    let mut instance = load_as(&remote, "tenant", bytes.clone(), RunsUnder::default()).await;
     let error = instance.step(input_of(0, b"huge")).await.unwrap_err();
     let too_much = error.downcast_ref::<TooMuchOutput>().unwrap();
     assert!(too_much.bytes > felixd_core::MAX_WRITE_BYTES as u64);
-    let mut rebuilt = remote
-        .load(bytes.into(), RunsUnder::default())
-        .await
-        .unwrap();
+    let mut rebuilt = load_as(&remote, "tenant", bytes, RunsUnder::default()).await;
     let inputs = vec![(0, input_of(0, b"huge")), (1, input_of(1, b"x"))];
     rebuilt.step_all(inputs).await.unwrap().unwrap();
 }
@@ -311,12 +323,73 @@ async fn a_worker_that_breaks_the_protocol_loses_its_calls() {
         std::thread::sleep(Duration::from_secs(5));
     });
     let worker = Worker::connect(ours, None, 1).await.unwrap();
-    let engine = Engine::on(worker);
-    let error = engine
-        .compile(felixd_testkit::workload("counter").into())
+    let error = worker
+        .call(felixd_core::worker::Call::Drop { instance: 1 })
         .await
-        .err()
-        .unwrap();
+        .unwrap_err();
     assert!(error.is::<CallLost>(), "{error:#}");
     assert!(error.to_string().contains("not in flight"), "{error:#}");
+}
+
+/// Workloads share a worker only when their keys are equal, and a key's
+/// worker stops once nothing holds it: no instance in it and no compiled
+/// module of it.
+#[tokio::test]
+async fn a_pool_runs_one_worker_per_key() {
+    // A dropped instance is dropped in its worker by a task of its own, which
+    // holds the worker until it has sent that.
+    async fn settles(engine: &Engine, workers: usize) {
+        for _ in 0..200 {
+            if engine.workers() == workers {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.workers(), workers);
+    }
+    let engine = worker_engine().await;
+    let bytes = felixd_testkit::workload("counter");
+    let a = load_as(&engine, "a", bytes.clone(), RunsUnder::default()).await;
+    let a2 = load_as(&engine, "a", bytes.clone(), RunsUnder::default()).await;
+    assert_eq!(engine.workers(), 1);
+    let b = load_as(&engine, "b", bytes.clone(), RunsUnder::default()).await;
+    assert_eq!(engine.workers(), 2);
+    drop(a);
+    settles(&engine, 2).await;
+    drop(a2);
+    settles(&engine, 1).await;
+    drop(b);
+    settles(&engine, 0).await;
+    // A compiled module alone keeps its worker, until it is dropped too.
+    let compiled = engine
+        .compile_for(&key("a", &bytes), bytes.clone().into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(engine.workers(), 1);
+    drop(compiled);
+    settles(&engine, 0).await;
+    // A module that does not load leaves no worker behind.
+    let refused = engine
+        .compile_for(&key("c", b"not wasm"), Bytes::from_static(b"not wasm"))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    settles(&engine, 0).await;
+}
+
+/// Two instances of one key in one worker keep their own state.
+#[tokio::test]
+async fn instances_in_one_worker_keep_their_own_state() {
+    let engine = worker_engine().await;
+    let bytes = felixd_testkit::workload("counter");
+    let mut a = load_as(&engine, "a", bytes.clone(), RunsUnder::default()).await;
+    let mut b = load_as(&engine, "a", bytes, RunsUnder::default()).await;
+    a.step(input_of(0, b"5")).await.unwrap().unwrap();
+    a.step(input_of(1, b"5")).await.unwrap().unwrap();
+    b.step(input_of(0, b"1")).await.unwrap().unwrap();
+    assert_ne!(
+        a.inspect().await.unwrap().unwrap(),
+        b.inspect().await.unwrap().unwrap()
+    );
 }

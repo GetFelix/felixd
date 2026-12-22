@@ -646,6 +646,46 @@ pub fn decode_answer(header: &Header, body: Vec<u8>) -> Result<Answer, FrameErro
     Ok(answer)
 }
 
+/// Whose authority a worker runs under: a spec's owner, or, for a workload
+/// with none, the workload itself. An owner and a workload id spelled alike
+/// are different variants, so no choice of names makes two keys equal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Principal {
+    Owner(String),
+    Unowned(String),
+}
+
+/// Which workloads share a worker process: those whose keys are equal in
+/// every field, compared field by field and never joined into a string. A
+/// module that escapes into its worker then reaches only copies of itself:
+/// the same owner, module, effect kinds, credential names and inputs, so
+/// nothing admission did not grant it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key {
+    pub principal: Principal,
+    /// The module's key, its sha256 in hex.
+    pub module: String,
+    pub kinds: BTreeSet<String>,
+    pub credentials: BTreeSet<String>,
+    pub inputs: Vec<String>,
+}
+
+impl Key {
+    /// The key of workload `id` running `module` under `spec`.
+    pub fn of(id: &str, spec: &crate::spec::WorkloadSpec, module: &str) -> Key {
+        Key {
+            principal: match &spec.owner {
+                Some(owner) => Principal::Owner(owner.clone()),
+                None => Principal::Unowned(id.to_owned()),
+            },
+            module: module.to_owned(),
+            kinds: spec.effects.kinds.clone(),
+            credentials: spec.effects.credentials.clone(),
+            inputs: spec.inputs.clone(),
+        }
+    }
+}
+
 /// The calls the agent has sent a worker and not had answered.
 #[derive(Clone, Debug, Default)]
 pub struct InFlight {

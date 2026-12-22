@@ -34,6 +34,7 @@ scrape_configs:
 |---|---|---|
 | `felixd_node_info{node,version}` | gauge | always 1 |
 | `felixd_node_draining` | gauge | 1 while the node is marked draining and claims nothing |
+| `felixd_workers` | gauge | worker processes the node runs Wasm in, one per owner, module, effects and inputs (#379); 0 with `--workers off` |
 | `felixd_node_degraded` | gauge | 1 while the node can't reach Felix: a call to Felix failed, or a read of its drain mark is still waiting, and no call was answered for two thirds of the lease TTL. The leases it holds are paused by then. Back to 0 at the next answer |
 | `felixd_node_degraded_total` | counter | times the node found it couldn't reach Felix |
 | `felixd_leases_held` | gauge | workloads the node holds the lease of and runs |

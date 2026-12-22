@@ -119,6 +119,8 @@ impl Worker {
         tracing::info!(?sandbox, threads, "a worker process is ready");
         let shared = Arc::new(Shared::default());
         tokio::spawn(read_answers(read, shared.clone()));
+        let running = RUNNING.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::metrics::workers(running as usize);
         Ok(Arc::new(Worker {
             writer: tokio::sync::Mutex::new(write),
             shared,
@@ -126,6 +128,11 @@ impl Worker {
             next_instance: AtomicU64::new(1),
             _child: child,
         }))
+    }
+
+    /// Whether the worker can take no more calls.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.shared.lock().lost.is_some()
     }
 
     /// A handle for a new instance.
@@ -212,9 +219,14 @@ impl Worker {
     }
 }
 
+/// The worker processes this node runs, for `felixd_workers`.
+static RUNNING: AtomicU64 = AtomicU64::new(0);
+
 impl Drop for Worker {
     fn drop(&mut self) {
         self.shared.lose("the worker was stopped".to_owned());
+        let running = RUNNING.fetch_sub(1, Ordering::Relaxed) - 1;
+        crate::metrics::workers(running as usize);
     }
 }
 

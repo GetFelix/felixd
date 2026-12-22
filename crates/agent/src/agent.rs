@@ -631,9 +631,8 @@ pub async fn run(
             Workers::Off => Engine::new()?,
             Workers::On => {
                 let exe = std::env::current_exe().context("finding this binary to run workers")?;
-                let engine = Engine::in_worker(&exe).await?;
-                tracing::info!("workloads run in a worker process, unsandboxed");
-                engine
+                tracing::info!("workloads run in worker processes, one per key, unsandboxed");
+                Engine::pooled(&exe)
             }
         }),
         node_id: config.node_id,
@@ -1605,7 +1604,8 @@ async fn before_claim(
         loop {
             let mut missing = None;
             for module in spec.modules() {
-                if let Err(error) = node.modules.compiled(&node.felix, module).await {
+                let key = felixd_core::worker::Key::of(id, spec, module);
+                if let Err(error) = node.modules.compiled(&node.felix, module, &key).await {
                     missing = Some(error);
                     break;
                 }
@@ -2816,7 +2816,8 @@ async fn record_divergence(
     let detail = reason.lines().next().unwrap_or_default();
     // Compiled already, since the workload ran. An empty name is a module the
     // node can no longer read, which the record still describes.
-    let contract = match node.modules.compiled(&node.felix, &spec.module).await {
+    let key = felixd_core::worker::Key::of(id, spec, &spec.module);
+    let contract = match node.modules.compiled(&node.felix, &spec.module, &key).await {
         Ok(compiled) => compiled.contract().to_owned(),
         Err(_) => String::new(),
     };

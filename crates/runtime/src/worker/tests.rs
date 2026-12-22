@@ -1,8 +1,8 @@
 use std::thread::JoinHandle;
 
+use crate::{Emit, Stepped};
 use felixd_core::spec::RunsUnder;
 use felixd_core::worker::{InFlight, Input, Kind};
-use felixd_runtime::{Emit, Stepped};
 
 use super::*;
 
@@ -24,11 +24,11 @@ impl Driver {
             serving: Some(serving),
         };
         let ready = driver.call(Call::Hello {
-            abi: felixd_runtime::abi(),
+            abi: crate::abi(),
             build: build_id(),
             threads: 2,
         });
-        worker::check_ready(&ready, &felixd_runtime::abi(), &build_id()).unwrap();
+        worker::check_ready(&ready, &crate::abi(), &build_id()).unwrap();
         driver
     }
 
@@ -144,7 +144,7 @@ fn a_worker_steps_snapshots_and_restores_as_the_runtime_does() {
     for offset in 0..3 {
         let i = input(offset, b"1");
         local
-            .step(felixd_runtime::Input {
+            .step(crate::Input {
                 stream: &i.stream,
                 incarnation: 0,
                 offset,

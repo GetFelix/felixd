@@ -1,4 +1,4 @@
-//! A worker process (#379): `felixd worker`. It runs Wasm for the agent that
+//! A worker process (#379): what `felixd worker` runs. It runs Wasm for the agent that
 //! started it and holds nothing else, no token, no key and no connection to
 //! Felix. Its one channel to the agent is its stdin, a connected Unix
 //! socket; the frames are [`felixd_core::worker`]'s. It exits when the agent
@@ -17,13 +17,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use crate::{Compiled, Input, Runtime, Workload};
 use anyhow::{Context, Result, bail};
 use felixd_core::MAX_WRITE_BYTES;
 use felixd_core::worker::{
     self, Answer, Call, FrameError, HEADER_BYTES, Header, MAX_TEXT_BYTES, Sandbox, StepAnswer,
 };
 use felixd_core::workload::{Failure, FailureKind, WorkloadError};
-use felixd_runtime::{Compiled, Input, Runtime, Workload};
 
 /// The stack each call thread gets: the size the agent gives the threads it
 /// runs workloads on, so a deep recursion overflows at the same depth in a
@@ -60,7 +60,7 @@ pub fn serve(channel: UnixStream) -> Result<()> {
         &writer,
         call,
         &Answer::Ready {
-            abi: felixd_runtime::abi(),
+            abi: crate::abi(),
             build: build_id(),
             sandbox: Sandbox::default(),
         },

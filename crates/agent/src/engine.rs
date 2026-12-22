@@ -15,15 +15,17 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bytes::Bytes;
-use felixd_core::worker::{Answer, Call, SnapshotPull, StepAnswer, StepCheck};
+use felixd_core::worker::{Answer, Call, Key, SnapshotPull, StepAnswer, StepCheck};
 use felixd_runtime::{LoadError, RunsUnder, Runtime, Stepped, Workload, WorkloadError};
 use tokio::sync::Semaphore;
 
 use crate::faults;
 use crate::input::StepInput;
 
+mod pool;
 mod remote;
 
+pub(crate) use pool::{Pool, Start};
 pub(crate) use remote::Worker;
 
 /// Compiles modules and makes instances of them. Clones share the limits on
@@ -41,8 +43,9 @@ enum Backend {
         /// `None` runs everything on the caller's thread.
         permits: Option<Arc<Permits>>,
     },
-    /// Wasm runs in a worker process that holds no credentials (#379).
-    Worker(Arc<Worker>),
+    /// Wasm runs in worker processes that hold no credentials, one per key
+    /// (#379).
+    Pool(Arc<Pool>),
 }
 
 /// One compile and one call per core at a time.
@@ -56,6 +59,7 @@ struct Permits {
 pub(crate) enum Compiled {
     Local(felixd_runtime::Compiled),
     Worker {
+        worker: Arc<Worker>,
         /// The module's key, its sha256 in hex.
         module: String,
         contract: String,
@@ -121,17 +125,48 @@ impl Engine {
         })
     }
 
-    /// An engine whose Wasm runs in one worker process, `exe worker`, with a
-    /// call thread per core.
-    pub(crate) async fn in_worker(exe: &Path) -> Result<Engine> {
+    /// An engine whose Wasm runs in worker processes, `exe worker`, one per
+    /// key, each with a call thread per core.
+    pub(crate) fn pooled(exe: &Path) -> Engine {
         let threads = u16::try_from(cores()).unwrap_or(u16::MAX);
-        Ok(Engine::on(Worker::start(exe, threads).await?))
+        Engine {
+            backend: Backend::Pool(Pool::new(Start::Exe(exe.to_owned()), threads, cores())),
+        }
     }
 
-    /// An engine whose Wasm runs in `worker`.
-    pub(crate) fn on(worker: Arc<Worker>) -> Engine {
+    /// Whether modules are compiled per key, in each key's worker, so a
+    /// node keeps no compiled modules of its own.
+    pub(crate) fn per_key(&self) -> bool {
+        matches!(self.backend, Backend::Pool(_))
+    }
+
+    /// An engine whose workers `start` starts.
+    #[cfg(test)]
+    pub(crate) fn pooled_by(start: Start) -> Engine {
         Engine {
-            backend: Backend::Worker(worker),
+            backend: Backend::Pool(Pool::new(start, 2, 2)),
+        }
+    }
+
+    /// The worker processes running now.
+    #[cfg(test)]
+    pub(crate) fn workers(&self) -> usize {
+        match &self.backend {
+            Backend::Local { .. } => 0,
+            Backend::Pool(pool) => pool.workers(),
+        }
+    }
+
+    /// `bytes` compiled for a workload of key `key`: in the key's worker for
+    /// a pool, and as [`Engine::compile`] does otherwise.
+    pub(crate) async fn compile_for(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+    ) -> Result<Result<Compiled, LoadError>> {
+        match &self.backend {
+            Backend::Pool(pool) => pool.compile(key, bytes).await,
+            Backend::Local { .. } => self.compile(bytes).await,
         }
     }
 
@@ -155,22 +190,7 @@ impl Engine {
                 .map_err(|e| CallLost(e.to_string()))?
                 .map(Compiled::Local))
             }
-            Backend::Worker(worker) => {
-                let module = felixd_core::module::hash(&bytes);
-                let answer = worker
-                    .call(Call::Compile {
-                        module: module.clone(),
-                        bytes: bytes.to_vec(),
-                    })
-                    .await?;
-                Ok(match answer {
-                    Answer::Compiled { contract } => Ok(Compiled::Worker { module, contract }),
-                    Answer::NotLoaded(error) => Err(error),
-                    other => {
-                        return Err(worker.broke(format!("{:?} answers a compile", other.kind())));
-                    }
-                })
-            }
+            Backend::Pool(_) => anyhow::bail!("a pool compiles a module for a key"),
         }
     }
 
@@ -193,7 +213,7 @@ impl Engine {
                         },
                     }
                 })),
-            (Backend::Worker(worker), Compiled::Worker { module, .. }) => {
+            (Backend::Pool(_), Compiled::Worker { worker, module, .. }) => {
                 let id = worker.instance_id();
                 let answer = worker
                     .call(Call::Instantiate {

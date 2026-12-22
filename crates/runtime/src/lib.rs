@@ -9,6 +9,7 @@
 mod bindings;
 mod limiter;
 mod runtime;
+pub mod worker;
 mod workload;
 
 pub use felixd_core::response::{Outcome, Response};

@@ -53,7 +53,9 @@ pub mod replay;
 pub mod settings;
 pub mod submit;
 pub mod tls;
-pub mod worker;
+
+/// What `felixd worker` runs: [`felixd_runtime::worker`].
+pub use felixd_runtime::worker;
 
 mod engine;
 mod faults;
