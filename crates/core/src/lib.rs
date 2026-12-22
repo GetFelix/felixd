@@ -22,6 +22,9 @@
 //! - [`status`]: what `felixd ps` says about a workload, from its records.
 //! - [`trim`]: where history may be trimmed, by the last snapshots kept.
 //! - [`readers`]: how far a stream several workloads read may be deleted.
+//! - [`workload`]: what a step produces, and why a workload or a module
+//!   fails.
+//! - [`worker`]: the frames between the agent and a worker process.
 
 pub mod admission;
 pub mod check;
@@ -47,6 +50,8 @@ pub mod spec;
 pub mod status;
 pub mod trim;
 pub mod whatif;
+pub mod worker;
+pub mod workload;
 
 mod codec;
 
