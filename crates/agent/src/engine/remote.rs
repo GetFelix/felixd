@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use felixd_core::worker::{self, Answer, Call, HEADER_BYTES, Header, InFlight, Kind, SnapshotPull};
+use felixd_core::worker::{
+    self, Answer, Call, HEADER_BYTES, Header, InFlight, Kind, Sandbox, SnapshotPull,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -58,6 +60,8 @@ pub(crate) struct Worker {
     solo: AtomicUsize,
     /// Held across a call while any instance runs alone.
     one: tokio::sync::Mutex<()>,
+    /// What the worker said it applied of its sandbox.
+    sandbox: Sandbox,
 }
 
 /// What a pool keeps of a worker it no longer holds: whether it failed, and
@@ -249,7 +253,13 @@ impl Worker {
             threads,
             solo: AtomicUsize::new(0),
             one: tokio::sync::Mutex::new(()),
+            sandbox,
         }))
+    }
+
+    /// What the worker said it applied of its sandbox.
+    pub(crate) fn sandbox(&self) -> Sandbox {
+        self.sandbox
     }
 
     /// Whether the worker can take no more calls.

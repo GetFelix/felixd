@@ -67,6 +67,9 @@ pub(crate) struct Pool {
     start: Start,
     threads: u16,
     ns_per_fuel: u64,
+    /// Whether a worker must say it applied its whole sandbox
+    /// (`--workers required`).
+    required: bool,
     slots: Mutex<HashMap<Key, Arc<Slot>>>,
     /// Compiles on the node at once, one per core. A key compiles one
     /// module, once, so one owner's many modules wait their turn like
@@ -92,11 +95,17 @@ struct Started {
 }
 
 impl Pool {
-    pub(crate) fn new(start: Start, threads: u16, cores: usize, ns_per_fuel: u64) -> Arc<Pool> {
+    pub(crate) fn new(
+        start: Start,
+        threads: u16,
+        cores: usize,
+        (ns_per_fuel, required): (u64, bool),
+    ) -> Arc<Pool> {
         Arc::new(Pool {
             start,
             threads,
             ns_per_fuel,
+            required,
             slots: Mutex::new(HashMap::new()),
             compiles: Semaphore::new(cores),
         })
@@ -107,6 +116,20 @@ impl Pool {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.retain(|k, slot| k == key || Arc::strong_count(slot) > 1 || live(slot));
         slots.entry(key.clone()).or_default().clone()
+    }
+
+    /// Starts a worker, refused when the pool requires the whole sandbox
+    /// and the worker lacks part of it.
+    pub(crate) async fn worker(&self) -> Result<Arc<Worker>> {
+        let worker = self.start.worker(self.threads, self.ns_per_fuel).await?;
+        let missing = worker.sandbox().missing();
+        if self.required && !missing.is_empty() {
+            anyhow::bail!(
+                "the worker did not apply {} of its sandbox, which --workers required needs",
+                missing.join(", ")
+            );
+        }
+        Ok(worker)
     }
 
     /// The workers running now, one per key.
@@ -154,7 +177,7 @@ impl Pool {
             tokio::time::sleep(wait).await;
         }
         let _permit = self.compiles.acquire().await?;
-        let worker = self.start.worker(self.threads, self.ns_per_fuel).await?;
+        let worker = self.worker().await?;
         started.last = Some(worker.watch());
         let answer = worker
             .compile(Call::Compile {
