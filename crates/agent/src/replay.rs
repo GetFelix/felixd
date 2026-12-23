@@ -570,6 +570,7 @@ pub async fn what_if(
     };
     let mut feed = Feed::new(&felix, id, &spec);
     let input_tail = felix.tail(feed.stream()).await?;
+    let to_given = to.is_some();
     let end = end_of(&felix, feed.stream(), to, input_tail).await?;
     let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
     let (mut workload, start, kept, mut upgrades) =
@@ -582,6 +583,7 @@ pub async fn what_if(
         first..end,
     )
     .map_err(|e| anyhow!("{} holds a record that does not decode: {e}", spec.output))?;
+    let asked = end;
     let end = end.min(recorded.end());
     let tracker = std::cell::RefCell::new(Tracker::new(&recorded, from, first));
     run_admitted(
@@ -598,7 +600,19 @@ pub async fn what_if(
     )
     .await
     .map_err(|e| older_than_snapshots(e, &start, &kept, from, 1))?;
-    Ok((tracker.into_inner().finish(end.max(from)), start))
+    let mut report = tracker.into_inner().finish(end.max(from));
+    // A report of no differences over no inputs would read as a pass.
+    if report.inputs == 0 {
+        bail!(
+            "compared no input: {} records no decision of an input from {from} below {}",
+            spec.output,
+            asked.max(from)
+        );
+    }
+    if to_given && end < asked {
+        report.asked_end = Some(asked);
+    }
+    Ok((report, start))
 }
 
 /// What a skipped input does when it is run again ([`skipped`]).

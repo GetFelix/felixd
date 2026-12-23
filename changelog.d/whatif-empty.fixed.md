@@ -1,0 +1,1 @@
+- `felixd replay --what-if` exits with an error when it compared no input, such as with `--from` past the last recorded decision, instead of reporting every decision as recorded. When `--to` asks for inputs past the last recorded decision, the report says the comparison stopped there, and the JSON has `asked_end`.
