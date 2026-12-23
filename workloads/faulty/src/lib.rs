@@ -27,6 +27,8 @@
 //!   chunk, so a snapshot has `n` chunks.
 //! - `touch:<i>`: adds one to counter `i`, changing only its chunk, and
 //!   outputs the counter's new value in decimal.
+//! - `wide:<n>`: as `chunks:<n>`, with each chunk padded to 3 MiB, so a
+//!   snapshot of three or more chunks takes several writes.
 //! - `big-chunk`: outputs nothing, and every later snapshot has one chunk
 //!   larger than the host allows.
 //!
@@ -50,8 +52,12 @@ use exports::felixd::workload::step::{
 thread_local! {
     static TRAP_SNAPSHOT: Cell<bool> = const { Cell::new(false) };
     static BIG_CHUNK: Cell<bool> = const { Cell::new(false) };
+    static WIDE: Cell<bool> = const { Cell::new(false) };
     static COUNTERS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
+
+/// The size of a chunk after `wide`.
+const WIDE_BYTES: usize = 3 << 20;
 
 struct Faulty;
 
@@ -184,6 +190,10 @@ impl step::Guest for Faulty {
                     let body = parts.next().unwrap_or_default();
                     let key = (!key.is_empty()).then(|| key.to_vec());
                     vec![named(&name, key, body.to_vec())]
+                } else if let Some(n) = payload.strip_prefix(b"wide:") {
+                    WIDE.set(true);
+                    COUNTERS.with_borrow_mut(|c| c.resize(number(n) as usize, 0));
+                    Vec::new()
                 } else if let Some(n) = payload.strip_prefix(b"chunks:") {
                     COUNTERS.with_borrow_mut(|c| c.resize(number(n) as usize, 0));
                     Vec::new()
@@ -219,6 +229,9 @@ impl state::Guest for Faulty {
         let counter = COUNTERS.with_borrow(|c| c[index as usize]);
         let mut chunk = index.to_be_bytes().to_vec();
         chunk.extend(counter.to_be_bytes());
+        if WIDE.get() {
+            chunk.resize(WIDE_BYTES, index as u8);
+        }
         chunk
     }
 
@@ -227,7 +240,10 @@ impl state::Guest for Faulty {
     }
 
     fn restore_chunk(index: u32, chunk: Vec<u8>) {
-        let bytes: [u8; 8] = chunk.try_into().expect("a chunk is eight bytes");
+        WIDE.set(chunk.len() == WIDE_BYTES);
+        let bytes: [u8; 8] = chunk[..8]
+            .try_into()
+            .expect("a chunk is eight bytes or more");
         assert_eq!(
             bytes[..4],
             index.to_be_bytes(),
