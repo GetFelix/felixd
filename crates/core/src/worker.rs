@@ -739,6 +739,11 @@ pub fn check_stepped(answer: &StepAnswer, check: StepCheck<'_>) -> Result<u64, F
             answer.step_fuel, limits.fuel_per_call
         )));
     }
+    if record_bytes(&answer.stepped) > MAX_WRITE_BYTES as u64 {
+        return Err(invalid(format!(
+            "the step's records take more than the {MAX_WRITE_BYTES} bytes of one write"
+        )));
+    }
     let effects = &check.under.effects;
     let mut outstanding = if check.answers_outstanding {
         check.outstanding.saturating_sub(1)
@@ -799,34 +804,44 @@ pub fn check_stepped(answer: &StepAnswer, check: StepCheck<'_>) -> Result<u64, F
     Ok(outstanding)
 }
 
+/// The most names a refused module's error carries: its imports, or its
+/// exports when none is a workload's. Each name costs more decoded than in
+/// a frame, so a list is bounded on its own; the runtime cuts a longer one
+/// here, in process too.
+pub const MAX_NAMES: usize = 1024;
+
 /// The bytes a step's records take on the output stream: what the agent
 /// compares with [`MAX_WRITE_BYTES`] before it writes them. A worker sends
 /// [`Answer::TooMuchOutput`] instead of a step whose records are over it.
 pub fn record_bytes(stepped: &Stepped) -> u64 {
+    // The fixed fields of a rejection: version, kind, epoch, input offset,
+    // index and code.
+    const REJECTION: u64 = 1 + 1 + 8 + 8 + 4 + 4;
+    match stepped {
+        Stepped::Outputs(outputs) => outputs.iter().map(emit_bytes).sum(),
+        Stepped::Rejected { detail, .. } => REJECTION + detail.len() as u64,
+    }
+}
+
+/// The bytes one output or request takes as a record on the output stream.
+fn emit_bytes(emit: &Emit) -> u64 {
     // The fixed fields of a record: version, kind, epoch, input offset and
     // index, and the length bytes each kind adds.
     const OUTPUT: u64 = 1 + 1 + 8 + 8 + 4 + 1 + 1;
     const REQUEST: u64 = 1 + 1 + 8 + 8 + 4 + 1 + 1;
-    const REJECTION: u64 = 1 + 1 + 8 + 8 + 4 + 4;
-    match stepped {
-        Stepped::Outputs(outputs) => outputs
-            .iter()
-            .map(|output| match output {
-                Emit::Record(o) => {
-                    OUTPUT
-                        + o.name.len() as u64
-                        + o.key.as_ref().map_or(0, |k| 4 + k.len() as u64)
-                        + o.payload.len() as u64
-                }
-                Emit::Request(r) => {
-                    REQUEST
-                        + r.kind.len() as u64
-                        + r.credential.as_ref().map_or(0, |c| c.len() as u64)
-                        + r.body.len() as u64
-                }
-            })
-            .sum(),
-        Stepped::Rejected { detail, .. } => REJECTION + detail.len() as u64,
+    match emit {
+        Emit::Record(o) => {
+            OUTPUT
+                + o.name.len() as u64
+                + o.key.as_ref().map_or(0, |k| 4 + k.len() as u64)
+                + o.payload.len() as u64
+        }
+        Emit::Request(r) => {
+            REQUEST
+                + r.kind.len() as u64
+                + r.credential.as_ref().map_or(0, |c| c.len() as u64)
+                + r.body.len() as u64
+        }
     }
 }
 
@@ -1057,10 +1072,22 @@ fn get_step_answer(r: &mut Reader<'_>) -> Result<StepAnswer, FrameError> {
     let stepped = match tag {
         0 => {
             let count = r.u32()?;
-            // Not allocated from the count, which the worker chose.
+            // Not allocated from the count, which the worker chose. A step
+            // whose records would take more than one write is answered with
+            // TooMuchOutput, so a frame that holds one is refused as soon as
+            // its records pass that: an output costs more decoded than in a
+            // frame, and this bounds what a frame can make the agent hold.
             let mut outputs = Vec::new();
+            let mut bytes = 0u64;
             for _ in 0..count {
-                outputs.push(get_emit(r)?);
+                let emit = get_emit(r)?;
+                bytes += emit_bytes(&emit);
+                if bytes > MAX_WRITE_BYTES as u64 {
+                    return Err(invalid(format!(
+                        "the step's records take more than the {MAX_WRITE_BYTES} bytes of one write"
+                    )));
+                }
+                outputs.push(emit);
             }
             Stepped::Outputs(outputs)
         }
@@ -1133,6 +1160,11 @@ fn get_emit(r: &mut Reader<'_>) -> Result<Emit, FrameError> {
 
 fn get_strings(r: &mut Reader<'_>) -> Result<Vec<String>, FrameError> {
     let count = r.u32()?;
+    if count as usize > MAX_NAMES {
+        return Err(invalid(format!(
+            "a list of {count} names, more than {MAX_NAMES}"
+        )));
+    }
     let mut strings = Vec::new();
     for _ in 0..count {
         let len = r.u32()? as usize;
@@ -1344,6 +1376,7 @@ impl Writer {
     }
 
     fn strings(&mut self, strings: &[String]) {
+        let strings = &strings[..strings.len().min(MAX_NAMES)];
         self.u32(strings.len() as u32);
         for s in strings {
             self.u32(s.len() as u32);
