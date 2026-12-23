@@ -211,6 +211,10 @@ pub struct WhatIf {
     pub unanswered: Vec<OutputHeader>,
     /// Recorded responses the module did not step, from `from` on.
     pub withheld: Vec<Withheld>,
+    /// The end `--to` asked for, when the recorded decisions end before it
+    /// and the comparison stops at `end` instead: past the last recorded
+    /// output there is nothing to compare a new decision with.
+    pub asked_end: Option<u64>,
 }
 
 impl WhatIf {
@@ -501,6 +505,7 @@ impl WhatIf {
         json!({
             "from": self.from,
             "end": self.end,
+            "asked_end": self.asked_end,
             "inputs": self.inputs,
             "changed_inputs": self.changed.len(),
             "changed": total.changed,
