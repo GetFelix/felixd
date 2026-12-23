@@ -1,0 +1,1 @@
+`felixd-driver`, a crate for driver processes such as NineLives' VM driver: claims on a resource or a host, fenced by an epoch per key, with renewal, in-doubt and lost states, and raising the counter to a floor a target reports (ninelives#264).
