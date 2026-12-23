@@ -27,6 +27,25 @@ It depends on no other felixd crate. `felixd-runtime` takes its `Limits` from it
 | `status` | What `felixd ps` says about a workload: its state from the spec, lease and last output record (stopped, failed, needs operator, degraded, running, claiming or waiting), the divergence a failure followed, and its next step |
 | `check` | What is wrong with an output stream, measured against a replay, and with a merge log, measured against its inputs |
 
+## Using it from another project
+
+Other projects read felixd's records with this crate rather than carrying their own decoders: it
+does no I/O and depends on no other felixd crate, no async runtime and no Felix client. It is not on
+crates.io; depend on it from git at a felixd release tag, which pins the record formats that
+release writes and reads:
+
+```toml
+# The tag of the felixd release whose records you read; releases before the
+# one with this section pin exact versions and may not resolve elsewhere.
+felixd-core = { git = "https://github.com/GetFelix/felixd", tag = "<felixd release tag>" }
+```
+
+Its own dependencies are version ranges, so it resolves with the other project's lock file;
+felixd's lock file pins them exactly. `scripts/check-core-alone.sh`, run in CI, builds it that way
+from a fresh lock file and fails if it pulls in the agent, the runtime, tokio, wasmtime or
+felix-client. The Rust API is not stable between releases; the formats change only as
+[Record levels](../../docs/records.md#record-levels) say.
+
 Guarantees worth knowing:
 
 - Binary records start with a version byte, and integers are big endian. A reader refuses a
