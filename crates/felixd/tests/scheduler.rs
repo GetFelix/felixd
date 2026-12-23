@@ -1510,24 +1510,32 @@ async fn a_node_that_claims_system_workloads_holds_them_and_never_a_user_workloa
     assert!(ok, "felixd replay --diff: {diffed}");
 
     // With the scheduler stopped, first claim wins, and core still passes.
-    // Admission runs, so the stop goes through it.
+    // A system workload's spec is the operator's to write, around
+    // admission: the record, then the cache value naming it.
     let mut stopped = t.spec_of(names::SCHEDULER).await;
     stopped.state = WorkloadState::Stopped;
     stopped.record = None;
-    let submitted = felixd_agent::admission::request(
-        &t.felix,
-        names::SCHEDULER,
-        felixd_testkit::workload("scheduler"),
-        stopped,
-        replication_factor(),
-        SOON,
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(submitted, felixd_agent::admission::Submitted::Accepted { .. }),
-        "{submitted}"
-    );
+    let payload = SpecRecord::new(names::SCHEDULER, stopped.clone()).encode();
+    let offset = loop {
+        let tail = t.felix.tail(names::SPECS).await.unwrap();
+        let sent = t
+            .felix
+            .publish_if(names::SPECS, vec![payload.clone()], tail)
+            .await
+            .unwrap();
+        if let felix_client::ConditionalWrite::Written { offset } = sent {
+            break offset;
+        }
+    };
+    stopped.record = Some(offset);
+    t.felix
+        .cache_put(
+            names::WORKLOADS,
+            names::SCHEDULER,
+            Bytes::from(stopped.encode()),
+        )
+        .await
+        .unwrap();
     eventually("the scheduler to stop", SOON, || async {
         holder(&t, names::SCHEDULER).await.is_none().then_some(())
     })
