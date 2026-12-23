@@ -24,16 +24,20 @@ pub enum Role {
     Admission,
     /// `felixd run` through admission.
     Submitter,
+    /// A driver process on a host (docs/driver-workloads.md): its rules are
+    /// written only with `felixd init --grant-drivers` ([`driver_policies`]).
+    Driver,
 }
 
 impl Role {
-    pub const ALL: [Role; 3] = [Role::Node, Role::Admission, Role::Submitter];
+    pub const ALL: [Role; 4] = [Role::Node, Role::Admission, Role::Submitter, Role::Driver];
 
     fn name(self) -> &'static str {
         match self {
             Role::Node => "node",
             Role::Admission => "admission",
             Role::Submitter => "submitter",
+            Role::Driver => "driver",
         }
     }
 
@@ -52,10 +56,12 @@ pub struct Policy {
     pub action: String,
 }
 
-/// Every rule of every role in `namespace` of `tenant`.
+/// Every rule of every role in `namespace` of `tenant`, but the driver
+/// role's, which [`driver_policies`] gives.
 pub fn policies(tenant: &str, namespace: &str) -> Vec<Policy> {
     Role::ALL
         .into_iter()
+        .filter(|role| *role != Role::Driver)
         .flat_map(|role| role_policies(role, tenant, namespace))
         .collect()
 }
@@ -98,6 +104,42 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             // no create-only action, so it also covers deleting them.
             ("stream.manage", stream(namespace, "*")),
         ],
+        // Claims, and the lease templates a claim's token writes through:
+        // a host claim's the host's action log and events, a resource
+        // claim's its entry in `observed`. Nothing else in the namespace.
+        Role::Driver => {
+            let host = |kind: &str| {
+                format!(
+                    "stream:{tenant}/{namespace}/{kind}.{{{}}}{}",
+                    names::DRIVER_HOSTS,
+                    if kind == "drv" { ".actions" } else { "" }
+                )
+            };
+            let mut rules: Vec<(&str, String)> = [
+                names::DRIVER_LEASES,
+                names::DRIVER_EPOCHS,
+                names::DRIVER_HOSTS,
+                names::DRIVER_HOST_EPOCHS,
+            ]
+            .into_iter()
+            .flat_map(|name| [("cache.read", cache(name)), ("cache.write", cache(name))])
+            .collect();
+            rules.extend([
+                ("stream.publish", host("drv")),
+                ("stream.subscribe", host("drv")),
+                ("stream.publish", host("obs")),
+                ("cache.read", cache(names::OBSERVED)),
+                (
+                    "cache.write",
+                    format!(
+                        "cache:{tenant}/{namespace}/{}/{{{}}}",
+                        names::OBSERVED,
+                        names::DRIVER_LEASES
+                    ),
+                ),
+            ]);
+            rules
+        }
         Role::Submitter => vec![
             ("stream.publish", stream(&sys, names::INTAKE)),
             ("stream.subscribe", stream(&sys, names::SPECS)),
@@ -154,6 +196,18 @@ pub struct Extras {
     pub trim: bool,
     /// `--grant-wide-publish`: [`wide_publish_policies`].
     pub wide_publish: bool,
+    /// `--grant-drivers`: [`driver_policies`].
+    pub drivers: bool,
+}
+
+/// The driver role's rules, which `felixd init --grant-drivers` writes:
+/// read and write the four claim caches, and the lease templates through
+/// which a host claim's token publishes to and reads
+/// `drv.<host>.<plugin>.actions` and publishes to `obs.<host>.<plugin>`, and
+/// a resource claim's token writes its entry in `observed`, which the role
+/// reads. A template grants nothing by itself.
+pub fn driver_policies(tenant: &str, namespace: &str) -> Vec<Policy> {
+    role_policies(Role::Driver, tenant, namespace)
 }
 
 /// The node role's grants to delete history under `keep_snapshots`, which
@@ -229,12 +283,14 @@ pub fn audit(
     let trim = trim_policies(tenant, namespace);
     let wide = wide_publish_policies(tenant, namespace);
     let retired = retired_policies(tenant, namespace);
+    let drivers = driver_policies(tenant, namespace);
     for policy in held {
         if is_felixd_subject(namespace, &policy.subject)
             && !wanted.contains(policy)
             && !trim.contains(policy)
             && !wide.contains(policy)
             && !retired.contains(policy)
+            && !drivers.contains(policy)
         {
             return Err(format!(
                 "{} holds {} on {}, which felixd does not grant it",
@@ -275,6 +331,9 @@ pub fn audit(
     }
     if extras.trim {
         wanted.extend(trim);
+    }
+    if extras.drivers {
+        wanted.extend(drivers);
     }
     Ok(wanted.into_iter().filter(|p| !held.contains(p)).collect())
 }

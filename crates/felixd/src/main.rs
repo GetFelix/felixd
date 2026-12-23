@@ -396,6 +396,14 @@ enum Command {
         /// lease key and nodes with `--lease-ttl-ms` of 3000 or more.
         #[arg(long)]
         grant_wide_publish: bool,
+        /// Set up for driver processes, such as a VM driver
+        /// (docs/driver-workloads.md): create the claim caches and `observed`,
+        /// and grant the driver role its claim caches and the lease templates
+        /// through which a claim's token writes the host's action log and
+        /// events, or the resource's observed entry. A driver principal holds
+        /// that role and no other.
+        #[arg(long)]
+        grant_drivers: bool,
         /// The admission workload, a WebAssembly component.
         module: PathBuf,
     },
@@ -1383,6 +1391,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             replication_factor,
             grant_trim,
             grant_wide_publish,
+            grant_drivers,
             module,
         } => {
             // Runs once at startup, before any serving task exists.
@@ -1396,8 +1405,25 @@ async fn felixd(cli: Cli) -> Result<()> {
             let extras = Extras {
                 trim: grant_trim,
                 wide_publish: grant_wide_publish,
+                drivers: grant_drivers,
             };
             felixd_agent::admin::ensure_grants(&settings, extras).await?;
+            if grant_drivers {
+                for cache in [
+                    names::DRIVER_LEASES,
+                    names::DRIVER_EPOCHS,
+                    names::DRIVER_HOSTS,
+                    names::DRIVER_HOST_EPOCHS,
+                    names::OBSERVED,
+                ] {
+                    felixd_agent::admin::ensure_cache(
+                        &settings,
+                        cache,
+                        felixd_agent::admin::StreamKind { replication_factor },
+                    )
+                    .await?;
+                }
+            }
             if let Lookup::Value(Some(found)) = felix
                 .cache_lookup(names::WORKLOADS, names::ADMISSION)
                 .await?

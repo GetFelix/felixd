@@ -1,0 +1,1 @@
+`felixd init --grant-drivers` creates the claim caches and `observed` and grants the driver role its claim caches and the lease templates through which a claim's token writes the host's action log and events, or the resource's observed entry (ninelives#264).

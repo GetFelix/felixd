@@ -531,6 +531,52 @@ async fn init_grants_trim_only_with_the_flag() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `felixd init --grant-drivers` writes the driver role's rules, lease
+/// templates included, once however often it runs, and creates the claim
+/// caches; plain `init` writes none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn init_grants_drivers_only_with_the_flag() {
+    let Some(t) = test_felix_in(None).await else {
+        return;
+    };
+    let drivers = grants::driver_policies(&t.settings.tenant, &t.settings.namespace);
+    let dir = std::env::temp_dir().join(format!("felixd-drivers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = dir.join("admission.wasm");
+    std::fs::write(&module, felixd_testkit::workload("admission")).unwrap();
+    let replicas = replication_factor().to_string();
+    let driver_rules = |t: &TestFelix| {
+        list_policies(&t.settings)
+            .iter()
+            .filter(|p| drivers.contains(p))
+            .count()
+    };
+    for (flags, want) in [
+        (&[][..], 0),
+        (&["--grant-drivers"], drivers.len()),
+        (&["--grant-drivers"], drivers.len()),
+        (&[], drivers.len()),
+    ] {
+        let status = t
+            .felixd(&["init", "--replication-factor", &replicas])
+            .args(flags)
+            .arg(&module)
+            .status()
+            .unwrap();
+        assert!(status.success(), "felixd init {flags:?} failed");
+        assert_eq!(driver_rules(&t), want, "after felixd init {flags:?}");
+    }
+    for cache in [names::DRIVER_LEASES, names::DRIVER_HOSTS, names::OBSERVED] {
+        assert!(
+            felixd_agent::admin::cache_exists(&t.settings, cache)
+                .await
+                .unwrap(),
+            "{cache}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A namespace an earlier `init` set up holds the node's write on
 /// `workloads`, which builds before #238 need to mark a workload failed.
 /// `init` neither refuses it nor takes it back, and never writes it.

@@ -3,14 +3,17 @@ use super::*;
 const NONE: Extras = Extras {
     trim: false,
     wide_publish: false,
+    drivers: false,
 };
 const TRIM: Extras = Extras {
     trim: true,
     wide_publish: false,
+    drivers: false,
 };
 const WIDE: Extras = Extras {
     trim: false,
     wide_publish: true,
+    drivers: false,
 };
 
 fn holds(role: Role, action: &str, object: &str) -> bool {
@@ -329,6 +332,7 @@ fn the_wide_publish_grant_is_written_only_when_asked_and_kept_when_held() {
     let both = Extras {
         trim: true,
         wide_publish: true,
+        drivers: false,
     };
     let mut everything = with_wide.clone();
     everything.extend(trim_policies("t", "prod"));
@@ -339,4 +343,73 @@ fn the_wide_publish_grant_is_written_only_when_asked_and_kept_when_held() {
         ..wide_publish_policies("t", "prod").remove(0)
     });
     assert!(audit("t", "prod", &other, &[], WIDE).is_err());
+}
+
+/// The driver role's rules are written only with `--grant-drivers`: its
+/// claim caches, and lease templates through which a claim's token reaches
+/// the host's action log and events or the resource's observed entry.
+#[test]
+fn drivers_hold_their_claim_caches_and_templates_only_when_asked() {
+    assert!(
+        all()
+            .iter()
+            .all(|p| p.subject != Role::Driver.subject("prod"))
+    );
+    let driver = driver_policies("t", "prod");
+    let has = |action: &str, object: &str| {
+        driver
+            .iter()
+            .any(|p| p.action == action && p.object == object)
+    };
+    for cache in [
+        "driver-leases",
+        "driver-epochs",
+        "driver-hosts",
+        "driver-host-epochs",
+    ] {
+        assert!(
+            has("cache.write", &format!("cache:t/prod/{cache}")),
+            "{cache}"
+        );
+    }
+    assert!(has(
+        "stream.publish",
+        "stream:t/prod/drv.{driver-hosts}.actions"
+    ));
+    assert!(has(
+        "stream.subscribe",
+        "stream:t/prod/drv.{driver-hosts}.actions"
+    ));
+    assert!(has("stream.publish", "stream:t/prod/obs.{driver-hosts}"));
+    assert!(has("cache.write", "cache:t/prod/observed/{driver-leases}"));
+    // No wildcard: a driver reaches no workload, and nothing by name but
+    // its own caches.
+    assert!(
+        driver
+            .iter()
+            .all(|p| !p.object.contains('*') && p.object.contains(":t/prod/")),
+        "{driver:?}"
+    );
+    // An audit wants them only when asked, and holding them is fine either
+    // way.
+    let missing = audit("t", "prod", &all(), &[], Extras::default()).unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    let asked = Extras {
+        drivers: true,
+        ..Extras::default()
+    };
+    assert_eq!(audit("t", "prod", &all(), &[], asked).unwrap(), driver);
+    let mut held = all();
+    held.extend(driver.clone());
+    assert!(
+        audit("t", "prod", &held, &[], Extras::default())
+            .unwrap()
+            .is_empty()
+    );
+    // A driver is a principal of its own.
+    let both = [
+        group("p:host-a", Role::Node),
+        group("p:host-a", Role::Driver),
+    ];
+    assert!(audit("t", "prod", &held, &both, asked).is_err());
 }

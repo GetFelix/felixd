@@ -9,13 +9,9 @@
 pub mod actions;
 pub mod claim;
 
-/// The lease cache of resource claims, keyed by the resource.
-pub const DRIVER_LEASES: &str = "driver-leases";
-/// The last epoch handed out for each resource: a resource claim's fencing
-/// token.
-pub const DRIVER_EPOCHS: &str = "driver-epochs";
-/// The lease cache of host claims, keyed by `<host>.<plugin>`. Its lease
-/// tokens write the host's action log and events.
-pub const DRIVER_HOSTS: &str = "driver-hosts";
-/// The last epoch handed out for each host claim.
-pub const DRIVER_HOST_EPOCHS: &str = "driver-host-epochs";
+/// The caches drivers use, with their meanings: [`DRIVER_LEASES`] and
+/// [`DRIVER_EPOCHS`] for resource claims, [`DRIVER_HOSTS`] and
+/// [`DRIVER_HOST_EPOCHS`] for host claims, and [`OBSERVED`].
+pub use felixd_core::names::{
+    DRIVER_EPOCHS, DRIVER_HOST_EPOCHS, DRIVER_HOSTS, DRIVER_LEASES, OBSERVED,
+};
