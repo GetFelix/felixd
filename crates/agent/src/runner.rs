@@ -22,7 +22,7 @@ use felixd_runtime::{Failure, FailureKind, LoadError, WorkloadError};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 
-use crate::engine::{Chunks, Compiled, Engine, Instance, TooMuchOutput};
+use crate::engine::{CallLost, Chunks, Compiled, Engine, Instance, Lost, TooMuchOutput};
 use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
@@ -36,7 +36,7 @@ use crate::output::OutputLog;
 use crate::retention::{self, Deletion, Kind};
 use crate::snapshots::{self, ReadError, Snapshot};
 use crate::specs;
-use crate::stuck::Progress;
+use crate::stuck::{self, Progress};
 
 /// A node's engine and the modules it has compiled, by hash.
 pub(crate) struct Modules {
@@ -443,6 +443,46 @@ fn too_much_output(offset: u64, bytes: u64) -> anyhow::Error {
     ))
 }
 
+/// Steps whose worker was lost with them alone, at the same step, before the
+/// step is handled as a host trap (#379).
+const CRASHES_TO_TRAP: u32 = 2;
+
+/// What `error`, from a step at `offset` that did not run to its end, means
+/// for the workload (#379). An answer that broke the protocol stops the
+/// workload for an operator. A worker lost twice in a row on this step alone
+/// is a host trap: the holder lets another node try it once. A worker lost
+/// with other calls in flight is not this step's for certain, so the next
+/// attempt steps it alone. Anything else is tried again.
+pub(crate) fn lost_step(progress: &Progress, offset: u64, error: anyhow::Error) -> anyhow::Error {
+    let Some(lost) = error.downcast_ref::<CallLost>() else {
+        return error;
+    };
+    match lost.why {
+        Lost::Broke => NeedsOperator::new(
+            OperatorReason::WorkerProtocol,
+            format!("the worker's answer to the step at input {offset} broke the protocol: {lost}"),
+        )
+        .into(),
+        Lost::Ended if lost.alone => {
+            let times = progress.crashed(offset);
+            if times >= CRASHES_TO_TRAP {
+                HostTrap {
+                    step: offset,
+                    message: format!("the step's worker was lost {times} times: {lost}"),
+                }
+                .into()
+            } else {
+                error
+            }
+        }
+        Lost::Ended => {
+            progress.lost_with_others(offset);
+            error
+        }
+        Lost::Hung => error,
+    }
+}
+
 /// How the step at `step` failed: a stack overflow is a [`HostTrap`], and
 /// anything else as [`failed`] has it.
 fn step_failed(step: u64, error: WorkloadError) -> anyhow::Error {
@@ -543,7 +583,29 @@ pub(crate) async fn run_workload(
             Err(error) => break error,
         }
     };
-    outcome(error)
+    outcome(worker_lost(progress, error))
+}
+
+/// What `error` means when it is a call lost with its worker, other than a
+/// step's ([`lost_step`] has those), for the workload (#379). An answer that
+/// broke the protocol stops the workload for an operator. A call past its
+/// deadline is tried again, and the third in a row without progress makes
+/// the holder let the workload go ([`stuck::Hung`]).
+fn worker_lost(progress: &Progress, error: anyhow::Error) -> anyhow::Error {
+    let Some(lost) = error.downcast_ref::<CallLost>() else {
+        return error;
+    };
+    match lost.why {
+        Lost::Broke => NeedsOperator::new(
+            OperatorReason::WorkerProtocol,
+            format!("the worker's answer broke the protocol: {lost}"),
+        )
+        .into(),
+        Lost::Hung if progress.hung() >= stuck::HANGS_TO_RELEASE => {
+            stuck::Hung(lost.to_string()).into()
+        }
+        Lost::Hung | Lost::Ended => error,
+    }
 }
 
 /// What the error that ended a run means for the workload. `Err` is a
@@ -743,6 +805,9 @@ async fn run(
         .instantiate(&compiled, spec.runs_under())
         .await?
         .map_err(poison)?;
+    // A step lost with others in its worker is stepped again with the
+    // worker to itself, so a second loss is that step's (#379).
+    workload.set_alone(progress.alone_through().is_some());
     let mut upgrades = spec.upgrades_after(taken).to_vec();
     upgrades.reverse();
     match &merge {
@@ -1340,14 +1405,21 @@ impl Steps<'_> {
             }
             .into());
         }
+        if let Some(fault) = faults::worker_fault_at(offset) {
+            self.workload.inject(fault);
+        }
         let started = self.metrics.is_some().then(Instant::now);
         let stepped = match self.workload.step(input).await {
             Err(error) if error.is::<TooMuchOutput>() => {
                 let bytes = error.downcast_ref::<TooMuchOutput>().map_or(0, |t| t.bytes);
                 return Err(too_much_output(offset, bytes));
             }
-            stepped => stepped?.map_err(|error| step_failed(offset, error))?,
+            Err(error) => return Err(lost_step(self.progress, offset, error)),
+            Ok(stepped) => stepped.map_err(|error| step_failed(offset, error))?,
         };
+        if self.progress.passed_alone(offset) {
+            self.workload.set_alone(false);
+        }
         if let (Some(m), Some(started)) = (&self.metrics, started) {
             m.step(started.elapsed());
         }

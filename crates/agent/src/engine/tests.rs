@@ -292,10 +292,26 @@ async fn a_worker_reports_a_step_too_large_to_write() {
     rebuilt.step_all(inputs).await.unwrap().unwrap();
 }
 
-/// A worker that answers what was never asked is lost with every call on
-/// it, and is never taken at its word.
-#[tokio::test]
-async fn a_worker_that_breaks_the_protocol_loses_its_calls() {
+/// A worker on a thread that answers the hello, then hands the channel to
+/// `then`.
+async fn fake_worker(
+    then: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+) -> Arc<Worker> {
+    fake_worker_with(None, then).await
+}
+
+/// As [`fake_worker`], with `child` as the worker's process.
+async fn fake_worker_of(
+    child: tokio::process::Child,
+    then: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+) -> Arc<Worker> {
+    fake_worker_with(Some(child), then).await
+}
+
+async fn fake_worker_with(
+    child: Option<tokio::process::Child>,
+    then: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+) -> Arc<Worker> {
     use std::io::{Read, Write};
 
     use felixd_core::worker::{self, Answer, HEADER_BYTES, Header, Sandbox};
@@ -315,20 +331,184 @@ async fn a_worker_that_breaks_the_protocol_loses_its_calls() {
         theirs
             .write_all(&worker::encode_answer(header.call, &ready).unwrap())
             .unwrap();
+        then(theirs);
+    });
+    Worker::connect(ours, child, 1, DEFAULT_NS_PER_FUEL)
+        .await
+        .unwrap()
+}
+
+/// Reads one call's header and body, and returns its call id.
+fn read_call(channel: &mut std::os::unix::net::UnixStream) -> u64 {
+    use std::io::Read;
+
+    use felixd_core::worker::{HEADER_BYTES, Header};
+
+    let mut head = [0; HEADER_BYTES];
+    channel.read_exact(&mut head).unwrap();
+    let header = Header::read(&head).unwrap();
+    let mut body = vec![0; header.body];
+    channel.read_exact(&mut body).unwrap();
+    header.call
+}
+
+fn lost(error: &anyhow::Error) -> &CallLost {
+    error
+        .downcast_ref::<CallLost>()
+        .unwrap_or_else(|| panic!("not a lost call: {error:#}"))
+}
+
+fn drop_call(instance: u64) -> Call {
+    Call::Drop { instance }
+}
+
+/// A worker that answers what was never asked is lost with every call on
+/// it, and is never taken at its word. With one call in flight, the broken
+/// answer is that call's.
+#[tokio::test]
+async fn a_worker_that_breaks_the_protocol_loses_its_calls() {
+    use std::io::Write;
+
+    use felixd_core::worker::{self, Answer};
+
+    let worker = fake_worker(|mut theirs| {
+        read_call(&mut theirs);
         // Answers a call that was never sent.
         theirs
             .write_all(&worker::encode_answer(77, &Answer::Done).unwrap())
             .unwrap();
         // Keeps the channel open, so the loss is the answer's doing.
         std::thread::sleep(Duration::from_secs(5));
-    });
-    let worker = Worker::connect(ours, None, 1).await.unwrap();
-    let error = worker
-        .call(felixd_core::worker::Call::Drop { instance: 1 })
-        .await
-        .unwrap_err();
-    assert!(error.is::<CallLost>(), "{error:#}");
+    })
+    .await;
+    let error = worker.call(drop_call(1), 0).await.unwrap_err();
+    assert_eq!(lost(&error).why, Lost::Broke, "{error:#}");
     assert!(error.to_string().contains("not in flight"), "{error:#}");
+    assert!(worker.is_lost());
+    let later = worker.call(drop_call(2), 0).await.unwrap_err();
+    assert_eq!(lost(&later).why, Lost::Ended, "{later:#}");
+}
+
+/// An answer that breaks the protocol is the call's it answers. The other
+/// calls in flight in the worker end with it, and none of them was alone.
+#[tokio::test]
+async fn a_broken_answer_is_its_calls_and_the_others_end() {
+    use std::io::Write;
+
+    use felixd_core::worker::{self, Answer};
+
+    let worker = fake_worker(|mut theirs| {
+        let first = read_call(&mut theirs);
+        read_call(&mut theirs);
+        // A chunk does not answer a drop.
+        theirs
+            .write_all(&worker::encode_answer(first, &Answer::Chunk(vec![1])).unwrap())
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+    })
+    .await;
+    let first = worker.call(drop_call(1), 0);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        worker.call(drop_call(2), 0).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    let (first, second) = (first.unwrap_err(), second.unwrap_err());
+    assert_eq!(lost(&first).why, Lost::Broke, "{first:#}");
+    assert_eq!(lost(&second).why, Lost::Ended, "{second:#}");
+    assert!(!lost(&second).alone);
+}
+
+/// A worker whose channel ends with one call in flight is lost on that call
+/// alone, which the holder counts against the step.
+#[tokio::test]
+async fn a_worker_that_ends_loses_its_one_call_alone() {
+    let worker = fake_worker(|mut theirs| {
+        read_call(&mut theirs);
+        drop(theirs);
+    })
+    .await;
+    let error = worker.call(drop_call(1), 0).await.unwrap_err();
+    let lost = lost(&error);
+    assert_eq!((lost.why, lost.alone), (Lost::Ended, true), "{error:#}");
+}
+
+/// A call past its deadline kills its worker: the call is lost as hung, and
+/// a call in flight beside it as ended, not alone.
+#[tokio::test]
+async fn a_call_past_its_deadline_is_lost_as_hung() {
+    let worker = fake_worker(|mut theirs| {
+        read_call(&mut theirs);
+        read_call(&mut theirs);
+        // Never answers, and keeps the channel open past the deadline.
+        std::thread::sleep(Duration::from_secs(10));
+    })
+    .await;
+    let started = std::time::Instant::now();
+    // The first has the floor of 5 s; the second, sent behind it, waits that
+    // out before its own, so the first misses its deadline first.
+    let first = worker.call(drop_call(1), 0);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        worker.call(drop_call(2), 80_000_000).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    let (first, second) = (first.unwrap_err(), second.unwrap_err());
+    assert_eq!(lost(&first).why, Lost::Hung, "{first:#}");
+    assert!(!lost(&first).alone);
+    assert_eq!(lost(&second).why, Lost::Ended, "{second:#}");
+    assert!(started.elapsed() >= remote::MIN_DEADLINE);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(worker.is_lost());
+}
+
+/// A call's deadline grows with the fuel it may spend, from a floor.
+#[tokio::test]
+async fn a_deadline_scales_with_fuel() {
+    let worker = fake_worker(|theirs| {
+        std::thread::sleep(Duration::from_secs(1));
+        drop(theirs);
+    })
+    .await;
+    assert_eq!(worker.deadline(0), remote::MIN_DEADLINE);
+    assert_eq!(worker.deadline(50_000_000), Duration::from_secs(5));
+    assert_eq!(worker.deadline(200_000_000), Duration::from_secs(20));
+    assert!(worker.deadline(u64::MAX) > Duration::from_secs(1 << 30));
+}
+
+/// While an instance asks to be alone, its worker takes one call at a time.
+#[tokio::test]
+async fn a_worker_held_alone_takes_one_call_at_a_time() {
+    use std::io::Write;
+
+    use felixd_core::worker::{self, Answer};
+
+    let (seen, calls) = mpsc::channel();
+    let worker = fake_worker(move |mut theirs| {
+        for _ in 0..2 {
+            let call = read_call(&mut theirs);
+            seen.send(std::time::Instant::now()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            theirs
+                .write_all(&worker::encode_answer(call, &Answer::Done).unwrap())
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    })
+    .await;
+    let alone = worker.alone();
+    let (first, second) = tokio::join!(worker.call(drop_call(1), 0), worker.call(drop_call(2), 0));
+    first.unwrap();
+    second.unwrap();
+    // The second call reached the worker only once the first was answered.
+    let read: Vec<_> = calls.try_iter().collect();
+    assert_eq!(read.len(), 2);
+    assert!(read[1] - read[0] >= Duration::from_millis(300), "{read:?}");
+    drop(alone);
 }
 
 /// Workloads share a worker only when their keys are equal, and a key's
@@ -407,7 +587,10 @@ async fn a_call_dropped_while_it_is_written_leaves_the_channel_whole() {
     let chunks: Vec<Bytes> = (0..64).map(|_| Bytes::from(vec![7; 1 << 20])).collect();
     let restore = tokio::time::timeout(Duration::from_millis(2), first.restore(chunks, 0)).await;
     assert!(restore.is_err(), "the restore finished in 2 ms");
-    let stepped = tokio::time::timeout(Duration::from_secs(10), second.step(input(0)))
+    // Within less than the shortest call deadline, so the answer cannot be
+    // a replaced worker's.
+    let within = remote::MIN_DEADLINE / 2;
+    let stepped = tokio::time::timeout(within, second.step(input(0)))
         .await
         .expect("the neighbour's step was answered");
     stepped.unwrap().unwrap();
@@ -436,4 +619,91 @@ async fn neighbours_step_on_while_others_are_stopped_mid_step() {
         neighbour.inspect().await.unwrap().unwrap(),
         r#"{"count":300}"#
     );
+}
+
+/// A caller that stops waiting for a long call drops its instance, and the
+/// drop waits behind that call in the worker: it waits out the call's
+/// deadline before its own, and the worker its neighbours share lives.
+#[tokio::test]
+async fn a_drop_behind_a_long_call_does_not_kill_the_worker() {
+    use felixd_core::worker::{self, Answer};
+    use std::io::Write;
+    let worker = fake_worker(|mut theirs| {
+        // The first call runs 7 s, within its 20 s deadline; the drop behind
+        // it on the same instance is answered after it.
+        let first = read_call(&mut theirs);
+        let second = read_call(&mut theirs);
+        std::thread::sleep(Duration::from_secs(7));
+        for call in [first, second] {
+            let _ = theirs.write_all(&worker::encode_answer(call, &Answer::Done).unwrap());
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    })
+    .await;
+    let long = tokio::time::timeout(
+        Duration::from_millis(100),
+        worker.call(drop_call(1), 200_000_000),
+    );
+    assert!(long.await.is_err());
+    worker.forget(1);
+    tokio::time::sleep(Duration::from_millis(7500)).await;
+    assert!(!worker.is_lost(), "the worker was killed");
+}
+
+/// On a worker with one call thread, a short call behind a neighbour's long
+/// one waits out the long call's deadline before its own: a busy worker is
+/// not one that stopped answering.
+#[tokio::test]
+async fn a_short_call_behind_a_neighbour_s_long_one_on_one_thread_is_not_lost() {
+    use felixd_core::worker::{self, Answer};
+    use std::io::Write;
+    let worker = fake_worker(|mut theirs| {
+        // A 7 s call, within its 10 s deadline, then the short one.
+        let long = read_call(&mut theirs);
+        let short = read_call(&mut theirs);
+        std::thread::sleep(Duration::from_secs(7));
+        for call in [long, short] {
+            let _ = theirs.write_all(&worker::encode_answer(call, &Answer::Done).unwrap());
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    })
+    .await;
+    let long = tokio::spawn({
+        let worker = worker.clone();
+        async move { worker.call(drop_call(1), 100_000_000).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let short = worker.call(drop_call(2), 0).await;
+    assert!(matches!(short, Ok(Answer::Done)), "{short:?}");
+    assert!(matches!(long.await.unwrap(), Ok(Answer::Done)));
+    assert!(!worker.is_lost());
+}
+
+/// A stopped worker's process is killed and reaped: a pool that keeps its
+/// watch keeps no zombie.
+#[tokio::test]
+async fn a_stopped_worker_leaves_no_zombie() {
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let worker = fake_worker_of(child, |theirs| {
+        std::thread::sleep(Duration::from_secs(5));
+        drop(theirs);
+    })
+    .await;
+    let watch = worker.watch();
+    drop(worker);
+    // A zombie keeps its /proc entry until it is reaped.
+    let reaped = || std::fs::metadata(format!("/proc/{pid}")).is_err();
+    for _ in 0..50 {
+        if reaped() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(reaped(), "worker process {pid} was not reaped");
+    assert_eq!(watch.failed_after(), None);
 }
