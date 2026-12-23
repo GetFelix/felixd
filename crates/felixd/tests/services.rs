@@ -1,7 +1,8 @@
 //! Executor services (#382): a node performs a kind through a local service
 //! on a Unix socket, fences it on every claim, and hands it the token, the
 //! request's idempotency key and a deadline. A frozen holder that wakes
-//! after the next holder fenced the service is refused there.
+//! after the next holder fenced the service is refused there. A service
+//! that cannot be reached holds only the requests that would reach it.
 //!
 //! Needs a Felix broker; see `common`.
 
@@ -95,18 +96,29 @@ impl Target for Service {
 /// A service on a socket of its own, answering this process's user, who
 /// also runs the test's agents.
 fn start_service() -> (PathBuf, Arc<Service>) {
+    let socket = new_socket();
+    let service = serve_at(&socket);
+    (socket, service)
+}
+
+/// A socket path no service listens on yet.
+fn new_socket() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "felixd-svc-{}-{}",
         std::process::id(),
         felixd_service::now_micros()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("svc.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    dir.join("svc.sock")
+}
+
+/// Starts a service on `socket`.
+fn serve_at(socket: &std::path::Path) -> Arc<Service> {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
     let service = Arc::new(Service::default());
     let uid = rustix::process::getuid().as_raw();
     tokio::spawn(felixd_service::serve(listener, uid, service.clone()));
-    (socket, service)
+    service
 }
 
 fn agent(t: &TestFelix, node: &str, faults: &str, socket: &std::path::Path) -> common::Agent {
@@ -232,4 +244,54 @@ async fn a_frozen_holder_is_refused_by_a_service_the_next_holder_fenced() {
         ]
     );
     assert_eq!(responses(&t).await.len(), 1, "answered once");
+}
+
+/// A service that is not there holds only the requests that would reach it:
+/// the workload's `now` requests are answered, and one of the service's
+/// kind waits, answered by nothing, until the service is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_is_down_holds_only_its_own_kind() {
+    let Some(t) = test_felix().await else { return };
+    let socket = new_socket();
+    let now = felixd_agent::executor::NOW;
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1000",
+            "--effect",
+            now,
+            "--effect",
+            KIND,
+        ],
+    )
+    .await;
+    let _node = agent(&t, "svc-down", "", &socket);
+    t.publish_all(INPUT, vec![format!("request:{now}::").into_bytes()])
+        .await;
+    eventually("the now answer", SOON, || async {
+        (responses(&t).await.len() == 1).then_some(())
+    })
+    .await;
+    t.publish_all(INPUT, vec![format!("request:{KIND}::late").into_bytes()])
+        .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        responses(&t).await.len(),
+        1,
+        "nothing answered the service's request"
+    );
+    let service = serve_at(&socket);
+    let answer = eventually("the service's answer", SOON, || async {
+        payloads(&t)
+            .await
+            .into_iter()
+            .find(|p| p.ends_with(":ok:6c617465"))
+    })
+    .await;
+    assert!(answer.starts_with("response:"), "{answer}");
+    let (lease, _) = t.lease(ID).await.expect("the holder's lease");
+    let seen = service.seen();
+    assert_eq!(seen.first(), Some(&Seen::Fenced(lease.epoch)), "{seen:?}");
+    assert_eq!(responses(&t).await.len(), 2, "each answered once");
 }

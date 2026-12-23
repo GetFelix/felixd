@@ -3232,9 +3232,12 @@ through a local service instead of in the agent, one service per kind or set of 
 own user with only those kinds' credentials. `felixd agent --executor-service KIND=SOCKET` names
 the Unix socket of each; the node then says it performs the kind. The executor reaches a service
 with `felixd_core::service` calls, one per connection, a length-prefixed frame each way. To the
-executor a service is a fenced target: on each claim it raises every service to its epoch, after
-the test target and before anything else, and a service it cannot reach stops the executor, which
-starts again and answers nothing. A perform carries the token, the tenant, the credential's name
+executor a service is a fenced target: the holder raises a service to its epoch before the first
+request of its kinds under each claim, and every service on a claim that answers a lost request
+`unknown`, since that request's kind is not known there. A service it cannot reach stops the
+executor, which starts again and answers nothing, so a service that is down holds only the requests
+that would reach it, and those after them on `.out`; a workload that binds none of its kinds, or
+asks for `now` before it, is answered as usual. A perform carries the token, the tenant, the credential's name
 (never a secret: the service resolves it), an idempotency key and a deadline. The key is the
 request's effect id, `namespace/id/<input offset>:<index>:<epoch>`, the same for every holder
 that performs it. The deadline is when the call was sent plus `--executor-service-limit-ms`;

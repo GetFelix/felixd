@@ -3,10 +3,14 @@
 //!
 //! Each service runs under its own user with only its kinds' credentials,
 //! and the agent reaches it over a Unix socket with `felixd_core::service`
-//! calls. To the executor a service is a fenced target: the holder raises
-//! every service to its epoch for the workload before it answers or performs
-//! anything, and hands each perform the token, an idempotency key and a
-//! deadline. The server side is the `felixd-service` crate.
+//! calls. To the executor a service is a fenced target: the holder raises a
+//! service to its epoch for the workload before it performs anything there,
+//! and every service before it answers a lost request `unknown`, since a lost
+//! request's kind is not known on the claim. It hands each perform the
+//! token, an idempotency key and a deadline. So a service that cannot be
+//! reached holds only the requests that would reach it, unless the claim
+//! has a lost request to answer. The server side is the `felixd-service`
+//! crate.
 //!
 //! The executor connects before it writes a request's start. A service it
 //! cannot reach then is not reached at all: the executor fails and starts
@@ -106,8 +110,32 @@ impl Services {
     /// one already past it. A service it cannot reach is an error: the
     /// holder performs nothing until every one is fenced.
     pub async fn fence(&self, token: &Token) -> io::Result<Result<(), Fenced>> {
-        let sockets: BTreeSet<&PathBuf> = self.sockets.values().collect();
-        for socket in sockets {
+        for socket in self.sockets() {
+            if let Err(fenced) = self.fence_one(socket, token).await? {
+                return Ok(Err(fenced));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Every service's socket, once each.
+    pub fn sockets(&self) -> BTreeSet<&PathBuf> {
+        self.sockets.values().collect()
+    }
+
+    /// The socket of the service that performs `kind`.
+    pub fn socket_of(&self, kind: &str) -> Option<&PathBuf> {
+        self.sockets.get(kind)
+    }
+
+    /// Raises the service on `socket` to `token`'s epoch for its workload,
+    /// or finds it already past it.
+    pub async fn fence_one(
+        &self,
+        socket: &PathBuf,
+        token: &Token,
+    ) -> io::Result<Result<(), Fenced>> {
+        {
             let call = Call::Fence {
                 tenant: self.tenant.clone(),
                 domain: token.domain.clone(),
@@ -121,17 +149,14 @@ impl Services {
             .map_err(|_| timed_out(socket))?
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", socket.display())))?;
             match reply {
-                Reply::Raised => {}
-                Reply::Fenced { at } => return Ok(Err(Fenced { at })),
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{} answered a fence with {other:?}", socket.display()),
-                    ));
-                }
+                Reply::Raised => Ok(Ok(())),
+                Reply::Fenced { at } => Ok(Err(Fenced { at })),
+                other => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} answered a fence with {other:?}", socket.display()),
+                )),
             }
         }
-        Ok(Ok(()))
     }
 
     /// Opens a connection to the service that performs `kind`, before the

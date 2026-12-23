@@ -39,6 +39,7 @@
 //! heads neither performs a request again nor misses a start.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -224,6 +225,14 @@ async fn serve(
     } = *serving;
     let stream = names::response_stream(id);
     let mut writer = Writer::claim(serving, &stream, workload).await?;
+    // The services fenced under this claim: all of them when a lost request
+    // was answered on it, since its kind is not known there, and otherwise
+    // each before the first request of its kinds. So a service that cannot
+    // be reached holds only the requests that would reach it.
+    let mut fenced: HashSet<PathBuf> = match (writer.fenced_services, serving.services) {
+        (true, Some(services)) => services.sockets().into_iter().cloned().collect(),
+        _ => HashSet::new(),
+    };
     let output = names::output_stream(id);
     let from = felix.oldest_held(&output).await?;
     if let Some(w) = workload {
@@ -286,13 +295,15 @@ async fn serve(
         // reached never gets the call, so the executor starts again and
         // answers nothing rather than `unknown`.
         let connection = match serving.services.filter(|s| s.serves(requested.kind)) {
-            Some(services) => Some((
-                services,
-                services
-                    .connect(requested.kind)
-                    .await
-                    .with_context(|| format!("connecting to the service for {}", requested.kind))?,
-            )),
+            Some(services) => {
+                fence_service(serving, services, requested.kind, &mut fenced).await?;
+                Some((
+                    services,
+                    services.connect(requested.kind).await.with_context(|| {
+                        format!("connecting to the service for {}", requested.kind)
+                    })?,
+                ))
+            }
             None => None,
         };
         // A kind safe to perform again needs no start: with none, the next
@@ -361,12 +372,12 @@ pub fn perform(
 /// stale holder that wakes after this has its requests refused there. A
 /// target already past the epoch has seen a later holder, so this one is
 /// [`Superseded`].
-async fn fence_targets(serving: &Serving<'_>) -> Result<()> {
+async fn fence_targets(serving: &Serving<'_>, services: bool) -> Result<()> {
     let mut fenced = serving
         .targets
         .fence(serving.token)
         .context("fencing the workload's targets")?;
-    if let (Ok(()), Some(services)) = (fenced, serving.services) {
+    if let (Ok(()), Some(services), true) = (fenced, serving.services, services) {
         fenced = services
             .fence(serving.token)
             .await
@@ -374,6 +385,34 @@ async fn fence_targets(serving: &Serving<'_>) -> Result<()> {
     }
     match fenced {
         Ok(()) => Ok(()),
+        Err(Fenced { at }) => Err(Superseded(at).into()),
+    }
+}
+
+/// Raises the service that performs `kind` to this holder's epoch, unless
+/// it was fenced under this claim already. One that cannot be reached is an
+/// error: the executor starts again, and performs nothing of that kind.
+async fn fence_service(
+    serving: &Serving<'_>,
+    services: &services::Services,
+    kind: &str,
+    fenced: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let Some(socket) = services.socket_of(kind) else {
+        return Ok(());
+    };
+    if fenced.contains(socket) {
+        return Ok(());
+    }
+    match services
+        .fence_one(socket, serving.token)
+        .await
+        .with_context(|| format!("fencing the service for {kind}"))?
+    {
+        Ok(()) => {
+            fenced.insert(socket.clone());
+            Ok(())
+        }
         Err(Fenced { at }) => Err(Superseded(at).into()),
     }
 }
@@ -391,6 +430,9 @@ struct Writer<'a> {
     /// The requests this executor answered `unknown` on its claim and has
     /// not counted in the metrics yet, which wait for the request's kind.
     lost: HashSet<EffectId>,
+    /// Whether the claim fenced every executor service, as it does when it
+    /// answers a lost request.
+    fenced_services: bool,
     workload: Option<&'a WorkloadMetrics>,
 }
 
@@ -419,6 +461,7 @@ impl<'a> Writer<'a> {
                 answered: HashSet::new(),
                 started: Vec::new(),
                 lost: HashSet::new(),
+                fenced_services: false,
                 workload,
             };
             // The holder deletes the head only below records about requests
@@ -426,7 +469,8 @@ impl<'a> Writer<'a> {
             let head = felix.oldest_held(stream).await?;
             let last = writer.read(head, tail).await?;
             if last.is_some_and(|epoch| epoch == fence.epoch()) {
-                fence_targets(serving).await?;
+                writer.fenced_services = writer.has_lost();
+                fence_targets(serving, writer.fenced_services).await?;
                 writer.lost().await?;
                 return Ok(writer);
             }
@@ -434,7 +478,8 @@ impl<'a> Writer<'a> {
             match felix.publish_if(stream, vec![claim], tail).await? {
                 ConditionalWrite::Written { offset } if offset == tail => {
                     writer.tail = tail + 1;
-                    fence_targets(serving).await?;
+                    writer.fenced_services = writer.has_lost();
+                    fence_targets(serving, writer.fenced_services).await?;
                     writer.lost().await?;
                     return Ok(writer);
                 }
@@ -451,6 +496,13 @@ impl<'a> Writer<'a> {
     /// executor that started it was lost, and may have acted. That includes
     /// one this holder's executor started before an error made it start
     /// again.
+    /// Whether a request was started and not answered.
+    fn has_lost(&self) -> bool {
+        self.started
+            .iter()
+            .any(|request| !self.answered.contains(request))
+    }
+
     async fn lost(&mut self) -> Result<()> {
         let mut seen = HashSet::new();
         let lost: Vec<EffectId> = self
