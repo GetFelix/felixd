@@ -469,6 +469,11 @@ async fn a_replay_of_admission_matches_and_lists_what_a_policy_change_decides_ot
     let (ok, report) = t.replay(&["--id", names::ADMISSION, "--what-if"]);
     assert!(ok, "the what-if failed: {report}");
     assert!(report.ends_with("every decision as recorded"), "{report}");
+    // From past the last request there is nothing to compare, which is a
+    // failure, not a report of no change.
+    let past = t.felix.tail(names::INTAKE).await.unwrap().to_string();
+    let (ok, report) = t.replay(&["--id", names::ADMISSION, "--what-if", "--from", &past]);
+    assert!(!ok, "a what-if that compared nothing passed: {report}");
 
     // A policy that lists other requesters decides every recorded request
     // differently. That the replay hands a policy each request's stored

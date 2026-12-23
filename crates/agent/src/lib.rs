@@ -57,6 +57,7 @@ pub mod tls;
 /// What `felixd worker` runs: [`felixd_runtime::worker`].
 pub use felixd_runtime::worker;
 
+mod as_of;
 mod engine;
 mod faults;
 mod input;

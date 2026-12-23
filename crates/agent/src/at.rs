@@ -3,10 +3,10 @@
 
 use anyhow::{Context, Result, bail};
 use felixd_core::names;
-use felixd_core::replay;
 use felixd_core::snapshot::{self, Record};
 use felixd_core::spec::WorkloadSpec;
 
+use crate::as_of;
 use crate::felix::Felix;
 use crate::input::Feed;
 use crate::replay::Target;
@@ -92,14 +92,6 @@ impl Finder {
     }
 }
 
-/// The last input a state as of a time includes, from what
-/// `offset_for_time` answered for it: the input before the first one
-/// appended at or after the time, or the last of all when none is that
-/// recent. `None` when no input was appended before the time.
-fn last_input_before(first_at_or_after: Option<u64>, input_tail: u64) -> Option<u64> {
-    replay::end_for_time(first_at_or_after, input_tail).checked_sub(1)
-}
-
 /// The last input the state `to` asks for includes: the input itself for
 /// an offset; for a time, the last one appended before it, on the stream
 /// whose offsets number the steps, the one input or the merge log. As a
@@ -116,9 +108,9 @@ async fn last_input(felix: &Felix, id: &str, to: Target) -> Result<u64> {
     let spec = WorkloadSpec::decode(&spec)?;
     let feed = Feed::new(felix, id, &spec);
     let stream = feed.stream();
-    let tail = felix.tail(stream).await?;
-    let first = felix.offset_for_time(stream, micros).await?;
-    last_input_before(first, tail)
+    as_of::end_before(felix, stream, micros)
+        .await?
+        .checked_sub(1)
         .with_context(|| format!("{stream} holds no input appended before that time"))
 }
 
