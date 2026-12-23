@@ -196,8 +196,19 @@ impl Copier {
                 .into_iter()
                 .filter(|row| row.tenant_id == tenant)
                 .collect();
+            if page.next_seq < self.since {
+                // Felix answers a position past its feed's end, as after a
+                // restore of its metadata, from the start of the feed, so
+                // its positions are taken as given, not only when they move
+                // on. Rows copied before are copied again, once.
+                tracing::warn!(
+                    since = self.since,
+                    next_seq = page.next_seq,
+                    "Felix's revocation feed went back; copying it from where it now ends"
+                );
+            }
             if rows.is_empty() {
-                if page.next_seq <= self.since {
+                if page.next_seq == self.since {
                     return Ok(());
                 }
                 self.since = page.next_seq;

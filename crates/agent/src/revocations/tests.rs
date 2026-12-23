@@ -135,3 +135,46 @@ fn a_set_of_records_cut_short_is_copied_again() {
     last.part = 3;
     assert_eq!(after(Some(&last)), 8);
 }
+
+/// Past the feed's end, as after Felix's metadata is restored, Felix answers
+/// from the start of the feed and `next_seq` goes down. The copier takes it as
+/// given: it copies the rows it is given and reads on from there, rather
+/// than waiting for the feed to pass where it was.
+#[tokio::test]
+async fn a_feed_that_goes_back_is_followed_from_where_it_now_ends() {
+    let mut fake = Fake {
+        pages: VecDeque::from([
+            // Asked from 50, Felix answers from its start.
+            Page {
+                items: vec![row(0, "other", "p:x")],
+                next_seq: 1,
+            },
+            Page {
+                items: vec![row(1, "t", "p:bob")],
+                next_seq: 2,
+            },
+        ]),
+        ..Fake::default()
+    };
+    let mut first = copier();
+    first.since = 50;
+    first.walk(&mut fake, "t").await.unwrap();
+    assert_eq!(fake.appended.len(), 1);
+    assert_eq!(fake.appended[0].seq, 1);
+    assert_eq!(fake.read_from, [50, 1, 2]);
+    assert_eq!(first.since, 2);
+
+    // An empty feed after the restore: the copier waits at its start.
+    let mut empty = Fake {
+        pages: VecDeque::from([Page {
+            items: Vec::new(),
+            next_seq: 0,
+        }]),
+        ..Fake::default()
+    };
+    let mut restarted = copier();
+    restarted.since = 7;
+    restarted.walk(&mut empty, "t").await.unwrap();
+    assert_eq!(empty.read_from, [7, 0]);
+    assert_eq!(restarted.since, 0);
+}
