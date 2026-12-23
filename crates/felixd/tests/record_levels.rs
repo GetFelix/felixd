@@ -38,6 +38,7 @@ async fn a_spec_that_needs_a_newer_level_waits_for_every_node_up_to_read_it() {
 
     // A node from before levels, as its entry reads.
     let old = NodeInfo {
+        claims: Default::default(),
         machine: None,
         reads: 0,
         abi: None,
@@ -88,6 +89,7 @@ async fn a_node_one_level_behind_holds_back_only_node_labels() {
     .await;
     // A node of the build before labels, as its entry reads.
     let old = NodeInfo {
+        claims: Default::default(),
         machine: None,
         reads: 1,
         labels: Default::default(),
@@ -209,6 +211,7 @@ async fn a_node_before_renderings_holds_back_only_a_spec_that_renders() {
     })
     .await;
     let old = NodeInfo {
+        claims: Default::default(),
         reads: 2,
         version: "0.0.9".into(),
         ..new
@@ -257,6 +260,7 @@ async fn a_node_leaves_a_record_it_cannot_read_to_a_node_that_reads_more() {
     // A node of a newer build, as its entry reads, up but never claiming:
     // it stands for one that reads what this build cannot.
     let newer = NodeInfo {
+        claims: Default::default(),
         reads: READS + 1,
         version: "9.0.0".into(),
         ..n

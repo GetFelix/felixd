@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::labels::Labels;
-use crate::node::Resources;
+use crate::node::{Claims, Resources};
 use crate::spec::{DEFAULT_MAX_MEMORY_BYTES, Group, SpecRecord, WorkloadState};
 use crate::{DecodeError, codec, names};
 
@@ -134,6 +134,11 @@ pub struct NodeFact {
     /// with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Which workloads it claims (#395): with `system`, the scheduler gives
+    /// it no other and does not count its room for them. Left out when
+    /// all, and by a build before it.
+    #[serde(default, skip_serializing_if = "Claims::is_all")]
+    pub claims: Claims,
 }
 
 /// What a node's claim on a workload names: the `sys.specs` offset of the
@@ -169,6 +174,7 @@ pub fn worst_fact_bytes(
         drained: Default::default(),
         leaves: Default::default(),
         machine: Some(crate::node::machine_id("")),
+        claims: Claims::System,
         node: node.to_owned(),
         every_ms: u64::MAX,
         max_workloads,
@@ -417,6 +423,10 @@ struct Heard {
     /// The machine it runs on, if it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<String>,
+    /// Which workloads it claims. Left out when all, so a scheduler state
+    /// from before it reads the same.
+    #[serde(default, skip_serializing_if = "Claims::is_all")]
+    claims: Claims,
 }
 
 /// A node that takes work, how much, what it holds already, the
@@ -435,6 +445,7 @@ struct Taker {
     leaves: BTreeSet<String>,
     memory_bytes: Option<u64>,
     machine: Option<String>,
+    claims: Claims,
 }
 
 /// What workload `id`'s spec asks of the node that runs it, from the
@@ -489,7 +500,8 @@ impl Taker {
     /// Whether it may run a workload that needs `needs`: its build
     /// implements the pin, its executor performs every kind, it has every
     /// label and its build reads the level, and it does not leave the
-    /// workload to a node whose build reads more. A node whose facts name no
+    /// workload to a node whose build reads more, and it claims the workload
+    /// at all ([`Claims`]). A node whose facts name no
     /// level is held back from none: its build is from before facts named
     /// one, and `felixd run` checks the levels of nodes that are up before
     /// it writes a spec.
@@ -508,6 +520,7 @@ impl Taker {
                 .is_none_or(|on| crate::labels::matches(&self.labels, on))
             && self.reads.is_none_or(|reads| needs.reads <= reads)
             && !self.leaves.contains(needs.id)
+            && self.claims.takes(needs.id)
     }
 
     /// Whether, given `load`, it has room for one more workload whose
@@ -641,6 +654,7 @@ impl Scheduler {
                     leaves: fact.leaves,
                     memory_bytes: fact.resources.memory_bytes,
                     machine: fact.machine,
+                    claims: fact.claims,
                 };
                 self.nodes.insert(fact.node, heard);
                 self.forget_silent();
@@ -813,6 +827,7 @@ impl Scheduler {
                     leaves: h.leaves.clone(),
                     memory_bytes: h.memory_bytes,
                     machine: h.machine.clone(),
+                    claims: h.claims,
                 };
                 (node.clone(), taker)
             })

@@ -19,7 +19,7 @@ use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
 use felixd_core::labels::{self, Labels};
 use felixd_core::lease::{LeaseTiming, MIN_TTL};
-use felixd_core::node::{self, Needs, NodeInfo, Resources};
+use felixd_core::node::{self, Claims, Needs, NodeInfo, Resources};
 use felixd_core::output::Abi;
 use felixd_core::placement::{
     Assigned, AssignedTo, Assignee, Authority, FirstClaimWins, GroupHold, GroupPlaced, Placement,
@@ -146,6 +146,9 @@ pub struct AgentConfig {
     /// The labels an operator gives this node, such as its failure domain
     /// (#100). The node adds its instruction set as `arch`.
     pub labels: Labels,
+    /// Which workloads it claims (#395): with `system`, only admission and
+    /// the scheduler, whatever an assignment says.
+    pub claims: Claims,
     /// Where Wasm runs (#379).
     pub workers: Workers,
 }
@@ -257,6 +260,8 @@ struct Node {
     /// Its labels, its instruction set among them (#100). It runs no
     /// workload whose spec lists a label it lacks.
     labels: Labels,
+    /// Which workloads it claims (#395). It runs no other.
+    claimable: Claims,
     /// The cores and memory it found when it started.
     resources: Resources,
     /// The machine it runs on, from the kernel's boot id (#82).
@@ -501,6 +506,7 @@ impl Standing {
             serves: faults::serves(),
             // Set by the caller, which knows the node's labels and resources.
             labels: Labels::new(),
+            claims: Claims::All,
             resources: Resources::default(),
             machine: None,
         }
@@ -705,6 +711,7 @@ pub async fn run(
         abi: faults::abi(),
         serves: faults::serves(),
         labels: labels::of_node(&config.labels),
+        claimable: config.claims,
         resources: resources::discover(),
         machine: resources::machine(),
     });
@@ -917,6 +924,7 @@ async fn announce(node: Arc<Node>) {
             abi: Some(node.abi.clone()),
             serves: node.serves.clone(),
             labels: node.labels.clone(),
+            claims: node.claimable,
             reads: node::READS,
             resources: node.resources,
         };
@@ -1025,6 +1033,7 @@ async fn write_facts(node: Arc<Node>) {
         );
         fact.assignments = node.assignments.read_to();
         fact.labels = node.labels.clone();
+        fact.claims = node.claimable;
         fact.resources = node.resources;
         fact.machine = node.machine.clone();
         fact
@@ -1280,6 +1289,18 @@ fn apply(
         }
         placed
     });
+    // Nor a user workload on a node that claims system workloads only: the
+    // operator keeps this machine for the control plane (#395).
+    let wanted = wanted.filter(|_| {
+        let takes = node.claimable.takes(&id);
+        if !takes {
+            tracing::debug!(
+                workload = %id,
+                "leaving a user workload to other nodes: this node claims system workloads only"
+            );
+        }
+        takes
+    });
     // Nor one whose spec needs a record level its build does not read: it
     // would ignore what the spec asks for, or refuse records the workload
     // writes (#65).
@@ -1350,7 +1371,7 @@ async fn own(
                 &id,
                 spec.record,
                 spec.group.as_ref(),
-                Needs::of(&spec),
+                Needs::of(&id, &spec),
                 &mut lease,
                 &mut stop,
             )
@@ -2522,7 +2543,7 @@ async fn run_held(
         _ = stop.wait_for(|stop| *stop) => Ended::Stopped,
         _ = draining.wait_for(|draining| *draining) => Ended::Drained,
         _ = fenced.wait_for(|fenced| *fenced), if spec.group.is_some() => Ended::Fenced,
-        offset = node.sent_back(id, Needs::of(spec)), if spec.group.is_none() => Ended::Returned { offset },
+        offset = node.sent_back(id, Needs::of(id, spec)), if spec.group.is_none() => Ended::Returned { offset },
     };
     let _ = end_renewals.send(());
     if let Ok((renewed, _)) = (&mut renewals.0).await {

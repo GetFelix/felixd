@@ -33,9 +33,40 @@ records() { # records on the counter's output stream
   c run --rm -T felixd check --id counter 2>&1 | sed -n 's/.*: \([0-9]*\) records, ok.*/\1/p' | head -n 1
 }
 
+# Every image the run needs, pulled before anything starts and retried, so a
+# registry refusing a shared runner's address for a while costs a wait, not
+# the run: the Felix images, and the felixd build's base images, which the
+# build then finds in the engine's store. localhost/felixd:local is the one
+# built here.
+pull=scripts/retry-pull.sh
+dockerfile=deploy/felixd.Dockerfile
+registry=$(sed -n 's/^ARG BASE_REGISTRY=//p' "$dockerfile")
+felix=$(c --profile producer --profile cli config --images | grep -v '^localhost/' | sort -u)
+for image in $felix; do
+  "$pull" "$engine" pull "$image"
+done
+# The base images come from Amazon's mirror of Docker Hub's official images,
+# as the Dockerfile says. Its limit is per runner address and can outlast the
+# retries, so if it still refuses one, the build takes both from Docker Hub
+# itself, whose limit is a separate one.
+bases=$(sed -n 's/^FROM \${BASE_REGISTRY}\/\([^ ]*\).*/\1/p' "$dockerfile" | sort -u)
+base_registry=$registry
+for base in $bases; do
+  if ! PULL_ATTEMPTS=3 "$pull" "$engine" pull "$registry/$base"; then
+    base_registry=docker.io/library
+    break
+  fi
+done
+if [ "$base_registry" != "$registry" ]; then
+  echo "$registry refused a base image; building from $base_registry"
+  for base in $bases; do
+    "$pull" "$engine" pull "$base_registry/$base"
+  done
+fi
+
 c up -d --wait broker-1 broker-2 broker-3
 c run --rm -T felix-fleet
-c build felixd-1
+c build --build-arg BASE_REGISTRY="$base_registry" felixd-1
 c up -d felixd-1 felixd-2 felixd-3
 c run --rm -T felixd run --id counter --input in --replication-factor 3 --snapshot-every 25 "$wasm"
 c --profile producer up -d producer

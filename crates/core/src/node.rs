@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DecodeError;
 use crate::labels::Labels;
+use crate::names;
 use crate::spec::{Upgrade, WorkloadSpec};
 
 /// The `nodes` value format this build writes and reads.
@@ -27,11 +28,65 @@ const DRAIN_FORMAT: u32 = 1;
 /// (records.md, Record levels).
 pub const READS: u32 = 7;
 
+/// Which workloads a node claims (#395): every one it has room for, or
+/// only the system workloads, [`names::SYSTEM`], as on a machine that runs
+/// the control plane and no user workloads. The node applies it itself,
+/// before it claims, whatever an assignment says, and says it in its
+/// `nodes` entry and its facts, so the scheduler gives it no user workload
+/// and does not count its room for them. It needs no record level: no spec
+/// asks for it, and the node's own refusal holds whoever reads it. A build
+/// that ignores it only waits for such a node as for any assignee, for up
+/// to `--assignment-bound-ms`, and so does a scheduler module from before
+/// it, which still assigns user workloads there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Claims {
+    #[default]
+    All,
+    System,
+}
+
+impl Claims {
+    /// Whether a node that claims these may claim workload `id`.
+    pub fn takes(self, id: &str) -> bool {
+        match self {
+            Claims::All => true,
+            Claims::System => names::is_system(id),
+        }
+    }
+
+    pub fn is_all(&self) -> bool {
+        *self == Claims::All
+    }
+
+    /// The word `felixd agent --claims` takes and `felixd ps` shows.
+    pub fn name(self) -> &'static str {
+        match self {
+            Claims::All => "all",
+            Claims::System => "system",
+        }
+    }
+}
+
+impl std::str::FromStr for Claims {
+    type Err = String;
+
+    fn from_str(word: &str) -> Result<Self, String> {
+        match word {
+            "all" => Ok(Claims::All),
+            "system" => Ok(Claims::System),
+            other => Err(format!("{other:?} is not all or system")),
+        }
+    }
+}
+
 /// What a workload needs of the node that runs it: the determinism ABI it
-/// is pinned to, if any (#62), the effect kinds it binds (#71) and the
-/// labels its spec lists (#100).
+/// is pinned to, if any (#62), the effect kinds it binds (#71), the
+/// labels its spec lists (#100), and, by its id, a node that claims it at
+/// all (#395).
 #[derive(Clone, Copy, Debug)]
 pub struct Needs<'a> {
+    pub id: &'a str,
     pub abi: Option<&'a str>,
     /// Its upgrades, whose ABIs it is pinned to after each switch.
     pub upgrades: &'a [Upgrade],
@@ -40,8 +95,9 @@ pub struct Needs<'a> {
 }
 
 impl<'a> Needs<'a> {
-    pub fn of(spec: &'a WorkloadSpec) -> Self {
+    pub fn of(id: &'a str, spec: &'a WorkloadSpec) -> Self {
         Needs {
+            id,
             abi: spec.abi.as_deref(),
             upgrades: &spec.upgrades,
             bound: &spec.effects.kinds,
@@ -102,6 +158,10 @@ pub struct NodeInfo {
     /// record level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Which workloads it claims (#395). Left out when all, and by a build
+    /// before it, which claims all.
+    #[serde(default, skip_serializing_if = "Claims::is_all")]
+    pub claims: Claims,
 }
 
 /// The id a node says for the machine it runs on, from the kernel's boot
@@ -216,8 +276,8 @@ impl NodeInfo {
 
     /// Whether the node would claim one more workload now that needs
     /// `needs`: it takes work, its build implements the ABI the workload is
-    /// pinned to, its executor performs every kind it binds and it has
-    /// every label its spec lists.
+    /// pinned to, its executor performs every kind it binds, it has every
+    /// label its spec lists, and it claims the workload at all.
     pub fn takes(&self, needs: Needs<'_>) -> bool {
         self.takes_work()
             && needs.abi.is_none_or(|first| {
@@ -230,6 +290,7 @@ impl NodeInfo {
             })
             && needs.bound.is_subset(&self.serves)
             && crate::labels::matches(&self.labels, needs.on)
+            && self.claims.takes(needs.id)
     }
 
     pub fn encode(&self) -> Vec<u8> {
