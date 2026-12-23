@@ -127,7 +127,10 @@ async fn a_tracker_from_the_observed_floor_never_hands_out_below_it() {
     let source = Key::at(5, b"old");
     let mut tracker = Tracker::from(VM, 6);
     assert_eq!(tracker.resync(&source).await.unwrap(), None);
-    // The cache catches up.
+    // The cache catches up. The driver that acted on 6 may have been another.
+    source.set(Some((6, b"same")));
+    assert_eq!(tracker.resync(&source).await.unwrap(), set(6, b"same"));
+    assert_eq!(tracker.resync(&source).await.unwrap(), None);
     source.set(Some((8, b"new")));
     assert_eq!(tracker.resync(&source).await.unwrap(), set(8, b"new"));
     // A floor above 0 means the resource was there: its delete is news.
@@ -137,4 +140,44 @@ async fn a_tracker_from_the_observed_floor_never_hands_out_below_it() {
         tracker.resync(&source).await.unwrap(),
         Some(Desired::Deleted)
     );
+}
+
+#[tokio::test]
+async fn a_delete_older_than_the_entry_read_is_not_handed_out() {
+    // The watch opened, the entry was deleted at 5 and set again at 9, and
+    // then the key was read. The watch still delivers both.
+    let source = Key::at(9, b"b");
+    let mut tracker = Tracker::from(VM, 4);
+    assert_eq!(tracker.resync(&source).await.unwrap(), set(9, b"b"));
+    let gone = Change::Live {
+        offset: 5,
+        value: None,
+    };
+    assert_eq!(tracker.on(&source, gone).await.unwrap(), None);
+    assert_eq!(tracker.on(&source, live(9, b"b")).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_entry_a_stale_read_missed_is_handed_out_again() {
+    let source = Key::at(4, b"a");
+    let mut tracker = Tracker::new(VM);
+    tracker.resync(&source).await.unwrap();
+    source.set(None);
+    assert_eq!(
+        tracker.resync(&source).await.unwrap(),
+        Some(Desired::Deleted)
+    );
+    source.set(Some((4, b"a")));
+    assert_eq!(tracker.resync(&source).await.unwrap(), set(4, b"a"));
+    // Not after a delete the watch delivered: that one is certain, and a
+    // read that still finds the entry is behind.
+    let gone = Change::Live {
+        offset: 6,
+        value: None,
+    };
+    assert_eq!(
+        tracker.on(&source, gone).await.unwrap(),
+        Some(Desired::Deleted)
+    );
+    assert_eq!(tracker.resync(&source).await.unwrap(), None);
 }

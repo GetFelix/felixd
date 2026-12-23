@@ -7,26 +7,35 @@
 //! opens or after it fell behind, may not: compaction copies a value to a
 //! later offset and keeps its version. So a [`Tracker`] reads such a key
 //! again for its version, or one entry would look like two and be acted on
-//! twice. It also reads the key whenever the watch opens again, so a delete
-//! made while the watch was behind, which the cache no longer holds, is
-//! still seen.
+//! twice. It also reads the key whenever the watch opens again, and every
+//! [`REREAD`], so a delete made while the watch was behind or its connection
+//! was lost, which the cache no longer holds, is still seen.
 //!
-//! The version the tracker gives is the one to compare with the observed
-//! entry's floor ([`crate::observed::Reporter::floor`]): a driver never
-//! acts below it, so a cache that is behind cannot move a resource back.
+//! A tracker starts from the observed entry's floor
+//! ([`crate::observed::Reporter::floor`]): a driver never acts below it, so a
+//! cache that is behind cannot move a resource back.
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use felix_client::{CacheWatchFilter, CacheWatchItem, Client, ClusterCacheWatch};
+
+/// How often a [`Watch`] with nothing to deliver reads its key again. A watch
+/// that lost its connection opens again on its own, without saying so, and
+/// what was compacted away meanwhile is only seen by reading.
+pub const REREAD: Duration = Duration::from_secs(60);
 
 /// What the controllers want of a resource, as the driver should act on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Desired {
     /// The entry at `version`.
     Set { version: u64, value: Vec<u8> },
-    /// The entry is gone: the controllers want the resource removed.
+    /// The entry is gone: the controllers want the resource removed. A read
+    /// from a cache that is behind can say so of an entry that is there, so
+    /// before a step that can't be taken back the driver reads it again
+    /// ([`Tracker::resync`]), which hands the entry out again if it is back.
     Deleted,
 }
 
@@ -36,8 +45,8 @@ pub enum Change {
     /// A change delivered live: its offset is its version. `None` is a
     /// delete.
     Live { offset: u64, value: Option<Vec<u8>> },
-    /// A value delivered from what the cache holds, whose offset may not be
-    /// its version: read the key again.
+    /// A value delivered from what the cache holds, or after the watch opened
+    /// again, whose offset may not be its version: read the key again.
     Held,
 }
 
@@ -50,29 +59,42 @@ pub trait Source: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct Tracker {
     key: String,
-    /// The newest version handed out.
+    /// The newest version handed out, or the offset of a later delete.
     last: u64,
-    /// Whether the entry was there as last handed out.
-    present: bool,
+    given: Given,
+}
+
+/// What a tracker last handed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    /// Nothing yet, of a resource that may be on the host.
+    Nothing,
+    Set,
+    /// A delete, or there was never an entry.
+    Gone,
 }
 
 impl Tracker {
-    /// A tracker of `key` that has handed out nothing.
+    /// A tracker of `key`, a resource the driver has never acted on: there
+    /// being no entry is not news.
     pub fn new(key: &str) -> Tracker {
         Tracker {
             key: key.to_owned(),
             last: 0,
-            present: false,
+            given: Given::Gone,
         }
     }
 
-    /// A tracker of `key` that has acted on version `floor`, such as the
-    /// observed entry's: nothing at or below it is handed out again.
+    /// A tracker of `key`, a resource last acted on at version `floor`, the
+    /// observed entry's, by this driver or an earlier one. Nothing below it is
+    /// handed out. The entry at `floor` itself is, once, since a driver that
+    /// has just started or taken the resource over has yet to see it. So is
+    /// there being no entry.
     pub fn from(key: &str, floor: u64) -> Tracker {
         Tracker {
             key: key.to_owned(),
             last: floor,
-            present: floor > 0,
+            given: Given::Nothing,
         }
     }
 
@@ -80,7 +102,8 @@ impl Tracker {
         &self.key
     }
 
-    /// The newest version handed out.
+    /// The newest version handed out, or the offset of a later delete. The
+    /// floor before anything was.
     pub fn last(&self) -> u64 {
         self.last
     }
@@ -91,8 +114,17 @@ impl Tracker {
             Change::Live {
                 offset,
                 value: Some(value),
-            } => Ok(self.set(offset, value)),
-            Change::Live { value: None, .. } => Ok(self.delete()),
+            } if offset > self.last => Ok(Some(self.set(offset, value))),
+            Change::Live {
+                offset,
+                value: None,
+            } if offset > self.last => {
+                self.last = offset;
+                Ok(self.delete())
+            }
+            // Older than what was read when the watch opened. A delete too:
+            // the entry has been set again since.
+            Change::Live { .. } => Ok(None),
             Change::Held => self.resync(source).await,
         }
     }
@@ -105,26 +137,28 @@ impl Tracker {
             .await
             .with_context(|| format!("reading desired entry {}", self.key))?;
         Ok(match found {
-            Some((version, value)) => self.set(version, value),
+            // The version last handed out is news again if nothing was handed
+            // out yet, or if an earlier read said it was gone and was wrong.
+            Some((version, value))
+                if version > self.last || (version == self.last && self.given != Given::Set) =>
+            {
+                Some(self.set(version, value))
+            }
+            Some(_) => None,
             None => self.delete(),
         })
     }
 
-    fn set(&mut self, version: u64, value: Vec<u8>) -> Option<Desired> {
-        if version <= self.last {
-            return None;
-        }
+    fn set(&mut self, version: u64, value: Vec<u8>) -> Desired {
         self.last = version;
-        self.present = true;
-        Some(Desired::Set { version, value })
+        self.given = Given::Set;
+        Desired::Set { version, value }
     }
 
     fn delete(&mut self) -> Option<Desired> {
-        if !self.present {
-            return None;
-        }
-        self.present = false;
-        Some(Desired::Deleted)
+        let news = self.given != Given::Gone;
+        self.given = Given::Gone;
+        news.then_some(Desired::Deleted)
     }
 }
 
@@ -150,9 +184,14 @@ impl Source for Felix {
 pub struct Watch {
     source: Felix,
     tracker: Tracker,
-    watch: ClusterCacheWatch,
-    /// Set when the watch opened, until the key is read again.
-    opened: bool,
+    /// `None` once it ended, until it is opened again.
+    watch: Option<ClusterCacheWatch>,
+    /// How often `watch` had opened again after losing its connection.
+    reconnects: u64,
+    /// The key is to be read before anything else. Cleared only once it was,
+    /// so a read that fails, or a [`Watch::next`] that is dropped, leaves it
+    /// to the next one.
+    reread: bool,
 }
 
 impl Watch {
@@ -162,8 +201,9 @@ impl Watch {
         Ok(Watch {
             source,
             tracker,
-            watch,
-            opened: true,
+            watch: Some(watch),
+            reconnects: 0,
+            reread: true,
         })
     }
 
@@ -171,44 +211,60 @@ impl Watch {
         &self.tracker
     }
 
-    /// Waits for the next thing the driver should act on.
+    /// Waits for the next thing the driver should act on. After an error, call
+    /// it again: it carries on from what it last handed out.
     pub async fn next(&mut self) -> Result<Desired> {
         loop {
-            if self.opened {
-                self.opened = false;
-                if let Some(desired) = self.tracker.resync(&self.source).await? {
+            if self.watch.is_none() {
+                self.watch = Some(retained(&self.source, self.tracker.key()).await?);
+                self.reconnects = 0;
+                self.reread = true;
+            }
+            let Some(watch) = self.watch.as_mut() else {
+                continue;
+            };
+            if self.reread {
+                let found = self.tracker.resync(&self.source).await?;
+                self.reread = false;
+                if let Some(desired) = found {
                     return Ok(desired);
                 }
             }
-            let held = self.watch.in_state_phase();
-            let Some(item) = self.watch.recv().await else {
-                match self.watch.error() {
-                    Some(error) => bail!("watching {}: {error:#}", self.tracker.key()),
-                    None => bail!("the watch on {} ended", self.tracker.key()),
-                }
+            let held = watch.in_state_phase();
+            let Ok(item) = tokio::time::timeout(REREAD, watch.recv()).await else {
+                self.reread = true;
+                continue;
             };
-            let change = match item {
-                CacheWatchItem::Change(change) if change.key == self.tracker.key() => {
-                    if held {
-                        Change::Held
-                    } else {
-                        Change::Live {
-                            offset: change.offset,
-                            value: change.value.map(|v| v.to_vec()),
-                        }
+            let Some(item) = item else {
+                let why = watch.error().map(|e| format!(": {e:#}"));
+                self.watch = None;
+                bail!(
+                    "the watch on {} ended{}",
+                    self.tracker.key(),
+                    why.unwrap_or_default()
+                );
+            };
+            let reopened = watch.reconnects() != self.reconnects;
+            self.reconnects = watch.reconnects();
+            match item {
+                CacheWatchItem::Change(change) if change.key != self.tracker.key() => {
+                    self.reread |= reopened;
+                }
+                CacheWatchItem::Change(_) if held || reopened => self.reread = true,
+                CacheWatchItem::Change(change) => {
+                    let change = Change::Live {
+                        offset: change.offset,
+                        value: change.value.map(|v| v.to_vec()),
+                    };
+                    if let Some(desired) = self.tracker.on(&self.source, change).await? {
+                        return Ok(desired);
                     }
                 }
-                CacheWatchItem::Change(_) => continue,
                 // Behind or moved: open again from what the cache holds, and
                 // read the key, which also sees a delete made meanwhile.
                 CacheWatchItem::Lagged { .. } | CacheWatchItem::ShardMoved(_) => {
-                    self.watch = retained(&self.source, self.tracker.key()).await?;
-                    self.opened = true;
-                    continue;
+                    self.watch = None;
                 }
-            };
-            if let Some(desired) = self.tracker.on(&self.source, change).await? {
-                return Ok(desired);
             }
         }
     }
