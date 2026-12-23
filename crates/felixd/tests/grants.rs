@@ -531,7 +531,7 @@ async fn init_grants_trim_only_with_the_flag() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `felixd init --grant-drivers` writes the driver role's rules, lease
+/// `felixd init --grant-driver vm-qemu` writes the plugin's driver role's rules, lease
 /// templates included, once however often it runs, and creates the claim
 /// caches; plain `init` writes none of them.
 #[tokio::test(flavor = "multi_thread")]
@@ -539,7 +539,7 @@ async fn init_grants_drivers_only_with_the_flag() {
     let Some(t) = test_felix_in(None).await else {
         return;
     };
-    let drivers = grants::driver_policies(&t.settings.tenant, &t.settings.namespace);
+    let drivers = grants::driver_policies(&t.settings.tenant, &t.settings.namespace, "vm-qemu");
     let dir = std::env::temp_dir().join(format!("felixd-drivers-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let module = dir.join("admission.wasm");
@@ -553,8 +553,8 @@ async fn init_grants_drivers_only_with_the_flag() {
     };
     for (flags, want) in [
         (&[][..], 0),
-        (&["--grant-drivers"], drivers.len()),
-        (&["--grant-drivers"], drivers.len()),
+        (&["--grant-driver", "vm-qemu"], drivers.len()),
+        (&["--grant-driver", "vm-qemu"], drivers.len()),
         (&[], drivers.len()),
     ] {
         let status = t
@@ -742,4 +742,140 @@ async fn only_the_principal_that_created_a_workload_may_stop_it() {
         vec![Some("p:felixd-submitter".to_owned()); 2],
         "the spec records of {id}"
     );
+}
+
+/// With `felixd init --grant-driver vm-qemu`, host h1's vm-qemu driver
+/// claims its own host and no other, and writes that host's action log only
+/// through the host claim's lease token. Its resource claims are its
+/// plugin's keys alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
+    use felixd_driver::actions::{self, ActionLog, Intent, Verdict};
+    use felixd_driver::claim::{self, Claimer, Tokens};
+
+    let Some((t, _roles)) = roles().await else {
+        return;
+    };
+    let refresh = PathBuf::from(std::env::var("FELIXD_GRANTS_DIR").unwrap())
+        .join("felixd-driver-refresh.jwt");
+    if !refresh.exists() {
+        eprintln!("skipping: the test stack minted no driver token");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("felixd-driver-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = dir.join("admission.wasm");
+    std::fs::write(&module, felixd_testkit::workload("admission")).unwrap();
+    let status = t
+        .felixd(&[
+            "init",
+            "--replication-factor",
+            &replication_factor().to_string(),
+            "--grant-driver",
+            "vm-qemu",
+        ])
+        .arg(&module)
+        .status()
+        .unwrap();
+    assert!(status.success(), "felixd init --grant-driver failed");
+    for host in ["h1", "h2"] {
+        ensure_stream(&t.settings, &actions::stream(host, "vm-qemu"), kind())
+            .await
+            .unwrap();
+    }
+    // The driver's token, refreshed now that init has granted its role.
+    let (access, next) = refreshed(&t.settings, &refresh);
+    std::fs::write(&refresh, next).unwrap();
+    let quic = felixd_agent::tls::broker_quic_config(t.settings.ca_file.as_deref(), None).unwrap();
+    let config = felix_client::ClientConfig {
+        auth_tenant_id: Some(t.settings.tenant.clone()),
+        token_provider: Some(std::sync::Arc::new(
+            felixd_agent::settings::TokenSource::from(Secret::new(&access)),
+        )),
+        ..felix_client::ClientConfig::optimized_defaults(quic)
+    };
+    let client = std::sync::Arc::new(
+        felix_client::Client::connect_seeds(
+            &t.settings.brokers,
+            &t.settings.server_name,
+            config,
+            felix_client::ReconnectPolicy::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let store = claim::Felix {
+        client: client.clone(),
+        tenant: t.settings.tenant.clone(),
+        namespace: GRANTED.to_owned(),
+    };
+    let claimer = |prefix: &str, leases: &str, epochs: &str| Claimer {
+        store: store.clone(),
+        owner: "h1".to_owned(),
+        prefix: prefix.to_owned(),
+        leases: leases.to_owned(),
+        epochs: epochs.to_owned(),
+        timing: felixd_core::lease::LeaseTiming {
+            ttl: Duration::from_secs(6),
+        },
+        tokens: Tokens::Required,
+    };
+    let hosts = claimer("", names::DRIVER_HOSTS, names::DRIVER_HOST_EPOCHS);
+    // A new cache's shard answers once its leader is ready.
+    eventually("the driver caches", Duration::from_secs(30), || async {
+        claim::Store::get(&store, names::DRIVER_HOSTS, "h1.vm-qemu")
+            .await
+            .ok()
+    })
+    .await;
+    let host = hosts
+        .claim("h1.vm-qemu")
+        .await
+        .unwrap()
+        .expect("h1's own host key is free");
+    assert!(host.token.is_some(), "the host claim carries a lease token");
+    // Another host's key is not this driver's to claim.
+    let refused = hosts.claim("h2.vm-qemu").await.unwrap_err();
+    assert!(forbidden(&refused), "{refused:#}");
+
+    let log = actions::Felix::under(&client, &t.settings.tenant, GRANTED, &host)
+        .await
+        .unwrap();
+    let (mut opened, open) = ActionLog::open(log, &host, "h1").await.unwrap();
+    assert!(open.is_empty());
+    let start = Intent {
+        resource: "vm-qemu.vm.a".to_owned(),
+        epoch: 1,
+        desired_version: 1,
+        step: "start".to_owned(),
+    };
+    let at = opened.intent(start).await.unwrap();
+    opened.outcome(at, Verdict::Done, "").await.unwrap();
+    // The driver's own grants reach no host's action log: only the claim's
+    // token does.
+    let own = client
+        .publish_if(
+            &t.settings.tenant,
+            GRANTED,
+            &actions::stream("h1", "vm-qemu"),
+            None,
+            vec![b"not through the claim".to_vec()],
+            opened.tail(),
+        )
+        .await
+        .unwrap_err();
+    assert!(forbidden(&own), "{own:#}");
+
+    // Resource claims: the plugin's keys, not another plugin's.
+    let resources = claimer("vm-qemu.", names::DRIVER_LEASES, names::DRIVER_EPOCHS);
+    let vm = resources
+        .claim("vm-qemu.vm.a")
+        .await
+        .unwrap()
+        .expect("a free resource key is claimed");
+    assert!(vm.token.is_some());
+    let other = claimer("ctr-runc.", names::DRIVER_LEASES, names::DRIVER_EPOCHS);
+    let refused = other.claim("ctr-runc.ctr.a").await.unwrap_err();
+    assert!(forbidden(&refused), "{refused:#}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

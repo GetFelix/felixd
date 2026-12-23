@@ -745,6 +745,7 @@ dependencies = [
  "felix-client",
  "felixd-agent",
  "felixd-core",
+ "felixd-driver",
  "felixd-runtime",
  "felixd-testkit",
  "serde_json",

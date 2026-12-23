@@ -396,14 +396,16 @@ enum Command {
         /// lease key and nodes with `--lease-ttl-ms` of 3000 or more.
         #[arg(long)]
         grant_wide_publish: bool,
-        /// Set up for driver processes, such as a VM driver
+        /// Set up for the drivers of PLUGIN, such as a VM driver
         /// (docs/driver-workloads.md): create the claim caches and `observed`,
-        /// and grant the driver role its claim caches and the lease templates
-        /// through which a claim's token writes the host's action log and
-        /// events, or the resource's observed entry. A driver principal holds
-        /// that role and no other.
-        #[arg(long)]
-        grant_drivers: bool,
+        /// and grant role `role:felixd.<namespace>.driver-PLUGIN` the plugin's
+        /// keys in the resource claim caches and the lease templates through
+        /// which a claim's token writes the host's action log and events, or
+        /// the resource's observed entry. Each host's driver principal holds
+        /// that role and no other, and its own host key, which whoever makes
+        /// the principal grants. Repeat it for more plugins.
+        #[arg(long = "grant-driver", value_name = "PLUGIN")]
+        grant_drivers: Vec<String>,
         /// The admission workload, a WebAssembly component.
         module: PathBuf,
     },
@@ -1405,10 +1407,10 @@ async fn felixd(cli: Cli) -> Result<()> {
             let extras = Extras {
                 trim: grant_trim,
                 wide_publish: grant_wide_publish,
-                drivers: grant_drivers,
+                drivers: grant_drivers.clone(),
             };
             felixd_agent::admin::ensure_grants(&settings, extras).await?;
-            if grant_drivers {
+            if !grant_drivers.is_empty() {
                 for cache in [
                     names::DRIVER_LEASES,
                     names::DRIVER_EPOCHS,
