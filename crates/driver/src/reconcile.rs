@@ -71,16 +71,29 @@ pub trait Plugin: Send + Sync {
         placed: bool,
     ) -> Next;
 
-    /// Takes `step` on `resource` for desired `version`, under `epoch`, the
-    /// claim's fencing token, deduplicated on `key`.
+    /// Takes `step` on `resource` for desired `version`, the entry `next`
+    /// was given (`desired`, so a step acts on exactly the version its intent
+    /// names), under `epoch`, the claim's fencing token, deduplicated on
+    /// `key`.
     fn act(
         &self,
         resource: &str,
         step: &str,
+        desired: Option<&Desired>,
         version: u64,
         epoch: u64,
         key: &ActionKey,
     ) -> impl Future<Output = Result<Verdict>> + Send;
+
+    /// Whether `step` can't be taken back, such as powering a VM down for a
+    /// deleted entry. Before one, the loop reads the desired entry again and
+    /// asks [`Plugin::next`] again, since a cache that is behind can say an
+    /// entry is gone, or old, when it is not (#423, "When the cache is
+    /// behind"). None is, unless the plugin says so.
+    fn destructive(&self, step: &str) -> bool {
+        let _ = step;
+        false
+    }
 
     /// Whether the step an intent with no outcome named, under `key`,
     /// happened: the target is asked by the key, never told to do it again.
@@ -130,8 +143,10 @@ pub fn changes(
 }
 
 /// One resource's loop.
-pub struct Resource<P, L, E, V> {
+pub struct Resource<P, L, E, V, S> {
     pub plugin: Arc<P>,
+    /// Where the desired entry is read again before a destructive step.
+    pub source: S,
     /// The host's action log, shared by its resources.
     pub log: Arc<Mutex<ActionLog<L>>>,
     pub entry: E,
@@ -148,19 +163,23 @@ pub struct Resource<P, L, E, V> {
     /// Whether the host's index still lists the resource.
     pub placed: bool,
     settled: bool,
+    /// Whether the last read again found the entry as already handed out.
+    confirmed: bool,
 }
 
-impl<P, L, E, V> Resource<P, L, E, V>
+impl<P, L, E, V, S> Resource<P, L, E, V, S>
 where
     P: Plugin,
     L: Log,
     E: Entry,
     V: Events,
+    S: desired::Source,
 {
     /// The loop of `claim`'s resource, starting from what its observed entry
     /// says was acted on.
     pub async fn new(
         plugin: Arc<P>,
+        source: S,
         log: Arc<Mutex<ActionLog<L>>>,
         entry: E,
         reporter: Arc<Reporter<V>>,
@@ -170,6 +189,7 @@ where
         let acted_on = Reporter::<V>::floor(&entry).await?;
         Ok(Resource {
             plugin,
+            source,
             log,
             entry,
             reporter,
@@ -179,6 +199,7 @@ where
             acted_on,
             placed: true,
             settled: false,
+            confirmed: false,
         })
     }
 
@@ -222,16 +243,25 @@ where
                 Err(error) => return Err(error),
             }
         }
-        let next = self.plugin.next(
-            self.key(),
-            self.desired.as_ref(),
-            &seen,
-            &state,
-            self.acted_on,
-            self.placed,
-        );
+        let mut next = self.next(&seen, &state);
         if !held {
             return Ok(Round::Waited(None));
+        }
+        if let Next::Step(step) = &next
+            && self.plugin.destructive(step)
+        {
+            // Read the entry again, and take the step only if the plugin
+            // still wants one on what it reads.
+            if !self.read_again().await? {
+                return Ok(Round::Waited(None));
+            }
+            next = self.next(&seen, &state);
+            if let Next::Step(step) = &next
+                && self.plugin.destructive(step)
+                && !self.confirmed
+            {
+                return Ok(Round::Waited(None));
+            }
         }
         let step = match next {
             Next::Step(step) => step,
@@ -255,7 +285,14 @@ where
         let key = intent.key(at);
         let verdict = match self
             .plugin
-            .act(self.key(), &step, version, self.claim.epoch, &key)
+            .act(
+                self.key(),
+                &step,
+                self.desired.as_ref(),
+                version,
+                self.claim.epoch,
+                &key,
+            )
             .await
         {
             Ok(verdict) => verdict,
@@ -273,6 +310,44 @@ where
             self.acted_on = self.acted_on.max(version);
         }
         Ok(Round::Took { step, verdict })
+    }
+
+    fn next(&self, seen: &P::Seen, state: &State) -> Next {
+        self.plugin.next(
+            self.key(),
+            self.desired.as_ref(),
+            seen,
+            state,
+            self.acted_on,
+            self.placed,
+        )
+    }
+
+    /// Reads the desired entry again, for a destructive step. False, with
+    /// nothing changed, when the read is older than the entry already
+    /// handed out: the cache is behind, so nothing destructive is taken on it.
+    async fn read_again(&mut self) -> Result<bool> {
+        let fresh = match self
+            .source
+            .get(self.key())
+            .await
+            .with_context(|| format!("reading {} again", self.key()))?
+        {
+            Some((version, value)) => Desired::Set { version, value },
+            None => Desired::Deleted,
+        };
+        let had = match &self.desired {
+            Some(Desired::Set { version, .. }) => *version,
+            _ => 0,
+        };
+        if let Desired::Set { version, .. } = &fresh
+            && *version < had.max(self.acted_on)
+        {
+            return Ok(false);
+        }
+        self.confirmed = self.desired.as_ref() == Some(&fresh);
+        self.desired = Some(fresh);
+        Ok(true)
     }
 
     /// Settles this resource's intents with no outcome: the plugin finds
@@ -306,12 +381,13 @@ where
     }
 }
 
-impl<P, L, E, V> Resource<P, L, E, V>
+impl<P, L, E, V, S> Resource<P, L, E, V, S>
 where
     P: Plugin,
     L: Log,
     E: Entry,
     V: Events,
+    S: desired::Source,
 {
     /// Runs rounds until the claim is lost, `stop` is set, or the resource
     /// is finished ([`Round::Finished`]), which it returns true for: release

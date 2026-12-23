@@ -120,6 +120,7 @@ impl Plugin for Toy {
             return Next::Wait;
         }
         match desired {
+            Some(Desired::Deleted) if *seen => Next::Step("stop".to_owned()),
             Some(Desired::Set { version, .. }) if *version >= acted_on && !seen => {
                 Next::Step("start".to_owned())
             }
@@ -128,14 +129,22 @@ impl Plugin for Toy {
         }
     }
 
+    fn destructive(&self, step: &str) -> bool {
+        step == "stop"
+    }
+
     async fn act(
         &self,
         resource: &str,
         step: &str,
+        desired: Option<&Desired>,
         version: u64,
         epoch: u64,
         key: &ActionKey,
     ) -> Result<Verdict> {
+        if let Some(Desired::Set { version: given, .. }) = desired {
+            assert_eq!(*given, version, "the step acts on the entry next saw");
+        }
         self.acted
             .lock()
             .unwrap()
@@ -158,7 +167,18 @@ impl Plugin for Toy {
     }
 }
 
+/// The desired cache, as a second read finds it.
+#[derive(Default)]
+struct Source(StdMutex<Option<(u64, Vec<u8>)>>);
+
+impl desired::Source for Arc<Source> {
+    async fn get(&self, _: &str) -> Result<Option<(u64, Vec<u8>)>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
 struct Setup {
+    source: Arc<Source>,
     stream: Arc<Stream>,
     cell: Arc<Cell>,
     plugin: Arc<Toy>,
@@ -168,6 +188,7 @@ struct Setup {
 impl Setup {
     fn new() -> Setup {
         Setup {
+            source: Arc::default(),
             stream: Arc::default(),
             cell: Arc::default(),
             plugin: Arc::default(),
@@ -175,13 +196,14 @@ impl Setup {
         }
     }
 
-    async fn resource(&self) -> Resource<Toy, Arc<Stream>, Arc<Cell>, Sink> {
+    async fn resource(&self) -> Resource<Toy, Arc<Stream>, Arc<Cell>, Sink, Arc<Source>> {
         let host = held_for_tests("h1.vm-qemu", 1, true);
         let (log, _) = ActionLog::open(self.stream.clone(), &host, "h1")
             .await
             .unwrap();
         Resource::new(
             self.plugin.clone(),
+            self.source.clone(),
             Arc::new(Mutex::new(log)),
             self.cell.clone(),
             Arc::new(Reporter {
@@ -352,6 +374,8 @@ async fn a_restart_starts_from_the_observed_floor() {
 #[tokio::test]
 async fn a_resource_taken_off_the_index_is_stopped_then_finished() {
     let setup = Setup::new();
+    // Moved to another host: its entry is still there.
+    *setup.source.0.lock().unwrap() = Some((3, Vec::new()));
     let mut vm = setup.resource().await;
     vm.desired = set(3);
     vm.round().await.unwrap();
@@ -378,4 +402,45 @@ fn a_new_index_says_what_to_claim_and_what_to_let_go() {
     assert_eq!(release, ["a"]);
     let (claim, release) = changes(&set(&["a"]), &set(&["a"]));
     assert!(claim.is_empty() && release.is_empty());
+}
+
+#[tokio::test]
+async fn a_destructive_step_waits_for_a_second_read_that_agrees() {
+    let setup = Setup::new();
+    *setup.source.0.lock().unwrap() = Some((3, Vec::new()));
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    vm.round().await.unwrap();
+    assert!(*setup.plugin.on.lock().unwrap());
+    // A cache that is behind says the entry is gone; it is not.
+    vm.desired = Some(Desired::Deleted);
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Waited(Some(Duration::from_secs(30)))
+    );
+    assert!(*setup.plugin.on.lock().unwrap(), "nothing was stopped");
+    assert_eq!(vm.desired, set(3));
+    // Deleted for real: the second read agrees, and the step is taken.
+    *setup.source.0.lock().unwrap() = None;
+    vm.desired = Some(Desired::Deleted);
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Took {
+            step: "stop".to_owned(),
+            verdict: Verdict::Done
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_second_read_older_than_the_entry_takes_nothing() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.desired = set(5);
+    vm.round().await.unwrap();
+    // The second read comes from a replica behind the first.
+    *setup.source.0.lock().unwrap() = Some((4, Vec::new()));
+    vm.desired = Some(Desired::Deleted);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
+    assert!(*setup.plugin.on.lock().unwrap());
 }
