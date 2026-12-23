@@ -34,6 +34,19 @@ jobs:
       - run: scripts/check-no-faults.sh
       - run: scripts/check-no-faults.sh release
 
+  # felixd-core as another project uses it, with a lock file of its own. A job of
+  # its own: it builds the newest versions the ranges allow, so a dependency's
+  # release can fail it, which must not fail the unit tests. No cache, so nothing
+  # it built reaches a job that builds from felixd's lock file.
+  core-alone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-core-alone.sh
+
   # The reader the agent runs over a worker's frames (#379), under libFuzzer for
   # a fixed time. cargo-fuzz needs a nightly compiler, pinned in
   # fuzz/rust-toolchain.toml. A crash uploads the input that caused it.
