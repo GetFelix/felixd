@@ -249,6 +249,26 @@ async fn an_append_whose_answer_was_lost_is_found_not_fenced_and_not_written_twi
 }
 
 #[tokio::test]
+async fn an_open_intent_sent_again_keeps_its_offset() {
+    let fake = Fake::new(0);
+    let (mut log, _) = ActionLog::open(&fake, &host(1), "host-a").await.unwrap();
+    *fake.lose_answer.lock().unwrap() = true;
+    let start = intent("vm-qemu.vm.a", "start");
+    assert!(log.intent(start.clone()).await.is_err());
+    // Another resource's record finds the lost one before its retry does.
+    let other = log.intent(intent("vm-qemu.vm.b", "start")).await.unwrap();
+    let at = log.intent(start.clone()).await.unwrap();
+    assert_eq!((at, other), (1, 2));
+    // Once it has its outcome, the same step is a new attempt.
+    log.outcome(at, Verdict::Failed, "").await.unwrap();
+    let again = log.intent(start.clone()).await.unwrap();
+    assert_eq!(again, 4);
+    // A later claim is noticed though the retry appends nothing.
+    ActionLog::open(&fake, &host(2), "host-b").await.unwrap();
+    assert!(log.intent(start).await.unwrap_err().is::<Fenced>());
+}
+
+#[tokio::test]
 async fn offsets_a_new_leader_takes_are_passed_over_not_taken_for_another_driver() {
     let fake = Fake::new(0);
     let (mut log, _) = ActionLog::open(&fake, &host(1), "host-a").await.unwrap();
