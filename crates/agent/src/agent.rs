@@ -161,8 +161,16 @@ pub enum Workers {
     Off,
     /// In a worker process that holds no credentials: the `felixd` binary
     /// the agent runs, as `felixd worker`. Not sandboxed yet.
-    On,
+    On {
+        /// The bound on nanoseconds per unit of fuel that a call's deadline
+        /// assumes: a call that may spend `f` fuel is given `4 × f ×
+        /// ns_per_fuel`, and at least 5 s.
+        ns_per_fuel: u64,
+    },
 }
+
+/// The bound on nanoseconds per unit of fuel a node assumes when none is set.
+pub const DEFAULT_WORKER_NS_PER_FUEL: u64 = crate::engine::DEFAULT_NS_PER_FUEL;
 
 /// Admission's credential on a node that holds it: what admission's
 /// projector writes `sys.specs` and `workloads` and creates streams with.
@@ -642,10 +650,10 @@ pub async fn run(
         projector,
         modules: Modules::new(match config.workers {
             Workers::Off => Engine::new()?,
-            Workers::On => {
+            Workers::On { ns_per_fuel } => {
                 let exe = std::env::current_exe().context("finding this binary to run workers")?;
                 tracing::info!("workloads run in worker processes, one per key, unsandboxed");
-                Engine::pooled(&exe)
+                Engine::pooled(&exe, ns_per_fuel)
             }
         }),
         node_id: config.node_id,

@@ -91,6 +91,10 @@ pub enum OperatorReason {
     /// node's, and the workload has written outputs past it, which this node
     /// would replay under its own ABI (#62).
     SnapshotAbi,
+    /// A worker process's answer to one of the workload's calls broke the
+    /// protocol between the agent and the worker (#379). The module may
+    /// have escaped into its worker, so the node does not run it again.
+    WorkerProtocol,
 }
 
 impl OperatorReason {
@@ -108,6 +112,7 @@ impl OperatorReason {
             OperatorReason::SpecUnadmitted => 10,
             OperatorReason::RestartIntensity => 11,
             OperatorReason::SnapshotAbi => 12,
+            OperatorReason::WorkerProtocol => 13,
         }
     }
 
@@ -125,6 +130,7 @@ impl OperatorReason {
             10 => OperatorReason::SpecUnadmitted,
             11 => OperatorReason::RestartIntensity,
             12 => OperatorReason::SnapshotAbi,
+            13 => OperatorReason::WorkerProtocol,
             other => return Err(DecodeError::UnknownReason(other)),
         })
     }
@@ -145,6 +151,7 @@ impl fmt::Display for OperatorReason {
             OperatorReason::SpecUnadmitted => "spec not admitted",
             OperatorReason::RestartIntensity => "restart intensity exceeded",
             OperatorReason::SnapshotAbi => "snapshot of another determinism ABI",
+            OperatorReason::WorkerProtocol => "a worker broke the protocol",
         })
     }
 }

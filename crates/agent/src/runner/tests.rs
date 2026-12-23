@@ -269,3 +269,43 @@ fn the_snapshot_before_an_abi_switch_restores_under_the_abi_after() {
     );
     assert!(other_abi_at(&switched, 9, "B").is_some());
 }
+
+fn lost_call(why: crate::engine::Lost, alone: bool) -> anyhow::Error {
+    crate::engine::CallLost {
+        why,
+        message: "lost".to_owned(),
+        alone,
+    }
+    .into()
+}
+
+/// A step's answer that breaks the protocol stops the workload for an
+/// operator, naming the input. A worker lost twice in a row on one step
+/// alone is a host trap there; lost beside other calls, the step is retried
+/// alone; a hang is retried.
+#[test]
+fn a_lost_step_is_handled_by_how_it_was_lost() {
+    use crate::engine::Lost;
+    use crate::stuck::Progress;
+
+    let progress = Progress::default();
+    let broke = lost_step(&progress, 5, lost_call(Lost::Broke, false));
+    let problem = broke
+        .downcast_ref::<NeedsOperator>()
+        .expect("needs operator");
+    assert_eq!(problem.reason, OperatorReason::WorkerProtocol);
+    assert!(problem.detail.contains("input 5"), "{}", problem.detail);
+
+    let first = lost_step(&progress, 6, lost_call(Lost::Ended, true));
+    assert!(first.is::<crate::engine::CallLost>(), "{first:#}");
+    let second = lost_step(&progress, 6, lost_call(Lost::Ended, true));
+    let trap = second.downcast_ref::<HostTrap>().expect("a host trap");
+    assert_eq!(trap.step, 6);
+
+    let beside = lost_step(&progress, 9, lost_call(Lost::Ended, false));
+    assert!(beside.is::<crate::engine::CallLost>(), "{beside:#}");
+    assert_eq!(progress.alone_through(), Some(9));
+
+    let hung = lost_step(&progress, 9, lost_call(Lost::Hung, true));
+    assert!(hung.is::<crate::engine::CallLost>(), "{hung:#}");
+}
