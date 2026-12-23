@@ -203,8 +203,10 @@ const ANY_ARGS: &[i64] = &[
     // A module's initial memory image, which wasmtime keeps in an anonymous
     // file and maps copy-on-write into each instance.
     libc::SYS_memfd_create,
-    // Threads.
+    // Threads. A wait with a timeout that is stopped and continued, as by
+    // SIGSTOP or a frozen cgroup, goes on through `restart_syscall`.
     libc::SYS_futex,
+    libc::SYS_restart_syscall,
     libc::SYS_sched_yield,
     // The C library's allocator sizes its arenas by the CPUs a thread may
     // run on, when a thread first allocates.

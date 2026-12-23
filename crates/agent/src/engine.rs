@@ -162,8 +162,17 @@ impl Engine {
     }
 
     /// An engine whose Wasm runs in worker processes, `exe worker`, one per
-    /// key, each with a call thread per core.
+    /// key, each with a call thread per core. It makes this process
+    /// undumpable, an agent or a command that holds an operator's token, so
+    /// a worker of the same uid that got past its filter could not trace it
+    /// or read its memory through `/proc`.
     pub(crate) fn pooled(exe: &Path, ns_per_fuel: u64, required: bool) -> Engine {
+        #[cfg(target_os = "linux")]
+        if let Err(error) =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        {
+            tracing::warn!(%error, "could not make this process undumpable");
+        }
         let threads = u16::try_from(cores()).unwrap_or(u16::MAX);
         let start = Start::Exe(exe.to_owned());
         let pool = Pool::new(start, threads, cores(), (ns_per_fuel, required));
