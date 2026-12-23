@@ -520,7 +520,7 @@ impl Taker {
                 .is_none_or(|on| crate::labels::matches(&self.labels, on))
             && self.reads.is_none_or(|reads| needs.reads <= reads)
             && !self.leaves.contains(needs.id)
-            && self.claims.takes(needs.id)
+            && self.claims.takes(needs.id, needs.on, &self.labels)
     }
 
     /// Whether, given `load`, it has room for one more workload whose

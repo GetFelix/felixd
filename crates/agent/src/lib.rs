@@ -80,6 +80,7 @@ mod reach;
 mod readers;
 mod resources;
 mod retention;
+mod revocations;
 mod runner;
 mod skip;
 mod snapshots;

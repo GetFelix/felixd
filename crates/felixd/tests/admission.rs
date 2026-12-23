@@ -19,6 +19,7 @@ use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_agent::admission::{self, Submitted};
 use felixd_agent::module_store;
 use felixd_core::admission::{Decision, Outcome, Policy, Reason, Request};
+use felixd_core::revocations::Revocation;
 use felixd_core::spec::{Limits, SpecRecord, WorkloadSpec, WorkloadState};
 use felixd_core::{module, names};
 
@@ -1000,4 +1001,72 @@ async fn admission_does_not_hand_an_operator_s_workload_to_a_requester() {
     let cached = WorkloadSpec::decode(&cached.unwrap()).unwrap();
     assert!(cached.owner.is_some());
     assert_eq!(cached.reads, 7);
+}
+
+/// Removes, as the operator, a policy for `principal`, which Felix records as
+/// a revocation of it. The policy is added first if it is not there.
+fn revoke_by_removing_a_policy(t: &TestFelix, principal: &str) {
+    let url = format!(
+        "{}/v1/tenants/{}/rbac/policies",
+        t.settings.controlplane_url.trim_end_matches('/'),
+        t.settings.tenant
+    );
+    let token = t.settings.controlplane_token.as_ref().unwrap().current();
+    let bearer = format!("Bearer {}", token.expose());
+    let policy = serde_json::json!({
+        "subject": principal,
+        "object": format!("stream:{}/{}/{INPUT}", t.settings.tenant, t.settings.namespace),
+        "action": "stream.subscribe",
+    });
+    let added = ureq::post(&url)
+        .header("Authorization", &bearer)
+        .send_json(&policy);
+    assert!(
+        added.is_ok() || matches!(added, Err(ureq::Error::StatusCode(409))),
+        "adding a policy: {added:?}"
+    );
+    ureq::delete(&url)
+        .header("Authorization", &bearer)
+        .force_send_body()
+        .send_json(&policy)
+        .expect("removing a policy");
+}
+
+/// The revocations on `sys.revocations` of `principal`.
+async fn revocations_of(t: &TestFelix, principal: &str) -> Vec<Revocation> {
+    t.read_all(names::REVOCATIONS)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| Revocation::decode(&r).ok())
+        .filter(|r| r.principal == principal)
+        .collect()
+}
+
+/// A revocation in Felix reaches `sys.revocations` once, with the rules
+/// that reached its principal, and a new holder of admission's lease copies
+/// it no second time (#394).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_in_felix_is_copied_once_with_the_rules_that_reached_it() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let mut a = t.start_agent();
+    admission_held_by(&t, &a.node_id).await;
+    let principal = format!("p:revoked-{}", t.settings.namespace);
+    revoke_by_removing_a_policy(&t, &principal);
+    let copied = eventually("the revocation copied", Duration::from_secs(60), || async {
+        let found = revocations_of(&t, &principal).await;
+        (!found.is_empty()).then_some(found)
+    })
+    .await;
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    // The removed policy no longer reaches it, so nothing does.
+    assert!(copied[0].grants.is_empty(), "{copied:?}");
+
+    // Another node takes admission over and copies nothing again.
+    let b = t.start_agent();
+    a.kill();
+    admission_held_by(&t, &b.node_id).await;
+    // The copier reads Felix's feed every 2 s.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(revocations_of(&t, &principal).await.len(), 1);
 }

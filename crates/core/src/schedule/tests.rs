@@ -2320,3 +2320,33 @@ fn a_scheduler_that_heard_no_system_node_snapshots_as_before() {
     let state = serde_json::to_string(&f.s).unwrap();
     assert!(state.contains(r#""claims":"system""#), "{state}");
 }
+
+#[test]
+fn a_node_that_claims_what_is_placed_on_its_labels_gets_only_that_tenant() {
+    let mut f = Feed::hearing(&[]);
+    // a is kept for tenant-a; b claims all.
+    f.fact(
+        0,
+        NodeFact {
+            claims: Claims::Labelled,
+            ..labelled("a", &[("trust", "tenant-a"), ("arch", "x86_64")])
+        },
+    );
+    f.fact(0, labelled("b", &[("arch", "x86_64")]));
+    let tenant_a = [("trust", "tenant-a")];
+    assert_eq!(f.place(1, "a1", &tenant_a), vec![f.assign("a1", Some("a"))]);
+    // a is the less loaded, but neither a workload that lists nothing nor a
+    // system workload goes there.
+    assert_eq!(f.run(2, "w1"), vec![f.assign("w1", Some("b"))]);
+    assert_eq!(
+        f.run(3, names::ADMISSION),
+        vec![f.assign(names::ADMISSION, Some("b"))]
+    );
+    // Another tenant's workload waits: no node has its label.
+    assert_eq!(
+        f.place(4, "b1", &[("trust", "tenant-b")]),
+        vec![f.progress()]
+    );
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(state.contains(r#""claims":"labelled""#), "{state}");
+}

@@ -64,6 +64,15 @@ fn roles_are_per_namespace() {
     assert_eq!(Role::Node.subject("prod"), "role:felixd.prod.node");
     for policy in policies("t", "prod") {
         assert!(policy.subject.starts_with("role:felixd.prod."));
+        // Admission reads the tenant's rules to copy what reaches a revoked
+        // principal, whichever namespace they are in (#394); it changes none.
+        if policy.action == "rbac.view" {
+            assert_eq!(
+                (policy.subject.as_str(), policy.object.as_str()),
+                ("role:felixd.prod.admission", "tenant:t")
+            );
+            continue;
+        }
         assert!(
             policy.object.contains(":t/prod/") || policy.object.contains(":t/prod.sys/"),
             "{policy:?}"
