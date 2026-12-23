@@ -66,8 +66,7 @@ pub fn worker_main() -> anyhow::Result<()> {
     worker::serve_stdin()
 }
 
-mod probe;
-
+mod as_of;
 mod engine;
 mod faults;
 mod input;
@@ -76,6 +75,7 @@ mod lease;
 mod merge;
 mod output;
 mod placement;
+mod probe;
 mod reach;
 mod readers;
 mod resources;
