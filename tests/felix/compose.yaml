@@ -73,6 +73,7 @@ services:
               {"subject":"role:dev","object":"namespace:dev/*","action":"ns.manage"},
               {"subject":"role:dev","object":"tenant:dev","action":"rbac.view"},
               {"subject":"role:dev","object":"tenant:dev","action":"rbac.policy.manage"},
+              {"subject":"role:dev","object":"cluster:*","action":"node.view"},
               {"subject":"role:node","object":"stream:dev/restricted/*","action":"stream.subscribe"},
               {"subject":"role:node","object":"stream:dev/restricted.sys/*","action":"stream.subscribe"},
               {"subject":"role:node","object":"stream:dev/restricted/wl.wl.out","action":"stream.publish"},
@@ -105,7 +106,7 @@ services:
         field felix_token > "$$OUT/node.jwt"
         field refresh_token > "$$OUT/node-refresh.jwt"
         umask 022
-        mint '{"principal":"p:dev","audience":"felix-controlplane","requested":["ns.manage","stream.manage","cache.manage","rbac.view","rbac.policy.manage"]}'
+        mint '{"principal":"p:dev","audience":"felix-controlplane","requested":["ns.manage","stream.manage","cache.manage","rbac.view","rbac.policy.manage","node.view"]}'
         field felix_token > "$$OUT/controlplane.jwt"
         # A broker refuses a token carrying actions it does not know.
         # stream.manage is what lets felixctl create and seek consumer groups.

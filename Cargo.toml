@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/runtime", "crates/agent", "crates/felixd", "crates/testkit", "crates/service"]
+members = ["crates/core", "crates/runtime", "crates/agent", "crates/felixd", "crates/testkit", "crates/driver", "crates/service"]
 exclude = ["workloads"]
 
 [workspace.package]

@@ -415,6 +415,9 @@ pub(crate) struct Metrics {
     max_workloads: usize,
     draining: AtomicBool,
     workers: AtomicU64,
+    /// Whether this node copies Felix's revocations: 1 or 0 while it holds
+    /// admission's lease, [`UNKNOWN`] otherwise.
+    revocations_followed: AtomicU64,
     /// Whether this node can't reach Felix ([`crate::reach`]), and how many
     /// times it has found it couldn't.
     node_degraded: AtomicBool,
@@ -457,6 +460,7 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         max_workloads,
         draining: AtomicBool::new(false),
         workers: AtomicU64::new(0),
+        revocations_followed: AtomicU64::new(UNKNOWN),
         node_degraded: AtomicBool::new(false),
         node_degraded_times: AtomicU64::new(0),
         leases_held: AtomicI64::new(0),
@@ -538,6 +542,15 @@ pub(crate) fn failed() {
 pub(crate) fn workers(count: usize) {
     if let Some(m) = get() {
         m.workers.store(count as u64, Ordering::Relaxed);
+    }
+}
+
+/// Whether this node, holding admission's lease, could last read and copy
+/// Felix's revocations (#394). `None` once it holds the lease no more.
+pub(crate) fn revocations_followed(followed: Option<bool>) {
+    if let Some(m) = get() {
+        let value = followed.map_or(UNKNOWN, u64::from);
+        m.revocations_followed.store(value, Ordering::Relaxed);
     }
 }
 

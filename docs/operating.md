@@ -214,7 +214,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Principal | Used by | May |
 |---|---|---|
 | Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to `sys.facts`, and to a workload's streams with the lease token of a workload it holds ([Lease tokens](#lease-tokens)); write `leases`, `epochs` and `nodes` |
-| Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads |
+| Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
 | Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
 | Operator | `felixd init`, `drain`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache |
@@ -597,6 +597,15 @@ workloads only; such a workload waits until a node that claims all comes up. The
 `--claims all` (or `FELIXD_CLAIMS`). Upgrade the scheduler module along with the agents: an older
 one still assigns user workloads to such a node, and other nodes claim them once
 `--assignment-bound-ms` has passed.
+
+`felixd agent --claims labelled` keeps a node for one tenant (ninelives#348): it claims only a workload whose
+spec lists every `--label` the node has, each with the node's value. With `--label
+trust=tenant-a`, place the tenant's workloads with `felixd run --on trust=tenant-a`; the node runs
+those and nothing else, no workload that lists no labels and no system workload, and the scheduler
+gives it no other. Moving the label moves the tenant: restart the node with another value, and its
+workloads go to a node that has their label. `felixd ps` shows `(labelled)` after its id. The node
+refuses to start with `--claims labelled` and no `--label`. Which tenant gets its own nodes, and
+refusing a tenant's spec that is not placed on them, is the operator's and admission's to decide.
 
 `felixd run --label team=payments` puts the operator's own labels on a workload's spec (#101), for
 `felixd ps --label team=payments` to show only the workloads that have them; repeat either for
