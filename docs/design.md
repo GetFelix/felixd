@@ -1273,6 +1273,9 @@ otherwise the first 16 bytes in hex with the length, and its sha256 in
 and every changed input, for scripts, `fx` and mission control. The exit
 status is 0 whatever changed, as for `--placements`: a changed decision is
 the answer, not a failure. Use `--diff` to gate on "nothing changes".
+A range with no recorded decision to compare is an error, since a report over
+no inputs would read as a pass, and a `--to` past the last recorded decision
+is said in the report and in `asked_end`.
 Without `--module` the workload's own modules run, upgrades included, and
 every decision matches, which checks the replay itself.
 
@@ -3743,7 +3746,12 @@ keeps a rendering as long as its snapshot. A spec with `render` needs record
 level 3. Built (#76, second part): `--to` also takes a time, as `replay` does.
 The state as of a time is after every input appended before it, so `at` asks
 Felix for the first input at or after the time, on the one input or the merge
-log, and prints the latest snapshot of an input before that. A snapshot can
+log, and prints the latest snapshot of an input before that. When Felix has
+deleted the input before that one, nothing left shows when the deleted inputs
+were appended, so `at` and `replay` refuse the time rather than take the
+oldest input held as the answer; past the last committed input, they read the
+append times back from the tail rather than count records that commit while
+they run (#397). A snapshot can
 be older than the inputs it is read for, so `at` says which input the state is
 after; `replay --to` the same time runs the inputs in between. Not built: the
 two tiers and runtimes kept per ABI.

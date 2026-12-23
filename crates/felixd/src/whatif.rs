@@ -31,6 +31,14 @@ pub(crate) fn render(report: &WhatIf, module: Option<&str>) -> String {
             let _ = writeln!(out, "  {label}: {}", counts(tally));
         }
     }
+    if let Some(asked) = report.asked_end {
+        let _ = writeln!(
+            out,
+            "--to asked for inputs below {asked}, but the recorded decisions end at {}: nothing \
+             past them was compared",
+            report.end
+        );
+    }
     if !report.unanswered.is_empty() || !report.withheld.is_empty() {
         let _ = writeln!(
             out,
