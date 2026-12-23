@@ -297,6 +297,13 @@ layout `counter`, which an earlier version wrote.
 A layout id is 1 to 128 bytes of printable ASCII without spaces. `reads`
 lists at most 64. The section appears once and has no other fields.
 
+A module that keeps no state declares the format `felixd.stateless`. Its
+`restore` reads nothing, so it takes over from any module in an upgrade,
+including one that declares no layout. Admission declares it. Declare it only
+for a module whose steps depend on nothing but their input: a module that
+says so and keeps state would start every upgrade, and every replay that
+starts from a snapshot, from an empty one.
+
 ### Adding the section
 
 In Rust, a static with a `link_section` puts its bytes in a custom section of

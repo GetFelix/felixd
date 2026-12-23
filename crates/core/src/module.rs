@@ -40,6 +40,12 @@ pub const MAX_MODULE_BYTES: u64 = 64 << 20;
 /// The custom section a module declares its snapshot layouts in.
 pub const SNAPSHOT_SECTION: &str = "felixd.snapshot";
 
+/// The layout a module declares to say it keeps no state: its `restore`
+/// reads nothing, so its snapshots hold nothing and it takes over from any
+/// module, one that declares no layout included. Admission declares it, so
+/// an upgrade can switch admission's policy.
+pub const STATELESS_LAYOUT: &str = "felixd.stateless";
+
 /// The longest layout id, in bytes.
 pub const MAX_LAYOUT_ID_BYTES: usize = 128;
 /// The most layouts a module may list in `reads`.
@@ -152,6 +158,13 @@ pub enum Unreadable {
 /// the recorded module's layout is its own `format` or in its `reads`.
 pub fn can_restore(recorded: &ModuleInfo, candidate: &ModuleInfo) -> Result<(), Unreadable> {
     if recorded.hash == candidate.hash {
+        return Ok(());
+    }
+    if candidate
+        .layouts
+        .as_ref()
+        .is_some_and(|l| l.format == STATELESS_LAYOUT)
+    {
         return Ok(());
     }
     let Some(written) = &recorded.layouts else {

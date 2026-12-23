@@ -344,3 +344,89 @@ fn a_request_cannot_name_module_upgrades() {
     }];
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
+
+/// `request(id)` reading `inputs` instead of its default input.
+fn reading(id: &str, inputs: &[&str]) -> Request {
+    let mut request = request(id);
+    request.spec.inputs = inputs.iter().map(|s| (*s).to_owned()).collect();
+    request
+}
+
+fn decided_by(policy: &Policy, request: &Request) -> Decision {
+    decide(policy, 7, Some(ALICE), &request.encode())
+}
+
+#[test]
+fn a_workload_may_not_read_another_workloads_streams_unless_shared() {
+    for refused in [
+        reading("b", &["wl.a.out"]),
+        reading("b", &["in", "wl.a.snap"]),
+        reading("b", &["wl.ghost"]),
+    ] {
+        let decision = decided(&refused);
+        assert_eq!(rejected(&decision), Reason::NotReader);
+        let Outcome::Rejected { detail, .. } = &decision.outcome else {
+            unreachable!()
+        };
+        assert!(detail.contains("wl."), "{detail}");
+    }
+    let shared = Policy {
+        shared_inputs: &["wl.a.out"],
+        ..Policy::default()
+    };
+    assert!(
+        decided_by(&shared, &reading("b", &["wl.a.out"]))
+            .accepted()
+            .is_some()
+    );
+    assert_eq!(
+        rejected(&decided_by(&shared, &reading("b", &["wl.a.snap"]))),
+        Reason::NotReader
+    );
+    assert_eq!(Reason::NotReader.code(), 12);
+    assert_eq!(Reason::NotReader.to_string(), "not_reader");
+    let decision = decided(&reading("b", &["wl.a.out"]));
+    assert_eq!(Decision::decode(&decision.encode()).unwrap(), decision);
+}
+
+#[test]
+fn a_workload_reads_its_own_streams_and_other_streams_by_default() {
+    assert!(
+        decided(&reading("c", &["wl.c.out", "in"]))
+            .accepted()
+            .is_some()
+    );
+}
+
+#[test]
+fn with_listed_inputs_only_other_streams_must_be_shared() {
+    let policy = Policy {
+        listed_inputs_only: true,
+        shared_inputs: &["orders"],
+        ..Policy::default()
+    };
+    assert_eq!(
+        rejected(&decided_by(&policy, &reading("a", &["in"]))),
+        Reason::NotReader
+    );
+    assert!(
+        decided_by(&policy, &reading("a", &["orders"]))
+            .accepted()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_stop_is_never_refused_for_what_it_reads() {
+    let mut stop = reading("b", &["wl.a.out"]);
+    stop.spec.state = WorkloadState::Stopped;
+    assert!(decided(&stop).accepted().is_some());
+}
+
+#[test]
+fn a_stream_named_like_a_workloads_is_read_as_that_workloads() {
+    assert_eq!(workload_of_stream("wl.a.out"), Some("a"));
+    assert_eq!(workload_of_stream("wl.a"), Some("a"));
+    assert_eq!(workload_of_stream("orders"), None);
+    assert_eq!(workload_of_stream("wlx.a.out"), None);
+}
