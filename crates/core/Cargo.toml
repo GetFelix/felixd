@@ -8,12 +8,17 @@ repository.workspace = true
 publish.workspace = true
 readme = "README.md"
 
+# Ranges, not the workspace's exact pins: another project can depend on this
+# crate for felixd's record formats and resolve it with its own lock file.
+# felixd's own Cargo.lock still pins each one exactly, and the versions here
+# are the lowest felixd builds and tests with. Keep them in step with the
+# workspace's pins.
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
-wasmparser = { workspace = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+wasmparser = { version = "0.262.0", default-features = false, features = ["std", "component-model", "simd"] }
 
 [dev-dependencies]
 wat = { workspace = true }

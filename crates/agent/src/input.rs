@@ -138,6 +138,29 @@ impl StepInput {
         self.timestamp_micros
     }
 
+    /// Whether the input is a response that answers an outstanding request.
+    pub(crate) fn answers_outstanding(&self) -> bool {
+        self.response
+            .as_ref()
+            .is_some_and(|response| response.outcome.answers_outstanding())
+    }
+
+    /// The input as a worker process is sent it, with the same fields
+    /// [`StepInput::as_input`] gives.
+    pub(crate) fn to_frame(&self) -> felixd_core::worker::Input {
+        let input = self.as_input();
+        felixd_core::worker::Input {
+            stream: input.stream.to_owned(),
+            incarnation: input.incarnation,
+            offset: input.offset,
+            timestamp_micros: input.timestamp_micros,
+            key: input.key.map(<[u8]>::to_vec),
+            payload: input.payload.to_vec(),
+            publisher: input.publisher.map(str::to_owned),
+            response: input.response.cloned(),
+        }
+    }
+
     pub(crate) fn as_input(&self) -> Input<'_> {
         Input {
             stream: &self.stream,

@@ -3,6 +3,11 @@
 //!
 //! - `crash-before-snapshot=N`: abort the process just before its Nth snapshot.
 //! - `crash-after-snapshot=N`: abort it just after its Nth snapshot is written.
+//! - `crash-after-snapshot-batch=N`: abort once the Nth write of a snapshot's
+//!   chunks that carries no manifest has landed, counted over the process.
+//!   The snapshot it belongs to is then left without its manifest.
+//! - `freeze-after-snapshot-batch=N`: stop the process with `SIGSTOP` there
+//!   instead. It carries on at `SIGCONT`.
 //! - `crash-after-trim-sent=N`: abort once the Nth trim record has been
 //!   sent, before its answer is acted on. The record may have landed.
 //! - `freeze-before-trim=N`: stop the process with `SIGSTOP` just before its
@@ -151,6 +156,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_BATCHES: AtomicU64 = AtomicU64::new(0);
 static APPENDS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
@@ -222,6 +228,17 @@ pub(crate) fn before_snapshot() {
 
 pub(crate) fn before_snapshot_write() {
     if fault("freeze-before-snapshot-write") == Some(SNAPSHOTS.load(Ordering::Relaxed)) {
+        freeze();
+    }
+}
+
+/// After a write of a snapshot's chunks without its manifest has landed.
+pub(crate) fn after_snapshot_batch() {
+    let n = SNAPSHOT_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if fault("crash-after-snapshot-batch") == Some(n) {
+        crash("crash-after-snapshot-batch");
+    }
+    if fault("freeze-after-snapshot-batch") == Some(n) {
         freeze();
     }
 }

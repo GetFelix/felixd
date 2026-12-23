@@ -62,6 +62,7 @@ fn config(ttl: Duration, stuck_after: Duration) -> AgentConfig {
         stuck_after,
         degraded_backoff: DEFAULT_DEGRADED_BACKOFF,
         admission_token: None,
+        workers: Workers::Off,
     }
 }
 

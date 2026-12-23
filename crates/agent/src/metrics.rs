@@ -412,6 +412,7 @@ pub(crate) struct Metrics {
     node: String,
     max_workloads: usize,
     draining: AtomicBool,
+    workers: AtomicU64,
     /// Whether this node can't reach Felix ([`crate::reach`]), and how many
     /// times it has found it couldn't.
     node_degraded: AtomicBool,
@@ -453,6 +454,7 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         node: node.to_owned(),
         max_workloads,
         draining: AtomicBool::new(false),
+        workers: AtomicU64::new(0),
         node_degraded: AtomicBool::new(false),
         node_degraded_times: AtomicU64::new(0),
         leases_held: AtomicI64::new(0),
@@ -527,6 +529,13 @@ pub(crate) fn diverged() {
 pub(crate) fn failed() {
     if let Some(m) = get() {
         m.failures.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The worker processes this node runs now, one per key (#379).
+pub(crate) fn workers(count: usize) {
+    if let Some(m) = get() {
+        m.workers.store(count as u64, Ordering::Relaxed);
     }
 }
 

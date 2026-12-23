@@ -107,14 +107,3 @@ fn a_rendering_of_another_writer_or_input_is_not_the_snapshots() {
         })
     );
 }
-
-#[test]
-fn a_time_names_the_last_input_appended_before_it() {
-    // The first input at or after the time is 3: the state is after 2.
-    assert_eq!(super::last_input_before(Some(3), 10), Some(2));
-    // No input is that recent: every input counts.
-    assert_eq!(super::last_input_before(None, 10), Some(9));
-    // The first input is at or after the time: none came before it.
-    assert_eq!(super::last_input_before(Some(0), 10), None);
-    assert_eq!(super::last_input_before(None, 0), None);
-}

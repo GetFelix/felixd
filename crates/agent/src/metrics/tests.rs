@@ -7,6 +7,7 @@ fn metrics(max_workloads: usize) -> Metrics {
         node: "n\"1".into(),
         max_workloads,
         draining: AtomicBool::new(false),
+        workers: AtomicU64::new(0),
         node_degraded: AtomicBool::new(false),
         node_degraded_times: AtomicU64::new(0),
         leases_held: AtomicI64::new(0),

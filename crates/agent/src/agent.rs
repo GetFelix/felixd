@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
@@ -149,6 +149,19 @@ pub struct AgentConfig {
     /// Which workloads it claims (#395): with `system`, only admission and
     /// the scheduler, whatever an assignment says.
     pub claims: Claims,
+    /// Where Wasm runs (#379).
+    pub workers: Workers,
+}
+
+/// Where a node runs Wasm (#379).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workers {
+    /// In the agent's process.
+    #[default]
+    Off,
+    /// In a worker process that holds no credentials: the `felixd` binary
+    /// the agent runs, as `felixd worker`. Not sandboxed yet.
+    On,
 }
 
 /// Admission's credential on a node that holds it: what admission's
@@ -627,7 +640,14 @@ pub async fn run(
         felix,
         gate: Gate::default(),
         projector,
-        modules: Modules::new(Engine::new()?),
+        modules: Modules::new(match config.workers {
+            Workers::Off => Engine::new()?,
+            Workers::On => {
+                let exe = std::env::current_exe().context("finding this binary to run workers")?;
+                tracing::info!("workloads run in worker processes, one per key, unsandboxed");
+                Engine::pooled(&exe)
+            }
+        }),
         node_id: config.node_id,
         timing: config.lease,
         max_workloads: config.placement.max_workloads,
@@ -1615,7 +1635,8 @@ async fn before_claim(
         loop {
             let mut missing = None;
             for module in spec.modules() {
-                if let Err(error) = node.modules.compiled(&node.felix, module).await {
+                let key = felixd_core::worker::Key::of(id, spec, module);
+                if let Err(error) = node.modules.compiled(&node.felix, module, &key).await {
                     missing = Some(error);
                     break;
                 }
@@ -2826,9 +2847,10 @@ async fn record_divergence(
     let detail = reason.lines().next().unwrap_or_default();
     // Compiled already, since the workload ran. An empty name is a module the
     // node can no longer read, which the record still describes.
-    let contract = match node.modules.compiled(&node.felix, &spec.module).await {
-        Ok(compiled) => compiled.contract(),
-        Err(_) => "",
+    let key = felixd_core::worker::Key::of(id, spec, &spec.module);
+    let contract = match node.modules.compiled(&node.felix, &spec.module, &key).await {
+        Ok(compiled) => compiled.contract().to_owned(),
+        Err(_) => String::new(),
     };
     let abi = Abi {
         contract: contract.as_bytes(),
