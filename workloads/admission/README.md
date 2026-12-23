@@ -35,6 +35,16 @@ it: `felixd init` writes it.
   `owner`, at record level 7, and a change keeps it. A decision reads nothing but its request,
   its publisher and the owners, which earlier requests decided, so the same requests always get
   the same decisions, live and on replay.
+- **Inputs:** the requester may have its workload read only what it could be expected to read
+  itself, because the agent reads every input with the node's own grant on the whole namespace,
+  not the requester's. A workload stream (`wl.<id>.<kind>`, any name under `wl.`) is readable
+  only by workloads of the same owner, or of the workload itself, unless the policy lists it in
+  `Policy::shared_inputs`. Any other stream is readable by everyone by default; with
+  `Policy::listed_inputs_only` it too must be listed. A workload stream nobody owns, such as one
+  of a workload run before admission or not yet created, is nobody's to read. A request from an
+  operator is not held to this, and neither is a stop, which reads nothing. Anything else is
+  rejected as `not_reader`, and the detail names the stream. For a change, the owner it is
+  checked against is the workload's owner, not the requester.
 - **State:** the owners, a JSON map from workload id to principal, in 1 MiB snapshot chunks under
   the declared layout `felixd.admission.owners/1`.
 
@@ -104,6 +114,58 @@ Check it first with `felixd replay --id admission --diff --all --from-start --mo
 lists each recorded change from someone other than the workload's first requester, which the new
 module would refuse. Upgrade every node to this build first; the specs admission accepts from
 then on need record level 7.
+
+## Moving to the input rule
+
+Admission decides requests, not workloads that already run. A spec accepted before this rule
+keeps its decision, so a workload already reading another owner's stream goes on reading it
+after the upgrade until someone stops it. What changes is every request from then on: a change
+to such a workload, by its owner, is rejected as `not_reader` until it reads only what it may,
+while a stop is still accepted from its owner or an operator.
+
+1. Decide which streams are shared, and whether other streams must be listed too. List them in
+   the module's `policy()`, the way `admission-requesters` lists requesters:
+
+   ```rust
+   fn policy() -> Policy {
+       Policy {
+           shared_inputs: &["wl.prices.out", "orders"],
+           listed_inputs_only: true,
+           ..Policy::default()
+       }
+   }
+   ```
+
+2. Build the module and put it on `modules`. Then list what it would refuse that the deployed
+   module accepted:
+
+   ```
+   felixd replay --id admission --diff --all --module <hash of the new module in modules>
+   ```
+
+   The rule keeps the owners' snapshot layout, so the replay starts from admission's snapshots.
+   From the admission of 0.2, which kept no owners, add `--from-start` and follow
+   [Moving from the admission of 0.2](#moving-from-the-admission-of-02) instead: that upgrade
+   brings in owners and this rule together.
+
+3. For each workload whose latest accepted request is now refused, choose before the switch:
+   stop it, have its owner submit it again reading only what it may, or list the stream it reads
+   as shared. `felixd ps` names each workload's inputs and owner.
+
+4. Upgrade admission:
+
+   ```
+   felixd run --id admission --input sys.intake --upgrade-at <an input ahead of the live one> \
+     admission.wasm
+   ```
+
+5. Stop, through admission, any workload from step 3 you chose to stop and have not yet. A
+   workload that keeps a refused input keeps running on its old decision; nothing stops it for
+   you.
+
+Nodes need no upgrade first: the spec and decision formats are unchanged and no record level is
+raised. A `felixd run` of an older build shows the new rejection as reason code 0 rather than
+`not_reader`.
 
 ## Build
 

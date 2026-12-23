@@ -543,7 +543,10 @@ the same way. `reads` is left out by a module from before it, which reads level 
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
-  `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list).
+  `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list),
+  `not_owner` (11, the workload is owned by another principal and the requester is not an
+  operator the policy lists) and `not_reader` (12, the spec reads a stream its owner may not have
+  it read: another principal's workload stream, or one the policy does not list as shared).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
 Every request gets exactly one decision. A reader refuses another format.

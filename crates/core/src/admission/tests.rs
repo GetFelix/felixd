@@ -640,3 +640,183 @@ fn owners_round_trip_and_decide_the_same_after_a_restore() {
     let refused = in_order(&Policy::default(), &mut restored, &[(BOB, &request("wl"))]);
     assert_eq!(rejected(&refused[0]), Reason::NotOwner);
 }
+
+/// `request(id)` reading `inputs` instead of its default input.
+fn reading(id: &str, inputs: &[&str]) -> Request {
+    let mut request = request(id);
+    request.spec.inputs = inputs.iter().map(|s| (*s).to_owned()).collect();
+    request
+}
+
+fn detail(decision: &Decision) -> &str {
+    match &decision.outcome {
+        Outcome::Rejected { detail, .. } => detail,
+        Outcome::Accepted { .. } => panic!("accepted {decision:?}"),
+    }
+}
+
+#[test]
+fn a_workload_may_not_read_another_principals_workload_streams() {
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[
+            (ALICE, &request("a")),
+            (BOB, &reading("b", &["wl.a.out"])),
+            (BOB, &reading("c", &["in", "wl.a.snap"])),
+            // A workload nobody owns yet, created later by someone else, is
+            // not readable either.
+            (BOB, &reading("d", &["wl.ghost.out"])),
+        ],
+    );
+    assert!(decisions[0].accepted().is_some());
+    for refused in &decisions[1..] {
+        assert_eq!(rejected(refused), Reason::NotReader);
+    }
+    assert!(detail(&decisions[1]).contains("wl.a.out"), "{decisions:?}");
+    // A refused request owns nothing, so another principal can still take the id.
+    for id in ["b", "c", "d"] {
+        assert_eq!(owners.owner(id), None);
+    }
+    assert_eq!(Reason::NotReader.code(), 12);
+    assert_eq!(Reason::NotReader.to_string(), "not_reader");
+    assert_eq!(
+        Decision::decode(&decisions[1].encode()).unwrap(),
+        decisions[1]
+    );
+}
+
+#[test]
+fn a_workload_reads_its_owners_other_workloads_and_its_own_streams() {
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[
+            (ALICE, &request("a")),
+            (ALICE, &reading("b", &["wl.a.out", "in"])),
+            (ALICE, &reading("c", &["wl.c.resp"])),
+        ],
+    );
+    for accepted in &decisions {
+        assert!(accepted.accepted().is_some(), "{accepted:?}");
+    }
+}
+
+#[test]
+fn a_change_reads_as_the_owner_whoever_makes_it() {
+    let policy = Policy {
+        operators: &["p:ops"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &policy,
+        &mut owners,
+        &[
+            (ALICE, &request("a")),
+            (BOB, &request("b")),
+            // An operator changes Bob's workload to read Alice's: allowed,
+            // since an operator may read anything.
+            ("p:ops", &reading("b", &["wl.a.out"])),
+            // Bob, the owner, cannot keep it reading Alice's output.
+            (BOB, &{
+                let mut more = reading("b", &["wl.a.out"]);
+                more.spec.limits.fuel_per_call += 1;
+                more
+            }),
+        ],
+    );
+    assert!(decisions[2].accepted().is_some());
+    assert_eq!(rejected(&decisions[3]), Reason::NotReader);
+}
+
+#[test]
+fn the_policy_shares_named_streams_with_every_requester() {
+    let policy = Policy {
+        shared_inputs: &["wl.a.out"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &policy,
+        &mut owners,
+        &[
+            (ALICE, &request("a")),
+            (BOB, &reading("b", &["wl.a.out"])),
+            (BOB, &reading("c", &["wl.a.snap"])),
+        ],
+    );
+    assert!(decisions[1].accepted().is_some());
+    assert_eq!(rejected(&decisions[2]), Reason::NotReader);
+}
+
+#[test]
+fn an_operators_workload_may_read_any_workload() {
+    let policy = Policy {
+        operators: &["p:ops"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &policy,
+        &mut owners,
+        &[
+            (ALICE, &request("a")),
+            ("p:ops", &reading("audit", &["wl.a.out"])),
+        ],
+    );
+    assert!(decisions[1].accepted().is_some());
+}
+
+#[test]
+fn with_listed_inputs_only_other_streams_must_be_shared() {
+    let policy = Policy {
+        listed_inputs_only: true,
+        shared_inputs: &["orders"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &policy,
+        &mut owners,
+        &[
+            (ALICE, &reading("a", &["in"])),
+            (ALICE, &reading("b", &["orders"])),
+            (ALICE, &reading("c", &["orders", "wl.b.out"])),
+        ],
+    );
+    assert_eq!(rejected(&decisions[0]), Reason::NotReader);
+    assert!(decisions[1].accepted().is_some());
+    assert!(decisions[2].accepted().is_some());
+    // Off by default: any stream that is no workload's.
+    assert!(decided(&reading("x", &["in"])).accepted().is_some());
+}
+
+#[test]
+fn an_owner_can_stop_a_workload_an_older_policy_let_read_more() {
+    // `b` was accepted before this rule, reading Alice's output.
+    let mut owners = Owners::default();
+    owners.workloads.insert("a".to_owned(), ALICE.to_owned());
+    owners.workloads.insert("b".to_owned(), BOB.to_owned());
+    let mut stop = reading("b", &["wl.a.out"]);
+    stop.spec.state = WorkloadState::Stopped;
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[(BOB, &stop), (BOB, &reading("b", &["wl.a.out"]))],
+    );
+    assert!(decisions[0].accepted().is_some(), "{decisions:?}");
+    // Running it again is a request like any other.
+    assert_eq!(rejected(&decisions[1]), Reason::NotReader);
+}
+
+#[test]
+fn a_stream_named_like_a_workloads_is_read_as_that_workloads() {
+    assert_eq!(workload_of_stream("wl.a.out"), Some("a"));
+    assert_eq!(workload_of_stream("wl.a"), Some("a"));
+    assert_eq!(workload_of_stream("wl.a.b.c"), Some("a"));
+    assert_eq!(workload_of_stream("orders"), None);
+    assert_eq!(workload_of_stream("wlx.a.out"), None);
+}
