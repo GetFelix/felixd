@@ -210,6 +210,10 @@ pub fn driver_policies(tenant: &str, namespace: &str, plugin: &str) -> Vec<Polic
         .collect();
     rules.extend([
         ("cache.read", cache(names::DRIVER_HOSTS)),
+        (
+            "cache.read",
+            format!("{}/{plugin}.*", cache(names::DESIRED)),
+        ),
         ("stream.publish", host("drv")),
         ("stream.subscribe", host("drv")),
         ("stream.publish", host("obs")),

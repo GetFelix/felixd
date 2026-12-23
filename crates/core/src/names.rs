@@ -28,6 +28,10 @@ pub const DRIVER_HOST_EPOCHS: &str = "driver-host-epochs";
 /// The cache of what drivers observe, one entry per resource under its
 /// claim key, written with the resource claim's lease token.
 pub const OBSERVED: &str = "observed";
+/// The cache of what controllers want of each resource, one entry per
+/// resource under its claim key, `<plugin>.<kind>.<id>`. A plugin's drivers
+/// read its own keys there.
+pub const DESIRED: &str = "desired";
 
 /// Streams named with this prefix live in the system namespace
 /// ([`system_namespace`]), apart from workload streams, so a grant on every

@@ -1417,6 +1417,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     names::DRIVER_HOSTS,
                     names::DRIVER_HOST_EPOCHS,
                     names::OBSERVED,
+                    names::DESIRED,
                 ] {
                     felixd_agent::admin::ensure_cache(
                         &settings,

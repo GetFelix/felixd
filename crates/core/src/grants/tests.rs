@@ -382,6 +382,13 @@ fn a_plugins_drivers_hold_its_keys_and_templates_only_when_asked() {
     ));
     assert!(has("stream.publish", "stream:t/prod/obs.{driver-hosts}"));
     assert!(has("cache.write", "cache:t/prod/observed/{driver-leases}"));
+    // It reads its own plugin's desired entries, and writes none.
+    assert!(has("cache.read", "cache:t/prod/desired/vm-qemu.*"));
+    assert!(
+        driver
+            .iter()
+            .all(|p| !(p.object.contains("/desired") && p.action != "cache.read"))
+    );
     // The role writes no host key: each host's principal gets its own.
     assert!(
         driver

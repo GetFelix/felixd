@@ -963,5 +963,73 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
         .await
         .unwrap_err();
     assert!(forbidden(&refused), "{refused:#}");
+
+    // Desired state: the driver follows its resource's entry, which the
+    // controllers write, and reads no other plugin's.
+    use felixd_driver::desired::{self, Desired, Tracker, Watch};
+    let source = desired::Felix {
+        client: client.clone(),
+        tenant: tenant.clone(),
+        namespace: GRANTED.to_owned(),
+    };
+    t.felix
+        .cache_delete(names::DESIRED, "vm-qemu.vm.a")
+        .await
+        .unwrap();
+    let mut watch = Watch::open(source.clone(), Tracker::new("vm-qemu.vm.a"))
+        .await
+        .unwrap();
+    t.felix
+        .cache_put(
+            names::DESIRED,
+            "vm-qemu.vm.a",
+            bytes::Bytes::from_static(b"one"),
+        )
+        .await
+        .unwrap();
+    let Desired::Set {
+        version: first,
+        value,
+    } = next_desired(&mut watch).await
+    else {
+        panic!("the entry was set")
+    };
+    assert_eq!(value, b"one");
+    t.felix
+        .cache_put(
+            names::DESIRED,
+            "vm-qemu.vm.a",
+            bytes::Bytes::from_static(b"two"),
+        )
+        .await
+        .unwrap();
+    let Desired::Set {
+        version: second,
+        value,
+    } = next_desired(&mut watch).await
+    else {
+        panic!("the entry was set again")
+    };
+    assert_eq!(value, b"two");
+    assert!(second > first, "{second} after {first}");
+    t.felix
+        .cache_delete(names::DESIRED, "vm-qemu.vm.a")
+        .await
+        .unwrap();
+    assert_eq!(next_desired(&mut watch).await, Desired::Deleted);
+    let refused = desired::Source::get(&source, "ctr-runc.ctr.a")
+        .await
+        .unwrap_err();
+    assert!(forbidden(&refused), "{refused:#}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The next thing a driver's desired watch hands out, within 30 s.
+async fn next_desired(
+    watch: &mut felixd_driver::desired::Watch,
+) -> felixd_driver::desired::Desired {
+    tokio::time::timeout(Duration::from_secs(30), watch.next())
+        .await
+        .expect("a desired change in time")
+        .unwrap()
 }

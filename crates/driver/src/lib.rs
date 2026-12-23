@@ -8,11 +8,12 @@
 
 pub mod actions;
 pub mod claim;
+pub mod desired;
 pub mod observed;
 
 /// The caches drivers use, with their meanings: [`DRIVER_LEASES`] and
 /// [`DRIVER_EPOCHS`] for resource claims, [`DRIVER_HOSTS`] and
 /// [`DRIVER_HOST_EPOCHS`] for host claims, and [`OBSERVED`].
 pub use felixd_core::names::{
-    DRIVER_EPOCHS, DRIVER_HOST_EPOCHS, DRIVER_HOSTS, DRIVER_LEASES, OBSERVED,
+    DESIRED, DRIVER_EPOCHS, DRIVER_HOST_EPOCHS, DRIVER_HOSTS, DRIVER_LEASES, OBSERVED,
 };
