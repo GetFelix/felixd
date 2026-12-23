@@ -10,23 +10,25 @@
 //! stops a holder that lost its claim without knowing.
 //!
 //! The holder renews at a third of the TTL at the version it last wrote. A
-//! refused renewal means the claim is lost. Renewals that do not land for two
-//! thirds of a TTL put it in doubt: another holder cannot have it yet, but
-//! may soon. What a driver does then is its own rule; for a VM, it keeps the
+//! refused renewal means the claim is lost, unless what moved the version was
+//! an earlier renewal of its own whose answer was lost, which it finds by
+//! reading the lease back. Renewals that do not land, or are not answered, for
+//! two thirds of a TTL put it in doubt: another holder cannot have it yet, but
+//! may from a whole TTL on. What a driver does then is its own rule; for a VM, it keeps the
 //! VM running and stops starting anything new (docs/driver-workloads.md,
 //! "Losing the lease on a host").
 //!
 //! The lease and epoch formats are felixd's own ([`felixd_core::lease`]).
 
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_client::{
-    BrokerError, CacheCondition, CacheConditionResult, Client, ErrorCode, LeaseToken,
-    VersionedValue,
+    BrokerError, CacheCondition, CacheConditionResult, Client, ErrorCode, LeaseToken, TokenFuture,
+    TokenProvider, VersionedValue,
 };
 use felixd_core::lease::{self as rules, Lease, LeaseTiming};
 use tokio::sync::watch;
@@ -34,6 +36,10 @@ use tokio::time::{Duration, Instant};
 
 /// How soon a renewal that failed with an error is tried again.
 const RETRY_RENEWAL: Duration = Duration::from_millis(250);
+
+/// How many times [`Claimer::release`] deletes again at the version it reads
+/// back, when renewals of its own keep landing under it.
+const RELEASE_TRIES: usize = 3;
 
 /// The highest floor [`Claimer::raise`] takes. Claims take epochs one at a
 /// time, so no honest counter gets near it, and a counter raised to it still
@@ -135,15 +141,15 @@ impl Store for Felix {
         match leased {
             Ok(written) => {
                 if let Some(reason) = &written.token_refused {
-                    tracing::warn!(%cache, %key, %reason, "claimed without a lease token");
+                    tracing::warn!(%cache, %key, %reason, "no lease token minted");
                 }
                 return Ok((written.result, written.token));
             }
-            // A refused mint writes nothing: write without asking, and the
-            // holder writes with its own token.
+            // A refused mint writes nothing: write without asking. Whether a
+            // claim may be held without a token is the claimer's to say.
             Err(error) if mints_none(&error) => {
                 if !NO_TOKENS_SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(%cache, error = %format!("{error:#}"), "no lease token for this cache; claims hold without one, and the holder writes with its own token");
+                    tracing::warn!(%cache, error = %format!("{error:#}"), "the brokers mint no lease token for this cache");
                 }
             }
             Err(error) => return Err(error),
@@ -164,7 +170,7 @@ impl Store for Felix {
     }
 }
 
-/// Whether a claim was already said to hold without a lease token.
+/// Whether it was already said that a cache's claims get no lease token.
 static NO_TOKENS_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The brokers minted no lease token and wrote nothing: they mint none, or
@@ -193,6 +199,21 @@ pub struct Claimer<S> {
     /// The epochs cache, such as [`crate::DRIVER_EPOCHS`].
     pub epochs: String,
     pub timing: LeaseTiming,
+    pub tokens: Tokens,
+}
+
+/// Whether a claim needs a lease token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tokens {
+    /// A claim the brokers mint no token for is given up, with an error. For a
+    /// claim whose token is what its holder writes streams or cache entries
+    /// with: without one those writes would go out under the driver's own
+    /// grants, which a lost claim does not end.
+    Required,
+    /// Such a claim is held, with no [`Claim::token`]. Only its epoch fences
+    /// it then, so every target it acts on must check that. For brokers
+    /// without a lease key, as in development.
+    Optional,
 }
 
 /// A claim this owner holds.
@@ -203,11 +224,52 @@ pub struct Claim {
     pub epoch: u64,
     /// The lease's version, which the next renewal is conditional on.
     pub version: u64,
-    /// The lease token the brokers minted for the last write, if any. It
-    /// grants what the owner's lease templates name for this key.
-    pub token: Option<LeaseToken>,
+    /// The newest lease token the brokers minted for the claim, if any. It
+    /// grants what the owner's lease templates name for this key, until the
+    /// lease it was minted with would lapse. [`Claimer::hold`] keeps it fresh:
+    /// clone it before, and give it to the Felix client that writes under the
+    /// claim.
+    pub token: Option<Arc<Minted>>,
     /// When the last write that applied was sent.
     pub renewed: Instant,
+    /// When the first renewal since then whose outcome is unknown was sent. If
+    /// one of them turns out to have landed, the claim counts as renewed from
+    /// here, since it may have been the earliest.
+    unconfirmed: Option<Instant>,
+}
+
+/// The newest lease token of a claim, shared by its holder and its renewals.
+pub struct Minted(Mutex<LeaseToken>);
+
+impl Minted {
+    fn new(token: LeaseToken) -> Arc<Minted> {
+        Arc::new(Minted(Mutex::new(token)))
+    }
+
+    fn set(&self, token: LeaseToken) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = token;
+    }
+
+    /// The token as last minted.
+    pub fn latest(&self) -> LeaseToken {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl TokenProvider for Minted {
+    fn token(&self) -> TokenFuture<'_> {
+        let token = self.latest().token;
+        Box::pin(async move { Ok(token) })
+    }
+}
+
+/// Without the token, which must not reach a log.
+impl std::fmt::Debug for Minted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Minted")
+            .field("expires_at", &self.latest().expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where a held claim stands.
@@ -216,7 +278,8 @@ pub enum State {
     /// Renewed in time.
     Held,
     /// No renewal has landed for two thirds of a TTL: another holder cannot
-    /// have the claim yet, but may soon.
+    /// have the claim yet, but may from a whole TTL on. It lasts until a
+    /// renewal lands or is refused, however long Felix is unreachable.
     InDoubt,
     /// A renewal was refused: another holder may have the claim. Final.
     Lost,
@@ -242,10 +305,21 @@ impl<S: Store> Claimer<S> {
             return Ok(None);
         };
         let held = self.take_epoch(key, claimed, sent).await;
-        if !matches!(held, Ok(Some(_))) {
-            let _ = self.store.delete_if(&self.leases, key, claimed).await;
+        match held {
+            Ok(Some(claim)) if claim.token.is_none() && self.tokens == Tokens::Required => {
+                let _ = self.release(claim).await;
+                anyhow::bail!(
+                    "the brokers minted no lease token for {key} in {}: they need a lease key, and \
+                     this driver a lease template naming that cache",
+                    self.leases
+                )
+            }
+            Ok(Some(claim)) => Ok(Some(claim)),
+            lost => {
+                let _ = self.store.delete_if(&self.leases, key, claimed).await;
+                lost
+            }
         }
-        held
     }
 
     /// Takes the next epoch for `key` and writes it into the lease at
@@ -260,6 +334,11 @@ impl<S: Store> Claimer<S> {
             ),
             None => (0, CacheCondition::Absent),
         };
+        anyhow::ensure!(
+            last < u64::MAX,
+            "the epochs of {key} in {} are used up",
+            self.epochs
+        );
         let epoch = Lease::next_epoch(last, 0);
         let taken = self
             .store
@@ -289,8 +368,9 @@ impl<S: Store> Claimer<S> {
                 key: key.to_owned(),
                 epoch,
                 version,
-                token,
+                token: token.map(Minted::new),
                 renewed: sent,
+                unconfirmed: None,
             }),
             _ => None,
         })
@@ -299,7 +379,9 @@ impl<S: Store> Claimer<S> {
     /// Raises `key`'s counter to `floor`, the highest epoch a target says it
     /// has seen for the resource, so the next claim takes one above it.
     /// For when the epochs cache was lost and a target refuses every new
-    /// claim. Only moves the counter forward, conditionally, and refuses a
+    /// claim. A target refuses a holder that was replaced in the same way, so
+    /// [`renew`](Self::renew) first and raise only if the claim is still held.
+    /// Only moves the counter forward, conditionally, and refuses a
     /// floor above [`MAX_FLOOR`], so a wrong or hostile one cannot use it up.
     /// `false` when another write got there first: read and try again.
     pub async fn raise(&self, key: &str, floor: u64) -> Result<bool> {
@@ -339,6 +421,13 @@ impl<S: Store> Claimer<S> {
             "claim key {key} does not start with {}",
             self.prefix
         );
+        // A lease template expands the key into a stream name or a cache key,
+        // so it may hold nothing that means more than itself there.
+        anyhow::ensure!(
+            key.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+            "claim key {key:?} holds something other than letters, digits, '-', '_' and '.'"
+        );
         Ok(())
     }
 
@@ -346,23 +435,56 @@ impl<S: Store> Claimer<S> {
     /// refused: the claim is lost.
     pub async fn renew(&self, claim: &mut Claim) -> Result<bool> {
         let sent = Instant::now();
-        let (written, token) = self
+        let earlier_unknown = claim.unconfirmed.is_some();
+        let first_unknown = *claim.unconfirmed.get_or_insert(sent);
+        let ours = Lease::held(&self.owner, claim.epoch);
+        let put = self
             .store
             .put_if_lease(
                 &self.leases,
                 &claim.key,
-                Bytes::from(Lease::held(&self.owner, claim.epoch).encode()),
+                Bytes::from(ours.encode()),
                 Some(self.timing.ttl_millis()),
                 CacheCondition::Version(claim.version),
             )
-            .await?;
-        match (written.applied, written.version) {
-            (true, Some(version)) => {
-                claim.version = version;
-                if token.is_some() {
-                    claim.token = token;
+            .await;
+        let error = match put {
+            Ok((
+                CacheConditionResult {
+                    applied: true,
+                    version: Some(version),
+                },
+                token,
+            )) => {
+                // The last token works until it expires, so a renewal without
+                // a fresh one is not a lost claim. The next asks again.
+                match (&claim.token, token) {
+                    (Some(minted), Some(token)) => minted.set(token),
+                    (None, Some(token)) => claim.token = Some(Minted::new(token)),
+                    (_, None) => {}
                 }
+                claim.version = version;
                 claim.renewed = sent;
+                claim.unconfirmed = None;
+                return Ok(true);
+            }
+            // Refused, and no earlier renewal can be what moved the version.
+            Ok(_) if !earlier_unknown => return Ok(false),
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        // A renewal whose answer was lost may have been applied. Only this
+        // claim writes its own epoch, so finding it at a newer version means
+        // one landed.
+        match self.store.get(&self.leases, &claim.key).await? {
+            Some(found) if found.version == claim.version => match error {
+                Some(error) => Err(error),
+                None => Ok(false),
+            },
+            Some(found) if Lease::decode(&found.value).as_ref() == Ok(&ours) => {
+                claim.version = found.version;
+                claim.renewed = first_unknown;
+                claim.unconfirmed = None;
                 Ok(true)
             }
             _ => Ok(false),
@@ -371,56 +493,110 @@ impl<S: Store> Claimer<S> {
 
     /// Gives `claim` up, so another owner may claim the key at once. A claim
     /// already lost is left alone.
+    ///
+    /// A renewal whose answer was lost, or that was under way when the holder
+    /// stopped, may have moved the version past the one `claim` knows. When
+    /// the lease read back is still this claim's own, it is deleted at the
+    /// version found, rather than left for the next owner to wait out.
     pub async fn release(&self, claim: Claim) -> Result<()> {
-        self.store
-            .delete_if(&self.leases, &claim.key, claim.version)
-            .await?;
+        let ours = Lease::held(&self.owner, claim.epoch);
+        let mut version = claim.version;
+        for _ in 0..RELEASE_TRIES {
+            let deleted = self
+                .store
+                .delete_if(&self.leases, &claim.key, version)
+                .await?;
+            if deleted.applied {
+                return Ok(());
+            }
+            match self.store.get(&self.leases, &claim.key).await? {
+                Some(found) if Lease::decode(&found.value).as_ref() == Ok(&ours) => {
+                    version = found.version;
+                }
+                // Gone, or another owner's: nothing of this claim's is left.
+                _ => return Ok(()),
+            }
+        }
         Ok(())
     }
 
-    /// Renews `claim` until it is lost or `stop` is set, telling `state`
-    /// where it stands after each try, and returns the claim as last renewed
-    /// with its final state, so the caller can [`release`](Self::release) a
-    /// claim still held.
+    /// Renews `claim` until it is lost or `stop` is set or dropped, telling
+    /// `state` where it stands, and returns the claim as last renewed with its
+    /// final state, so the caller can [`release`](Self::release) a claim still
+    /// held.
     pub async fn hold(
         &self,
         mut claim: Claim,
         state: &watch::Sender<State>,
         stop: &mut watch::Receiver<bool>,
     ) -> (Claim, State) {
+        let mut next = claim.renewed + self.timing.renew_after();
         loop {
-            let renew_at = claim.renewed + self.timing.renew_after();
             tokio::select! {
-                () = tokio::time::sleep_until(renew_at) => {}
+                () = tokio::time::sleep_until(next) => {}
                 _ = stop.wait_for(|stop| *stop) => return (claim, state.borrow().clone()),
             }
-            loop {
-                match self.renew(&mut claim).await {
-                    Ok(true) => {
-                        state.send_replace(State::Held);
-                        break;
-                    }
-                    Ok(false) => {
-                        state.send_replace(State::Lost);
-                        return (claim, State::Lost);
-                    }
-                    Err(error) => {
-                        if claim.renewed.elapsed() >= self.timing.stop_after() {
-                            state.send_if_modified(|current| {
-                                let doubt = *current == State::Held;
-                                if doubt {
-                                    tracing::warn!(key = %claim.key, error = %format!("{error:#}"), "renewals are not landing; the claim is in doubt");
-                                    *current = State::InDoubt;
-                                }
-                                doubt
-                            });
-                        }
-                        tokio::select! {
-                            () = tokio::time::sleep(RETRY_RENEWAL) => {}
-                            _ = stop.wait_for(|stop| *stop) => return (claim, state.borrow().clone()),
-                        }
+            match self.try_renew(&mut claim, state, stop).await {
+                None => return (claim, state.borrow().clone()),
+                Some(Ok(true)) => {
+                    state.send_replace(State::Held);
+                    next = claim.renewed + self.timing.renew_after();
+                }
+                Some(Ok(false)) => {
+                    state.send_replace(State::Lost);
+                    return (claim, State::Lost);
+                }
+                Some(Err(error)) => {
+                    tracing::debug!(key = %claim.key, error = %format!("{error:#}"), "renewing the claim failed, retrying");
+                    let now = Instant::now();
+                    let doubt_at = claim.renewed + self.timing.stop_after();
+                    next = now + RETRY_RENEWAL;
+                    if doubt_at > now {
+                        next = next.min(doubt_at);
                     }
                 }
+            }
+        }
+    }
+
+    /// One renewal, telling `state` the moment the claim is in doubt, whether
+    /// or not the renewal has been answered. One not answered for a TTL counts
+    /// as failed. `None` when `stop` was set first.
+    async fn try_renew(
+        &self,
+        claim: &mut Claim,
+        state: &watch::Sender<State>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Option<Result<bool>> {
+        let doubt_at = claim.renewed + self.timing.stop_after();
+        let key = claim.key.clone();
+        let renewing = tokio::time::timeout(self.timing.ttl, self.renew(claim));
+        tokio::pin!(renewing);
+        let mut doubted = false;
+        loop {
+            tokio::select! {
+                // First, or a renewal that fails at once would never let it
+                // be seen.
+                biased;
+                () = tokio::time::sleep_until(doubt_at), if !doubted => {
+                    doubted = true;
+                    let doubt = state.send_if_modified(|current| {
+                        let held = *current == State::Held;
+                        if held {
+                            *current = State::InDoubt;
+                        }
+                        held
+                    });
+                    if doubt {
+                        tracing::warn!(%key, "renewals are not landing; the claim is in doubt");
+                    }
+                }
+                renewed = &mut renewing => {
+                    return Some(renewed.unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("no answer to the renewal in time"))
+                    }));
+                }
+                _ = stop.wait_for(|stop| *stop) => return None,
             }
         }
     }

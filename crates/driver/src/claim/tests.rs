@@ -5,18 +5,30 @@ use super::*;
 
 /// Caches in memory. Versions grow across every write, as log offsets do.
 /// While `failing` is set, every call errors, as when Felix cannot be
-/// reached.
+/// reached. While `deaf` is set, a renewal is applied and its answer lost;
+/// while `silent` is, no call is ever answered.
 #[derive(Default)]
 struct Fake {
     caches: Mutex<BTreeMap<(String, String), (Bytes, u64)>>,
     next: Mutex<u64>,
     failing: Mutex<bool>,
+    deaf: Mutex<bool>,
+    silent: Mutex<bool>,
+    /// Whether writes come back with no lease token.
+    mintless: Mutex<bool>,
 }
 
 impl Fake {
     fn up(&self) -> Result<()> {
         anyhow::ensure!(!*self.failing.lock().unwrap(), "Felix is unreachable");
         Ok(())
+    }
+
+    /// Returns unless `silent` is set.
+    async fn answers(&self) {
+        if *self.silent.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
     }
 
     fn write(
@@ -76,6 +88,7 @@ impl Fake {
 impl Store for &Fake {
     async fn get(&self, cache: &str, key: &str) -> Result<Option<VersionedValue>> {
         self.up()?;
+        self.answers().await;
         Ok(self
             .caches
             .lock()
@@ -107,10 +120,15 @@ impl Store for &Fake {
         ttl_ms: Option<u64>,
         condition: CacheCondition,
     ) -> Result<(CacheConditionResult, Option<LeaseToken>)> {
-        Ok((
-            self.put_if(cache, key, value, ttl_ms, condition).await?,
-            None,
-        ))
+        self.answers().await;
+        let put = self.put_if(cache, key, value, ttl_ms, condition).await?;
+        anyhow::ensure!(!*self.deaf.lock().unwrap(), "the answer was lost");
+        let mints = !*self.mintless.lock().unwrap();
+        let token = (put.applied && mints).then(|| LeaseToken {
+            token: format!("minted-at-{}", put.version.unwrap()),
+            expires_at: 0,
+        });
+        Ok((put, token))
     }
 
     async fn delete_if(
@@ -136,6 +154,7 @@ fn claimer<'a>(fake: &'a Fake, owner: &str) -> Claimer<&'a Fake> {
         timing: LeaseTiming {
             ttl: Duration::from_secs(9),
         },
+        tokens: Tokens::Required,
     }
 }
 
@@ -175,10 +194,19 @@ async fn a_renewal_keeps_the_epoch_and_one_after_another_claim_is_refused() {
 }
 
 #[tokio::test]
-async fn a_key_needs_the_plugins_prefix() {
+async fn a_key_needs_the_plugins_prefix_and_must_be_a_name() {
     let fake = Fake::default();
     let a = claimer(&fake, "host-a");
-    for key in ["vm-other.vm.x", "vm-qemu.", "vm-qemux.vm.x"] {
+    for key in [
+        "vm-other.vm.x",
+        "vm-qemu.",
+        "vm-qemux.vm.x",
+        // Not names a lease template can hold.
+        "vm-qemu.vm/x",
+        "vm-qemu.*",
+        "vm-qemu.{cache}",
+        "vm-qemu.é",
+    ] {
         assert!(a.claim(key).await.is_err(), "{key}");
         assert!(a.raise(key, 5).await.is_err(), "{key}");
     }
@@ -239,4 +267,94 @@ async fn a_held_claim_is_lost_when_a_renewal_is_refused() {
     let (_, last) = a.hold(held, &state, &mut stopped).await;
     assert_eq!(last, State::Lost);
     assert_eq!(*state.borrow(), State::Lost);
+}
+
+/// Felix takes a renewal and does not answer. The claim goes in doubt two
+/// thirds of a TTL after the last one that landed, not once the call gives up.
+#[tokio::test(start_paused = true)]
+async fn a_claim_goes_in_doubt_while_a_renewal_is_unanswered() {
+    let fake = Fake::default();
+    let a = claimer(&fake, "host-a");
+    let held = a.claim(VM).await.unwrap().unwrap();
+    let claimed = held.renewed;
+    let (state, mut states) = watch::channel(State::Held);
+    let (stop, mut stopped) = watch::channel(false);
+    *fake.silent.lock().unwrap() = true;
+    let watching = async {
+        states.wait_for(|s| *s == State::InDoubt).await.unwrap();
+        assert_eq!(claimed.elapsed().as_secs(), a.timing.stop_after().as_secs());
+        // Stopping does not wait for the answer either.
+        stop.send_replace(true);
+    };
+    let ((_, last), ()) = tokio::join!(a.hold(held, &state, &mut stopped), watching);
+    assert_eq!(last, State::InDoubt);
+    assert!(claimed.elapsed() < a.timing.ttl);
+}
+
+/// A renewal lands and its answer is lost. The next one, at the version
+/// before, is refused, but by this claim's own write, so the claim is held.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_whose_answer_was_lost_does_not_lose_the_claim() {
+    let fake = Fake::default();
+    let a = claimer(&fake, "host-a");
+    let mut held = a.claim(VM).await.unwrap().unwrap();
+    let first = held.version;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let sent = Instant::now();
+    *fake.deaf.lock().unwrap() = true;
+    // Read back at once, it is found to have landed.
+    assert!(a.renew(&mut held).await.unwrap());
+    assert!(held.version > first);
+    assert_eq!(held.renewed, sent);
+    // Not read back until later, it counts from when it was sent.
+    held.version = first;
+    held.unconfirmed = Some(sent);
+    *fake.deaf.lock().unwrap() = false;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(a.renew(&mut held).await.unwrap());
+    assert_eq!(held.renewed, sent);
+    assert!(a.renew(&mut held).await.unwrap());
+}
+
+/// A renewal that landed unknown to the holder moved the version on. Its
+/// release still frees the key.
+#[tokio::test]
+async fn a_release_after_a_renewal_whose_answer_was_lost_frees_the_key() {
+    let fake = Fake::default();
+    let a = claimer(&fake, "host-a");
+    let held = a.claim(VM).await.unwrap().unwrap();
+    a.renew(&mut held.clone()).await.unwrap();
+    a.release(held).await.unwrap();
+    let next = claimer(&fake, "host-b").claim(VM).await.unwrap().unwrap();
+    assert_eq!(next.epoch, 2);
+}
+
+/// The caller keeps the token it took from the claim, and renewals change it
+/// in place.
+#[tokio::test]
+async fn a_renewals_token_reaches_the_holder_and_no_log() {
+    let fake = Fake::default();
+    let a = claimer(&fake, "host-a");
+    let mut held = a.claim(VM).await.unwrap().unwrap();
+    let token = held.token.clone().unwrap();
+    let first = token.latest().token;
+    assert!(a.renew(&mut held).await.unwrap());
+    assert_ne!(token.latest().token, first);
+    assert_eq!(token.latest().token, format!("minted-at-{}", held.version));
+    assert!(!format!("{held:?}").contains("minted-at"));
+}
+
+/// A claim whose token its holder writes with is no use without one, so it is
+/// given up at once rather than held with the driver's own grants.
+#[tokio::test]
+async fn a_claim_with_no_token_is_given_up_unless_it_may_do_without() {
+    let fake = Fake::default();
+    *fake.mintless.lock().unwrap() = true;
+    let mut a = claimer(&fake, "host-a");
+    assert!(a.claim(VM).await.is_err());
+    // The key is free again, and the epoch it took is not used twice.
+    a.tokens = Tokens::Optional;
+    let held = a.claim(VM).await.unwrap().unwrap();
+    assert!(held.token.is_none());
+    assert_eq!(held.epoch, 2);
 }
