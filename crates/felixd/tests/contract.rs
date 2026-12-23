@@ -778,6 +778,120 @@ async fn a_snapshot_over_one_write_is_written_in_several_and_restores() {
     diff_passes(&t, ID);
 }
 
+/// The first snapshot fits one write; the second, of five 3 MiB chunks,
+/// takes three. A holder stopped after the second's first write leaves two
+/// chunks with no manifest, which are inert, and the next owner resumes
+/// from the first snapshot (#403).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_between_two_writes_of_one_snapshot_resumes_from_the_one_before() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("faulty", &["--snapshot-every", "1"]).await;
+    t.publish_all(INPUT, inputs(&["chunks:2", "wide:5"])).await;
+    let mut first = t.start_agent_with_faults("crash-after-snapshot-batch=1");
+    assert!(!first.exited(Duration::from_secs(120)).await.success());
+    assert_eq!(snapshot_layout(&t).await, "CCMCC");
+
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["touch:2"])).await;
+    assert_uninterrupted(&t, &module, 3).await;
+    assert!(
+        snapshot_layout(&t).await.starts_with("CCMCCCCCCCM"),
+        "{}",
+        snapshot_layout(&t).await
+    );
+    diff_passes(&t, ID);
+}
+
+/// A holder frozen between two writes of one snapshot loses its lease. When
+/// it wakes it writes nothing more: each write checks the fence first, and
+/// the next owner's records are at the tail (#403).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_loses_its_lease_between_two_writes_of_one_snapshot_writes_no_more() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("faulty", &["--snapshot-every", "1"]).await;
+    t.publish_all(INPUT, inputs(&["chunks:2", "wide:5"])).await;
+    let frozen = t.start_node_with_ttl(
+        "holder",
+        "freeze-after-snapshot-batch=1",
+        Duration::from_secs(30),
+    );
+    eventually("the freeze", Duration::from_secs(120), || async {
+        frozen.stopped().then_some(())
+    })
+    .await;
+    let (stale, version) = t.lease(ID).await.expect("the frozen node's lease");
+    t.felix
+        .cache_delete_if(names::LEASES, ID, version)
+        .await
+        .unwrap();
+    let held = t.read_all(SNAPSHOTS).await.len();
+
+    let _next = t.start_agent();
+    t.publish_all(INPUT, inputs(&["touch:2"])).await;
+    assert_uninterrupted(&t, &module, 3).await;
+    frozen.resume();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let after: Vec<u64> = t.read_all(SNAPSHOTS).await[held..]
+        .iter()
+        .map(|(_, r)| snapshot::decode(r).unwrap().epoch())
+        .collect();
+    assert!(
+        after.iter().all(|&e| e > stale.epoch),
+        "the frozen holder wrote at epoch {} after its lease ended: {after:?}",
+        stale.epoch
+    );
+    diff_passes(&t, ID);
+}
+
+/// A record of the holder's own epoch lands at the tail between two writes
+/// of a snapshot, as a stale write of its own would. The last write, with
+/// the manifest, is refused at the moved tail and made again with the
+/// manifest built for the offsets it then lands at, and a new owner
+/// restores from it (#403).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_refused_at_a_moved_tail_rebuilds_the_manifest_for_its_new_offsets() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("faulty", &["--snapshot-every", "1"]).await;
+    t.publish_all(INPUT, inputs(&["chunks:2", "wide:5"])).await;
+    let mut frozen = t.start_node_with_ttl(
+        "holder",
+        "freeze-after-snapshot-batch=2",
+        Duration::from_secs(30),
+    );
+    eventually("the freeze", Duration::from_secs(120), || async {
+        frozen.stopped().then_some(())
+    })
+    .await;
+    assert_eq!(snapshot_layout(&t).await, "CCMCCCC");
+    let (held, _) = t.lease(ID).await.expect("the frozen node's lease");
+    let stray = b"not part of any snapshot";
+    t.publish_all(
+        SNAPSHOTS,
+        [snapshot::encode_chunk(held.epoch, &[7; 32], stray)],
+    )
+    .await;
+    frozen.resume();
+    eventually(
+        "the snapshot's manifest",
+        Duration::from_secs(60),
+        || async { (snapshot_layout(&t).await.matches('M').count() >= 2).then_some(()) },
+    )
+    .await;
+    assert!(
+        snapshot_layout(&t).await.starts_with("CCMCCCCCCM"),
+        "{}",
+        snapshot_layout(&t).await
+    );
+    frozen.kill();
+
+    // A new owner restores the second snapshot, so it replays nothing
+    // before the touch.
+    let _next = t.start_agent();
+    t.publish_all(INPUT, inputs(&["touch:2"])).await;
+    assert_uninterrupted(&t, &module, 3).await;
+    diff_passes(&t, ID);
+}
+
 /// What `felixd at` prints for workload `ID`, with `args`: whether it
 /// succeeded, stdout and stderr.
 fn at(t: &TestFelix, args: &[&str]) -> (bool, String, String) {
