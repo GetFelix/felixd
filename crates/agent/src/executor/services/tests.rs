@@ -98,7 +98,13 @@ async fn perform(services: &Services, body: &[u8], epoch: u64) -> Outcome {
     };
     let stream = services.connect(KIND).await.unwrap();
     services
-        .perform(stream, &requested, &token(epoch), &id())
+        .perform(
+            stream,
+            &requested,
+            &token(epoch),
+            &id(),
+            services.deadline(now_micros()),
+        )
         .await
 }
 
@@ -190,7 +196,8 @@ fn a_call_is_due_by_the_limit_from_when_it_is_sent() {
         body: b"",
         held: false,
     };
-    let Call::Perform(call) = services.call(&requested, &token(2), &id(), 1_000) else {
+    let Call::Perform(call) = services.call(&requested, &token(2), &id(), services.deadline(1_000))
+    else {
         panic!()
     };
     assert_eq!(call.deadline, 1_501_000);

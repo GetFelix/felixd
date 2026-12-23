@@ -26,7 +26,7 @@ const DRAIN_FORMAT: u32 = 1;
 /// upgrade's `abi`, an ABI switch; level 5 adds an upgrade's `provisional`;
 /// level 6 adds an upgrade's `from_start`; level 7 adds a spec's `owner`
 /// (records.md, Record levels).
-pub const READS: u32 = 7;
+pub const READS: u32 = 8;
 
 /// Which workloads a node claims (#395): every one it has room for, or
 /// only the system workloads, [`names::SYSTEM`], as on a machine that runs

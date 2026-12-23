@@ -675,9 +675,12 @@ fn a_node_up_on_an_older_record_level_is_named() {
     // One level behind, only what the newest level added is named.
     let mut last = node("last", true, false, 0);
     last.info.as_mut().unwrap().reads = 2;
+    // At the level before this build's, whose newest adds no spec field.
+    let mut seven = node("seven", true, false, 0);
+    seven.info.as_mut().unwrap().reads = 7;
     let report = Report {
         workloads: Vec::new(),
-        nodes: vec![old, gone, last, node("new", true, false, 0)],
+        nodes: vec![old, gone, last, seven, node("new", true, false, 0)],
         scheduled: false,
         groups: Vec::new(),
     };
@@ -692,14 +695,23 @@ fn a_node_up_on_an_older_record_level_is_named() {
         "{printed}"
     );
     assert!(
-        printed.contains(
-            "last: reads records up to level 2, below this build's 7: a spec with an \
-             owner, an upgrade from the start, a provisional upgrade, an ABI switch or \
-             rendered snapshots is refused until it is upgraded\n"
-        ),
+        printed.contains(&format!(
+            "last: reads records up to level 2, below this build's {}: a spec with an \
+                 owner, an upgrade from the start, a provisional upgrade, an ABI switch or \
+                 rendered snapshots is refused until it is upgraded\n",
+            felixd_core::node::READS
+        )),
         "{printed}"
     );
     assert!(!printed.contains("gone: reads"), "{printed}");
+    assert!(
+        printed.contains(&format!(
+            "seven: reads records up to level 7, below this build's {}: no spec is refused, \
+             but records of the newer levels are not written while it is up\n",
+            felixd_core::node::READS
+        )),
+        "{printed}"
+    );
     assert!(!printed.contains("new: reads"), "{printed}");
 }
 

@@ -375,6 +375,19 @@ pub(crate) fn render(report: &Report) -> String {
                 .filter(|(level, _)| *level > info.reads)
                 .map(|(_, field)| *field)
                 .collect();
+            if fields.is_empty() {
+                // Its level adds no spec field, only records a holder writes
+                // once every node reads them.
+                let _ = writeln!(
+                    out,
+                    "{}: reads records up to level {}, below this build's {}: no spec is refused, \
+                     but records of the newer levels are not written while it is up",
+                    n.id,
+                    info.reads,
+                    node::READS
+                );
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "{}: reads records up to level {}, below this build's {}: a spec with {} is \

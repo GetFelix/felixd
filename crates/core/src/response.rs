@@ -39,6 +39,12 @@ const VERSION: u8 = 1;
 const RESPONSE: u8 = 0;
 const CLAIM: u8 = 1;
 const STARTED: u8 = 2;
+const STARTED_AT_SERVICE: u8 = 3;
+
+/// The record level a build reads a start naming its kind and deadline at
+/// ([`encode_started_at_service`]). A holder writes one only while every
+/// node that is up reads it.
+pub const STARTED_AT_SERVICE_READS: u32 = 8;
 
 const OK: u8 = 0;
 const ERROR: u8 = 1;
@@ -93,8 +99,23 @@ pub enum Record {
     /// stream over here. It answers nothing.
     Claim { epoch: u64, node: String },
     /// The executor of the holder at `epoch` is about to perform `request`.
-    /// It answers nothing.
-    Started { epoch: u64, request: EffectId },
+    /// It answers nothing. For a kind an executor service performs, it names
+    /// the kind and the call's deadline (#382).
+    Started {
+        epoch: u64,
+        request: EffectId,
+        service: Option<ServiceStart>,
+    },
+}
+
+/// What a start for a call to an executor service says of the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceStart {
+    /// The effect kind, which says which service was called.
+    pub kind: String,
+    /// The latest time the service may start the call, in microseconds since
+    /// the Unix epoch: past it the service never starts it.
+    pub deadline: u64,
 }
 
 impl Record {
@@ -159,6 +180,24 @@ pub fn encode_started(epoch: u64, request: &EffectId) -> Vec<u8> {
     out
 }
 
+/// Builds the start record for a call to an executor service: kind 3, the
+/// request, then the deadline and the kind. Read from record level
+/// [`STARTED_AT_SERVICE_READS`] on.
+pub fn encode_started_at_service(
+    epoch: u64,
+    request: &EffectId,
+    kind: &str,
+    deadline: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(38 + kind.len());
+    out.extend([VERSION, STARTED_AT_SERVICE]);
+    out.extend(epoch.to_be_bytes());
+    put_request(&mut out, request);
+    out.extend(deadline.to_be_bytes());
+    out.extend(kind.as_bytes());
+    out
+}
+
 fn put_request(out: &mut Vec<u8>, request: &EffectId) {
     out.extend(request.header.input_offset.to_be_bytes());
     out.extend(request.header.index.to_be_bytes());
@@ -206,7 +245,25 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
             if r.remaining() > 0 {
                 return Err(DecodeError::TrailingBytes(r.remaining()));
             }
-            return Ok(Record::Started { epoch, request });
+            return Ok(Record::Started {
+                epoch,
+                request,
+                service: None,
+            });
+        }
+        STARTED_AT_SERVICE => {
+            let request = get_request(&mut r)?;
+            let deadline = r.u64()?;
+            let kind = std::str::from_utf8(r.rest()).map_err(|_| DecodeError::InvalidRequest)?;
+            crate::output::validate_effect_kind(kind).map_err(|_| DecodeError::InvalidRequest)?;
+            return Ok(Record::Started {
+                epoch,
+                request,
+                service: Some(ServiceStart {
+                    kind: kind.to_owned(),
+                    deadline,
+                }),
+            });
         }
         other => return Err(DecodeError::UnknownKind(other)),
     }

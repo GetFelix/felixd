@@ -139,6 +139,18 @@ async fn payloads(t: &TestFelix) -> Vec<String> {
         .collect()
 }
 
+/// The starts on the workload's response stream.
+async fn starts(t: &TestFelix) -> Vec<Option<response::ServiceStart>> {
+    t.read_readable(&names::response_stream(ID))
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match response::decode(&r) {
+            Ok(response::Record::Started { service, .. }) => Some(service),
+            _ => None,
+        })
+        .collect()
+}
+
 async fn responses(t: &TestFelix) -> Vec<response::Response> {
     t.read_readable(&names::response_stream(ID))
         .await
@@ -171,6 +183,16 @@ async fn a_service_performs_a_kind_for_the_node() {
     })
     .await;
     assert!(answer.ends_with(":ok:68656c6c6f"), "{answer}");
+    // Its start names the kind and the deadline, since every node reads it.
+    let before = felixd_service::now_micros();
+    let [Some(start)] = &starts(&t).await[..] else {
+        panic!("one start naming its service")
+    };
+    assert_eq!(start.kind, KIND);
+    assert!(
+        start.deadline > before && start.deadline <= before + 30_000_000,
+        "{start:?}"
+    );
     let (lease, _) = t.lease(ID).await.expect("the holder's lease");
     let [response] = &responses(&t).await[..] else {
         panic!("one response")

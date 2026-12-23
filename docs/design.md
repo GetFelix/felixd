@@ -3233,8 +3233,9 @@ own user with only those kinds' credentials. `felixd agent --executor-service KI
 the Unix socket of each; the node then says it performs the kind. The executor reaches a service
 with `felixd_core::service` calls, one per connection, a length-prefixed frame each way. To the
 executor a service is a fenced target: the holder raises a service to its epoch before the first
-request of its kinds under each claim, and every service on a claim that answers a lost request
-`unknown`, since that request's kind is not known there. A service it cannot reach stops the
+request of its kinds under each claim, and on a claim that answers a lost request `unknown`, the
+services its start names (kind 3, at record level 8), or every service when a start does not name
+its kind. A service it cannot reach stops the
 executor, which starts again and answers nothing, so a service that is down holds only the requests
 that would reach it, and those after them on `.out`; a workload that binds none of its kinds, or
 asks for `now` before it, is answered as usual. A perform carries the token, the tenant, the credential's name
@@ -3250,14 +3251,14 @@ connections from the agent's user (`SO_PEERCRED`), refuses a call past its deadl
 target sees it, and hands the rest to the service's `Target`, which compares and raises the epoch
 in one step with the action. Each node has its own service and a new holder fences the one on its
 node, so those epochs are kept with what is acted on, or in a store every node's service shares,
-never in the service alone: else a frozen holder that wakes on another node is not refused. Not yet: the resource a request acts on is in its body, not on the
-record; the deadline is not on the start record, so a later holder cannot tell from the log when
-a started call could no longer start; credentials are resolved by each service, not a credential
+never in the service alone: else a frozen holder that wakes on another node is not refused. Built too (#382, piece 1 below): a start for a
+call to a service names its kind and deadline, once every node that is up reads it. Not yet: the
+resource a request acts on is in its body, not on the record; credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).
 
 Proposed (#382, the rest, one pull request each, in this order):
 
-1. **A start that names its kind and deadline.** A new record on `.resp`, kind 3, start with a
+1. **A start that names its kind and deadline.** Built. A new record on `.resp`, kind 3, start with a
    deadline: the request's id, the deadline (8, microseconds since the Unix epoch) and the kind, to
    the end. The executor writes it in place of kind 2 for a kind a service performs, and only while
    every node that is up reads the record level that adds it, as a holder writes a host trap only

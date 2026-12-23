@@ -176,8 +176,9 @@ impl Services {
         requested: &Requested<'_>,
         token: &Token,
         id: &EffectId,
+        deadline: u64,
     ) -> Outcome {
-        let call = self.call(requested, token, id, now_micros());
+        let call = self.call(requested, token, id, deadline);
         match tokio::time::timeout(self.limit + FINISH, exchange(&mut stream, &call)).await {
             Ok(Ok(reply)) => outcome(reply, token),
             Ok(Err(error)) => {
@@ -195,7 +196,20 @@ impl Services {
     }
 
     /// The call for `requested`, sent at `now`.
-    pub fn call(&self, requested: &Requested<'_>, token: &Token, id: &EffectId, now: u64) -> Call {
+    /// The deadline of a call sent at `now`: the latest time its service may
+    /// start it.
+    pub fn deadline(&self, now: u64) -> u64 {
+        now.saturating_add(self.limit.as_micros() as u64)
+    }
+
+    /// The call for `requested`, to be started by `deadline`.
+    pub fn call(
+        &self,
+        requested: &Requested<'_>,
+        token: &Token,
+        id: &EffectId,
+        deadline: u64,
+    ) -> Call {
         Call::Perform(Perform {
             kind: requested.kind.to_owned(),
             credential: requested.credential.map(str::to_owned),
@@ -203,7 +217,7 @@ impl Services {
             domain: token.domain.clone(),
             epoch: token.epoch,
             key: key(&token.domain, id),
-            deadline: now.saturating_add(self.limit.as_micros() as u64),
+            deadline,
             body: requested.body.to_vec(),
         })
     }
@@ -256,7 +270,7 @@ fn timed_out(socket: &std::path::Path) -> io::Error {
     )
 }
 
-fn now_micros() -> u64 {
+pub fn now_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

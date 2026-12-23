@@ -458,6 +458,7 @@ effect requests. Each record is `version (1) | kind (1) | epoch (8) | body`, ver
 | 0, response | request input offset (8), request index (4), request epoch (8), outcome (1), outcome body |
 | 1, claim | node id, UTF-8, to the end of the record |
 | 2, start | request input offset (8), request index (4), request epoch (8) |
+| 3, start at a service | request input offset (8), request index (4), request epoch (8), deadline (8), kind, UTF-8, to the end of the record |
 
 The first three fields are the request's id: the header and epoch of the request record (kind 10 on
 `.out`). The outcomes are `ok` (0) with the result's bytes to the end of the record, `error` (1)
@@ -485,6 +486,10 @@ performs every request with no start, in the order they were written, so a reque
 most once. A kind safe to perform again, `felixd:time/now@0.1.0`, gets no start: one whose executor
 was lost before its response has neither, and the next executor performs it again and answers it as
 usual. A start an older build wrote for one is still answered `unknown`.
+A start for a call to an executor service (#382) is kind 3, which also names the kind and the
+latest time the service may start it, in microseconds since the Unix epoch; the holder writes it
+only while every node that is up reads level 8, and kind 2 otherwise. A claim that answers lost
+requests fences the services their kind 3 starts name, and every service when one is kind 2.
 
 ## Dead letters
 
@@ -741,6 +746,7 @@ without one is level 0.
 | 5 | An upgrade's `provisional` in a spec |
 | 6 | An upgrade's `from_start` in a spec |
 | 7 | A spec's `owner` |
+| 8 | Starts at a service (kind 3) on `wl.<id>.resp` |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
 nodes, so a node never meets such a spec until it is upgraded. A spec needs level 7 when it has
