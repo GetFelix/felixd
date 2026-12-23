@@ -135,27 +135,25 @@ impl Services {
         socket: &PathBuf,
         token: &Token,
     ) -> io::Result<Result<(), Fenced>> {
-        {
-            let call = Call::Fence {
-                tenant: self.tenant.clone(),
-                domain: token.domain.clone(),
-                epoch: token.epoch,
-            };
-            let reply = tokio::time::timeout(FENCE_WAIT, async {
-                let mut stream = UnixStream::connect(socket).await?;
-                exchange(&mut stream, &call).await
-            })
-            .await
-            .map_err(|_| timed_out(socket))?
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", socket.display())))?;
-            match reply {
-                Reply::Raised => Ok(Ok(())),
-                Reply::Fenced { at } => Ok(Err(Fenced { at })),
-                other => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} answered a fence with {other:?}", socket.display()),
-                )),
-            }
+        let call = Call::Fence {
+            tenant: self.tenant.clone(),
+            domain: token.domain.clone(),
+            epoch: token.epoch,
+        };
+        let reply = tokio::time::timeout(FENCE_WAIT, async {
+            let mut stream = UnixStream::connect(socket).await?;
+            exchange(&mut stream, &call).await
+        })
+        .await
+        .map_err(|_| timed_out(socket))?
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", socket.display())))?;
+        match reply {
+            Reply::Raised => Ok(Ok(())),
+            Reply::Fenced { at } => Ok(Err(Fenced { at })),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} answered a fence with {other:?}", socket.display()),
+            )),
         }
     }
 

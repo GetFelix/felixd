@@ -492,10 +492,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Answers `unknown` each request started and not answered: the
-    /// executor that started it was lost, and may have acted. That includes
-    /// one this holder's executor started before an error made it start
-    /// again.
     /// Whether a request was started and not answered.
     fn has_lost(&self) -> bool {
         self.started
@@ -503,6 +499,10 @@ impl<'a> Writer<'a> {
             .any(|request| !self.answered.contains(request))
     }
 
+    /// Answers `unknown` each request started and not answered: the
+    /// executor that started it was lost, and may have acted. That includes
+    /// one this holder's executor started before an error made it start
+    /// again.
     async fn lost(&mut self) -> Result<()> {
         let mut seen = HashSet::new();
         let lost: Vec<EffectId> = self
