@@ -33,6 +33,22 @@ records() { # records on the counter's output stream
   c run --rm -T felixd check --id counter 2>&1 | sed -n 's/.*: \([0-9]*\) records, ok.*/\1/p' | head -n 1
 }
 
+# Every image the run needs, pulled before anything starts and retried, so a
+# registry refusing a shared runner's address for a while costs a wait, not
+# the run: the Felix images, and the felixd build's base images, which the
+# build then finds in the engine's store.
+# localhost/felixd:local is the one built here.
+pull=scripts/retry-pull.sh
+dockerfile=deploy/felixd.Dockerfile
+registry=$(sed -n 's/^ARG BASE_REGISTRY=//p' "$dockerfile")
+images=$(
+  c --profile producer --profile cli config --images | grep -v '^localhost/'
+  sed -n 's/^FROM \${BASE_REGISTRY}\/\([^ ]*\).*/\1/p' "$dockerfile" | sed "s|^|$registry/|"
+)
+for image in $(sort -u <<<"$images"); do
+  "$pull" "$engine" pull "$image"
+done
+
 c up -d --wait broker-1 broker-2 broker-3
 c run --rm -T felix-fleet
 c build felixd-1
