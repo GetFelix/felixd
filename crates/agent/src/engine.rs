@@ -28,6 +28,14 @@ mod remote;
 pub(crate) use pool::{Pool, Start};
 pub(crate) use remote::{Alone, DEFAULT_NS_PER_FUEL, Worker};
 
+/// Where commands that replay modules run them, once set.
+static COMMAND_WORKERS: std::sync::OnceLock<crate::agent::Workers> = std::sync::OnceLock::new();
+
+/// Sets where `felixd check` and `felixd replay` run modules.
+pub(crate) fn commands_run_wasm(workers: crate::agent::Workers) {
+    let _ = COMMAND_WORKERS.set(workers);
+}
+
 /// A fault a test injects into a worker at a step (#379).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Injected {
@@ -122,6 +130,22 @@ impl Engine {
                 permits: Some(Arc::new(permits)),
             },
         })
+    }
+
+    /// The engine of `felixd check` or `felixd replay`: in this process
+    /// ([`Engine::inline`]), unless [`commands_run_wasm`] said workers.
+    pub(crate) fn for_command() -> Result<Engine> {
+        match COMMAND_WORKERS.get() {
+            Some(&crate::agent::Workers::On {
+                ns_per_fuel,
+                required,
+            }) => {
+                let exe = std::env::current_exe()
+                    .map_err(|e| anyhow::anyhow!("finding this binary to run workers: {e}"))?;
+                Ok(Engine::pooled(&exe, ns_per_fuel, required))
+            }
+            _ => Engine::inline(),
+        }
     }
 
     /// The engine of a command that steps one workload at a time and holds no
@@ -271,11 +295,12 @@ impl Engine {
         }
     }
 
-    /// Compiles `bytes` and instantiates it, for a caller that keeps no
-    /// compiled modules.
-    pub(crate) async fn load(&self, bytes: Bytes, under: RunsUnder) -> Result<Instance> {
+    /// Compiles `bytes`, the module `key` names, and instantiates it, for a
+    /// caller that keeps no compiled modules. In a pool it runs in the key's
+    /// worker.
+    pub(crate) async fn load(&self, key: &Key, bytes: Bytes, under: RunsUnder) -> Result<Instance> {
         let compiled = self
-            .compile(bytes)
+            .compile_for(key, bytes)
             .await?
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         self.instantiate(&compiled, under)

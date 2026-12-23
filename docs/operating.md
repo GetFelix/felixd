@@ -195,6 +195,9 @@ make these calls once, at start: `prctl` with `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW
 `landlock_create_ruleset`, `landlock_restrict_self`; and `seccomp` with
 `SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC`, twice.
 
+`felixd check` and `felixd replay` take `--workers` too, and run each module they replay in a
+worker of its own key, with the same reports as in process.
+
 A call has a deadline of 4 × its fuel × `--worker-ns-per-fuel`, and at least 5 s; a compile has
 120 s. A worker that misses one, crashes or breaks the protocol is killed and replaced. Its
 workloads resume in place; a step that takes its worker down twice in a row is handled as a host
@@ -451,7 +454,11 @@ under Docker and under rootless Podman.
   `degraded: this node can't reach Felix` when it starts and `Felix answers this node again`
   when it ends.
 - **`felixd check`** replays every workload over its input and compares the result with its
-  output stream. Run it on a schedule. It exits 1 on anything it finds.
+  output stream. Run it on a schedule. It exits 1 on anything it finds. It runs each module in
+  its own process unless you pass `--workers on` (or `required`, or set `FELIXD_WORKERS`), which
+  runs it in a sandboxed worker as an agent does; `felixd replay` takes the same flag. Use it
+  where the machine running the check holds an operator token, so a module replayed there cannot
+  reach the token.
 
 ## When a workload needs you
 

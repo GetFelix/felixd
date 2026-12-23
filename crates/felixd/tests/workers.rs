@@ -278,3 +278,50 @@ async fn a_broken_answer_stops_only_its_workload_for_an_operator() {
     t.publish_all(SECOND_IN, (2..5).map(count)).await;
     second_reaches(&t, 5).await;
 }
+
+/// Runs `felixd <args> --workers <mode>` and returns whether it succeeded
+/// and what it printed.
+fn command_in(t: &TestFelix, args: &[&str], mode: &str) -> (bool, String) {
+    let out = t
+        .felixd(args)
+        .args(["--workers", mode])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+/// `felixd check` and `felixd replay` run the modules in a worker with
+/// `--workers on` and say exactly what they say in process: a clean check,
+/// a state, a diff with no divergence, and the divergences of another
+/// module.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_and_replay_say_the_same_from_a_worker() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("counter", &["--snapshot-every", "5"]).await;
+    t.publish_all(INPUT, (0..20).map(count)).await;
+    let _node = t.start_node("in-process", "");
+    assert_uninterrupted(&t, &module, 20).await;
+    let changed = std::env::temp_dir().join(format!("changed-{}.wasm", t.settings.namespace));
+    std::fs::write(
+        &changed,
+        felixd_testkit::workload_with("counter", &["changed"]),
+    )
+    .unwrap();
+    let changed = changed.to_str().unwrap();
+    let to = t.read_all(INPUT).await[12].0.to_string();
+    for args in [
+        vec!["check", "--id", ID, "--complete"],
+        vec!["replay", "--id", ID, "--to", &to],
+        vec!["replay", "--id", ID, "--diff"],
+        vec!["replay", "--id", ID, "--diff", "--all", "--module", changed],
+    ] {
+        let off = command_in(&t, &args, "off");
+        let on = command_in(&t, &args, "on");
+        assert!(!off.1.is_empty(), "{args:?} printed nothing");
+        assert_eq!(off, on, "{args:?}");
+    }
+}

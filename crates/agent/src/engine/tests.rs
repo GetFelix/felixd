@@ -42,7 +42,11 @@ async fn counter() -> Instance {
 async fn counter_on(engine: Engine) -> Instance {
     let bytes = felixd_testkit::workload("counter");
     engine
-        .load(bytes.into(), RunsUnder::default())
+        .load(
+            &key("operator", b"counter"),
+            bytes.into(),
+            RunsUnder::default(),
+        )
         .await
         .unwrap()
 }

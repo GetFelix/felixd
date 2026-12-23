@@ -200,7 +200,7 @@ impl Worker {
             .context("waiting for the worker's ready")?;
         let sandbox =
             worker::check_ready(&ready, &felixd_runtime::abi(), &crate::worker::build_id())?;
-        tracing::info!(?sandbox, threads, "a worker process is ready");
+        tracing::debug!(?sandbox, threads, "a worker process is ready");
         let shared = Arc::new(Shared::default());
         {
             let mut state = shared.lock();
