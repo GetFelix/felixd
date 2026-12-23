@@ -1,8 +1,10 @@
 //! Executor services (#382): a node performs a kind through a local service
 //! on a Unix socket, fences it on every claim, and hands it the token, the
 //! request's idempotency key and a deadline. A frozen holder that wakes
-//! after the next holder fenced the service is refused there. A service
-//! that cannot be reached holds only the requests that would reach it.
+//! after the next holder fenced the service is refused there. The next
+//! holder settles a call it lost with the service once its deadline has
+//! passed. A service that cannot be reached holds only the requests that
+//! would reach it.
 //!
 //! Needs a Felix broker; see `common`.
 
@@ -17,10 +19,12 @@ use common::{ID, INPUT, LEASE_TTL, OUTPUT, TestFelix, eventually, test_felix};
 use felixd_core::output::{self, Record};
 use felixd_core::service::{Perform, Reply};
 use felixd_core::{names, response};
-use felixd_service::Target;
+use felixd_service::{Settled, Target};
 
 const KIND: &str = "test:svc/act@0.1.0";
 const SOON: Duration = Duration::from_secs(60);
+/// The agents' limit on a call, short so a lost call settles soon.
+const LIMIT_MS: &str = "10000";
 
 /// What the service saw: each fence and each call, refused or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +38,11 @@ enum Seen {
     Refused {
         epoch: u64,
         at: u64,
+    },
+    /// Asked to settle `key`, which it had performed or not.
+    Settled {
+        key: String,
+        performed: bool,
     },
 }
 
@@ -91,6 +100,22 @@ impl Target for Service {
             }
         }
     }
+
+    fn settle(&self, _: &str, _: &str, key: &str) -> std::io::Result<Settled> {
+        let mut seen = self.seen.lock().unwrap();
+        let performed = seen
+            .iter()
+            .any(|s| matches!(s, Seen::Performed { key: k, .. } if k == key));
+        seen.push(Seen::Settled {
+            key: key.to_owned(),
+            performed,
+        });
+        Ok(if performed {
+            Settled::Finished(Reply::Ok(b"performed".to_vec()))
+        } else {
+            Settled::NeverStarted
+        })
+    }
 }
 
 /// A service on a socket of its own, answering this process's user, who
@@ -123,7 +148,17 @@ fn serve_at(socket: &std::path::Path) -> Arc<Service> {
 
 fn agent(t: &TestFelix, node: &str, faults: &str, socket: &std::path::Path) -> common::Agent {
     let arg = format!("{KIND}={}", socket.display());
-    t.start_node_with_args(node, faults, LEASE_TTL, &["--executor-service", &arg])
+    t.start_node_with_args(
+        node,
+        faults,
+        LEASE_TTL,
+        &[
+            "--executor-service",
+            &arg,
+            "--executor-service-limit-ms",
+            LIMIT_MS,
+        ],
+    )
 }
 
 async fn payloads(t: &TestFelix) -> Vec<String> {
@@ -236,36 +271,79 @@ async fn a_frozen_holder_is_refused_by_a_service_the_next_holder_fenced() {
     assert_eq!(service.seen(), [Seen::Fenced(stale.epoch)]);
 
     let _next = agent(&t, "svc-next", "", &socket);
-    eventually("the next holder's answer", SOON, || async {
-        responses(&t)
-            .await
-            .into_iter()
-            .find(|r| r.outcome == response::Outcome::Unknown)
+    // The next holder fences the service, then waits out the lost call's
+    // deadline before it settles it.
+    let owner = eventually("the next holder's fence", SOON, || async {
+        let (owner, _) = t.lease(ID).await?;
+        (owner.epoch > stale.epoch && service.seen().contains(&Seen::Fenced(owner.epoch)))
+            .then_some(owner)
     })
     .await;
-    let (owner, _) = t.lease(ID).await.expect("the next owner's lease");
-    assert!(owner.epoch > stale.epoch, "{owner:?} after {stale:?}");
 
+    // Woken before the deadline, the frozen holder's call reaches the
+    // service and is refused.
     frozen.resume();
-    eventually("the frozen holder's call", SOON, || async {
-        service
-            .seen()
-            .into_iter()
-            .find(|s| matches!(s, Seen::Refused { .. }))
+    eventually("the next holder's answer", SOON, || async {
+        responses(&t).await.into_iter().next()
     })
     .await;
-    assert_eq!(
-        service.seen(),
+    let seen = service.seen();
+    match &seen[..] {
         [
-            Seen::Fenced(stale.epoch),
-            Seen::Fenced(owner.epoch),
-            Seen::Refused {
-                epoch: stale.epoch,
-                at: owner.epoch
-            }
-        ]
+            Seen::Fenced(a),
+            Seen::Fenced(b),
+            Seen::Refused { epoch, at },
+            Seen::Settled {
+                key,
+                performed: false,
+            },
+        ] if (*a, *b, *epoch, *at) == (stale.epoch, owner.epoch, stale.epoch, owner.epoch)
+            && key.ends_with(&format!(":{}", stale.epoch)) => {}
+        _ => panic!("{seen:?}"),
+    }
+    // Never started: the request is answered `timeout`, which says nothing
+    // happened, not `unknown`.
+    let answered = responses(&t).await;
+    assert_eq!(answered.len(), 1, "answered once: {answered:?}");
+    assert_eq!(answered[0].outcome, response::Outcome::Timeout);
+}
+
+/// A holder lost after its service performed a call, before it wrote the
+/// answer: the next holder settles the call with the service, and answers
+/// what came of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_performed_by_a_lost_holder_is_answered_with_its_result() {
+    let Some(t) = test_felix().await else { return };
+    let (socket, service) = start_service();
+    t.submit("faulty", &["--snapshot-every", "1000", "--effect", KIND])
+        .await;
+    let mut crashed = agent(&t, "svc-crashed", "crash-after-effect-performed=1", &socket);
+    t.publish_all(INPUT, vec![format!("request:{KIND}::x").into_bytes()])
+        .await;
+    crashed.exited(SOON).await;
+    assert!(responses(&t).await.is_empty(), "no answer before the crash");
+
+    let _next = agent(&t, "svc-next", "", &socket);
+    let answered = eventually("the next holder's answer", SOON, || async {
+        Some(responses(&t).await).filter(|r| !r.is_empty())
+    })
+    .await;
+    assert_eq!(answered.len(), 1, "answered once: {answered:?}");
+    assert_eq!(
+        answered[0].outcome,
+        response::Outcome::Ok(b"performed".to_vec())
     );
-    assert_eq!(responses(&t).await.len(), 1, "answered once");
+    assert!(
+        service.seen().iter().any(|s| matches!(
+            s,
+            Seen::Settled {
+                performed: true,
+                ..
+            }
+        )),
+        "{:?}",
+        service.seen()
+    );
 }
 
 /// A service that is not there holds only the requests that would reach it:

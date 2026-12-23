@@ -3251,8 +3251,10 @@ connections from the agent's user (`SO_PEERCRED`), refuses a call past its deadl
 target sees it, and hands the rest to the service's `Target`, which compares and raises the epoch
 in one step with the action. Each node has its own service and a new holder fences the one on its
 node, so those epochs are kept with what is acted on, or in a store every node's service shares,
-never in the service alone: else a frozen holder that wakes on another node is not refused. Built too (#382, piece 1 below): a start for a
-call to a service names its kind and deadline, once every node that is up reads it. Not yet: the
+never in the service alone: else a frozen holder that wakes on another node is not refused. Built too (#382, pieces 1 and 2 below): a start for a
+call to a service names its kind and deadline, once every node that is up reads it, and a claim
+settles such a lost call with its service once the deadline has passed, answering `timeout` when
+the service never started it and what came of it when it did. Not yet: the
 resource a request acts on is in its body, not on the record; credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).
 
@@ -3265,15 +3267,17 @@ Proposed (#382, the rest, one pull request each, in this order):
    while every node reads level 1. A claim that answers lost requests then fences only the services
    of their kinds, and a lost request of a kind no service performs, such as the test target's,
    fences none.
-2. **Settling a lost request instead of guessing.** With the kind and deadline on the start, a new
+2. **Settling a lost request instead of guessing.** Built. With the kind and deadline on the start, a new
    holder asks that kind's service about the request once its deadline has passed: a new call,
    `Settle`, with the tenant, the domain, the key and the deadline. Past the deadline a service never
    starts the call, so it can say for certain that it never did, and the request is answered
    `timeout`, which 0013 allows only on that word from the target; or it gives the outcome it
    recorded, written as the response; or it cannot tell, and the request is answered `unknown` as
    now. A service keeps the keys it started, with their outcomes, for at least the limit; it
-   deduplicates on them already. A service that cannot be reached holds the request, as for a
-   perform.
+   deduplicates on them already. A `Target` that does not keep them settles nothing and every lost
+   call to it stays `unknown`. A service that cannot be reached, or does not answer, leaves the
+   request `unknown` too, which is true of any lost call; the claim has just fenced that service, so
+   this is rare, and holding the claim for it would hold every request of the workload.
 3. **The resource and the workload's key on the request.** Workload contract 0.4 adds two optional
    fields to `effect-request`: `target`, the stable id of what the call acts on (`vm/7f3c…`,
    `bmc/rack3-u12`), and `key`, the bytes the target deduplicates on, which a workload derives from

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use felixd_core::service::{self, Call, Perform, Reply};
-use felixd_service::{Target, now_micros, read_frame, serve};
+use felixd_service::{Settled, Target, now_micros, read_frame, serve};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 
@@ -33,6 +33,16 @@ impl Target for Fake {
         }
         self.acted.lock().unwrap().push(call.key.clone());
         Reply::Ok(call.body.clone())
+    }
+
+    fn settle(&self, _: &str, _: &str, key: &str) -> std::io::Result<Settled> {
+        Ok(match key {
+            "lost" => Settled::Unknown,
+            _ if self.acted.lock().unwrap().iter().any(|k| k == key) => {
+                Settled::Finished(Reply::Ok(b"x".to_vec()))
+            }
+            _ => Settled::NeverStarted,
+        })
     }
 }
 
@@ -122,4 +132,38 @@ async fn another_users_connection_is_closed_unanswered() {
     let refused = call(&path, &perform(1, "a", now_micros() + 60_000_000)).await;
     assert!(refused.is_err(), "{refused:?}");
     assert!(fake.acted.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_is_settled_only_past_its_deadline() {
+    let (path, _fake) = start(uid()).await;
+    let later = now_micros() + 60_000_000;
+    assert_eq!(
+        call(&path, &perform(1, "done", later)).await.unwrap(),
+        Reply::Ok(b"x".to_vec())
+    );
+    let settle = |key: &str, deadline| Call::Settle {
+        tenant: "t".to_owned(),
+        domain: "ns/wl".to_owned(),
+        key: key.to_owned(),
+        deadline,
+    };
+    let past = now_micros() - 1;
+    // Before the deadline nothing is certain: it could still start.
+    assert_eq!(
+        call(&path, &settle("never", later)).await.unwrap(),
+        Reply::Unknown
+    );
+    assert_eq!(
+        call(&path, &settle("never", past)).await.unwrap(),
+        Reply::NotStarted
+    );
+    assert_eq!(
+        call(&path, &settle("done", past)).await.unwrap(),
+        Reply::Ok(b"x".to_vec())
+    );
+    assert_eq!(
+        call(&path, &settle("lost", past)).await.unwrap(),
+        Reply::Unknown
+    );
 }

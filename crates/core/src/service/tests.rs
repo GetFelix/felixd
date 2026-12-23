@@ -22,6 +22,12 @@ fn calls_read_back_as_written() {
             epoch: 3,
         },
         Call::Perform(perform()),
+        Call::Settle {
+            tenant: "acme".to_owned(),
+            domain: "ops/power".to_owned(),
+            key: "ops/power/12:0:7".to_owned(),
+            deadline: 9,
+        },
         Call::Perform(Perform {
             credential: None,
             body: Vec::new(),
@@ -45,6 +51,7 @@ fn replies_read_back_as_written() {
         },
         Reply::Fenced { at: 8 },
         Reply::NotStarted,
+        Reply::Unknown,
     ];
     for reply in replies {
         assert_eq!(Reply::decode(&reply.encode()), Ok(reply));

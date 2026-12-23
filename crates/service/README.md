@@ -10,6 +10,13 @@ connections from the agent's user, refuses a call past its deadline without
 starting it, and hands the rest to a [`Target`] that keeps the highest epoch
 per fence domain and checks it in one step with the action.
 
+A holder that lost a call asks the service to settle it once the call's
+deadline has passed. A `Target` that keeps the keys it started, with their
+outcomes, for at least the agent's limit (`--executor-service-limit-ms`)
+answers `Settled::NeverStarted` for a key it never started, and the request
+is answered `timeout`, or `Settled::Finished` with what came of it. By
+default `Target::settle` cannot tell, and the request is answered `unknown`.
+
 Keep those epochs with what is acted on, not in the service. Every node runs
 its own service, and a new holder fences the one on its own node, so a
 holder that was frozen elsewhere is refused only if both services share the

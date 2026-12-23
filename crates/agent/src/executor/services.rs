@@ -195,7 +195,40 @@ impl Services {
         }
     }
 
-    /// The call for `requested`, sent at `now`.
+    /// What came of request `id`, a call to the service for `kind` that a
+    /// lost holder started under `token`'s domain, which could start no later
+    /// than `deadline`. It waits for the deadline to pass first, so a call the
+    /// service never started never will be. An error when the service cannot
+    /// be reached or does not answer: the request is then not answered.
+    pub async fn settle(
+        &self,
+        kind: &str,
+        token: &Token,
+        id: &EffectId,
+        deadline: u64,
+    ) -> io::Result<Outcome> {
+        let now = now_micros();
+        if now <= deadline {
+            tokio::time::sleep(Duration::from_micros(deadline - now + 1_000)).await;
+        }
+        let call = Call::Settle {
+            tenant: self.tenant.clone(),
+            domain: token.domain.clone(),
+            key: key(&token.domain, id),
+            deadline,
+        };
+        let mut stream = self.connect(kind).await?;
+        let reply = tokio::time::timeout(FINISH, exchange(&mut stream, &call))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer to a settle"))??;
+        Ok(match reply {
+            // Past its deadline and never started: nothing happened.
+            Reply::NotStarted => Outcome::Timeout,
+            Reply::Ok(_) | Reply::Error { .. } => outcome(reply, token),
+            Reply::Unknown | Reply::Fenced { .. } | Reply::Raised => Outcome::Unknown,
+        })
+    }
+
     /// The deadline of a call sent at `now`: the latest time its service may
     /// start it.
     pub fn deadline(&self, now: u64) -> u64 {
@@ -246,9 +279,9 @@ pub fn outcome(reply: Reply, token: &Token) -> Outcome {
         },
         // The service says it never started, so nothing happened.
         Reply::NotStarted => Outcome::Timeout,
-        // A fence's reply to a perform: the service is broken, and may have
-        // done anything.
-        Reply::Raised => Outcome::Unknown,
+        // A fence's or a settle's reply to a perform: the service is broken,
+        // and may have done anything.
+        Reply::Raised | Reply::Unknown => Outcome::Unknown,
     }
 }
 

@@ -38,6 +38,30 @@ pub trait Target: Send + Sync + 'static {
     /// [`Reply::Fenced`] for a lower one. It deduplicates on `call.key`, and
     /// checks that what the body acts on belongs to `call.tenant`.
     fn perform(&self, call: &Perform) -> Reply;
+
+    /// What came of the call with `key` under `domain` of `tenant`, asked
+    /// once its deadline has passed by a holder that lost track of it. The
+    /// target keeps the keys it started, with their outcomes, for at least
+    /// the agent's limit; it deduplicates on them already.
+    /// [`Settled::NeverStarted`] lets the holder answer the request
+    /// `timeout`, so say it only for a key never started. By default a target
+    /// cannot tell.
+    fn settle(&self, tenant: &str, domain: &str, key: &str) -> io::Result<Settled> {
+        let _ = (tenant, domain, key);
+        Ok(Settled::Unknown)
+    }
+}
+
+/// What a target knows of a call it was asked to settle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// It never started the call. Past the deadline it never will.
+    NeverStarted,
+    /// It started the call, and this is what came of it: [`Reply::Ok`] or
+    /// [`Reply::Error`].
+    Finished(Reply),
+    /// It cannot tell, or the call has not finished.
+    Unknown,
 }
 
 /// Serves calls on `listener` until it fails, each connection on a task of
@@ -88,6 +112,19 @@ pub async fn answer<T: Target>(
         // write `timeout`, which says nothing happened.
         Call::Perform(perform) if now_micros() > perform.deadline => Reply::NotStarted,
         Call::Perform(perform) => blocking(move || target.perform(&perform)).await?,
+        // Before the deadline the call could still start, so nothing is
+        // certain yet.
+        Call::Settle { deadline, .. } if now_micros() <= deadline => Reply::Unknown,
+        Call::Settle {
+            tenant,
+            domain,
+            key,
+            ..
+        } => match blocking(move || target.settle(&tenant, &domain, &key)).await?? {
+            Settled::NeverStarted => Reply::NotStarted,
+            Settled::Finished(reply @ (Reply::Ok(_) | Reply::Error { .. })) => reply,
+            Settled::Finished(_) | Settled::Unknown => Reply::Unknown,
+        },
     };
     stream.write_all(&service::frame(&reply.encode())).await?;
     stream.shutdown().await

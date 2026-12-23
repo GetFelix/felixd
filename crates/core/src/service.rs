@@ -41,6 +41,16 @@ pub enum Call {
     },
     /// Perform an effect request.
     Perform(Perform),
+    /// Say what came of the call with `key`, which a holder that was lost
+    /// sent, or may have sent, under `domain` of `tenant`, and which could
+    /// start no later than `deadline`. Sent only once the deadline has
+    /// passed, so a call the service never started never will be (#382).
+    Settle {
+        tenant: String,
+        domain: String,
+        key: String,
+        deadline: u64,
+    },
 }
 
 /// One effect request, as the executor hands it to a service.
@@ -81,18 +91,23 @@ pub enum Reply {
     /// The service has seen `at`, a later epoch for the domain: the caller is
     /// a stale holder, and nothing was done.
     Fenced { at: u64 },
-    /// The deadline had passed, so the service never started the call.
+    /// The deadline had passed, so the service never started the call. To a
+    /// settle: the service never started it, and never will.
     NotStarted,
+    /// To a settle: the service cannot tell whether it started the call.
+    Unknown,
 }
 
 const FENCE: u8 = 0;
 const PERFORM: u8 = 1;
+const SETTLE: u8 = 2;
 
 const RAISED: u8 = 0;
 const OK: u8 = 1;
 const ERROR: u8 = 2;
 const FENCED: u8 = 3;
 const NOT_STARTED: u8 = 4;
+const UNKNOWN: u8 = 5;
 
 impl Call {
     pub fn encode(&self) -> Vec<u8> {
@@ -124,6 +139,18 @@ impl Call {
                 string(&mut out, &p.key);
                 out.extend_from_slice(&p.deadline.to_be_bytes());
                 out.extend_from_slice(&p.body);
+            }
+            Call::Settle {
+                tenant,
+                domain,
+                key,
+                deadline,
+            } => {
+                out.push(SETTLE);
+                string(&mut out, tenant);
+                string(&mut out, domain);
+                string(&mut out, key);
+                out.extend_from_slice(&deadline.to_be_bytes());
             }
         }
         out
@@ -167,6 +194,18 @@ impl Call {
                     body,
                 })
             }
+            SETTLE => {
+                let tenant = read_string(&mut r)?;
+                let domain = read_string(&mut r)?;
+                let key = read_string(&mut r)?;
+                let deadline = r.u64()?;
+                Call::Settle {
+                    tenant,
+                    domain,
+                    key,
+                    deadline,
+                }
+            }
             tag => return Err(DecodeError::UnknownKind(tag)),
         };
         end(&r)?;
@@ -193,6 +232,7 @@ impl Reply {
                 out.extend_from_slice(&at.to_be_bytes());
             }
             Reply::NotStarted => out.push(NOT_STARTED),
+            Reply::Unknown => out.push(UNKNOWN),
         }
         out
     }
@@ -211,6 +251,7 @@ impl Reply {
             }
             FENCED => Reply::Fenced { at: r.u64()? },
             NOT_STARTED => Reply::NotStarted,
+            UNKNOWN => Reply::Unknown,
             tag => return Err(DecodeError::UnknownKind(tag)),
         };
         end(&r)?;
