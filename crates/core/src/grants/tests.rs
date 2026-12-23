@@ -388,13 +388,25 @@ fn a_plugins_drivers_hold_its_keys_and_templates_only_when_asked() {
             .iter()
             .all(|p| !(p.action == "cache.write" && p.object.contains("driver-host")))
     );
-    let host = driver_host_policies("t", "prod", "p:h1-qemu", "h1.dc2", "vm-qemu");
+    let host = driver_host_policies("t", "prod", "p:h1-qemu", "h1.dc2", "vm-qemu").unwrap();
     assert!(host.iter().all(|p| p.subject == "p:h1-qemu"));
     assert!(host.iter().any(
         |p| p.action == "cache.write" && p.object == "cache:t/prod/driver-hosts/h1.dc2.vm-qemu"
     ));
     assert!(host.iter().any(|p| p.action == "cache.write"
         && p.object == "cache:t/prod/driver-host-epochs/h1.dc2.vm-qemu"));
+    // A host or plugin that would widen the grant is refused.
+    for (host, plugin) in [
+        ("*", "vm-qemu"),
+        ("h1/x", "vm-qemu"),
+        ("", "vm-qemu"),
+        ("h1..x", "vm-qemu"),
+        ("h1", "*"),
+        ("h1", "vm.qemu"),
+    ] {
+        let refused = driver_host_policies("t", "prod", "p:h1-qemu", host, plugin);
+        assert!(refused.is_err(), "{host:?} {plugin:?}");
+    }
     // No wildcard but the plugin's own key prefixes.
     assert!(
         driver
