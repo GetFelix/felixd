@@ -1,0 +1,5 @@
+# cargo-fuzz passes -Zsanitizer, which only a nightly compiler takes. Pinned so
+# a run is reproducible; move it forward like the root toolchain.
+[toolchain]
+channel = "nightly-2026-12-01"
+components = ["rustfmt"]
