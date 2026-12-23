@@ -267,9 +267,12 @@ felixd's design answers each part:
    ([Leases](design.md#leases-and-failure-detection)). The epoch is the
    fencing token: kept for the whole hold, above every earlier claim's, and
    it survives the lease cache being recreated. The claim renews at a third
-   of the TTL and reports each change to the caller as held, in doubt (late
-   renewals, at two thirds of the TTL) or lost (a refused renewal); `release`
-   deletes it at the version held. One lease per VM to start, as NineLives
+   of the TTL and reports each change to the caller as held, in doubt (no
+   renewal landed for two thirds of the TTL, whether they fail or go
+   unanswered) or lost (a refused renewal). A renewal whose answer was lost
+   moves the version too, so a refused one is read back first: a lease that
+   still names this claim's epoch is still held. `release` deletes it at the
+   version held. One lease per VM to start, as NineLives
    prefers. The epoch alone repeats if `driver-epochs` is lost too; carrying
    it on every intent in the action log, as a node carries its epoch on every
    output record, is how a later claim finds the highest one used, once the
@@ -284,12 +287,17 @@ felixd's design answers each part:
 4. **The action log**, `drv.<host>.<plugin>.actions`: a claim record when the
    host claim is taken, then intents and outcomes, each appended with
    `publish_if` at the tail the driver read, so a driver that lost the host
-   claim cannot append after the new one. On start it reads open intents
-   from its last checkpoint; a checkpoint is a record on the same stream,
-   under the same condition, so a stale driver cannot move it back.
+   claim cannot append after the new one. A checkpoint is a record on the
+   same stream, under the same condition, so a stale driver cannot move it
+   back. It names the offset to read from on start, no later than the oldest
+   intent still without an outcome, so none is left behind it.
 5. **Desired and observed state.** Desired entries are read with their
-   versions, and followed with a cache watch: each change's offset is the
-   entry's version. Observed entries, one per resource in cache `observed`
+   versions, and followed with a cache watch. A change delivered live has its
+   version as its offset. A value the watch delivers from what the cache
+   holds, at the start or after falling too far behind, may not: compaction
+   copies it to a later offset and keeps its version. The driver takes such a
+   value as word of a change and reads the key for its version, or one entry
+   would look like two and be acted on twice. Observed entries, one per resource in cache `observed`
    under the resource's key, are written with the resource's lease token,
    through a template on that cache's `{driver-leases}` key, so only the
    resource's holder writes them. Events go to `obs.<host>.<plugin>` with the
@@ -312,17 +320,26 @@ every key is a Felix identifier: letters, digits, `-`, `_` and `.`.
   across plugins and kinds. NineLives uses `<plugin>.<kind>.<id>`, such as
   `vm-qemu.vm.vm-7f3c`. A claimer is made for one plugin and refuses a key
   without its prefix.
+- The claimer's check stops a mistake, not a driver that was broken into. The
+  grants do: a plugin's drivers may write `driver-leases/<plugin>.*` and
+  `driver-epochs/<plugin>.*` and no other keys there, and a host's driver
+  only its own `<host>.<plugin>` in `driver-hosts` and its epochs. Within one
+  plugin a driver can still claim any host's resource once its lease lapses,
+  as it must to take one over.
 
 **When a target has seen a higher epoch.** A target refuses an epoch below
 the highest it has seen for the resource. If `driver-epochs` is lost, and
 the action log that carries the epochs cannot be read, every new claim on
-the resource is below it and is refused forever. A driver that a target
-refuses with the highest epoch it holds may raise the resource's counter to
+the resource is below it and is refused forever. A target also refuses a
+driver that was replaced, so a refusal alone proves nothing: the driver first
+renews, which only the current holder can. If it still holds the claim, and the
+target named the highest epoch it holds, it may raise the resource's counter to
 that floor, a conditional write that only moves it forward, and claim again
 above it. Only a principal that may write `driver-epochs` can, which is
-every driver: raising adds nothing to what that grant already allows. What
+every driver of the plugin: raising adds nothing to what that grant already allows. What
 it guards against is a wrong or hostile floor from a target, which could use
-up the counter: a floor above 2^48 is refused. Claims take epochs one at a
+up the counter: a floor above 2^48 is refused, and the resource waits for an
+operator. Claims take epochs one at a
 time, so no honest counter gets near it, and a counter raised to it still
 has the rest of the range for claims.
 
