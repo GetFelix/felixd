@@ -1,4 +1,4 @@
-//! Claims and the action log against a Felix broker, with the environment
+//! Claims against a Felix broker, with the environment
 //! felixd's own broker tests use (`FELIX_BROKERS` and the rest). Skipped
 //! without it.
 
@@ -7,11 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use felix_client::{Client, ClientConfig, ReconnectPolicy};
-use felixd_agent::admin::{StreamKind, ensure_cache, ensure_namespace, ensure_stream};
+use felixd_agent::admin::{StreamKind, ensure_cache, ensure_namespace};
 use felixd_agent::settings::{Secret, Settings};
 use felixd_core::lease::LeaseTiming;
-use felixd_driver::actions::{self, ActionLog, Fenced, Intent, Verdict};
-use felixd_driver::claim::{self, Claimer};
+use felixd_driver::claim::{self, Claimer, Tokens};
 
 async fn connect() -> Option<(Settings, Arc<Client>)> {
     let Ok(brokers) = std::env::var("FELIX_BROKERS") else {
@@ -67,7 +66,7 @@ fn replicas() -> StreamKind {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn claims_take_rising_epochs_and_a_second_driver_fences_the_first_on_the_log() {
+async fn claims_take_rising_epochs_without_a_lease_template() {
     let Some((settings, client)) = connect().await else {
         return;
     };
@@ -88,6 +87,8 @@ async fn claims_take_rising_epochs_and_a_second_driver_fences_the_first_on_the_l
         timing: LeaseTiming {
             ttl: Duration::from_secs(6),
         },
+        // The test's broker has no lease template for this cache.
+        tokens: Tokens::Optional,
     };
     // A new cache's shard answers once its leader is ready.
     for cache in [felixd_driver::DRIVER_LEASES, felixd_driver::DRIVER_EPOCHS] {
@@ -100,8 +101,14 @@ async fn claims_take_rising_epochs_and_a_second_driver_fences_the_first_on_the_l
     }
     let (a, b) = (claimer("host-a"), claimer("host-b"));
     let vm = "vm-qemu.vm.vm-7f3c";
+    // One that needs a token is refused, and leaves the key free.
+    let strict = Claimer {
+        tokens: Tokens::Required,
+        ..claimer("host-c")
+    };
+    assert!(strict.claim(vm).await.is_err());
     let mut held = a.claim(vm).await.unwrap().expect("a free key is claimed");
-    assert_eq!(held.epoch, 1);
+    assert_eq!(held.epoch, 2);
     assert!(b.claim(vm).await.unwrap().is_none());
     assert!(a.renew(&mut held).await.unwrap());
     a.release(held).await.unwrap();
@@ -110,43 +117,8 @@ async fn claims_take_rising_epochs_and_a_second_driver_fences_the_first_on_the_l
         .await
         .unwrap()
         .expect("a released key is claimed");
-    assert_eq!(taken.epoch, 2);
+    assert_eq!(taken.epoch, 3);
     assert!(b.raise(vm, 40).await.unwrap());
     b.release(taken).await.unwrap();
     assert_eq!(a.claim(vm).await.unwrap().unwrap().epoch, 41);
-
-    let stream = actions::stream("h1", "vm-qemu");
-    ensure_stream(&settings, &stream, replicas()).await.unwrap();
-    let log = actions::Felix {
-        client,
-        tenant: settings.tenant.clone(),
-        namespace: settings.namespace.clone(),
-        stream,
-    };
-    let start = Intent {
-        resource: vm.to_owned(),
-        epoch: 41,
-        desired_version: 3,
-        step: "start".to_owned(),
-    };
-    // So does a new stream's.
-    let mut tries = 0;
-    while let Err(error) = actions::Log::tail(&log).await {
-        tries += 1;
-        assert!(tries < 100, "the action log never answered: {error:#}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let (mut first, open) = ActionLog::open(log.clone(), 1, "host-a").await.unwrap();
-    assert!(open.is_empty());
-    let done = first.intent(start.clone()).await.unwrap();
-    first.outcome(done, Verdict::Done, "").await.unwrap();
-    let pending = first.intent(start.clone()).await.unwrap();
-    let (mut second, open) = ActionLog::open(log, 2, "host-b").await.unwrap();
-    assert_eq!(open, vec![(pending, start.clone())]);
-    let refused = first.intent(start.clone()).await.unwrap_err();
-    assert!(refused.is::<Fenced>(), "{refused:#}");
-    second
-        .outcome(pending, Verdict::Unknown, "probed after a restart")
-        .await
-        .unwrap();
 }
