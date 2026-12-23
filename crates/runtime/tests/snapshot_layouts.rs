@@ -133,3 +133,25 @@ fn modules_that_do_not_list_the_layout_do_not_restore_it() {
         Err(Unreadable::RecordedUndeclared)
     );
 }
+
+/// Admission says it keeps no state, so an upgrade can move from admission
+/// as 0.1.1 shipped it, which declared nothing, to this one.
+#[test]
+fn admission_declares_it_keeps_no_state() {
+    let admission = ModuleInfo::of(&felixd_testkit::workload("admission")).unwrap();
+    assert_eq!(
+        admission.layouts.as_ref().map(|l| l.format.as_str()),
+        Some(module::STATELESS_LAYOUT)
+    );
+    let shipped = ModuleInfo::of(&felixd_testkit::workload_with(
+        "admission",
+        &["before-inputs"],
+    ))
+    .unwrap();
+    assert_eq!(shipped.layouts, None);
+    assert_eq!(module::can_restore(&shipped, &admission), Ok(()));
+    assert_eq!(
+        module::can_restore(&admission, &shipped),
+        Err(Unreadable::CandidateUndeclared)
+    );
+}

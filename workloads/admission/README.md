@@ -65,9 +65,8 @@ The module also needs `felixd-core` and `wit-bindgen` as dependencies, like the 
 
 Names are matched exactly as the broker records them, which is the subject of the requester's
 token. A request from anyone else is rejected as `not_permitted`, and the decision still records who
-asked. A new deployment can start from this module. An existing deployment keeps the module it
-has: a workload's module cannot change once it has written output, and admission's id is fixed, so
-switching waits for module upgrades.
+asked. A new deployment can start from this module. An existing deployment switches to it with an
+upgrade, as [Changing the policy](#changing-the-policy) says.
 
 ## Changing the policy
 
@@ -81,9 +80,18 @@ felixd replay --id admission --diff --all --module <hash of the new module in mo
 
 It prints each request the new policy decides otherwise. `admission-strict` is such a module,
 allowing no more than the default fuel per call; the tests use it. Admission keeps no state, so its
-snapshots are empty, and it declares no snapshot layout (see
-[contract.md](../../docs/contract.md#snapshot-layouts)). A replay with another module therefore
-always starts from the initial state, which costs nothing here.
+snapshots are empty, and it says so by declaring the layout `felixd.stateless` (see
+[contract.md](../../docs/contract.md#snapshot-layouts)). A module that declares it takes over from
+any module, so an upgrade can switch admission's module, including from admission as 0.1.1
+shipped it, which declared no layout:
+
+```
+felixd run --id admission --input sys.intake --upgrade-at <an input ahead of the live one> \
+  admission.wasm
+```
+
+`felixd run` refuses an upgrade to a module that declares no layout, so a policy of your own needs
+the declaration too; the crates here get it from `component.rs`.
 
 ## Moving to the input rule
 
@@ -119,14 +127,16 @@ owner's workloads read each other.
 3. For each workload whose latest accepted request is now refused, choose before the switch: list
    the stream it reads as shared, or stop it.
 
-4. Upgrade admission with `felixd run --id admission --input sys.intake --upgrade-at <an input
-   ahead of the live one> admission.wasm`.
+4. Upgrade every node to this build, which lets a module that keeps no state take over from one
+   that declares no layout, then upgrade admission with `felixd run --id admission --input
+   sys.intake --upgrade-at <an input ahead of the live one> admission.wasm`. Requests from that
+   input on are decided by the new module.
 
 5. Stop any workload from step 3 you chose to stop. A workload that keeps a refused input keeps
    running on its old decision until it is stopped.
 
-Nodes need no upgrade first: the spec and decision formats are unchanged. A `felixd run` of an
-older build shows the new rejection as reason code 0 rather than `not_reader`.
+The spec and decision formats are unchanged. A `felixd run` of an older build shows the new
+rejection as reason code 0 rather than `not_reader`.
 
 ## Build
 

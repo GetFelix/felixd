@@ -806,3 +806,72 @@ async fn a_projector_that_starts_points_every_workload_at_its_newest_record() {
     )
     .await;
 }
+
+/// An admission of 0.1.1, which declares no snapshot layout and lets a
+/// workload read another's output, is switched by an upgrade to this one,
+/// which declares that it keeps no state. Requests from the upgrade on are
+/// held to the read rule; the workload accepted before it keeps its
+/// decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_switches_admission_to_the_read_rule() {
+    let Some(t) = test_felix().await else { return };
+    ensure_stream(&t.settings, INPUT, kind()).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let replicas = replication_factor().to_string();
+    let old = dir.join("admission-0.1.1.wasm");
+    std::fs::write(
+        &old,
+        felixd_testkit::workload_with("admission", &["before-inputs"]),
+    )
+    .unwrap();
+    let init = t
+        .felixd(&["init", "--replication-factor", &replicas])
+        .arg(&old)
+        .status()
+        .unwrap();
+    assert!(init.success(), "felixd init failed");
+    let _a = t.start_agent();
+
+    let counter = felixd_testkit::workload("counter");
+    assert!(t.run("up", &counter, INPUT, &[]).success());
+    assert!(
+        t.run("down", &counter, "wl.up.out", &[]).success(),
+        "the old admission refused a read it allowed"
+    );
+
+    let new = dir.join("admission.wasm");
+    std::fs::write(&new, felixd_testkit::workload("admission")).unwrap();
+    let at = t.felix.tail(names::INTAKE).await.unwrap().to_string();
+    let upgrade = t
+        .felixd(&[
+            "run",
+            "--id",
+            names::ADMISSION,
+            "--input",
+            names::INTAKE,
+            "--upgrade-at",
+            &at,
+            "--replication-factor",
+            &replicas,
+        ])
+        .arg(&new)
+        .status()
+        .unwrap();
+    assert!(upgrade.success(), "admission's module was not switched");
+
+    let more = (2 * Limits::default().fuel_per_call).to_string();
+    let changed = t.run("down", &counter, "wl.up.out", &["--fuel", &more]);
+    assert!(!changed.success(), "the new admission let a read through");
+    let [.., (_, refused)] = &decisions_for(&t, "down").await[..] else {
+        panic!("no decision for down");
+    };
+    let Outcome::Rejected { reason, detail } = &refused.outcome else {
+        panic!("the change was accepted: {refused:?}");
+    };
+    assert_eq!(*reason, Reason::NotReader, "{detail}");
+    let cached = t.felix.cache_get(names::WORKLOADS, "down").await.unwrap();
+    let cached = WorkloadSpec::decode(&cached.unwrap()).unwrap();
+    assert_eq!(cached.inputs, ["wl.up.out"]);
+    assert_eq!(cached.limits.fuel_per_call, Limits::default().fuel_per_call);
+}

@@ -12,3 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 felixd-core = { path = "../../crates/core" }
 wit-bindgen = { workspace = true }
+
+[features]
+# Admission as 0.1.1 shipped it, for the upgrade test: no snapshot layout.
+before-inputs = []

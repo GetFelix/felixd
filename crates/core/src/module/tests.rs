@@ -475,3 +475,22 @@ fn the_size_message_names_the_range() {
         "the module is 11 bytes, not 1 to 10"
     );
 }
+
+#[test]
+fn a_module_that_keeps_no_state_takes_over_from_any() {
+    let stateless = info("s", Some((STATELESS_LAYOUT, &[])));
+    for recorded in [
+        info("a", None),
+        info("b", Some(("v1", &[]))),
+        info("c", Some((STATELESS_LAYOUT, &[]))),
+    ] {
+        assert_eq!(can_restore(&recorded, &stateless), Ok(()), "{recorded:?}");
+    }
+    // The other way is the usual rule: a module that keeps state must list
+    // the stateless layout to take over from one that keeps none.
+    assert!(can_restore(&stateless, &info("d", Some(("v1", &[])))).is_err());
+    assert_eq!(
+        can_restore(&stateless, &info("d", Some(("v1", &[STATELESS_LAYOUT])))),
+        Ok(())
+    );
+}

@@ -11,6 +11,16 @@ use exports::felixd::workload::state;
 use exports::felixd::workload::step::{self, Addressed, Input, InputBody, Output, StepError};
 use felixd_core::admission::decide;
 
+// Admission keeps no state, and says so, so `felixd run --upgrade-at` can
+// switch its module: a module that keeps no state takes over from any other
+// (`felixd_core::module::STATELESS_LAYOUT`). The `before-inputs` variant,
+// which stands in for admission as 0.1.1 shipped it in tests, declares
+// nothing.
+#[cfg(not(feature = "before-inputs"))]
+#[used]
+#[unsafe(link_section = "felixd.snapshot")]
+static SNAPSHOT_LAYOUT: [u8; 40] = *br#"{"format":"felixd.stateless","reads":[]}"#;
+
 struct Component;
 
 impl step::Guest for Component {
