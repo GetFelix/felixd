@@ -131,7 +131,7 @@ impl Runtime {
             .map(|(name, _)| name.to_string())
             .collect();
         if !imports.is_empty() {
-            return Err(LoadError::Imports(imports));
+            return Err(LoadError::Imports(named(imports)));
         }
         let exports: Vec<String> = component
             .component_type()
@@ -158,11 +158,11 @@ impl Runtime {
         if let Some(version) = version {
             Ok(Compiled(component, version))
         } else if !newer.is_empty() {
-            Err(LoadError::UnknownContract(newer))
+            Err(LoadError::UnknownContract(named(newer)))
         } else if CONTRACT_01.iter().all(|name| has(name)) {
             Err(LoadError::Contract01)
         } else {
-            Err(LoadError::NotAWorkload(exports))
+            Err(LoadError::NotAWorkload(named(exports)))
         }
     }
 
@@ -198,6 +198,14 @@ fn store_caps(limits: Limits) -> StoreLimits {
         .tables(MAX_TABLES)
         .memories(MAX_MEMORIES)
         .build()
+}
+
+/// The first [`MAX_NAMES`](felixd_core::worker::MAX_NAMES) of the names a
+/// refused module's error lists, so the error is the same in a worker,
+/// whose frames carry no more.
+fn named(mut names: Vec<String>) -> Vec<String> {
+    names.truncate(felixd_core::worker::MAX_NAMES);
+    names
 }
 
 #[cfg(test)]
