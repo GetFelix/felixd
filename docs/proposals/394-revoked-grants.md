@@ -18,8 +18,9 @@ deleted IdP issuer. Brokers poll the feed
 `GET /v1/principal-revocations/changes?since=<n>` every
 `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS` (2 s by default). That feed needs
 `node.view:cluster:*`, which a tenant's felixd should not hold; a Felix change
-adds the same feed for one tenant under `rbac.view`
-(`GET /v1/tenants/{t}/principal-revocations/changes`). The tenant's policies
+adds the same feed for one tenant under `rbac.view` on `tenant:{t}`
+(`GET /v1/tenants/{t}/principal-revocations/changes`). A narrower `rbac.view`
+is refused, since a revocation names no namespace to filter by. The tenant's policies
 and role assignments are readable with the same right.
 
 ## Proposal
@@ -34,10 +35,14 @@ written once, fail over and replay like every other decision.
    (or `*`), the cutoff, and the policies and assignments that reach that
    principal (all of them for `*`). It appends with `publish_if` at the tail
    it read, and starts from the position in the last record, so a new holder
-   neither skips nor repeats a row. Against a Felix without the tenant feed,
+   neither skips nor repeats a row. Feed positions count every tenant's
+   rows, so a page can hold none of this tenant's and come back empty while
+   `next_seq` moves on: the copier reads on until `next_seq` stops moving. Against a Felix without the tenant feed,
    it reads the cluster feed and keeps the tenant's rows, when the credential
    has `node.view:cluster:*`, and otherwise logs once that revocations are
-   not followed.
+   not followed, naming the `rbac.view` on `tenant:{t}` the tenant's feed
+   needs when that is what refused it. `felixd init` gives admission's role
+   that tenant-wide `rbac.view`; the credential the projector uses needs it.
 2. **Admission re-decides.** Admission reads `sys.intake` and
    `sys.revocations`. For a revocation of `P`, each workload `P` owns that
    reads a stream other than a workload's own (`wl.*`) is checked against
