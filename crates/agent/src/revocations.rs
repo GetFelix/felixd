@@ -1,0 +1,299 @@
+//! Copies the tenant's revocations from Felix's feed to
+//! [`names::REVOCATIONS`], for admission to read (#394,
+//! `docs/proposals/394-revoked-grants.md`).
+//!
+//! The node holding admission's lease polls the tenant's feed every
+//! [`POLL`]. For each row it appends one [`Revocation`], with the grants and
+//! role assignments that reached the principal when it was copied. Each
+//! append is conditional on the tail it read, and a copier starts after the
+//! row in the last record, so a row is copied once however often the lease
+//! moves. Against a Felix without the tenant's feed, it reads the cluster's
+//! feed and keeps the tenant's rows, which needs `node.view:cluster:*`;
+//! without either it says so once and tries again later.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use felix_client::ConditionalWrite;
+use felixd_core::names;
+use felixd_core::revocations::{Assignment, Grant, Revocation};
+use serde::Deserialize;
+use tokio::sync::watch;
+
+use crate::admin;
+use crate::felix::Felix;
+use crate::settings::Settings;
+
+/// How often the feed is read: Felix's own brokers read it every 2 s by
+/// default.
+pub(crate) const POLL: Duration = Duration::from_secs(2);
+
+/// How many entries back from the tail a copier looks for the last record
+/// copied. Entries no client wrote are rare and come one at a time.
+const LOOK_BACK: u64 = 64;
+
+/// How long to wait after an error, or while no feed can be read.
+const ERROR_WAIT: Duration = Duration::from_secs(30);
+
+/// One row of Felix's feed.
+#[derive(Debug, Deserialize)]
+struct Row {
+    seq: u64,
+    tenant_id: String,
+    principal_id: String,
+    revoked_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Page {
+    items: Vec<Row>,
+    next_seq: u64,
+}
+
+/// Which feed this Felix answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feed {
+    /// The tenant's own, under `rbac.view`.
+    Tenant,
+    /// The cluster's, under `node.view:cluster:*`, from a Felix without the
+    /// tenant's.
+    Cluster,
+}
+
+/// Where a copier is.
+struct Copier {
+    feed: Feed,
+    /// The feed position to read from.
+    since: u64,
+    /// The tail of the stream it expects to append at.
+    tail: u64,
+}
+
+/// Copies revocations while this node holds admission's lease and until
+/// `stop` is set.
+pub(crate) async fn copy(felix: &Felix, settings: &Settings, mut stop: watch::Receiver<bool>) {
+    let mut copier = None;
+    let mut said = false;
+    loop {
+        let step = async {
+            let found = match copier.take() {
+                Some(found) => found,
+                None => Copier::start(felix, settings).await?,
+            };
+            let found = copier.insert(found);
+            found.catch_up(felix, settings).await
+        };
+        let mut wait = POLL;
+        match step.await {
+            Ok(()) => said = false,
+            Err(error) => {
+                // A Felix that refuses both feeds refuses them until an
+                // operator changes the grants: say so once.
+                if !said {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "could not copy revocations from Felix; workloads of a revoked principal are not stopped"
+                    );
+                }
+                said = true;
+                copier = None;
+                wait = ERROR_WAIT;
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = stop.wait_for(|stop| *stop) => return,
+        }
+    }
+}
+
+impl Copier {
+    /// Starts after the row in the last record on the stream, at its tail,
+    /// with whichever feed this Felix answers.
+    async fn start(felix: &Felix, settings: &Settings) -> Result<Copier> {
+        let tail = felix
+            .read_tail_if_exists(names::REVOCATIONS)
+            .await?
+            .with_context(|| format!("{} does not exist; run felixd init", names::REVOCATIONS))?;
+        // The tail counts entries no client wrote, such as a new leader's, so
+        // the last record copied is the last that decodes near it.
+        let since = felix
+            .read_range(names::REVOCATIONS, tail.saturating_sub(LOOK_BACK), tail)
+            .await?
+            .iter()
+            .rev()
+            .find_map(|record| Revocation::decode(&record.payload).ok())
+            .map_or(0, |last| last.seq + 1);
+        let feed = match feed_page(settings, Feed::Tenant, since).await {
+            Ok(_) => Feed::Tenant,
+            Err(tenant) => match feed_page(settings, Feed::Cluster, since).await {
+                Ok(_) => Feed::Cluster,
+                // The tenant's feed is there and refuses this credential:
+                // say what it needs, not only that the older feed refused
+                // it too.
+                Err(_) if status_of(&tenant) == Some(403) => bail!(
+                    "the control plane credential needs rbac.view on tenant:{} to read the \
+                     tenant's revocations ({tenant:#})",
+                    settings.tenant
+                ),
+                Err(cluster) => bail!("the tenant's feed: {tenant:#}; the cluster's: {cluster:#}"),
+            },
+        };
+        tracing::info!(?feed, since, "copying revocations from Felix");
+        Ok(Copier { feed, since, tail })
+    }
+
+    /// Copies every row the feed holds past `since`.
+    async fn catch_up(&mut self, felix: &Felix, settings: &Settings) -> Result<()> {
+        let mut ends = Live {
+            felix,
+            settings,
+            feed: self.feed,
+        };
+        self.walk(&mut ends, &settings.tenant).await
+    }
+
+    /// Reads pages from `since` until `next_seq` stops moving, appending each
+    /// of `tenant`'s rows. A page can hold only other tenants' rows and come
+    /// back empty while `next_seq` moves on, so an empty page is not the end.
+    async fn walk(&mut self, ends: &mut impl Ends, tenant: &str) -> Result<()> {
+        loop {
+            let page = ends.page(self.since).await?;
+            let rows: Vec<Row> = page
+                .items
+                .into_iter()
+                .filter(|row| row.tenant_id == tenant)
+                .collect();
+            if rows.is_empty() {
+                if page.next_seq <= self.since {
+                    return Ok(());
+                }
+                self.since = page.next_seq;
+                continue;
+            }
+            let (grants, assignments) = ends.rules().await?;
+            for row in rows {
+                let record = Revocation::of(
+                    row.seq,
+                    &row.principal_id,
+                    row.revoked_at,
+                    &grants,
+                    &assignments,
+                )
+                .encode();
+                let Some(offset) = ends.append(record, self.tail).await? else {
+                    // Another copier got there first: start again from what
+                    // landed.
+                    bail!("{} moved on while copying", names::REVOCATIONS);
+                };
+                tracing::info!(
+                    principal = %row.principal_id,
+                    seq = row.seq,
+                    "copied a revocation"
+                );
+                self.tail = offset + 1;
+                self.since = row.seq + 1;
+            }
+        }
+    }
+}
+
+/// What a copier reads and writes.
+trait Ends {
+    /// One page of the feed from `since`.
+    async fn page(&mut self, since: u64) -> Result<Page>;
+    /// The tenant's grants and role assignments.
+    async fn rules(&mut self) -> Result<(Vec<Grant>, Vec<Assignment>)>;
+    /// Appends `record` at `tail`: the offset it landed at, `None` if the
+    /// stream had moved on.
+    async fn append(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>>;
+}
+
+/// Felix and its control plane.
+struct Live<'a> {
+    felix: &'a Felix,
+    settings: &'a Settings,
+    feed: Feed,
+}
+
+impl Ends for Live<'_> {
+    async fn page(&mut self, since: u64) -> Result<Page> {
+        feed_page(self.settings, self.feed, since).await
+    }
+
+    async fn rules(&mut self) -> Result<(Vec<Grant>, Vec<Assignment>)> {
+        rules(self.settings).await
+    }
+
+    async fn append(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
+        Ok(
+            match self
+                .felix
+                .publish_if_ready(names::REVOCATIONS, vec![record], tail)
+                .await?
+            {
+                ConditionalWrite::Written { offset } => Some(offset),
+                ConditionalWrite::Refused { .. } => None,
+            },
+        )
+    }
+}
+
+/// A control plane answer other than 200.
+#[derive(Debug)]
+struct Status {
+    path: String,
+    status: u16,
+    text: String,
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GET /v1/{}: {} {}", self.path, self.status, self.text)
+    }
+}
+
+impl std::error::Error for Status {}
+
+/// The status of a refused read in `error`, if that is what it was.
+fn status_of(error: &anyhow::Error) -> Option<u16> {
+    error.downcast_ref::<Status>().map(|s| s.status)
+}
+
+/// One page of `feed` from `since`.
+async fn feed_page(settings: &Settings, feed: Feed, since: u64) -> Result<Page> {
+    let path = match feed {
+        Feed::Tenant => format!(
+            "tenants/{}/principal-revocations/changes?since={since}",
+            settings.tenant
+        ),
+        Feed::Cluster => format!("principal-revocations/changes?since={since}"),
+    };
+    let (status, text) = admin::get_v1(settings, &path).await?;
+    if status != 200 {
+        return Err(Status { path, status, text }.into());
+    }
+    serde_json::from_str(&text).with_context(|| format!("reading GET /v1/{path}"))
+}
+
+/// The tenant's grants and role assignments, every one, as `rbac.view` over
+/// the tenant lists them.
+async fn rules(settings: &Settings) -> Result<(Vec<Grant>, Vec<Assignment>)> {
+    let get = |what: &'static str| async move {
+        let path = format!("tenants/{}/rbac/{what}", settings.tenant);
+        let (status, text) = admin::get_v1(settings, &path).await?;
+        if status != 200 {
+            return Err(anyhow::Error::from(Status { path, status, text }));
+        }
+        Ok((path, text))
+    };
+    let (path, policies) = get("policies").await?;
+    let grants = serde_json::from_str(&policies).with_context(|| format!("reading {path}"))?;
+    let (path, groupings) = get("groupings").await?;
+    let assignments =
+        serde_json::from_str(&groupings).with_context(|| format!("reading {path}"))?;
+    Ok((grants, assignments))
+}
+
+#[cfg(test)]
+mod tests;

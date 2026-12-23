@@ -44,6 +44,7 @@ use crate::output::{self as output_log, Recorded, record_failure};
 use crate::placement;
 use crate::reach::{self, Reach};
 use crate::resources;
+use crate::revocations;
 use crate::runner::{
     Divergence, LostLease, ModuleMissing, Modules, NeedsOperator, Outcome, run_workload,
 };
@@ -1479,7 +1480,12 @@ async fn own(
                         let (stop_projecting, stopped) = watch::channel(false);
                         let task = tokio::spawn(async move {
                             let AdmissionCredential { settings, felix } = &*credential;
-                            admission::project(felix, settings, stopped).await;
+                            // And the copy of Felix's revocations that
+                            // admission reads beside its requests (#394).
+                            tokio::join!(
+                                admission::project(felix, settings, stopped.clone()),
+                                revocations::copy(felix, settings, stopped),
+                            );
                         });
                         (stop_projecting, task)
                     });
