@@ -54,6 +54,12 @@ pub struct Revocation {
     pub grants: Vec<Grant>,
     /// The assignments by which they reached it.
     pub assignments: Vec<Assignment>,
+    /// Which of [`Self::parts`] records of this revocation this is, from 1.
+    pub part: u32,
+    /// How many records the grants and assignments are split over: 1 unless
+    /// they do not fit one, as a large tenant's may not for [`ALL`]. A reader
+    /// decides once it has the last.
+    pub parts: u32,
 }
 
 impl Revocation {
@@ -73,7 +79,68 @@ impl Revocation {
             revoked_at,
             grants,
             assignments,
+            part: 1,
+            parts: 1,
         }
+    }
+
+    /// Whether the revocation is complete with this record.
+    pub fn is_last(&self) -> bool {
+        self.part == self.parts
+    }
+
+    /// This revocation as records of about `max` bytes at most, in order.
+    pub fn split(self, max: usize) -> Vec<Revocation> {
+        if self.encode().len() <= max {
+            return vec![self];
+        }
+        let Revocation {
+            seq,
+            principal,
+            revoked_at,
+            grants,
+            assignments,
+            ..
+        } = self;
+        let empty = || Revocation {
+            seq,
+            principal: principal.clone(),
+            revoked_at,
+            grants: Vec::new(),
+            assignments: Vec::new(),
+            part: 1,
+            parts: 1,
+        };
+        // What a record takes besides its rules, the part numbers' digits
+        // included, and what each rule takes, its comma included.
+        let base = empty().encode().len() + 20;
+        let size = |json: serde_json::Result<String>| json.map_or(0, |json| json.len() + 1);
+        let mut records = vec![empty()];
+        let mut used = base;
+        let mut room = |records: &mut Vec<Revocation>, bytes: usize| {
+            if used + bytes > max && used > base {
+                records.push(empty());
+                used = base;
+            }
+            used += bytes;
+        };
+        for grant in grants {
+            room(&mut records, size(serde_json::to_string(&grant)));
+            if let Some(last) = records.last_mut() {
+                last.grants.push(grant);
+            }
+        }
+        for assignment in assignments {
+            room(&mut records, size(serde_json::to_string(&assignment)));
+            if let Some(last) = records.last_mut() {
+                last.assignments.push(assignment);
+            }
+        }
+        let parts = u32::try_from(records.len()).unwrap_or(u32::MAX);
+        for (record, part) in records.iter_mut().zip(1..) {
+            (record.part, record.parts) = (part, parts);
+        }
+        records
     }
 
     pub fn encode(&self) -> Vec<u8> {

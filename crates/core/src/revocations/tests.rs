@@ -84,3 +84,30 @@ fn a_revocation_of_everyone_carries_the_whole_tenant_and_round_trips() {
     assert!(String::from_utf8_lossy(&bytes).contains(r#""format":1"#));
     assert_eq!(Revocation::decode(&bytes), Ok(all));
 }
+
+/// A revocation too big for one record is split over several that together
+/// hold every rule once, each within the bound.
+#[test]
+fn a_revocation_too_big_for_one_record_is_split() {
+    let grants: Vec<Grant> = (0..200)
+        .map(|n| grant(&format!("p:\"{n}\""), &format!("stream:t/ns/s{n:03}")))
+        .collect();
+    let assignments: Vec<Assignment> = (0..50)
+        .map(|n| assign(&format!("p:{n}"), "role:r"))
+        .collect();
+    let all = Revocation::of(7, ALL, 100, &grants, &assignments);
+    assert_eq!(all.clone().split(1 << 20), vec![all.clone()]);
+    assert!(all.is_last());
+    let max = 2000;
+    let records = all.clone().split(max);
+    assert!(records.len() > 5);
+    for (record, part) in records.iter().zip(1..) {
+        assert!(record.encode().len() <= max, "{}", record.encode().len());
+        assert_eq!((record.part, record.parts), (part, records.len() as u32));
+        assert_eq!((record.seq, record.principal.as_str()), (7, ALL));
+        assert_eq!(record.is_last(), part == record.parts);
+    }
+    let grants: Vec<Grant> = records.iter().flat_map(|r| r.grants.clone()).collect();
+    let assignments: Vec<Assignment> = records.iter().flat_map(|r| r.assignments.clone()).collect();
+    assert_eq!((grants, assignments), (all.grants, all.assignments));
+}

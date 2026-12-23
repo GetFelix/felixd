@@ -22,15 +22,21 @@ use tokio::sync::watch;
 
 use crate::admin;
 use crate::felix::Felix;
+use crate::metrics;
 use crate::settings::Settings;
 
 /// How often the feed is read: Felix's own brokers read it every 2 s by
 /// default.
 pub(crate) const POLL: Duration = Duration::from_secs(2);
 
-/// How many entries back from the tail a copier looks for the last record
-/// copied. Entries no client wrote are rare and come one at a time.
+/// How many entries at a time a copier reads back from the tail to find the
+/// last record copied. The tail may hold any number no client wrote, one for
+/// each new leader since the last revocation.
 const LOOK_BACK: u64 = 64;
+
+/// The most bytes of one record: half of what felixd writes at once, so no
+/// tenant has so many rules that a revocation of everyone cannot be copied.
+const MAX_RECORD_BYTES: usize = felixd_core::MAX_WRITE_BYTES / 2;
 
 /// How long to wait after an error, or while no feed can be read.
 const ERROR_WAIT: Duration = Duration::from_secs(30);
@@ -76,6 +82,9 @@ pub(crate) async fn copy(felix: &Felix, settings: &Settings, mut stop: watch::Re
     let mut said = false;
     loop {
         let step = async {
+            // Dropped where it is when `stop` is set, so a long copy holds up
+            // no release of admission's lease. The next copier reads what
+            // landed.
             let found = match copier.take() {
                 Some(found) => found,
                 None => Copier::start(felix, settings).await?,
@@ -84,7 +93,15 @@ pub(crate) async fn copy(felix: &Felix, settings: &Settings, mut stop: watch::Re
             found.catch_up(felix, settings).await
         };
         let mut wait = POLL;
-        match step.await {
+        let stepped = tokio::select! {
+            stepped = step => stepped,
+            _ = stop.wait_for(|stop| *stop) => {
+                metrics::revocations_followed(None);
+                return;
+            }
+        };
+        metrics::revocations_followed(Some(stepped.is_ok()));
+        match stepped {
             Ok(()) => said = false,
             Err(error) => {
                 // A Felix that refuses both feeds refuses them until an
@@ -102,9 +119,18 @@ pub(crate) async fn copy(felix: &Felix, settings: &Settings, mut stop: watch::Re
         }
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            _ = stop.wait_for(|stop| *stop) => return,
+            _ = stop.wait_for(|stop| *stop) => {
+                metrics::revocations_followed(None);
+                return;
+            }
         }
     }
+}
+
+/// Where in the feed to go on from after the last record copied: past its
+/// row, or at it again when its set of records is incomplete.
+fn after(last: Option<&Revocation>) -> u64 {
+    last.map_or(0, |last| last.seq + u64::from(last.is_last()))
 }
 
 impl Copier {
@@ -116,14 +142,20 @@ impl Copier {
             .await?
             .with_context(|| format!("{} does not exist; run felixd init", names::REVOCATIONS))?;
         // The tail counts entries no client wrote, such as a new leader's, so
-        // the last record copied is the last that decodes near it.
-        let since = felix
-            .read_range(names::REVOCATIONS, tail.saturating_sub(LOOK_BACK), tail)
-            .await?
-            .iter()
-            .rev()
-            .find_map(|record| Revocation::decode(&record.payload).ok())
-            .map_or(0, |last| last.seq + 1);
+        // the last record copied is the last that decodes before it.
+        let mut last = None;
+        let mut end = tail;
+        while last.is_none() && end > 0 {
+            let from = end.saturating_sub(LOOK_BACK);
+            last = felix
+                .read_range(names::REVOCATIONS, from, end)
+                .await?
+                .iter()
+                .rev()
+                .find_map(|record| Revocation::decode(&record.payload).ok());
+            end = from;
+        }
+        let since = after(last.as_ref());
         let feed = match feed_page(settings, Feed::Tenant, since).await {
             Ok(_) => Feed::Tenant,
             Err(tenant) => match feed_page(settings, Feed::Cluster, since).await {
@@ -173,25 +205,27 @@ impl Copier {
             }
             let (grants, assignments) = ends.rules().await?;
             for row in rows {
-                let record = Revocation::of(
+                let records = Revocation::of(
                     row.seq,
                     &row.principal_id,
                     row.revoked_at,
                     &grants,
                     &assignments,
                 )
-                .encode();
-                let Some(offset) = ends.append(record, self.tail).await? else {
-                    // Another copier got there first: start again from what
-                    // landed.
-                    bail!("{} moved on while copying", names::REVOCATIONS);
-                };
+                .split(MAX_RECORD_BYTES);
+                for record in records {
+                    let Some(offset) = ends.append(record.encode(), self.tail).await? else {
+                        // Another copier got there first: start again from
+                        // what landed.
+                        bail!("{} moved on while copying", names::REVOCATIONS);
+                    };
+                    self.tail = offset + 1;
+                }
                 tracing::info!(
                     principal = %row.principal_id,
                     seq = row.seq,
                     "copied a revocation"
                 );
-                self.tail = offset + 1;
                 self.since = row.seq + 1;
             }
         }

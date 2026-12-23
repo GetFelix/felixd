@@ -122,3 +122,16 @@ async fn a_refused_append_leaves_the_copier_after_the_last_landed_row() {
     assert_eq!(second.0.appended.len(), 1);
     assert_eq!((copier.since, copier.tail), (5, 1));
 }
+
+/// A copier goes on after the last record's row, and copies the row again
+/// when a holder before it stopped within the row's records.
+#[test]
+fn a_set_of_records_cut_short_is_copied_again() {
+    let mut last = Revocation::of(7, "p:bob", 100, &[], &[]);
+    assert_eq!(after(None), 0);
+    assert_eq!(after(Some(&last)), 8);
+    (last.part, last.parts) = (2, 3);
+    assert_eq!(after(Some(&last)), 7);
+    last.part = 3;
+    assert_eq!(after(Some(&last)), 8);
+}
