@@ -21,13 +21,14 @@
 //! The lease and epoch formats are felixd's own ([`felixd_core::lease`]).
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_client::{
-    CacheCondition, CacheConditionResult, Client, LeaseToken, TokenFuture, TokenProvider,
-    VersionedValue,
+    BrokerError, CacheCondition, CacheConditionResult, Client, ErrorCode, LeaseToken, TokenFuture,
+    TokenProvider, VersionedValue,
 };
 use felixd_core::lease::{self as rules, Lease, LeaseTiming};
 use tokio::sync::watch;
@@ -125,22 +126,36 @@ impl Store for Felix {
         ttl_ms: Option<u64>,
         condition: CacheCondition,
     ) -> Result<(CacheConditionResult, Option<LeaseToken>)> {
-        let written = self
+        let leased = self
             .client
             .cache_put_if_lease(
                 &self.tenant,
                 &self.namespace,
                 cache,
                 key,
-                value,
+                value.clone(),
                 ttl_ms,
                 condition,
             )
-            .await?;
-        if let Some(reason) = &written.token_refused {
-            tracing::warn!(%cache, %key, %reason, "claimed without a lease token");
+            .await;
+        match leased {
+            Ok(written) => {
+                if let Some(reason) = &written.token_refused {
+                    tracing::warn!(%cache, %key, %reason, "no lease token minted");
+                }
+                return Ok((written.result, written.token));
+            }
+            // A refused mint writes nothing: write without asking. Whether a
+            // claim may be held without a token is the claimer's to say.
+            Err(error) if mints_none(&error) => {
+                if !NO_TOKENS_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%cache, error = %format!("{error:#}"), "the brokers mint no lease token for this cache");
+                }
+            }
+            Err(error) => return Err(error),
         }
-        Ok((written.result, written.token))
+        let written = self.put_if(cache, key, value, ttl_ms, condition).await?;
+        Ok((written, None))
     }
 
     async fn delete_if(
@@ -153,6 +168,20 @@ impl Store for Felix {
             .cache_delete_if(&self.tenant, &self.namespace, cache, key, version)
             .await
     }
+}
+
+/// Whether it was already said that a cache's claims get no lease token.
+static NO_TOKENS_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The brokers minted no lease token and wrote nothing: they mint none, or
+/// the caller's grants hold no lease template naming the cache.
+fn mints_none(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|e| e.downcast_ref::<BrokerError>())
+        .any(|broker| broker.code == ErrorCode::Forbidden)
+        || format!("{error:#}").contains("does not mint lease tokens")
+        || format!("{error:#}").contains("no lease template")
 }
 
 /// Claims keys of one lease cache, with epochs from one epochs cache, for one
@@ -170,6 +199,21 @@ pub struct Claimer<S> {
     /// The epochs cache, such as [`crate::DRIVER_EPOCHS`].
     pub epochs: String,
     pub timing: LeaseTiming,
+    pub tokens: Tokens,
+}
+
+/// Whether a claim needs a lease token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tokens {
+    /// A claim the brokers mint no token for is given up, with an error. For a
+    /// claim whose token is what its holder writes streams or cache entries
+    /// with: without one those writes would go out under the driver's own
+    /// grants, which a lost claim does not end.
+    Required,
+    /// Such a claim is held, with no [`Claim::token`]. Only its epoch fences
+    /// it then, so every target it acts on must check that. For brokers
+    /// without a lease key, as in development.
+    Optional,
 }
 
 /// A claim this owner holds.
@@ -261,10 +305,21 @@ impl<S: Store> Claimer<S> {
             return Ok(None);
         };
         let held = self.take_epoch(key, claimed, sent).await;
-        if !matches!(held, Ok(Some(_))) {
-            let _ = self.store.delete_if(&self.leases, key, claimed).await;
+        match held {
+            Ok(Some(claim)) if claim.token.is_none() && self.tokens == Tokens::Required => {
+                let _ = self.release(claim).await;
+                anyhow::bail!(
+                    "the brokers minted no lease token for {key} in {}: they need a lease key, and \
+                     this driver a lease template naming that cache",
+                    self.leases
+                )
+            }
+            Ok(Some(claim)) => Ok(Some(claim)),
+            lost => {
+                let _ = self.store.delete_if(&self.leases, key, claimed).await;
+                lost
+            }
         }
-        held
     }
 
     /// Takes the next epoch for `key` and writes it into the lease at

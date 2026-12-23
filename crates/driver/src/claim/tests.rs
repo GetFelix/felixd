@@ -14,6 +14,8 @@ struct Fake {
     failing: Mutex<bool>,
     deaf: Mutex<bool>,
     silent: Mutex<bool>,
+    /// Whether writes come back with no lease token.
+    mintless: Mutex<bool>,
 }
 
 impl Fake {
@@ -121,7 +123,8 @@ impl Store for &Fake {
         self.answers().await;
         let put = self.put_if(cache, key, value, ttl_ms, condition).await?;
         anyhow::ensure!(!*self.deaf.lock().unwrap(), "the answer was lost");
-        let token = put.applied.then(|| LeaseToken {
+        let mints = !*self.mintless.lock().unwrap();
+        let token = (put.applied && mints).then(|| LeaseToken {
             token: format!("minted-at-{}", put.version.unwrap()),
             expires_at: 0,
         });
@@ -151,6 +154,7 @@ fn claimer<'a>(fake: &'a Fake, owner: &str) -> Claimer<&'a Fake> {
         timing: LeaseTiming {
             ttl: Duration::from_secs(9),
         },
+        tokens: Tokens::Required,
     }
 }
 
@@ -338,4 +342,19 @@ async fn a_renewals_token_reaches_the_holder_and_no_log() {
     assert_ne!(token.latest().token, first);
     assert_eq!(token.latest().token, format!("minted-at-{}", held.version));
     assert!(!format!("{held:?}").contains("minted-at"));
+}
+
+/// A claim whose token its holder writes with is no use without one, so it is
+/// given up at once rather than held with the driver's own grants.
+#[tokio::test]
+async fn a_claim_with_no_token_is_given_up_unless_it_may_do_without() {
+    let fake = Fake::default();
+    *fake.mintless.lock().unwrap() = true;
+    let mut a = claimer(&fake, "host-a");
+    assert!(a.claim(VM).await.is_err());
+    // The key is free again, and the epoch it took is not used twice.
+    a.tokens = Tokens::Optional;
+    let held = a.claim(VM).await.unwrap().unwrap();
+    assert!(held.token.is_none());
+    assert_eq!(held.epoch, 2);
 }
