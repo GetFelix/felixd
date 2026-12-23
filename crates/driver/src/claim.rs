@@ -20,10 +20,14 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use felix_client::{CacheCondition, CacheConditionResult, Client, LeaseToken, VersionedValue};
+use felix_client::{
+    BrokerError, CacheCondition, CacheConditionResult, Client, ErrorCode, LeaseToken,
+    VersionedValue,
+};
 use felixd_core::lease::{self as rules, Lease, LeaseTiming};
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
@@ -116,22 +120,36 @@ impl Store for Felix {
         ttl_ms: Option<u64>,
         condition: CacheCondition,
     ) -> Result<(CacheConditionResult, Option<LeaseToken>)> {
-        let written = self
+        let leased = self
             .client
             .cache_put_if_lease(
                 &self.tenant,
                 &self.namespace,
                 cache,
                 key,
-                value,
+                value.clone(),
                 ttl_ms,
                 condition,
             )
-            .await?;
-        if let Some(reason) = &written.token_refused {
-            tracing::warn!(%cache, %key, %reason, "claimed without a lease token");
+            .await;
+        match leased {
+            Ok(written) => {
+                if let Some(reason) = &written.token_refused {
+                    tracing::warn!(%cache, %key, %reason, "claimed without a lease token");
+                }
+                return Ok((written.result, written.token));
+            }
+            // A refused mint writes nothing: write without asking, and the
+            // holder writes with its own token.
+            Err(error) if mints_none(&error) => {
+                if !NO_TOKENS_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%cache, error = %format!("{error:#}"), "no lease token for this cache; claims hold without one, and the holder writes with its own token");
+                }
+            }
+            Err(error) => return Err(error),
         }
-        Ok((written.result, written.token))
+        let written = self.put_if(cache, key, value, ttl_ms, condition).await?;
+        Ok((written, None))
     }
 
     async fn delete_if(
@@ -144,6 +162,20 @@ impl Store for Felix {
             .cache_delete_if(&self.tenant, &self.namespace, cache, key, version)
             .await
     }
+}
+
+/// Whether a claim was already said to hold without a lease token.
+static NO_TOKENS_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The brokers minted no lease token and wrote nothing: they mint none, or
+/// the caller's grants hold no lease template naming the cache.
+fn mints_none(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|e| e.downcast_ref::<BrokerError>())
+        .any(|broker| broker.code == ErrorCode::Forbidden)
+        || format!("{error:#}").contains("does not mint lease tokens")
+        || format!("{error:#}").contains("no lease template")
 }
 
 /// Claims keys of one lease cache, with epochs from one epochs cache, for one
