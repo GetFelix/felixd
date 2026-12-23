@@ -15,10 +15,12 @@
 //!    appends its intent, takes it under the intent's key, and appends the
 //!    outcome. The step carries the claim's epoch, for a fenced target.
 //!
-//! What a round does when the claim is in doubt or lost is the plugin's
-//! call through [`Plugin::next`], with one rule here: nothing is taken,
-//! reported or released then. A claim the observed entry shows a later epoch for is
-//! [`Superseded`](crate::observed::Superseded), and ends the loop.
+//! Two rules are the loop's, whatever the plugin says. Nothing is taken,
+//! reported or released while the claim is in doubt or lost. And nothing is
+//! taken for a desired version below the one last acted on, except to stop
+//! what is no longer placed here. A claim the observed entry shows a later
+//! epoch for is [`Superseded`](crate::observed::Superseded), and ends the
+//! loop.
 //!
 //! The rounds' timing is the caller's: after a desired change, a claim
 //! change, or a while, as [`Resource::run`] does.
@@ -29,7 +31,9 @@
 //! what to let go. A resource taken off the index is not dropped at once: its
 //! loop goes on with `placed` false, so the plugin can stop what runs there
 //! first, and [`Round::Finished`] says when the plugin has nothing more to do
-//! for it ([`Next::Release`]), and its claim can be released.
+//! for it ([`Next::Release`]), and its claim can be released. That lets the
+//! next host start the resource, so a plugin still waiting for it to stop
+//! answers a wait.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -54,9 +58,8 @@ pub trait Plugin: Send + Sync {
     /// What goes in the resource's observed entry.
     fn status(&self, seen: &Self::Seen) -> serde_json::Value;
 
-    /// What to do next for `resource`: a step named in the plugin's own
-    /// words, a wait, or letting the claim go. `desired` is `None` until the first read. `acted_on`
-    /// is the desired version the driver last acted on: a desired entry below
+    /// What to do next for `resource`. `desired` is `None` until the first
+    /// read. `acted_on` is the desired version the driver last acted on: a desired entry below
     /// it is a cache that is behind. `placed` is false once the host's index
     /// no longer lists the resource: the plugin stops what runs here, then
     /// answers [`Next::Release`]. No I/O: every rule is the plugin's to test
@@ -113,6 +116,10 @@ pub enum Next {
     Wait,
     /// Nothing for this long, unless something changes first.
     WaitFor(Duration),
+    /// The resource is as the desired entry wants it. Its version counts as
+    /// acted on, so the controllers see that the driver has it, also when
+    /// it asked for nothing new.
+    Settled,
     /// Nothing more to do here: release the claim. The loop ends.
     Release,
 }
@@ -162,6 +169,9 @@ pub struct Resource<P, L, E, V, S> {
     pub acted_on: u64,
     /// Whether the host's index still lists the resource.
     pub placed: bool,
+    /// Whether this resource's open intents have their outcomes. False
+    /// again while a step's own is open, so one whose outcome could not be
+    /// written is settled by the next round.
     settled: bool,
     /// Whether the last read again found the entry as already handed out.
     confirmed: bool,
@@ -207,11 +217,35 @@ where
         &self.claim.key
     }
 
+    fn held(&self) -> bool {
+        *self.state.borrow() == State::Held
+    }
+
+    /// Reports `seen` at the version last acted on.
+    async fn report(&mut self, seen: &P::Seen) -> Result<()> {
+        let status = self.plugin.status(seen);
+        let reported = self
+            .reporter
+            .report(&self.entry, &self.claim, self.acted_on, status)
+            .await;
+        match reported {
+            Ok(_) => Ok(()),
+            // The entry names a later desired version: this driver
+            // restarted from an older floor. Take it, so nothing below it
+            // is acted on.
+            Err(error) => match error.downcast_ref::<observed::Behind>() {
+                Some(behind) => {
+                    self.acted_on = self.acted_on.max(behind.floor);
+                    Ok(())
+                }
+                None => Err(error),
+            },
+        }
+    }
+
     /// One pass: settle, see and report, then at most one step.
     pub async fn round(&mut self) -> Result<Round> {
-        let state = self.state.borrow().clone();
-        let held = state == State::Held;
-        if !self.settled && held {
+        if !self.settled && self.held() {
             self.settle().await?;
             self.settled = true;
         }
@@ -220,31 +254,12 @@ where
             .see(self.key())
             .await
             .with_context(|| format!("seeing {}", self.key()))?;
-        if held {
-            match self
-                .reporter
-                .report(
-                    &self.entry,
-                    &self.claim,
-                    self.acted_on,
-                    self.plugin.status(&seen),
-                )
-                .await
-            {
-                Ok(_) => {}
-                // The entry names a later desired version: this driver
-                // restarted from an older floor. Take it, so nothing below it
-                // is acted on.
-                Err(error) if error.is::<observed::Behind>() => {
-                    if let Some(behind) = error.downcast_ref::<observed::Behind>() {
-                        self.acted_on = self.acted_on.max(behind.floor);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+        if self.held() {
+            self.report(&seen).await?;
         }
+        let state = self.state.borrow().clone();
         let mut next = self.next(&seen, &state);
-        if !held {
+        if state != State::Held {
             return Ok(Round::Waited(None));
         }
         if let Next::Step(step) = &next
@@ -263,17 +278,28 @@ where
                 return Ok(Round::Waited(None));
             }
         }
-        let step = match next {
-            Next::Step(step) => step,
-            Next::Wait => return Ok(Round::Waited(None)),
-            Next::WaitFor(wait) => return Ok(Round::Waited(Some(wait))),
-            Next::Release => return Ok(Round::Finished),
-        };
         let version = match &self.desired {
             Some(Desired::Set { version, .. }) => *version,
             // A step for a deleted or unread entry acts on what was last
             // acted on.
             _ => self.acted_on,
+        };
+        let behind = version < self.acted_on;
+        let step = match next {
+            // A cache that is behind. What is no longer placed here is
+            // stopped whatever its entry says.
+            Next::Step(_) if behind && self.placed => return Ok(Round::Waited(None)),
+            Next::Step(step) => step,
+            Next::Wait => return Ok(Round::Waited(None)),
+            Next::WaitFor(wait) => return Ok(Round::Waited(Some(wait))),
+            Next::Settled => {
+                if version > self.acted_on {
+                    self.acted_on = version;
+                    self.report(&seen).await?;
+                }
+                return Ok(Round::Waited(None));
+            }
+            Next::Release => return Ok(Round::Finished),
         };
         let intent = Intent {
             resource: self.key().to_owned(),
@@ -281,24 +307,31 @@ where
             desired_version: version,
             step: step.clone(),
         };
+        self.settled = false;
         let at = self.log.lock().await.intent(intent.clone()).await?;
         let key = intent.key(at);
-        let verdict = match self
-            .plugin
-            .act(
-                self.key(),
-                &step,
-                self.desired.as_ref(),
-                version,
-                self.claim.epoch,
-                &key,
-            )
-            .await
-        {
-            Ok(verdict) => verdict,
-            Err(error) => {
-                tracing::warn!(resource = %self.key(), %step, error = %format!("{error:#}"), "a step failed in a way the target could not answer");
-                Verdict::Unknown
+        // The claim may have gone since `next` was asked: reading again and
+        // writing the intent both wait for Felix.
+        let verdict = if !self.held() {
+            Verdict::Failed
+        } else {
+            let acted = self
+                .plugin
+                .act(
+                    self.key(),
+                    &step,
+                    self.desired.as_ref(),
+                    version,
+                    self.claim.epoch,
+                    &key,
+                )
+                .await;
+            match acted {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    tracing::warn!(resource = %self.key(), %step, error = %format!("{error:#}"), "a step failed in a way the target could not answer");
+                    Verdict::Unknown
+                }
             }
         };
         self.log
@@ -306,6 +339,7 @@ where
             .await
             .outcome(at, verdict, &format!("{step} for version {version}"))
             .await?;
+        self.settled = true;
         if verdict == Verdict::Done {
             self.acted_on = self.acted_on.max(version);
         }
@@ -363,11 +397,13 @@ where
             .collect();
         for (at, intent) in open {
             let key = intent.key(at);
-            let verdict = self
-                .plugin
-                .probe(&intent, &key)
-                .await
-                .unwrap_or(Verdict::Unknown);
+            let verdict = match self.plugin.probe(&intent, &key).await {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    tracing::warn!(resource = %self.key(), %key, error = %format!("{error:#}"), "could not find whether a step happened");
+                    Verdict::Unknown
+                }
+            };
             self.log
                 .lock()
                 .await
@@ -389,11 +425,14 @@ where
     V: Events,
     S: desired::Source,
 {
-    /// Runs rounds until the claim is lost, `stop` is set, or the resource
-    /// is finished ([`Round::Finished`]), which it returns true for: release
-    /// the claim then. Rounds run after each desired change, each claim
-    /// change, each change of `placed`, every `every` besides, and at once
-    /// again after a step done.
+    /// Runs rounds until the claim is lost, `stop` is set or its sender
+    /// dropped, or the resource is finished ([`Round::Finished`]), which it
+    /// returns true for: release the claim then. Rounds run after each
+    /// desired change, each claim change, each change of `placed`, every
+    /// `every` besides, and at once again after a step done.
+    ///
+    /// After an error, such as Felix out of reach, run it again, with a watch
+    /// from a tracker at [`Self::acted_on`].
     pub async fn run(
         &mut self,
         mut watch: desired::Watch,
@@ -415,6 +454,13 @@ where
         });
         let _stop_watching = AbortOnDrop(watching);
         loop {
+            // What came while a round ran, before the next step is chosen.
+            while let Ok(desired) = changes.try_recv() {
+                self.desired = Some(desired?);
+            }
+            if *stop.borrow() {
+                return Ok(false);
+            }
             self.placed = *placed.borrow_and_update();
             let round = self.round().await?;
             if round == Round::Finished {
@@ -442,8 +488,9 @@ where
                     self.desired = Some(desired.context("the desired watch ended")??);
                 }
                 changed = self.state.changed() => changed.context("the claim's holder stopped")?,
-                // A dropped sender leaves the resource as last placed.
-                _ = placed.changed() => {}
+                // A dropped sender leaves the resource as last placed, and
+                // turns this branch off.
+                Ok(()) = placed.changed() => {}
                 () = tokio::time::sleep(wait) => {}
                 _ = stop.wait_for(|stop| *stop) => return Ok(false),
             }

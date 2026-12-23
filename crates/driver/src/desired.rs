@@ -27,6 +27,10 @@ use felix_client::{CacheWatchFilter, CacheWatchItem, Client, ClusterCacheWatch};
 /// what was compacted away meanwhile is only seen by reading.
 pub const REREAD: Duration = Duration::from_secs(60);
 
+/// How long after a read found no entry a [`Watch`] reads again before it
+/// hands out the delete.
+pub const CONFIRM: Duration = Duration::from_secs(5);
+
 /// What the controllers want of a resource, as the driver should act on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Desired {
@@ -34,8 +38,10 @@ pub enum Desired {
     Set { version: u64, value: Vec<u8> },
     /// The entry is gone: the controllers want the resource removed. A read
     /// from a cache that is behind can say so of an entry that is there, so
-    /// before a step that can't be taken back the driver reads it again
-    /// ([`Tracker::resync`]), which hands the entry out again if it is back.
+    /// a [`Watch`] that read it hands it out only after a second read,
+    /// [`CONFIRM`] later, still finds nothing. That narrows the window and
+    /// does not close it (docs/driver-workloads.md, "When the cache is
+    /// behind").
     Deleted,
 }
 
@@ -192,6 +198,8 @@ pub struct Watch {
     /// so a read that fails, or a [`Watch::next`] that is dropped, leaves it
     /// to the next one.
     reread: bool,
+    /// A read found the entry gone: to be read again before it is handed out.
+    confirm: bool,
 }
 
 impl Watch {
@@ -204,6 +212,7 @@ impl Watch {
             watch: Some(watch),
             reconnects: 0,
             reread: true,
+            confirm: false,
         })
     }
 
@@ -223,11 +232,23 @@ impl Watch {
             let Some(watch) = self.watch.as_mut() else {
                 continue;
             };
+            if self.confirm {
+                tokio::time::sleep(CONFIRM).await;
+                let found = self.tracker.resync(&self.source).await?;
+                self.confirm = false;
+                self.reread = false;
+                return Ok(found.unwrap_or(Desired::Deleted));
+            }
             if self.reread {
                 let found = self.tracker.resync(&self.source).await?;
                 self.reread = false;
-                if let Some(desired) = found {
-                    return Ok(desired);
+                match found {
+                    Some(Desired::Deleted) => {
+                        self.confirm = true;
+                        continue;
+                    }
+                    Some(desired) => return Ok(desired),
+                    None => {}
                 }
             }
             let held = watch.in_state_phase();

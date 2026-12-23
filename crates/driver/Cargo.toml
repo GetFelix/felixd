@@ -8,14 +8,14 @@ repository.workspace = true
 publish.workspace = true
 readme = "README.md"
 
-# Ranges, as for felixd-core: a driver in another project depends on this
-# crate and resolves it with its own lock file. felixd's Cargo.lock pins each
-# exactly; the versions here are the lowest felixd builds and tests with.
 [features]
 # Claim::for_tests, for a plugin's own tests. Off by default; never turn it
 # on outside dev-dependencies.
 test-util = []
 
+# Ranges, as for felixd-core: a driver in another project depends on this
+# crate and resolves it with its own lock file. felixd's Cargo.lock pins each
+# exactly; the versions here are the lowest felixd builds and tests with.
 [dependencies]
 anyhow = "1.0.104"
 bytes = "1.12.1"

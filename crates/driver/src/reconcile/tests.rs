@@ -10,7 +10,14 @@ const VM: &str = "vm-qemu.vm.a";
 
 /// A stream in memory.
 #[derive(Default)]
-struct Stream(StdMutex<Vec<Vec<u8>>>);
+struct Stream(StdMutex<Vec<Vec<u8>>>, StdMutex<Option<u64>>);
+
+impl Stream {
+    /// Makes the next append at `offset` fail, once.
+    fn fail_at(&self, offset: usize) {
+        *self.1.lock().unwrap() = Some(offset as u64);
+    }
+}
 
 impl Log for Arc<Stream> {
     async fn tail(&self) -> Result<u64> {
@@ -29,6 +36,11 @@ impl Log for Arc<Stream> {
         let tail = records.len() as u64;
         if tail != expected {
             return Ok(ConditionalWrite::Refused { tail });
+        }
+        let mut fail = self.1.lock().unwrap();
+        if *fail == Some(tail) {
+            *fail = None;
+            anyhow::bail!("Felix is out of reach");
         }
         records.push(payload);
         Ok(ConditionalWrite::Written { offset: tail })
@@ -88,6 +100,8 @@ struct Toy {
     probed: StdMutex<Vec<String>>,
     /// What `probe` finds.
     happened: StdMutex<bool>,
+    /// Answers `Settled` when it is on, and a wait otherwise.
+    settled: StdMutex<bool>,
 }
 
 impl Plugin for Toy {
@@ -107,7 +121,7 @@ impl Plugin for Toy {
         desired: Option<&Desired>,
         seen: &bool,
         claim: &State,
-        acted_on: u64,
+        _: u64,
         placed: bool,
     ) -> Next {
         if !placed {
@@ -121,9 +135,9 @@ impl Plugin for Toy {
         }
         match desired {
             Some(Desired::Deleted) if *seen => Next::Step("stop".to_owned()),
-            Some(Desired::Set { version, .. }) if *version >= acted_on && !seen => {
-                Next::Step("start".to_owned())
-            }
+            // That nothing is taken below `acted_on` is left to the loop.
+            Some(Desired::Set { .. }) if !seen => Next::Step("start".to_owned()),
+            Some(Desired::Set { .. }) if *self.settled.lock().unwrap() => Next::Settled,
             Some(Desired::Set { .. }) => Next::WaitFor(Duration::from_secs(30)),
             _ => Next::Wait,
         }
@@ -364,10 +378,7 @@ async fn a_restart_starts_from_the_observed_floor() {
     let mut again = setup.resource().await;
     assert_eq!(again.acted_on, 5);
     again.desired = set(4);
-    assert_eq!(
-        again.round().await.unwrap(),
-        Round::Waited(Some(Duration::from_secs(30)))
-    );
+    assert_eq!(again.round().await.unwrap(), Round::Waited(None));
     assert_eq!(setup.plugin.acted.lock().unwrap().len(), 1);
 }
 
@@ -443,4 +454,71 @@ async fn a_second_read_older_than_the_entry_takes_nothing() {
     vm.desired = Some(Desired::Deleted);
     assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
     assert!(*setup.plugin.on.lock().unwrap());
+}
+
+#[tokio::test]
+async fn a_new_version_that_asks_for_nothing_new_counts_as_acted_on() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    vm.round().await.unwrap();
+    *setup.plugin.settled.lock().unwrap() = true;
+    // The controllers write the entry again. Nothing is to be done, and they
+    // see that the driver knows.
+    vm.desired = set(8);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
+    assert_eq!(setup.cell.observed().unwrap().acted_on, 8);
+    assert_eq!(setup.plugin.acted.lock().unwrap().len(), 1);
+    // Not while it waits for something.
+    *setup.plugin.settled.lock().unwrap() = false;
+    vm.desired = set(9);
+    vm.round().await.unwrap();
+    assert_eq!(setup.cell.observed().unwrap().acted_on, 8);
+}
+
+#[tokio::test]
+async fn a_claim_gone_while_the_intent_was_written_takes_nothing() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.round().await.unwrap();
+    vm.desired = set(3);
+    // The log is held by another resource's append.
+    let log = vm.log.clone();
+    let held = log.lock().await;
+    let losing = async {
+        tokio::task::yield_now().await;
+        setup.state.send_replace(State::InDoubt);
+        drop(held);
+    };
+    let (round, ()) = tokio::join!(vm.round(), losing);
+    assert_eq!(
+        round.unwrap(),
+        Round::Took {
+            step: "start".to_owned(),
+            verdict: Verdict::Failed
+        }
+    );
+    assert!(setup.plugin.acted.lock().unwrap().is_empty());
+    assert_eq!(vm.acted_on, 0);
+}
+
+#[tokio::test]
+async fn an_outcome_that_could_not_be_written_is_settled_by_the_next_round() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    vm.round().await.unwrap();
+    *setup.plugin.on.lock().unwrap() = false;
+    // The intent lands and its outcome's append fails.
+    let tail = setup.records().len();
+    setup.stream.fail_at(tail + 1);
+    assert!(vm.round().await.is_err());
+    assert_eq!(setup.plugin.acted.lock().unwrap().len(), 2);
+    *setup.plugin.happened.lock().unwrap() = true;
+    vm.round().await.unwrap();
+    assert_eq!(
+        *setup.plugin.probed.lock().unwrap(),
+        [format!("{VM}/3/start/{tail}")]
+    );
+    assert_eq!(setup.plugin.acted.lock().unwrap().len(), 2);
 }
