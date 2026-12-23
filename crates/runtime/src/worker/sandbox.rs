@@ -190,6 +190,8 @@ const ANY_ARGS: &[i64] = &[
     libc::SYS_recvmsg,
     libc::SYS_sendmsg,
     libc::SYS_close,
+    // Ending the channel on a call it cannot answer.
+    libc::SYS_shutdown,
     // Memory: wasmtime maps, protects and releases code, linear memories and
     // guard pages.
     libc::SYS_mmap,

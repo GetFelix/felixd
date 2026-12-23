@@ -5,15 +5,18 @@
 //! closes the channel.
 //!
 //! One thread reads frames. Each call runs on one of the threads the agent
-//! asked for in `hello`, so calls on different instances run at once; the
-//! agent never sends two calls on one instance together. Compiled modules are
-//! kept per worker. On Linux the process sandboxes itself before it reads a
-//! frame ([`sandbox`]).
+//! asked for in `hello`, so calls on different instances run at once. Calls
+//! on one instance run one after another in the order they came, so a drop
+//! sent behind a call the agent stopped waiting for runs after it. Compiled
+//! modules are kept per worker. On Linux the process sandboxes itself before
+//! it reads a frame ([`sandbox`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::panic::AssertUnwindSafe;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -96,11 +99,13 @@ fn serve_with(
     });
     let (jobs, queue) = mpsc::channel::<Job>();
     let queue = Arc::new(Mutex::new(queue));
+    let order = Arc::new(Order::default());
     let mut pool = Vec::new();
     for n in 0..threads.max(1) {
         let queue = queue.clone();
         let state = state.clone();
         let writer = writer.clone();
+        let order = order.clone();
         pool.push(
             thread::Builder::new()
                 .name(format!("worker-call-{n}"))
@@ -108,12 +113,36 @@ fn serve_with(
                 .spawn(move || {
                     loop {
                         let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                        let Ok(Job { call, frame }) = job else {
+                        let Ok(mut job) = job else {
                             return;
                         };
-                        let answer = state.answer(frame);
-                        if send(&writer, call, &answer).is_err() {
-                            return;
+                        // The calls queued behind this one on its instance
+                        // run here after it, in the order they came.
+                        loop {
+                            let instance = job.frame.instance();
+                            let Job { call, frame } = job;
+                            // A call it cannot answer would leave the agent
+                            // waiting, so the channel ends instead, which
+                            // loses every call in flight there.
+                            let answer =
+                                std::panic::catch_unwind(AssertUnwindSafe(|| state.answer(frame)));
+                            let fatal = match answer {
+                                Ok(Ok(answer)) => match send(&writer, call, &answer) {
+                                    Ok(()) => None,
+                                    Err(error) => Some(format!("{error:#}")),
+                                },
+                                Ok(Err(broken)) => Some(broken),
+                                Err(_) => Some(format!("call {call} panicked")),
+                            };
+                            if let Some(fatal) = fatal {
+                                eprintln!("felixd worker: {fatal}; ending the channel");
+                                let _ = lock(&writer).shutdown(Shutdown::Both);
+                                return;
+                            }
+                            match instance.and_then(|i| order.next(i)) {
+                                Some(next) => job = next,
+                                None => break,
+                            }
                         }
                     }
                 })
@@ -154,7 +183,17 @@ fn serve_with(
             (Call::Hello { .. }, None) => bail!("a second hello"),
             (frame, None) => Work::Call(frame),
         };
-        if jobs.send(Job { call, frame }).is_err() {
+        let job = Job { call, frame };
+        // A call on an instance with a call running waits for it, so the
+        // calls on one instance run in the order the agent sent them: a
+        // drop never runs before the step it follows.
+        let job = match job.frame.instance() {
+            Some(instance) => order.start(instance, job),
+            None => Some(job),
+        };
+        if let Some(job) = job
+            && jobs.send(job).is_err()
+        {
             break;
         }
     }
@@ -170,6 +209,42 @@ struct Job {
     frame: Work,
 }
 
+/// The calls waiting on each instance that has one running, in the order
+/// they came.
+#[derive(Default)]
+struct Order {
+    waiting: Mutex<HashMap<u64, VecDeque<Job>>>,
+}
+
+impl Order {
+    /// `job`, on `instance`, to run now, or `None` when it waits behind the
+    /// call running there.
+    fn start(&self, instance: u64, job: Job) -> Option<Job> {
+        let mut waiting = lock(&self.waiting);
+        match waiting.get_mut(&instance) {
+            Some(queue) => {
+                queue.push_back(job);
+                None
+            }
+            None => {
+                waiting.insert(instance, VecDeque::new());
+                Some(job)
+            }
+        }
+    }
+
+    /// The next call on `instance` once its running one has answered, or
+    /// `None` when none waits and it has none running.
+    fn next(&self, instance: u64) -> Option<Job> {
+        let mut waiting = lock(&self.waiting);
+        let next = waiting.get_mut(&instance)?.pop_front();
+        if next.is_none() {
+            waiting.remove(&instance);
+        }
+        next
+    }
+}
+
 /// A call as a call thread runs it.
 enum Work {
     Call(Call),
@@ -179,6 +254,29 @@ enum Work {
 struct Restore {
     instance: u64,
     chunks: Vec<Vec<u8>>,
+}
+
+impl Work {
+    /// The instance the call is on, if any.
+    fn instance(&self) -> Option<u64> {
+        match self {
+            Work::Restore(restore) => Some(restore.instance),
+            Work::Call(call) => match call {
+                Call::Instantiate { instance, .. }
+                | Call::RunUnder { instance, .. }
+                | Call::SetOutstanding { instance, .. }
+                | Call::Step { instance, .. }
+                | Call::Snapshot { instance }
+                | Call::NextChunk { instance }
+                | Call::Inspect { instance }
+                | Call::Drop { instance } => Some(*instance),
+                Call::Hello { .. }
+                | Call::Compile { .. }
+                | Call::Restore { .. }
+                | Call::RestoreChunk(_) => None,
+            },
+        }
+    }
 }
 
 impl From<Restore> for Work {
@@ -201,7 +299,8 @@ struct Slot {
 }
 
 impl State {
-    fn answer(&self, work: Work) -> Answer {
+    /// The answer to `work`, or why the agent broke the protocol with it.
+    fn answer(&self, work: Work) -> Result<Answer, String> {
         match work {
             Work::Restore(Restore { instance, chunks }) => self.on(instance, |slot| {
                 let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
@@ -214,8 +313,8 @@ impl State {
         }
     }
 
-    fn call(&self, call: Call) -> Answer {
-        match call {
+    fn call(&self, call: Call) -> Result<Answer, String> {
+        Ok(match call {
             Call::Compile { module, bytes } => match self.runtime.compile(&bytes) {
                 Ok(compiled) => {
                     let contract = compiled.contract().to_owned();
@@ -230,9 +329,9 @@ impl State {
                 under,
             } => {
                 let Some(compiled) = lock(&self.compiled).get(&module).cloned() else {
-                    return Answer::NotLoaded(felixd_core::workload::LoadError::Instantiate(
+                    return Ok(Answer::NotLoaded(felixd_core::workload::LoadError::Instantiate(
                         format!("module {module} was not compiled in this worker"),
-                    ));
+                    )));
                 };
                 match self.runtime.instantiate(&compiled, under.limits) {
                     Ok(mut workload) => {
@@ -250,11 +349,11 @@ impl State {
             Call::RunUnder { instance, under } => self.on(instance, |slot| {
                 slot.workload.run_under(&under);
                 Answer::Done
-            }),
+            })?,
             Call::SetOutstanding { instance, count } => self.on(instance, |slot| {
                 slot.workload.set_outstanding(count);
                 Answer::Done
-            }),
+            })?,
             Call::Step { instance, input } => self.on(instance, |slot| {
                 let stepped = slot.workload.step(Input {
                     stream: &input.stream,
@@ -284,7 +383,7 @@ impl State {
                     }
                     Err(error) => failed(error),
                 }
-            }),
+            })?,
             Call::Snapshot { instance } => self.on(instance, |slot| {
                 match slot.workload.snapshot() {
                     Ok(chunks) => {
@@ -293,11 +392,11 @@ impl State {
                     }
                     Err(error) => failed(error),
                 }
-            }),
+            })?,
             Call::NextChunk { instance } => self.on(instance, |slot| match slot.chunks.pop_front() {
                 Some(chunk) => Answer::Chunk(chunk),
                 None => Answer::ChunksDone,
-            }),
+            })?,
             Call::Inspect { instance } => self.on(instance, |slot| match slot.workload.inspect() {
                 Ok(text) if text.len() <= MAX_TEXT_BYTES => Answer::Inspected(text),
                 Ok(text) => Answer::Failed(WorkloadError::Failed(Failure {
@@ -308,7 +407,7 @@ impl State {
                     ),
                 })),
                 Err(error) => failed(error),
-            }),
+            })?,
             Call::Drop { instance } => {
                 lock(&self.instances).remove(&instance);
                 Answer::Done
@@ -316,21 +415,20 @@ impl State {
             Call::Hello { .. } | Call::Restore { .. } | Call::RestoreChunk(_) => {
                 unreachable!("the reader handles these")
             }
-        }
+        })
     }
 
-    /// Runs `f` on instance `instance`. An instance the agent never made is
-    /// the agent's bug; the answer it gets says so as a contract failure,
-    /// which it treats as a lost call.
-    fn on(&self, instance: u64, f: impl FnOnce(&mut Slot) -> Answer) -> Answer {
+    /// Runs `f` on instance `instance`. An instance the agent never made, or
+    /// has dropped, is the agent's bug: the protocol is broken, and the
+    /// worker ends its channel, which the agent counts as a lost call.
+    fn on(&self, instance: u64, f: impl FnOnce(&mut Slot) -> Answer) -> Result<Answer, String> {
         let Some(slot) = lock(&self.instances).get(&instance).cloned() else {
-            return Answer::Failed(WorkloadError::Failed(Failure {
-                kind: FailureKind::Host,
-                message: format!("instance {instance} is not in this worker"),
-            }));
+            return Err(format!(
+                "a call on instance {instance}, which is not in this worker"
+            ));
         };
         let mut slot = lock(&slot);
-        f(&mut slot)
+        Ok(f(&mut slot))
     }
 }
 

@@ -177,14 +177,8 @@ fn a_worker_steps_snapshots_and_restores_as_the_runtime_does() {
     assert_eq!(first, second);
     assert_eq!(first, Answer::Inspected(local.inspect().unwrap()));
     assert_eq!(driver.call(Call::Drop { instance: 1 }), Answer::Done);
-    // A call on an instance the worker no longer has fails as the host's.
-    assert!(matches!(
-        driver.call(Call::Inspect { instance: 1 }),
-        Answer::Failed(WorkloadError::Failed(Failure {
-            kind: FailureKind::Host,
-            ..
-        }))
-    ));
+    // A drop of an instance it no longer has changes nothing.
+    assert_eq!(driver.call(Call::Drop { instance: 1 }), Answer::Done);
     driver.close().unwrap();
 }
 
@@ -252,4 +246,109 @@ fn a_worker_ends_at_the_end_of_its_channel_or_a_frame_out_of_order() {
 fn the_sandbox_filters_build() {
     let filters = sandbox::filters().unwrap();
     assert!(filters.iter().all(|filter| !filter.is_empty()));
+}
+
+/// A call on an instance the agent never made breaks the protocol. Left
+/// unanswered it would wait for good, so the worker ends the channel, which
+/// the agent counts as losing every call there.
+#[test]
+fn a_call_on_an_unknown_instance_ends_the_channel() {
+    let mut driver = Driver::start();
+    driver.send(7, &Call::Inspect { instance: 9 });
+    let mut head = [0; HEADER_BYTES];
+    let read = driver.channel.read_exact(&mut head);
+    assert!(read.is_err(), "the worker answered {head:?}");
+    // The worker stops serving once the channel is gone.
+    driver.serving.take().unwrap().join().unwrap().unwrap();
+}
+
+impl Driver {
+    /// Sends each of `frames` under its own new call without waiting, then
+    /// reads their answers, in whatever order they come.
+    fn all_at_once(&mut self, frames: Vec<Call>) -> std::collections::BTreeMap<u64, Answer> {
+        let mut in_flight = InFlight::new();
+        for frame in &frames {
+            let id = self.next;
+            self.next += 1;
+            in_flight.sent(id, frame.kind());
+            self.send(id, frame);
+        }
+        let mut answers = std::collections::BTreeMap::new();
+        while answers.len() < frames.len() {
+            let mut head = [0; HEADER_BYTES];
+            self.channel.read_exact(&mut head).unwrap();
+            let header = Header::read(&head).unwrap();
+            let call = in_flight.admit(&header).unwrap();
+            let mut body = vec![0; header.body];
+            self.channel.read_exact(&mut body).unwrap();
+            let answer = worker::decode_answer(&header, body).unwrap();
+            worker::check_answer(call, &answer).unwrap();
+            answers.insert(header.call, answer);
+        }
+        answers
+    }
+}
+
+/// A drop sent right behind a step, as when the agent stops a workload
+/// mid-step, runs after the step: the calls on one instance run in the
+/// order they came, though the worker runs calls side by side. Run the
+/// other way round, the step would find no instance and end the channel,
+/// and every neighbour with it.
+#[test]
+fn a_drop_sent_behind_a_step_runs_after_it_and_the_neighbours_carry_on() {
+    let mut driver = Driver::start();
+    let module = compiled(&mut driver, "counter");
+    instance(&mut driver, &module, 1);
+    for round in 0..200 {
+        let id = 100 + round;
+        instance(&mut driver, &module, id);
+        let answers = driver.all_at_once(vec![
+            Call::Step {
+                instance: id,
+                input: input(0, b"1"),
+            },
+            Call::Drop { instance: id },
+            Call::Step {
+                instance: 1,
+                input: input(round, b"1"),
+            },
+        ]);
+        assert!(
+            answers.values().all(|a| !matches!(a, Answer::Failed(_))),
+            "round {round}: {answers:?}"
+        );
+    }
+    assert_eq!(
+        driver.call(Call::Inspect { instance: 1 }),
+        Answer::Inspected(r#"{"count":200}"#.to_owned())
+    );
+    driver.close().unwrap();
+}
+
+/// An instantiate the agent stopped waiting for is followed by its drop,
+/// which runs after it, so no instance is left behind.
+#[test]
+fn an_instantiate_dropped_before_its_answer_leaves_no_instance() {
+    let mut driver = Driver::start();
+    let module = compiled(&mut driver, "counter");
+    for id in 1..=50 {
+        let answers = driver.all_at_once(vec![
+            Call::Instantiate {
+                instance: id,
+                module: module.clone(),
+                under: RunsUnder::default(),
+            },
+            Call::Drop { instance: id },
+        ]);
+        assert!(
+            answers
+                .values()
+                .all(|a| matches!(a, Answer::Instantiated | Answer::Done))
+        );
+    }
+    // Instance 50 is gone: a call on it breaks the protocol.
+    driver.send(999, &Call::Inspect { instance: 50 });
+    let mut head = [0; HEADER_BYTES];
+    assert!(driver.channel.read_exact(&mut head).is_err());
+    driver.serving.take().unwrap().join().unwrap().unwrap();
 }
