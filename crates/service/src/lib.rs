@@ -9,21 +9,32 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 /// How long the service waits for a call once a connection is open. The
-/// executor writes its call at once, so a peer that sends nothing is gone.
-pub const READ_CALL: Duration = Duration::from_secs(10);
+/// executor connects, then writes the request's start to Felix, then sends
+/// the call, so this covers a slow write there: a connection closed under it
+/// makes the request `unknown`.
+pub const READ_CALL: Duration = Duration::from_secs(60);
 
 /// What an executor service acts on. Both methods block, and run on a
 /// thread of their own.
+///
+/// **Keep the epochs with what is acted on, not in this process.** Each node
+/// has its own service, and a new holder on another node fences that node's.
+/// The holder it replaces, if it was only frozen, wakes and calls the
+/// service here. This service refuses it only if both services read and
+/// raise the same epochs: in the target itself, or in a store both share
+/// that can compare and raise in one step with the action. They must also
+/// outlive a restart of the service. A target that offers neither is not
+/// fenced, and its kind must say so.
 pub trait Target: Send + Sync + 'static {
-    /// Raises the target to `epoch` for `domain`, or returns `Err(at)` with
-    /// the later epoch it has already seen. An equal epoch is the same
+    /// Raises the target to `epoch` for `domain` of `tenant`, or returns
+    /// `Err(at)` with the later epoch it has already seen. An equal epoch is the same
     /// holder again. An I/O error answers nothing: the executor tries again
     /// and performs nothing in the meantime.
-    fn fence(&self, domain: &str, epoch: u64) -> io::Result<Result<(), u64>>;
+    fn fence(&self, tenant: &str, domain: &str, epoch: u64) -> io::Result<Result<(), u64>>;
 
     /// Performs `call`, which is not past its deadline. The target compares
-    /// `call.epoch` with the highest it has seen for `call.domain`, and
-    /// raises it, in one step with the action, and answers
+    /// `call.epoch` with the highest it has seen for `call.domain` of
+    /// `call.tenant`, and raises it, in one step with the action, and answers
     /// [`Reply::Fenced`] for a lower one. It deduplicates on `call.key`, and
     /// checks that what the body acts on belongs to `call.tenant`.
     fn perform(&self, call: &Perform) -> Reply;
@@ -65,12 +76,14 @@ pub async fn answer<T: Target>(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no call arrived"))??;
     let call = Call::decode(&message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let reply = match call {
-        Call::Fence { domain, epoch } => {
-            match blocking(move || target.fence(&domain, epoch)).await?? {
-                Ok(()) => Reply::Raised,
-                Err(at) => Reply::Fenced { at },
-            }
-        }
+        Call::Fence {
+            tenant,
+            domain,
+            epoch,
+        } => match blocking(move || target.fence(&tenant, &domain, epoch)).await?? {
+            Ok(()) => Reply::Raised,
+            Err(at) => Reply::Fenced { at },
+        },
         // Past its deadline a call is never started, so the executor can
         // write `timeout`, which says nothing happened.
         Call::Perform(perform) if now_micros() > perform.deadline => Reply::NotStarted,

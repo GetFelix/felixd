@@ -43,9 +43,9 @@ struct Service {
 }
 
 impl Service {
-    fn raise(&self, domain: &str, epoch: u64) -> Result<bool, u64> {
+    fn raise(&self, tenant: &str, domain: &str, epoch: u64) -> Result<bool, u64> {
         let mut epochs = self.epochs.lock().unwrap();
-        let at = epochs.entry(domain.to_owned()).or_default();
+        let at = epochs.entry(format!("{tenant}/{domain}")).or_default();
         if epoch < *at {
             return Err(*at);
         }
@@ -60,8 +60,8 @@ impl Service {
 }
 
 impl Target for Service {
-    fn fence(&self, domain: &str, epoch: u64) -> std::io::Result<Result<(), u64>> {
-        Ok(self.raise(domain, epoch).map(|raised| {
+    fn fence(&self, tenant: &str, domain: &str, epoch: u64) -> std::io::Result<Result<(), u64>> {
+        Ok(self.raise(tenant, domain, epoch).map(|raised| {
             if raised {
                 self.seen.lock().unwrap().push(Seen::Fenced(epoch));
             }
@@ -72,7 +72,7 @@ impl Target for Service {
         // The compare-and-raise and the action are one step: the lock is
         // held across both.
         let mut seen = self.seen.lock().unwrap();
-        match self.raise(&call.domain, call.epoch) {
+        match self.raise(&call.tenant, &call.domain, call.epoch) {
             Err(at) => {
                 seen.push(Seen::Refused {
                     epoch: call.epoch,

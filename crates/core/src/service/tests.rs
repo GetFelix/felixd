@@ -17,6 +17,7 @@ fn perform() -> Perform {
 fn calls_read_back_as_written() {
     let calls = [
         Call::Fence {
+            tenant: "t".to_owned(),
             domain: "ops/power".to_owned(),
             epoch: 3,
         },
@@ -53,6 +54,7 @@ fn replies_read_back_as_written() {
 #[test]
 fn another_version_or_a_bad_message_is_refused() {
     let mut call = Call::Fence {
+        tenant: "t".to_owned(),
         domain: "ops/power".to_owned(),
         epoch: 3,
     }
@@ -64,6 +66,7 @@ fn another_version_or_a_bad_message_is_refused() {
         Err(DecodeError::UnknownKind(9))
     );
     let mut fence = Call::Fence {
+        tenant: "t".to_owned(),
         domain: "d".to_owned(),
         epoch: 3,
     }

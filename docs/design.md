@@ -3245,7 +3245,9 @@ the deadline and 30 s more, is `unknown`. A service refusing a lower epoch is an
 as for the test target. The server side is the `felixd-service` crate: it answers only
 connections from the agent's user (`SO_PEERCRED`), refuses a call past its deadline before the
 target sees it, and hands the rest to the service's `Target`, which compares and raises the epoch
-in one step with the action. Not yet: the resource a request acts on is in its body, not on the
+in one step with the action. Each node has its own service and a new holder fences the one on its
+node, so those epochs are kept with what is acted on, or in a store every node's service shares,
+never in the service alone: else a frozen holder that wakes on another node is not refused. Not yet: the resource a request acts on is in its body, not on the
 record; the deadline is not on the start record, so a later holder cannot tell from the log when
 a started call could no longer start; credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).

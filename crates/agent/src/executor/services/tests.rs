@@ -20,9 +20,9 @@ struct Fake {
 }
 
 impl Target for Fake {
-    fn fence(&self, domain: &str, epoch: u64) -> io::Result<Result<(), u64>> {
+    fn fence(&self, tenant: &str, domain: &str, epoch: u64) -> io::Result<Result<(), u64>> {
         let mut epochs = self.epochs.lock().unwrap();
-        let at = epochs.entry(domain.to_owned()).or_default();
+        let at = epochs.entry(format!("{tenant}/{domain}")).or_default();
         if epoch < *at {
             return Ok(Err(*at));
         }
@@ -31,7 +31,7 @@ impl Target for Fake {
     }
 
     fn perform(&self, call: &Perform) -> Reply {
-        if let Ok(Err(at)) = self.fence(&call.domain, call.epoch) {
+        if let Ok(Err(at)) = self.fence(&call.tenant, &call.domain, call.epoch) {
             return Reply::Fenced { at };
         }
         self.calls.lock().unwrap().push(call.clone());

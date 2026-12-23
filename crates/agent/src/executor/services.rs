@@ -109,6 +109,7 @@ impl Services {
         let sockets: BTreeSet<&PathBuf> = self.sockets.values().collect();
         for socket in sockets {
             let call = Call::Fence {
+                tenant: self.tenant.clone(),
                 domain: token.domain.clone(),
                 epoch: token.epoch,
             };

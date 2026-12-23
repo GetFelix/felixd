@@ -12,7 +12,8 @@
 //! [`Call::Perform`], which carries what NineLives decision 0013 says every
 //! actuation carries: the fencing token, an idempotency key and a deadline,
 //! with the tenant. The service, as a fenced target, keeps the highest
-//! epoch per domain and compares and raises it in one step with the action.
+//! epoch per tenant and domain and compares and raises it in one step with
+//! the action.
 //!
 //! Fields are big endian. A string is a 2-byte length and that many bytes of
 //! UTF-8. The body of a perform, and the result of an `ok` reply, run to the
@@ -30,8 +31,14 @@ pub const MAX_FRAME: usize = 16 << 20;
 /// What the executor asks of a service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
-    /// Raise the service to `epoch` for `domain`, unless it is past it.
-    Fence { domain: String, epoch: u64 },
+    /// Raise the service to `epoch` for `domain` of `tenant`, unless it is
+    /// past it. Two tenants can have the same namespace and workload id, so
+    /// what one of them runs must not fence the other's.
+    Fence {
+        tenant: String,
+        domain: String,
+        epoch: u64,
+    },
     /// Perform an effect request.
     Perform(Perform),
 }
@@ -47,11 +54,12 @@ pub struct Perform {
     /// The tenant the workload runs for. The service checks that what the
     /// body acts on belongs to it.
     pub tenant: String,
-    /// The fence domain, `namespace/workload`, and the holder's epoch in it.
+    /// The fence domain in the tenant, `namespace/workload`, and the
+    /// holder's epoch in it.
     pub domain: String,
     pub epoch: u64,
-    /// What the service deduplicates on: the same for every attempt at one
-    /// request, by any holder.
+    /// What the service deduplicates on, within the tenant: the same for
+    /// every attempt at one request, by any holder.
     pub key: String,
     /// The latest time the service may start the call, in microseconds since
     /// the Unix epoch. Past it, the service does not start and answers
@@ -90,8 +98,13 @@ impl Call {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![VERSION];
         match self {
-            Call::Fence { domain, epoch } => {
+            Call::Fence {
+                tenant,
+                domain,
+                epoch,
+            } => {
                 out.push(FENCE);
+                string(&mut out, tenant);
                 string(&mut out, domain);
                 out.extend_from_slice(&epoch.to_be_bytes());
             }
@@ -121,9 +134,14 @@ impl Call {
         version(&mut r)?;
         let call = match r.u8()? {
             FENCE => {
+                let tenant = read_string(&mut r)?;
                 let domain = read_string(&mut r)?;
                 let epoch = r.u64()?;
-                Call::Fence { domain, epoch }
+                Call::Fence {
+                    tenant,
+                    domain,
+                    epoch,
+                }
             }
             PERFORM => {
                 let kind = read_string(&mut r)?;

@@ -17,9 +17,9 @@ struct Fake {
 }
 
 impl Target for Fake {
-    fn fence(&self, domain: &str, epoch: u64) -> std::io::Result<Result<(), u64>> {
+    fn fence(&self, tenant: &str, domain: &str, epoch: u64) -> std::io::Result<Result<(), u64>> {
         let mut epochs = self.epochs.lock().unwrap();
-        let at = epochs.entry(domain.to_owned()).or_default();
+        let at = epochs.entry(format!("{tenant}/{domain}")).or_default();
         if epoch < *at {
             return Ok(Err(*at));
         }
@@ -28,7 +28,7 @@ impl Target for Fake {
     }
 
     fn perform(&self, call: &Perform) -> Reply {
-        if let Ok(Err(at)) = self.fence(&call.domain, call.epoch) {
+        if let Ok(Err(at)) = self.fence(&call.tenant, &call.domain, call.epoch) {
             return Reply::Fenced { at };
         }
         self.acted.lock().unwrap().push(call.key.clone());
@@ -78,10 +78,12 @@ fn perform(epoch: u64, key: &str, deadline: u64) -> Call {
 async fn fences_and_performs_for_the_agents_user() {
     let (path, fake) = start(uid()).await;
     let later = now_micros() + 60_000_000;
-    let fence = |epoch| Call::Fence {
+    let fence_of = |tenant: &str, epoch| Call::Fence {
+        tenant: tenant.to_owned(),
         domain: "ns/wl".to_owned(),
         epoch,
     };
+    let fence = |epoch| fence_of("t", epoch);
     assert_eq!(call(&path, &fence(2)).await.unwrap(), Reply::Raised);
     assert_eq!(
         call(&path, &perform(2, "a", later)).await.unwrap(),
@@ -97,6 +99,8 @@ async fn fences_and_performs_for_the_agents_user() {
         call(&path, &perform(2, "b", later)).await.unwrap(),
         Reply::Fenced { at: 3 }
     );
+    // Another tenant's workload of the same name has epochs of its own.
+    assert_eq!(call(&path, &fence_of("u", 1)).await.unwrap(), Reply::Raised);
     assert_eq!(*fake.acted.lock().unwrap(), ["a"]);
 }
 

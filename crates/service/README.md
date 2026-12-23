@@ -10,6 +10,11 @@ connections from the agent's user, refuses a call past its deadline without
 starting it, and hands the rest to a [`Target`] that keeps the highest epoch
 per fence domain and checks it in one step with the action.
 
+Keep those epochs with what is acted on, not in the service. Every node runs
+its own service, and a new holder fences the one on its own node, so a
+holder that was frozen elsewhere is refused only if both services share the
+epochs.
+
 ```rust,ignore
 use felixd_service::{serve, Target};
 
