@@ -48,6 +48,32 @@ impl Metrics {
         );
         family(
             &mut out,
+            "felixd_worker_restarts_total",
+            "counter",
+            "Worker processes lost and replaced, by reason: crash (it ended), hang (a call missed its deadline) or protocol (an answer broke the protocol).",
+        );
+        for ((_, reason), count) in super::LOSSES.iter().zip(&self.worker_losses) {
+            let _ = writeln!(
+                out,
+                "felixd_worker_restarts_total{{reason=\"{reason}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        family(
+            &mut out,
+            "felixd_worker_bytes_total",
+            "counter",
+            "Bytes of frames between this node and its workers, by direction: sent or received.",
+        );
+        for (direction, count) in ["sent", "received"].iter().zip(&self.worker_bytes) {
+            let _ = writeln!(
+                out,
+                "felixd_worker_bytes_total{{direction=\"{direction}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        family(
+            &mut out,
             "felixd_node_degraded",
             "gauge",
             "1 while this node can't reach Felix: a call failed and none was answered for two thirds of the lease TTL.",

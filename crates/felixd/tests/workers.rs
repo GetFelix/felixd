@@ -28,6 +28,12 @@ fn free_addr() -> String {
 }
 
 async fn workers(addr: &str) -> Option<f64> {
+    metric(addr, "felixd_workers").await
+}
+
+/// The value of the metric line that starts `name ` on the node serving
+/// metrics at `addr`.
+async fn metric(addr: &str, name: &str) -> Option<f64> {
     let url = format!("http://{addr}/metrics");
     let body = tokio::task::spawn_blocking(move || {
         ureq::get(&url)
@@ -40,7 +46,10 @@ async fn workers(addr: &str) -> Option<f64> {
     .await
     .unwrap()?;
     body.lines()
-        .find(|l| l.starts_with("felixd_workers "))
+        .find(|l| {
+            l.strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
         .and_then(|l| l.rsplit(' ').next())
         .and_then(|v| v.parse().ok())
 }
@@ -159,9 +168,19 @@ async fn a_worker_killed_mid_step_is_replaced_and_the_holder_resumes() {
     t.publish_all(INPUT, (0..5).map(count)).await;
     t.publish_all(SECOND_IN, (0..2).map(count)).await;
     let step = t.read_all(INPUT).await[2].0;
-    let _node = worker_node(&t, "crashing", &format!("worker-crash-at={step}"), &[]);
+    let addr = free_addr();
+    let _node = worker_node(
+        &t,
+        "crashing",
+        &format!("worker-crash-at={step}"),
+        &["--metrics-bind", &addr],
+    );
     assert_uninterrupted(&t, &module, 5).await;
     assert_eq!(claims(&t).await, 1);
+    let restarts = "felixd_worker_restarts_total{reason=\"crash\"}";
+    assert_eq!(metric(&addr, restarts).await, Some(1.0));
+    let sent = "felixd_worker_bytes_total{direction=\"sent\"}";
+    assert!(metric(&addr, sent).await.is_some_and(|b| b > 0.0));
     assert_eq!(t.recorded_failure().await, None);
     t.publish_all(SECOND_IN, (2..5).map(count)).await;
     second_reaches(&t, 5).await;
