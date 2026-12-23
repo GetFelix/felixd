@@ -27,6 +27,7 @@ use felixd_agent::submit::{
 };
 use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
+use felixd_core::node::Claims;
 use felixd_core::placement::{self, FirstClaimWins};
 use felixd_core::spec::{
     Effects, Group, RestartIntensity, WorkloadSpec, WorkloadState, validate_group,
@@ -138,6 +139,15 @@ enum Command {
         /// The node adds its instruction set as `arch` itself.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
         labels: Vec<(String, String)>,
+        /// Which workloads this node claims: `all` it has room for, or
+        /// `system`, only admission and the scheduler, as on a machine kept
+        /// for the control plane. The node applies it itself, whatever an
+        /// assignment says, and the scheduler gives it no user workload.
+        /// Upgrade the scheduler module along with the agents: an older one
+        /// still assigns user workloads here, and they wait for
+        /// `--assignment-bound-ms` before another node claims them (#395).
+        #[arg(long, env = "FELIXD_CLAIMS", value_name = "all|system", default_value = "all")]
+        claims: Claims,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -661,6 +671,7 @@ async fn felixd() -> Result<()> {
             admission_token_file,
             refresh_token_file,
             labels,
+            claims,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -704,6 +715,7 @@ async fn felixd() -> Result<()> {
                 degraded_backoff: Duration::from_millis(degraded_backoff_ms),
                 admission_token,
                 labels: labels.into_iter().collect(),
+                claims,
             };
             let ran = match connection.settings() {
                 Ok(settings) => felixd_agent::agent::run(&settings, config, shutdown).await,

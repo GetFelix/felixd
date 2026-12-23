@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn node_info_round_trips() {
     let info = NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -54,6 +55,7 @@ fn node_info_round_trips() {
 #[test]
 fn only_an_acknowledgement_of_this_mark_counts() {
     let info = |draining| NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -106,6 +108,7 @@ fn a_drain_mark_round_trips_and_refuses_another_format() {
 #[test]
 fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
     let info = NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -149,6 +152,7 @@ fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
 fn a_node_takes_a_pinned_workload_only_of_its_abi() {
     let none = BTreeSet::new();
     let info = NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -186,6 +190,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     let now = "felixd:time/now@0.1.0".to_owned();
     let fetch = "felixd:http/fetch@0.1.0".to_owned();
     let info = NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -225,6 +230,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
 fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
     let at = |reads| {
         NodeInfo {
+            claims: Default::default(),
             machine: None,
             resources: Default::default(),
             labels: Default::default(),
@@ -280,6 +286,7 @@ fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
 fn needs<'a>(abi: Option<&'a str>, bound: &'a BTreeSet<String>) -> Needs<'a> {
     static NONE: Labels = Labels::new();
     Needs {
+        id: "w",
         abi,
         upgrades: &[],
         bound,
@@ -292,6 +299,7 @@ fn a_node_takes_a_workload_only_if_it_has_every_label_its_spec_lists() {
     let none = BTreeSet::new();
     let zone_a: Labels = [("zone".to_owned(), "a".to_owned())].into();
     let info = NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: crate::labels::of_node(&zone_a),
@@ -309,6 +317,7 @@ fn a_node_takes_a_workload_only_if_it_has_every_label_its_spec_lists() {
     assert!(String::from_utf8_lossy(&bytes).contains(r#""zone":"a""#));
     assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
     let on = |on: &'static Labels| Needs {
+        id: "w",
         abi: None,
         upgrades: &[],
         bound: &none,
@@ -340,6 +349,7 @@ fn a_machine_is_named_by_a_hash_of_its_boot_id_and_shared_ones_are_found() {
     assert_ne!(a, machine_id("another-boot"));
 
     let info = |machine: Option<&str>| NodeInfo {
+        claims: Default::default(),
         machine: machine.map(str::to_owned),
         version: "0.1.0".into(),
         max_workloads: 4,
@@ -370,6 +380,7 @@ fn a_machine_is_named_by_a_hash_of_its_boot_id_and_shared_ones_are_found() {
 fn an_entry_from_before_machines_reads_as_saying_none() {
     let mut value: serde_json::Value = serde_json::from_slice(
         &NodeInfo {
+            claims: Default::default(),
             machine: Some("m".into()),
             version: "0.1.0".into(),
             max_workloads: 4,
@@ -395,6 +406,7 @@ fn an_entry_from_before_machines_reads_as_saying_none() {
 fn a_node_takes_a_workload_that_switches_to_its_abi() {
     let none = BTreeSet::new();
     let info = |abi: Option<&str>| NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -416,6 +428,7 @@ fn a_node_takes_a_workload_that_switches_to_its_abi() {
         from_start: false,
     }];
     let switching = Needs {
+        id: "w",
         abi: Some("A"),
         upgrades: &upgrades,
         bound: &none,
@@ -425,4 +438,38 @@ fn a_node_takes_a_workload_that_switches_to_its_abi() {
     assert!(info(Some("B")).takes(switching));
     assert!(!info(Some("C")).takes(switching));
     assert!(!info(None).takes(switching));
+}
+
+#[test]
+fn a_node_that_claims_system_workloads_takes_no_user_workload() {
+    let none = BTreeSet::new();
+    let info = NodeInfo {
+        claims: Claims::System,
+        machine: None,
+        resources: Default::default(),
+        labels: Labels::new(),
+        version: "0.0.0".into(),
+        max_workloads: 4,
+        held: 0,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        abi: None,
+        serves: BTreeSet::new(),
+        reads: READS,
+    };
+    let bytes = info.encode();
+    assert!(String::from_utf8_lossy(&bytes).contains(r#""claims":"system""#));
+    assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
+    let id = |id| Needs { id, ..needs(None, &none) };
+    assert!(info.takes(id(names::ADMISSION)));
+    assert!(info.takes(id(names::SCHEDULER)));
+    assert!(!info.takes(id("w")));
+    // One that claims all says nothing, as a build before it.
+    let all = NodeInfo {
+        claims: Claims::All,
+        ..info
+    };
+    assert!(!String::from_utf8_lossy(&all.encode()).contains("claims"));
+    assert!(all.takes(id("w")));
 }

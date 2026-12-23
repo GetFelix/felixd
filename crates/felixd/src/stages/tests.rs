@@ -43,6 +43,7 @@ fn node(id: &str, machine: Option<&str>) -> Node {
         id: id.into(),
         up: true,
         info: Some(NodeInfo {
+            claims: Default::default(),
             machine: machine.map(Into::into),
             resources: Default::default(),
             labels: Default::default(),

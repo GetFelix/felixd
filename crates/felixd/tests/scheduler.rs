@@ -156,6 +156,7 @@ async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
 /// a test, and its id sorts before every test node's, so it is picked first.
 async fn fake_fact(t: &TestFelix, node: &str) {
     let fact = NodeFact {
+        claims: Default::default(),
         resources: Default::default(),
         leaves: BTreeSet::new(),
         drained: Default::default(),
@@ -192,6 +193,7 @@ impl Drop for FakeEntry {
 
 async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
     let info = NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -1286,6 +1288,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     .await;
     // Past the forget window, with the stale node's facts landing all along.
     let stale = NodeFact {
+        claims: Default::default(),
         resources: Default::default(),
         leaves: BTreeSet::new(),
         drained: Default::default(),
@@ -1321,6 +1324,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     // output. A relist answer to a fact appended after the stop's facts
     // says it has stepped all of them.
     let marker = NodeFact {
+        claims: Default::default(),
         relist: 1,
         ..stale.clone()
     };
@@ -1430,4 +1434,118 @@ async fn a_node_drained_to_come_back_gets_its_workloads_back() {
     assert!(ok, "felixd check found problems:\n{report}");
     let (ok, diffed) = t.replay(&["--id", names::SCHEDULER, "--diff"]);
     assert!(ok, "felixd replay --diff: {diffed}");
+}
+
+/// Installs admission with `felixd init`, as an operator does first.
+fn init_admission(t: &TestFelix) {
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("admission.wasm");
+    std::fs::write(&path, felixd_testkit::workload("admission")).unwrap();
+    let replicas = replication_factor().to_string();
+    let status = t
+        .felixd(&["init", "--replication-factor", &replicas])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "felixd init failed");
+}
+
+/// What `felixd ps` prints.
+fn ps_printed(t: &TestFelix) -> String {
+    let out = t
+        .felixd(&["ps"])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Every workload `node`'s facts on `sys.facts` say it held.
+async fn ever_held_by(t: &TestFelix, node: &str) -> BTreeSet<String> {
+    t.read_readable(names::FACTS)
+        .await
+        .iter()
+        .filter_map(|(_, r)| NodeFact::decode(r).ok())
+        .filter(|f| f.node == node)
+        .flat_map(|f| f.holding)
+        .collect()
+}
+
+/// A node started with `--claims system` holds admission and the scheduler,
+/// and never a user workload: not while the scheduler runs, not once it is
+/// stopped, and not when every other node is gone. A user workload with no
+/// other node stays unplaced, and `ps` says why (#395).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_claims_system_workloads_holds_them_and_never_a_user_workload() {
+    let Some(t) = test_felix().await else { return };
+    let bound = Duration::from_secs(5);
+    let _core = start_with(&t, "core", bound, "", &["--claims", "system"]);
+    init_admission(&t);
+    scheduler_on(&t, &["core"]).await;
+    for id in names::SYSTEM {
+        let held = eventually(&format!("{id} to be held"), SOON, || holder(&t, id)).await;
+        assert_eq!(held, "core", "{id}");
+    }
+
+    // With no other node, a user workload is assigned nowhere and waits.
+    assert!(run_counter(&t, "u-1").await.success());
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, "u-1").await, None);
+    assert!(!assigned(&t).await.contains_key("u-1"));
+    let printed = ps_printed(&t);
+    assert!(printed.contains("\ncore (system) "), "{printed}");
+    assert!(
+        printed.contains(
+            "u-1: a user workload, and every node that is up claims system workloads only\n"
+        ),
+        "{printed}"
+    );
+
+    // A node that claims all comes up and is given it.
+    let mut other = start(&t, "other", bound);
+    assert_eq!(held_by_assignee(&t, "u-1").await, "other");
+    let (ok, diffed) = t.replay(&["--id", names::SCHEDULER, "--diff"]);
+    assert!(ok, "felixd replay --diff: {diffed}");
+
+    // With the scheduler stopped, first claim wins, and core still passes.
+    // Admission runs, so the stop goes through it.
+    let mut stopped = t.spec_of(names::SCHEDULER).await;
+    stopped.state = WorkloadState::Stopped;
+    stopped.record = None;
+    let submitted = felixd_agent::admission::request(
+        &t.felix,
+        names::SCHEDULER,
+        felixd_testkit::workload("scheduler"),
+        stopped,
+        replication_factor(),
+        SOON,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(submitted, felixd_agent::admission::Submitted::Accepted { .. }),
+        "{submitted}"
+    );
+    eventually("the scheduler to stop", SOON, || async {
+        holder(&t, names::SCHEDULER).await.is_none().then_some(())
+    })
+    .await;
+    assert!(run_counter(&t, "u-2").await.success());
+    let owner = eventually("u-2 to be claimed", SOON, || holder(&t, "u-2")).await;
+    assert_eq!(owner, "other");
+
+    // The other node goes: what it held waits, and core claims none of it.
+    other.kill();
+    tokio::time::sleep(LEASE_TTL * 4).await;
+    for id in ["u-1", "u-2"] {
+        assert_eq!(holder(&t, id).await, None, "{id}");
+    }
+    assert_eq!(holder(&t, names::ADMISSION).await.as_deref(), Some("core"));
+    let held = ever_held_by(&t, "core").await;
+    assert!(
+        held.iter().all(|id| names::is_system(id)),
+        "core held {held:?}"
+    );
 }
