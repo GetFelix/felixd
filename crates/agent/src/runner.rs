@@ -1809,8 +1809,9 @@ impl Steps<'_> {
     /// manifest, which is what makes them a snapshot, with `rendering` right
     /// after it in the same write when it fits there. Chunks are taken from
     /// `chunks` one at a time and written in batches as they fill, so this
-    /// holds at most one write's worth of the snapshot, however many chunks
-    /// it has. Returns the manifest and the bytes the chunks held.
+    /// holds about two writes' worth of the snapshot and a chunk at most,
+    /// however many chunks it has: each attempt at a write takes a copy of
+    /// its batch. Returns the manifest and the bytes the chunks held.
     ///
     /// Each write is a `publish_if` at the snapshot stream's tail, so a
     /// stale owner cannot write after a later owner's records. Records found
@@ -1841,6 +1842,7 @@ impl Steps<'_> {
                 written_at.extend(at..at + batch.len() as u64);
                 batch.clear();
                 bytes = 0;
+                faults::after_snapshot_batch();
             }
             bytes += record.len();
             batch.push(record);
@@ -1863,6 +1865,7 @@ impl Steps<'_> {
                 written_at.extend(at..at + batch.len() as u64);
                 batch.clear();
                 bytes = 0;
+                faults::after_snapshot_batch();
                 continue;
             }
             let chunks_written = batch.len() as u64;
