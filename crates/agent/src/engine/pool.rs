@@ -51,6 +51,11 @@ const FIRST_RESTART: Duration = Duration::from_millis(100);
 /// long before it was lost starts the waits over.
 const LAST_RESTART: Duration = Duration::from_secs(10);
 
+/// How long a pool keeps the slot of a key whose worker failed and that
+/// nothing holds, so a key that comes back soon still waits before its next
+/// worker. After this a key that moved away from the node leaves nothing.
+const KEEP_FAILED: Duration = LAST_RESTART.saturating_mul(3);
+
 /// How long to wait before replacing the `losses`th worker lost in a row.
 fn restart_wait(losses: u32) -> Duration {
     FIRST_RESTART
@@ -191,8 +196,9 @@ impl Pool {
     }
 }
 
-/// Whether `slot`'s worker is still held somewhere, or failed, so the wait
-/// before the next one is kept. A slot being started counts as live.
+/// Whether `slot`'s worker is still held somewhere, or failed less than
+/// [`KEEP_FAILED`] ago, so the wait before the next one is kept. A slot
+/// being started counts as live.
 fn live(slot: &Slot) -> bool {
     match slot.worker.try_lock() {
         Ok(started) => {
@@ -203,7 +209,7 @@ fn live(slot: &Slot) -> bool {
                 || started
                     .last
                     .as_ref()
-                    .is_some_and(|last| last.failed_after().is_some())
+                    .is_some_and(|last| last.failed_within(KEEP_FAILED))
         }
         Err(_) => true,
     }

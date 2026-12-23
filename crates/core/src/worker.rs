@@ -364,6 +364,23 @@ impl Call {
             Call::Drop { .. } => Kind::Drop,
         }
     }
+
+    /// The instance the call is on, if it is on one. Calls on one instance
+    /// run in the order they were sent.
+    pub fn instance(&self) -> Option<u64> {
+        match self {
+            Call::Instantiate { instance, .. }
+            | Call::RunUnder { instance, .. }
+            | Call::Restore { instance, .. }
+            | Call::SetOutstanding { instance, .. }
+            | Call::Step { instance, .. }
+            | Call::Snapshot { instance }
+            | Call::NextChunk { instance }
+            | Call::Inspect { instance }
+            | Call::Drop { instance } => Some(*instance),
+            Call::Hello { .. } | Call::Compile { .. } | Call::RestoreChunk(_) => None,
+        }
+    }
 }
 
 /// A step's answer.
