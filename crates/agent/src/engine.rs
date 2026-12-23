@@ -216,22 +216,28 @@ impl Engine {
             (Backend::Pool(_), Compiled::Worker { worker, module, .. }) => {
                 let id = worker.instance_id();
                 let answer = worker
-                    .call(Call::Instantiate {
+                    .sent_call(Call::Instantiate {
                         instance: id,
                         module: module.clone(),
                         under: under.clone(),
                     })
                     .await?;
+                // The worker has the call: if this is dropped before the
+                // answer, the instance it may make is dropped there too.
+                let remote = Remote {
+                    worker: worker.clone(),
+                    id,
+                    under,
+                    outstanding: 0,
+                    step_fuel: 0,
+                };
+                let answer = worker.answer(answer).await?;
                 Ok(match answer {
                     Answer::Instantiated => Ok(Instance {
-                        inner: Inner::Worker(Remote {
-                            worker: worker.clone(),
-                            id,
-                            under,
-                            outstanding: 0,
-                            step_fuel: 0,
-                        }),
+                        inner: Inner::Worker(remote),
                     }),
+                    // Nothing was made; the drop `remote` sends finds no
+                    // instance and changes nothing.
                     Answer::NotLoaded(error) => Err(error),
                     other => {
                         return Err(

@@ -177,14 +177,8 @@ fn a_worker_steps_snapshots_and_restores_as_the_runtime_does() {
     assert_eq!(first, second);
     assert_eq!(first, Answer::Inspected(local.inspect().unwrap()));
     assert_eq!(driver.call(Call::Drop { instance: 1 }), Answer::Done);
-    // A call on an instance the worker no longer has fails as the host's.
-    assert!(matches!(
-        driver.call(Call::Inspect { instance: 1 }),
-        Answer::Failed(WorkloadError::Failed(Failure {
-            kind: FailureKind::Host,
-            ..
-        }))
-    ));
+    // A drop of an instance it no longer has changes nothing.
+    assert_eq!(driver.call(Call::Drop { instance: 1 }), Answer::Done);
     driver.close().unwrap();
 }
 
@@ -244,4 +238,18 @@ fn a_worker_ends_at_the_end_of_its_channel_or_a_frame_out_of_order() {
     let mut driver = Driver::start();
     driver.send(9, &Call::RestoreChunk(vec![1]));
     assert!(driver.close().is_err());
+}
+
+/// A call on an instance the agent never made breaks the protocol. Left
+/// unanswered it would wait for good, so the worker ends the channel, which
+/// the agent counts as losing every call there.
+#[test]
+fn a_call_on_an_unknown_instance_ends_the_channel() {
+    let mut driver = Driver::start();
+    driver.send(7, &Call::Inspect { instance: 9 });
+    let mut head = [0; HEADER_BYTES];
+    let read = driver.channel.read_exact(&mut head);
+    assert!(read.is_err(), "the worker answered {head:?}");
+    // The worker stops serving once the channel is gone.
+    driver.serving.take().unwrap().join().unwrap().unwrap();
 }
