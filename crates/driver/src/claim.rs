@@ -602,5 +602,23 @@ impl<S: Store> Claimer<S> {
     }
 }
 
+/// A held claim with a token, for other modules' tests.
+#[cfg(test)]
+pub(crate) fn held_for_tests(key: &str, epoch: u64, token: bool) -> Claim {
+    Claim {
+        key: key.to_owned(),
+        epoch,
+        version: 1,
+        token: token.then(|| {
+            Minted::new(LeaseToken {
+                token: "test".to_owned(),
+                expires_at: u64::MAX,
+            })
+        }),
+        renewed: Instant::now(),
+        unconfirmed: None,
+    }
+}
+
 #[cfg(test)]
 mod tests;

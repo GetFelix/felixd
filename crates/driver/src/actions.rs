@@ -6,14 +6,17 @@
 //! step's idempotency key, [`ActionKey`], ends with that offset, so a retry
 //! of an open intent reuses its key and a new attempt gets a new one.
 //!
-//! Every append is a `publish_if` at the tail this log last wrote, and a
-//! driver that opens the log first appends a [`Record::Claim`] with its host
-//! claim's epoch. So once another driver has opened it, a driver that lost
-//! the host claim without knowing cannot append: its next write is refused,
-//! and [`ActionLog`] says it was fenced. A [`Record::Checkpoint`] says every
-//! intent before an offset has its outcome, so opening reads from the last
-//! one, not the start.
+//! A driver opens the log under its host claim ([`ActionLog::open`]): it
+//! refuses a log that a later claim on the host has opened, then appends a
+//! [`Record::Claim`] with its claim's epoch. Every later append is a
+//! `publish_if` at the tail this log last wrote, through a client that
+//! presents the host claim's lease token ([`Felix::under`]). So once a later
+//! claim has opened the log, a driver that lost its claim without knowing
+//! cannot append: its write is refused, and [`ActionLog`] says it was
+//! [`Fenced`]. A [`Record::Checkpoint`] says every intent before an offset
+//! has its outcome, so opening reads from the last one, not the start.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -21,19 +24,28 @@ use anyhow::{Context, Result, bail};
 use felix_client::{Client, ConditionalWrite, CursorErrorReason, SubscribeCursorError};
 use serde::{Deserialize, Serialize};
 
+use crate::claim::Claim;
+
 /// The format of every record this build writes and reads.
 pub const FORMAT: u32 = 1;
 
 /// The records one backward look reads while finding the last checkpoint.
 const LOOK_BACK: u64 = 256;
 
-/// How many times opening tries again when another append lands first.
-const OPEN_TRIES: u32 = 3;
+/// How many times opening, or an append, tries again past offsets that hold
+/// no record, such as a new shard leader's, before it gives up.
+const TRIES: u32 = 8;
 
 /// The action log of `plugin`'s driver on `host`. A plugin's name holds no
 /// `.`, so the host is everything before the last one.
 pub fn stream(host: &str, plugin: &str) -> String {
-    format!("drv.{host}.{plugin}.actions")
+    log_of(&format!("{host}.{plugin}"))
+}
+
+/// The action log of the host claim `key`, `<host>.<plugin>`: the stream its
+/// lease token's template names.
+pub fn log_of(key: &str) -> String {
+    format!("drv.{key}.actions")
 }
 
 /// One record of an action log, as JSON.
@@ -47,9 +59,13 @@ pub enum Record {
     },
     Intent(Intent),
     Outcome(Outcome),
-    /// Every intent before `next` has its outcome.
+    /// Every intent before `next` has its outcome. `epoch` and `owner` are
+    /// the host claim's that wrote it, so a reader that starts here still
+    /// knows the newest claim.
     Checkpoint {
         next: u64,
+        epoch: u64,
+        owner: String,
     },
 }
 
@@ -150,7 +166,8 @@ pub trait Log: Send + Sync {
     /// The offset the next record lands at.
     fn tail(&self) -> impl Future<Output = Result<u64>> + Send;
     /// The records at `from..end`, with their offsets. Offsets that hold no
-    /// record are left out.
+    /// record are left out. A `from` below what retention kept fails with
+    /// [`Trimmed`].
     fn read(&self, from: u64, end: u64)
     -> impl Future<Output = Result<Vec<(u64, Vec<u8>)>>> + Send;
     /// Appends `payload` if the stream's tail is `expected`.
@@ -161,14 +178,57 @@ pub trait Log: Send + Sync {
     ) -> impl Future<Output = Result<ConditionalWrite>> + Send;
 }
 
-/// A [`Log`] on a Felix stream. Appends authenticate as `client` does, so a
-/// driver gives it a client that presents its host claim's lease token.
+/// Retention removed the log below `oldest`.
+#[derive(Debug)]
+pub struct Trimmed {
+    pub oldest: u64,
+}
+
+impl std::fmt::Display for Trimmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the action log holds nothing below {}", self.oldest)
+    }
+}
+
+impl std::error::Error for Trimmed {}
+
+/// A [`Log`] on a Felix stream. Appends authenticate as `client` does.
 #[derive(Clone)]
 pub struct Felix {
     pub client: Arc<Client>,
     pub tenant: String,
     pub namespace: String,
     pub stream: String,
+}
+
+impl Felix {
+    /// The action log of host claim `host`, written through a client that
+    /// presents the claim's lease token, never the driver's own grants. A
+    /// claim with no token, as from [`crate::claim::Tokens::Optional`], is
+    /// refused.
+    pub async fn under(
+        client: &Client,
+        tenant: &str,
+        namespace: &str,
+        host: &Claim,
+    ) -> Result<Felix> {
+        let Some(token) = &host.token else {
+            bail!(
+                "host claim {} has no lease token; claim hosts with Tokens::Required",
+                host.key
+            );
+        };
+        let client = client
+            .with_identity(tenant, token.clone())
+            .await
+            .context("open streams with the host claim's lease token")?;
+        Ok(Felix {
+            client: Arc::new(client),
+            tenant: tenant.to_owned(),
+            namespace: namespace.to_owned(),
+            stream: log_of(&host.key),
+        })
+    }
 }
 
 impl Log for Felix {
@@ -215,7 +275,19 @@ impl Log for Felix {
                     Some(end),
                     0,
                 )
-                .await?;
+                .await;
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => match error.downcast_ref::<SubscribeCursorError>() {
+                    Some(refused) if matches!(refused.reason, CursorErrorReason::TooOld) => {
+                        return Err(Trimmed {
+                            oldest: refused.available,
+                        }
+                        .into());
+                    }
+                    _ => return Err(error),
+                },
+            };
             if page.next_offset <= next {
                 bail!("reading {} from {next} did not move on", self.stream);
             }
@@ -262,35 +334,84 @@ impl std::fmt::Display for Fenced {
 
 impl std::error::Error for Fenced {}
 
-/// An action log this driver opened, and the intents it found open.
+/// The log was opened under a later host claim than the one asked with: a
+/// claim with a higher epoch, or the same epoch held by another owner.
+#[derive(Debug)]
+pub struct Superseded {
+    /// The newest epoch on the log. A holder whose own claim is current but
+    /// below it lost the epochs cache: raise it past this, then claim again.
+    pub epoch: u64,
+    pub owner: String,
+}
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the action log was opened under host claim epoch {} by {}",
+            self.epoch, self.owner
+        )
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+/// An action log this driver opened.
 pub struct ActionLog<L> {
     log: L,
-    /// Where this driver's next record lands.
+    /// The host claim's epoch and owner, written into checkpoints.
+    epoch: u64,
+    owner: String,
+    /// Where this driver's next record lands, as far as it knows.
     tail: u64,
+    /// Intents with no outcome yet, by offset.
+    open: BTreeMap<u64, Intent>,
+    /// A record whose append was sent and not answered: it may have landed.
+    unsure: Option<Vec<u8>>,
 }
 
 impl<L: Log> ActionLog<L> {
-    /// Opens the log under a host claim with `epoch`, held by `owner`: reads
-    /// it from the last checkpoint, appends a claim record, and returns the
-    /// intents with no outcome, oldest first, each with its offset. The
-    /// driver probes each target by the intent's key and appends what it
-    /// finds before it acts on anything new.
-    pub async fn open(log: L, epoch: u64, owner: &str) -> Result<(Self, Vec<(u64, Intent)>)> {
+    /// Opens the log under host claim `host`, held by `owner`: reads it from
+    /// the last checkpoint, refuses it if a later claim opened it
+    /// ([`Superseded`]), appends a claim record, and returns the intents
+    /// with no outcome, oldest first, with their offsets. The driver probes
+    /// each target by the intent's key and appends what it finds before it
+    /// acts on anything new.
+    pub async fn open(log: L, host: &Claim, owner: &str) -> Result<(Self, Vec<(u64, Intent)>)> {
+        anyhow::ensure!(
+            host.token.is_some(),
+            "host claim {} has no lease token; claim hosts with Tokens::Required",
+            host.key
+        );
         let claim = Record::Claim {
-            epoch,
+            epoch: host.epoch,
             owner: owner.to_owned(),
         }
         .encode();
-        for _ in 0..OPEN_TRIES {
+        for _ in 0..TRIES {
             let tail = log.tail().await?;
-            let from = last_checkpoint(&log, tail).await?;
-            let open = open_intents(&log.read(from, tail).await?);
+            let (from, checkpointed) = last_checkpoint(&log, tail).await?;
+            let read = Read::of(&log.read(from, tail).await?, checkpointed)?;
+            if let Some((epoch, by)) = &read.newest
+                && (*epoch > host.epoch || (*epoch == host.epoch && by != owner))
+            {
+                return Err(Superseded {
+                    epoch: *epoch,
+                    owner: by.clone(),
+                }
+                .into());
+            }
             match log.append_if(claim.clone(), tail).await? {
                 ConditionalWrite::Written { offset } => {
+                    let open = read.open.clone().into_iter().collect();
                     return Ok((
                         ActionLog {
                             log,
+                            epoch: host.epoch,
+                            owner: owner.to_owned(),
                             tail: offset + 1,
+                            open: read.open,
+                            unsure: None,
                         },
                         open,
                     ));
@@ -302,77 +423,180 @@ impl<L: Log> ActionLog<L> {
         bail!("the action log kept moving while it was being opened")
     }
 
-    /// Appends `intent` and returns its offset, which ends its key.
+    /// Appends `intent` and returns its offset, which ends its key. After an
+    /// error, the same intent again returns the offset where the first one
+    /// landed, if it did.
     pub async fn intent(&mut self, intent: Intent) -> Result<u64> {
-        self.append(Record::Intent(intent)).await
+        let at = self.append(Record::Intent(intent.clone())).await?;
+        self.open.insert(at, intent);
+        Ok(at)
     }
 
     /// Appends the outcome of the intent at `intent`.
     pub async fn outcome(&mut self, intent: u64, result: Verdict, detail: &str) -> Result<u64> {
-        self.append(Record::Outcome(Outcome {
-            intent,
-            result,
-            detail: detail.to_owned(),
-        }))
+        let at = self
+            .append(Record::Outcome(Outcome {
+                intent,
+                result,
+                detail: detail.to_owned(),
+            }))
+            .await?;
+        self.open.remove(&intent);
+        Ok(at)
+    }
+
+    /// Records that every intent before the oldest still open, or before the
+    /// tail when none is, has its outcome, so the next open reads from there.
+    pub async fn checkpoint(&mut self) -> Result<u64> {
+        self.settle().await?;
+        let next = self.open.keys().next().copied().unwrap_or(self.tail);
+        self.append(Record::Checkpoint {
+            next,
+            epoch: self.epoch,
+            owner: self.owner.clone(),
+        })
         .await
     }
 
-    /// Records that every intent before `next` has its outcome, so the next
-    /// open reads from there.
-    pub async fn checkpoint(&mut self, next: u64) -> Result<u64> {
-        self.append(Record::Checkpoint { next }).await
+    /// The intents with no outcome yet, oldest first.
+    pub fn open_intents(&self) -> impl Iterator<Item = (u64, &Intent)> {
+        self.open.iter().map(|(at, intent)| (*at, intent))
     }
 
-    /// Where the next record lands.
+    /// Where the next record lands, as far as this log knows.
     pub fn tail(&self) -> u64 {
         self.tail
     }
 
     async fn append(&mut self, record: Record) -> Result<u64> {
-        match self.log.append_if(record.encode(), self.tail).await? {
-            ConditionalWrite::Written { offset } => {
-                self.tail = offset + 1;
-                Ok(offset)
-            }
-            ConditionalWrite::Refused { tail } => Err(Fenced { tail }.into()),
+        let bytes = record.encode();
+        // The same record again after an error is already there if it
+        // landed.
+        if let Some((at, landed)) = self.settle().await?
+            && landed == bytes
+        {
+            return Ok(at);
         }
+        for _ in 0..TRIES {
+            self.unsure = Some(bytes.clone());
+            match self.log.append_if(bytes.clone(), self.tail).await? {
+                ConditionalWrite::Written { offset } => {
+                    self.unsure = None;
+                    self.tail = offset + 1;
+                    return Ok(offset);
+                }
+                // Ours, if the answer to an earlier send was lost, or
+                // offsets that hold no record, such as a new leader's: settle
+                // moves past both. Anything else is another driver's.
+                ConditionalWrite::Refused { .. } => {
+                    if let Some((at, _)) = self.settle().await? {
+                        return Ok(at);
+                    }
+                }
+            }
+        }
+        bail!("the action log's tail kept moving with no record to show for it")
+    }
+
+    /// Reads what landed past `tail`. Moves on past offsets that hold no
+    /// record, and past this log's own unanswered record, which it returns
+    /// with its offset, adding it to the open intents if it is one. Fails
+    /// with [`Fenced`] on any other record, since another driver writes a
+    /// claim first.
+    async fn settle(&mut self) -> Result<Option<(u64, Vec<u8>)>> {
+        let now = self.log.tail().await?;
+        if now <= self.tail {
+            return Ok(None);
+        }
+        let landed = self.log.read(self.tail, now).await?;
+        let mut ours = None;
+        for (at, bytes) in landed {
+            if ours.is_none() && self.unsure.as_deref() == Some(bytes.as_slice()) {
+                if let Ok(Record::Intent(intent)) = Record::decode(&bytes) {
+                    self.open.insert(at, intent);
+                }
+                ours = Some((at, bytes));
+            } else {
+                return Err(Fenced { tail: now }.into());
+            }
+        }
+        self.unsure = None;
+        self.tail = now;
+        Ok(ours)
     }
 }
 
-/// Where the last checkpoint before `tail` says to read from, or 0 when
+/// What opening found between the last checkpoint and the tail.
+struct Read {
+    /// The newest host claim epoch, and who holds it.
+    newest: Option<(u64, String)>,
+    open: BTreeMap<u64, Intent>,
+}
+
+impl Read {
+    /// Refuses a record it cannot read, naming its offset: it may be a newer
+    /// build's intent, whose step would be forgotten.
+    fn of(records: &[(u64, Vec<u8>)], checkpointed: Option<(u64, String)>) -> Result<Read> {
+        let mut newest = checkpointed;
+        let mut open = BTreeMap::new();
+        for (offset, bytes) in records {
+            let record = Record::decode(bytes)
+                .with_context(|| format!("the action log's record at {offset}"))?;
+            let mut newer = |epoch: u64, owner: String| {
+                if newest.as_ref().is_none_or(|(at, _)| epoch >= *at) {
+                    newest = Some((epoch, owner));
+                }
+            };
+            match record {
+                Record::Claim { epoch, owner } => newer(epoch, owner),
+                Record::Checkpoint { epoch, owner, .. } => newer(epoch, owner),
+                Record::Intent(intent) => {
+                    open.insert(*offset, intent);
+                }
+                Record::Outcome(outcome) => {
+                    open.remove(&outcome.intent);
+                }
+            }
+        }
+        Ok(Read { newest, open })
+    }
+}
+
+/// Where the last checkpoint before `tail` says to read from, with the
+/// epoch it was written under, or the start of what the log holds when
 /// there is none. Reads backward a page at a time.
-async fn last_checkpoint(log: &impl Log, tail: u64) -> Result<u64> {
+async fn last_checkpoint(log: &impl Log, tail: u64) -> Result<(u64, Option<(u64, String)>)> {
     let mut end = tail;
     while end > 0 {
         let from = end.saturating_sub(LOOK_BACK);
-        let page = log.read(from, end).await?;
-        let found = page
-            .iter()
-            .rev()
-            .find_map(|(_, bytes)| match Record::decode(bytes) {
-                Ok(Record::Checkpoint { next }) => Some(next),
-                _ => None,
-            });
-        if let Some(next) = found {
-            return Ok(next);
+        let page = match log.read(from, end).await {
+            Ok(page) => page,
+            Err(error) => match error.downcast_ref::<Trimmed>() {
+                // What is left below `end`, from the oldest record held.
+                Some(trimmed) if trimmed.oldest < end => {
+                    let oldest = trimmed.oldest;
+                    let page = log.read(oldest, end).await?;
+                    return Ok(find(&page).unwrap_or((oldest, None)));
+                }
+                Some(trimmed) => return Ok((trimmed.oldest.min(tail), None)),
+                None => return Err(error),
+            },
+        };
+        if let Some(found) = find(&page) {
+            return Ok(found);
         }
         end = from;
     }
-    Ok(0)
+    Ok((0, None))
 }
 
-/// The intents among `records` with no outcome after them.
-fn open_intents(records: &[(u64, Vec<u8>)]) -> Vec<(u64, Intent)> {
-    let mut open = Vec::new();
-    for (offset, bytes) in records {
-        match Record::decode(bytes) {
-            Ok(Record::Intent(intent)) => open.push((*offset, intent)),
-            Ok(Record::Outcome(outcome)) => open.retain(|(at, _)| *at != outcome.intent),
-            // A record this build cannot read answers no intent.
-            _ => {}
-        }
-    }
-    open
+fn find(page: &[(u64, Vec<u8>)]) -> Option<(u64, Option<(u64, String)>)> {
+    page.iter()
+        .rev()
+        .find_map(|(_, bytes)| match Record::decode(bytes) {
+            Ok(Record::Checkpoint { next, epoch, owner }) => Some((next, Some((epoch, owner)))),
+            _ => None,
+        })
 }
 
 #[cfg(test)]
