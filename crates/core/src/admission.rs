@@ -130,6 +130,11 @@ pub enum Reason {
     NoRequester,
     /// The policy lists who may ask, and the requester is not on it.
     NotPermitted,
+    /// The spec reads a workload stream, or with
+    /// [`Policy::listed_inputs_only`] any stream, the policy does not list
+    /// as shared. Code 12, as in later builds, whose codes 10 and 11 this
+    /// build does not have.
+    NotReader,
     /// A reason a newer build wrote. Readers of an older build see the
     /// rejection and not an error.
     #[serde(other)]
@@ -149,6 +154,7 @@ impl Reason {
             Reason::ModuleTooLarge => 7,
             Reason::NoRequester => 8,
             Reason::NotPermitted => 9,
+            Reason::NotReader => 12,
             Reason::Unknown => 0,
         }
     }
@@ -166,6 +172,7 @@ impl std::fmt::Display for Reason {
             Reason::ModuleTooLarge => "module_too_large",
             Reason::NoRequester => "no_requester",
             Reason::NotPermitted => "not_permitted",
+            Reason::NotReader => "not_reader",
             Reason::Unknown => "unknown",
         })
     }
@@ -211,6 +218,18 @@ pub struct Policy {
     /// means any requester the broker recorded; the intake stream's publish
     /// grant already limits who can publish at all.
     pub requesters: &'static [&'static str],
+    /// Streams a workload may read although they are another workload's
+    /// (`wl.<id>.*`), exactly as named in a spec. This build records no
+    /// owners, so it cannot tell whose a workload is: every workload stream
+    /// but the workload's own must be listed here to be read, a pipeline of
+    /// one requester's workloads included.
+    pub shared_inputs: &'static [&'static str],
+    /// Whether a stream that is no workload's must be in
+    /// [`Policy::shared_inputs`] too. Off by default, so a workload may read
+    /// any such stream in the namespace; on where requesters must not read
+    /// each other's streams, since the agent reads every input with the
+    /// node's grant on the whole namespace, not the requester's.
+    pub listed_inputs_only: bool,
 }
 
 impl Default for Policy {
@@ -223,6 +242,8 @@ impl Default for Policy {
             max_module_bytes: module::MAX_MODULE_BYTES,
             max_replication_factor: 7,
             requesters: &[],
+            shared_inputs: &[],
+            listed_inputs_only: false,
         }
     }
 }
@@ -358,7 +379,46 @@ fn check(
     if let Some(why) = module::size_problem(request.module_bytes, policy.max_module_bytes) {
         return Err((Reason::ModuleTooLarge, why));
     }
+    readable(policy, request)
+}
+
+/// Checks that workload `request.id` may read each of its inputs. The agent
+/// reads inputs with the node's grant on the whole namespace, and this build
+/// records no owners, so a workload stream (`wl.<id>.<kind>`) is readable
+/// only by the workload itself or when the policy lists it as shared, and
+/// any other stream unless the policy reads only listed streams. A stop
+/// reads nothing, so it is never refused here.
+fn readable(policy: &Policy, request: &Request) -> Result<(), (Reason, String)> {
+    if request.spec.state == WorkloadState::Stopped {
+        return Ok(());
+    }
+    for input in &request.spec.inputs {
+        if policy.shared_inputs.contains(&input.as_str()) {
+            continue;
+        }
+        let refused = match workload_of_stream(input) {
+            Some(id) => id != request.id,
+            None => policy.listed_inputs_only,
+        };
+        if refused {
+            return Err((
+                Reason::NotReader,
+                format!(
+                    "workload {} may not read {input}: the policy does not list it as shared",
+                    request.id
+                ),
+            ));
+        }
+    }
     Ok(())
+}
+
+/// The workload whose stream `stream` is taken to be, by its name: `id` in
+/// `wl.<id>.<kind>`. Ids have no dots, so the first one ends it. Any name
+/// under `wl.` counts, even one no workload writes.
+fn workload_of_stream(stream: &str) -> Option<&str> {
+    let rest = stream.strip_prefix("wl.")?;
+    Some(rest.split_once('.').map_or(rest, |(id, _kind)| id))
 }
 
 /// No admitted workload reads a system stream or one of admission's own.

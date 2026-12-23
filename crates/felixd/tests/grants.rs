@@ -512,3 +512,66 @@ async fn admission_is_refused_in_the_system_namespace() {
         assert!(forbidden(&error), "{stream}: {error:#}");
     }
 }
+
+/// Admission refuses a workload that would read another workload's output,
+/// which the node would otherwise read for it with its own grant on the
+/// namespace. This line records no owners, so the submitter's own is refused
+/// too unless the policy lists it as shared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workload_may_not_read_another_workloads_output() {
+    let Some((t, roles)) = roles().await else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = format!("r{nanos:x}");
+    let node = format!("node-{id}");
+    let child = t
+        .felixd(&["agent", "--node-id", &node])
+        .env("FELIX_AUTH_TOKEN_FILE", roles.token_file("node", false))
+        .env(
+            "FELIX_CONTROLPLANE_TOKEN_FILE",
+            roles.token_file("admission", true),
+        )
+        .env(
+            "FELIXD_ADMISSION_TOKEN_FILE",
+            roles.token_file("admission", false),
+        )
+        .spawn()
+        .unwrap();
+    let _agent = common::Agent::new(child, &node);
+
+    let module = felixd_testkit::workload("counter");
+    let upstream = names::output_stream(&format!("{id}-up"));
+    let reads = admission::running(
+        &id,
+        &felixd_core::module::hash(&module),
+        vec![upstream.clone()],
+    );
+    let submitter = Felix::connect(&roles.settings(&t, "submitter"))
+        .await
+        .unwrap();
+    match admission::request(
+        &submitter,
+        &id,
+        module,
+        reads,
+        replication_factor(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap()
+    {
+        admission::Submitted::Rejected { reason, detail, .. } => {
+            assert_eq!(
+                reason,
+                felixd_core::admission::Reason::NotReader,
+                "{detail}"
+            );
+            assert!(detail.contains(&upstream), "{detail}");
+        }
+        other => panic!("a workload may read another workload's output: {other}"),
+    }
+}

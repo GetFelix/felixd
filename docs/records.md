@@ -400,8 +400,11 @@ requesters were recorded, which read the same way:
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
-  `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request) and
-  `not_permitted` (9, the policy lists who may ask and the requester is not on it).
+  `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
+  `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
+  `not_reader` (12, the spec reads another workload's stream, or with `listed_inputs_only` any
+  stream, the policy does not list as shared). Codes 10 and 11 are later builds'. A reader of an
+  older build reads a reason it does not know as a rejection with code 0.
 
 Every request gets exactly one decision. A reader refuses another format.
 
