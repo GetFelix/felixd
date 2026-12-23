@@ -75,11 +75,16 @@ fn run_scheduler(t: &TestFelix, more: &[&str]) {
 
 /// Submits the counter as `id`, reading [`INPUT`].
 async fn run_counter(t: &TestFelix, id: &str) -> ExitStatus {
+    run_counter_with(t, id, &[]).await
+}
+
+/// As [`run_counter`], submitted with `more` arguments.
+async fn run_counter_with(t: &TestFelix, id: &str, more: &[&str]) -> ExitStatus {
     let kind = StreamKind {
         replication_factor: replication_factor(),
     };
     ensure_stream(&t.settings, INPUT, kind).await.unwrap();
-    t.run(id, &felixd_testkit::workload("counter"), INPUT, &[])
+    t.run(id, &felixd_testkit::workload("counter"), INPUT, more)
 }
 
 /// The node holding `id`'s lease once it has its epoch.
@@ -1556,4 +1561,76 @@ async fn a_node_that_claims_system_workloads_holds_them_and_never_a_user_workloa
         held.iter().all(|id| names::is_system(id)),
         "core held {held:?}"
     );
+}
+
+/// Two trust classes (ninelives#348): a node kept for tenant-a with
+/// `--claims labelled` holds that tenant's workloads, placed on its label,
+/// and nothing else, system workloads included; a node that claims all
+/// holds the rest. Moving the label moves the tenant: kept restarts for
+/// tenant-b, and tenant-a's workload goes to the node that now has its
+/// label.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_kept_for_one_tenant_holds_that_tenant_s_workloads_and_nothing_else() {
+    let Some(t) = test_felix().await else { return };
+    let bound = Duration::from_secs(5);
+    let kept_for = |tenant: &'static str| {
+        move |t: &TestFelix, node: &str| {
+            let label = format!("trust={tenant}");
+            start_with(
+                t,
+                node,
+                bound,
+                "",
+                &["--claims", "labelled", "--label", &label],
+            )
+        }
+    };
+    let mut kept = kept_for("tenant-a")(&t, "kept");
+    let _plain = start(&t, "plain", bound);
+    scheduler_on(&t, &["kept", "plain"]).await;
+    let held = eventually("the scheduler to be held", SOON, || {
+        holder(&t, names::SCHEDULER)
+    })
+    .await;
+    assert_eq!(held, "plain");
+
+    assert!(
+        run_counter_with(&t, "a-1", &["--on", "trust=tenant-a"])
+            .await
+            .success()
+    );
+    assert_eq!(held_by_assignee(&t, "a-1").await, "kept");
+    // kept holds one and plain the scheduler: a workload that lists no
+    // labels would go to the emptier node, but not to kept.
+    for id in ["u-1", "u-2"] {
+        assert!(run_counter(&t, id).await.success());
+        assert_eq!(held_by_assignee(&t, id).await, "plain", "{id}");
+    }
+    let printed = ps_printed(&t);
+    assert!(printed.contains("\nkept (labelled) "), "{printed}");
+
+    // kept restarts for tenant-b: a-1 waits for a node with tenant-a's
+    // label, and kept takes tenant-b's workload and none of the rest.
+    kept.kill();
+    let _kept = kept_for("tenant-b")(&t, "kept");
+    let _new = kept_for("tenant-a")(&t, "new");
+    eventually("a-1 to move to new", SOON, || async {
+        (holder(&t, "a-1").await.as_deref() == Some("new")).then_some(())
+    })
+    .await;
+    assert!(
+        run_counter_with(&t, "b-1", &["--on", "trust=tenant-b"])
+            .await
+            .success()
+    );
+    assert_eq!(held_by_assignee(&t, "b-1").await, "kept");
+    let (ok, diffed) = t.replay(&["--id", names::SCHEDULER, "--diff"]);
+    assert!(ok, "felixd replay --diff: {diffed}");
+    for (node, only) in [("kept", ["a-1", "b-1"].as_slice()), ("new", &["a-1"])] {
+        let held = ever_held_by(&t, node).await;
+        assert!(
+            held.iter().all(|id| only.contains(&id.as_str())),
+            "{node} held {held:?}"
+        );
+    }
 }

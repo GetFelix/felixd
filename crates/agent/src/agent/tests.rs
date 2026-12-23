@@ -81,6 +81,26 @@ fn a_stuck_bound_below_the_lease_ttl_is_refused() {
     );
 }
 
+#[test]
+fn a_node_that_claims_what_is_placed_on_its_labels_needs_a_label() {
+    let ttl = Duration::from_secs(10);
+    let mut labelled = AgentConfig {
+        claims: Claims::Labelled,
+        ..config(ttl, ttl)
+    };
+    let error = check(&labelled).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("--claims labelled needs at least one --label"),
+        "{error}"
+    );
+    labelled
+        .labels
+        .insert("trust".to_owned(), "tenant-a".to_owned());
+    assert!(check(&labelled).is_ok());
+}
+
 #[tokio::test]
 async fn a_read_that_hangs_does_not_hold_a_claim_permit() {
     let claims = Arc::new(Semaphore::new(1));

@@ -139,17 +139,19 @@ enum Command {
         /// The node adds its instruction set as `arch` itself.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
         labels: Vec<(String, String)>,
-        /// Which workloads this node claims: `all` it has room for, or
+        /// Which workloads this node claims: `all` it has room for;
         /// `system`, only admission and the scheduler, as on a machine kept
-        /// for the control plane. The node applies it itself, whatever an
-        /// assignment says, and the scheduler gives it no user workload.
-        /// Upgrade the scheduler module along with the agents: an older one
-        /// still assigns user workloads here, and they wait for
+        /// for the control plane; or `labelled`, only workloads placed on
+        /// every `--label` it has, as on a worker kept for one tenant
+        /// (ninelives#348). The node applies it itself, whatever an assignment says,
+        /// and the scheduler gives it no other workload. Upgrade the
+        /// scheduler module along with the agents: an older one still
+        /// assigns other workloads here, and they wait for
         /// `--assignment-bound-ms` before another node claims them (#395).
         #[arg(
             long,
             env = "FELIXD_CLAIMS",
-            value_name = "all|system",
+            value_name = "all|system|labelled",
             default_value = "all"
         )]
         claims: Claims,
