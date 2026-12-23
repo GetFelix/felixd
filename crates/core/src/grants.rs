@@ -240,14 +240,29 @@ pub fn driver_policies(tenant: &str, namespace: &str, plugin: &str) -> Vec<Polic
 /// principal when the plugin is installed on the host, as `felixd init`
 /// knows no hosts. With [`driver_policies`] through the plugin's role, its
 /// host claim's token reaches that host's action log and events alone.
+///
+/// Refuses a host or plugin that is not plain names: each goes into an
+/// object as it is, where a `*` would grant every host's key.
 pub fn driver_host_policies(
     tenant: &str,
     namespace: &str,
     principal: &str,
     host: &str,
     plugin: &str,
-) -> Vec<Policy> {
-    [names::DRIVER_HOSTS, names::DRIVER_HOST_EPOCHS]
+) -> Result<Vec<Policy>, String> {
+    validate_plugin(plugin)?;
+    let label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !host.split('.').all(label) {
+        return Err(format!(
+            "host {host:?} is not letters, digits, '-' and '_', in parts separated by '.'"
+        ));
+    }
+    Ok([names::DRIVER_HOSTS, names::DRIVER_HOST_EPOCHS]
         .into_iter()
         .flat_map(|name| {
             let key = format!("cache:{tenant}/{namespace}/{name}/{host}.{plugin}");
@@ -257,7 +272,7 @@ pub fn driver_host_policies(
                 action: action.to_owned(),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// The plugin a felixd subject names a driver role of, if it does.
