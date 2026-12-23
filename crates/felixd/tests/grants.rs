@@ -752,6 +752,7 @@ async fn only_the_principal_that_created_a_workload_may_stop_it() {
 async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
     use felixd_driver::actions::{self, ActionLog, Intent, Verdict};
     use felixd_driver::claim::{self, Claimer, Tokens};
+    use felixd_driver::observed::{self, Reporter};
 
     let Some((t, _roles)) = roles().await else {
         return;
@@ -780,6 +781,9 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
     assert!(status.success(), "felixd init --grant-driver failed");
     for host in ["h1", "h2"] {
         ensure_stream(&t.settings, &actions::stream(host, "vm-qemu"), kind())
+            .await
+            .unwrap();
+        ensure_stream(&t.settings, &observed::events(host, "vm-qemu"), kind())
             .await
             .unwrap();
     }
@@ -876,6 +880,88 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
     assert!(vm.token.is_some());
     let other = claimer("ctr-runc.", names::DRIVER_LEASES, names::DRIVER_EPOCHS);
     let refused = other.claim("ctr-runc.ctr.a").await.unwrap_err();
+    assert!(forbidden(&refused), "{refused:#}");
+
+    // Observed state: the resource claim's token writes its entry, the host
+    // claim's token its event.
+    let tenant = &t.settings.tenant;
+    let reporter = Reporter {
+        host: "h1".to_owned(),
+        events: observed::FelixEvents::under(&client, tenant, GRANTED, &host)
+            .await
+            .unwrap(),
+    };
+    // The stream outlives a run against the same broker: only this run's
+    // events count.
+    let before = t
+        .felix
+        .tail(&observed::events("h1", "vm-qemu"))
+        .await
+        .unwrap();
+    let entry = observed::Felix::under(&client, tenant, GRANTED, &vm)
+        .await
+        .unwrap();
+    let wrote = reporter
+        .report(&entry, &vm, 1, serde_json::json!({"state": "running"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        Reporter::<observed::FelixEvents>::floor(&entry)
+            .await
+            .unwrap(),
+        1
+    );
+    let events = t
+        .read_readable(&observed::events("h1", "vm-qemu"))
+        .await
+        .into_iter()
+        .filter(|(at, _)| *at >= before)
+        .map(|(at, payload)| {
+            observed::Event::decode(&payload)
+                .unwrap_or_else(|e| panic!("{at}: {e:#}: {:?}", String::from_utf8_lossy(&payload)))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        [observed::Event {
+            resource: "vm-qemu.vm.a".to_owned(),
+            observed: wrote,
+        }]
+    );
+    // The driver's own grants write no entry, and a resource's token writes
+    // no other resource's.
+    let own = client
+        .cache_put(
+            tenant,
+            GRANTED,
+            names::OBSERVED,
+            "vm-qemu.vm.a",
+            bytes::Bytes::from_static(b"{}"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(forbidden(&own), "{own:#}");
+    let vm_b = resources
+        .claim("vm-qemu.vm.b")
+        .await
+        .unwrap()
+        .expect("a free resource key is claimed");
+    let under_b = client
+        .with_identity(tenant, vm_b.token.clone().unwrap())
+        .await
+        .unwrap();
+    let refused = under_b
+        .cache_put(
+            tenant,
+            GRANTED,
+            names::OBSERVED,
+            "vm-qemu.vm.a",
+            bytes::Bytes::from_static(b"{}"),
+            None,
+        )
+        .await
+        .unwrap_err();
     assert!(forbidden(&refused), "{refused:#}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
