@@ -10,6 +10,7 @@ pub mod actions;
 pub mod claim;
 pub mod desired;
 pub mod observed;
+pub mod reconcile;
 
 /// The caches drivers use, with their meanings: [`DRIVER_LEASES`] and
 /// [`DRIVER_EPOCHS`] for resource claims, [`DRIVER_HOSTS`] and

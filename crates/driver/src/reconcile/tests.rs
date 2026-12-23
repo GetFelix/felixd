@@ -1,0 +1,368 @@
+use std::sync::Mutex as StdMutex;
+
+use felix_client::ConditionalWrite;
+use serde_json::json;
+
+use super::*;
+use crate::claim::held_for_tests;
+
+const VM: &str = "vm-qemu.vm.a";
+
+/// A stream in memory.
+#[derive(Default)]
+struct Stream(StdMutex<Vec<Vec<u8>>>);
+
+impl Log for Arc<Stream> {
+    async fn tail(&self) -> Result<u64> {
+        Ok(self.0.lock().unwrap().len() as u64)
+    }
+
+    async fn read(&self, from: u64, end: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        let records = self.0.lock().unwrap();
+        Ok((from..end.min(records.len() as u64))
+            .map(|at| (at, records[at as usize].clone()))
+            .collect())
+    }
+
+    async fn append_if(&self, payload: Vec<u8>, expected: u64) -> Result<ConditionalWrite> {
+        let mut records = self.0.lock().unwrap();
+        let tail = records.len() as u64;
+        if tail != expected {
+            return Ok(ConditionalWrite::Refused { tail });
+        }
+        records.push(payload);
+        Ok(ConditionalWrite::Written { offset: tail })
+    }
+}
+
+#[derive(Default)]
+struct Cell(StdMutex<Option<(Vec<u8>, u64)>>);
+
+impl Entry for Arc<Cell> {
+    fn key(&self) -> &str {
+        VM
+    }
+
+    async fn get(&self) -> Result<Option<(Vec<u8>, u64)>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    async fn put_if(&self, value: Vec<u8>, read: Option<u64>) -> Result<bool> {
+        let mut cell = self.0.lock().unwrap();
+        if cell.as_ref().map(|(_, v)| *v) != read {
+            return Ok(false);
+        }
+        let next = read.unwrap_or(0) + 1;
+        *cell = Some((value, next));
+        Ok(true)
+    }
+}
+
+impl Cell {
+    fn observed(&self) -> Option<observed::Observed> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(b, _)| observed::Observed::decode(b).unwrap())
+    }
+}
+
+#[derive(Default)]
+struct Sink;
+
+impl Events for Sink {
+    async fn publish(&self, _: &str, _: Vec<u8>) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+/// A plugin whose resource is on once a `start` was done, and which starts
+/// it whenever the desired entry is set and it is off.
+#[derive(Default)]
+struct Toy {
+    on: StdMutex<bool>,
+    /// What `act` answers; `Done` by default.
+    verdict: StdMutex<Option<Verdict>>,
+    acted: StdMutex<Vec<(String, u64, u64, String)>>,
+    probed: StdMutex<Vec<String>>,
+    /// What `probe` finds.
+    happened: StdMutex<bool>,
+}
+
+impl Plugin for Toy {
+    type Seen = bool;
+
+    async fn see(&self, _: &str) -> Result<bool> {
+        Ok(*self.on.lock().unwrap())
+    }
+
+    fn status(&self, seen: &bool) -> serde_json::Value {
+        json!({"on": seen})
+    }
+
+    fn next(
+        &self,
+        _: &str,
+        desired: Option<&Desired>,
+        seen: &bool,
+        claim: &State,
+        acted_on: u64,
+        placed: bool,
+    ) -> Option<String> {
+        if *claim != State::Held {
+            return None;
+        }
+        if !placed {
+            return seen.then(|| "stop".to_owned());
+        }
+        match desired {
+            Some(Desired::Set { version, .. }) if *version >= acted_on && !seen => {
+                Some("start".to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    async fn act(
+        &self,
+        resource: &str,
+        step: &str,
+        version: u64,
+        epoch: u64,
+        key: &ActionKey,
+    ) -> Result<Verdict> {
+        self.acted
+            .lock()
+            .unwrap()
+            .push((step.to_owned(), version, epoch, key.to_string()));
+        let verdict = self.verdict.lock().unwrap().unwrap_or(Verdict::Done);
+        if verdict == Verdict::Done {
+            *self.on.lock().unwrap() = step == "start";
+        }
+        assert_eq!(resource, VM);
+        Ok(verdict)
+    }
+
+    async fn probe(&self, _: &Intent, key: &ActionKey) -> Result<Verdict> {
+        self.probed.lock().unwrap().push(key.to_string());
+        Ok(if *self.happened.lock().unwrap() {
+            Verdict::Done
+        } else {
+            Verdict::Failed
+        })
+    }
+}
+
+struct Setup {
+    stream: Arc<Stream>,
+    cell: Arc<Cell>,
+    plugin: Arc<Toy>,
+    state: watch::Sender<State>,
+}
+
+impl Setup {
+    fn new() -> Setup {
+        Setup {
+            stream: Arc::default(),
+            cell: Arc::default(),
+            plugin: Arc::default(),
+            state: watch::channel(State::Held).0,
+        }
+    }
+
+    async fn resource(&self) -> Resource<Toy, Arc<Stream>, Arc<Cell>, Sink> {
+        let host = held_for_tests("h1.vm-qemu", 1, true);
+        let (log, _) = ActionLog::open(self.stream.clone(), &host, "h1")
+            .await
+            .unwrap();
+        Resource::new(
+            self.plugin.clone(),
+            Arc::new(Mutex::new(log)),
+            self.cell.clone(),
+            Arc::new(Reporter {
+                host: "h1".to_owned(),
+                events: Sink,
+            }),
+            held_for_tests(VM, 7, true),
+            self.state.subscribe(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn records(&self) -> Vec<crate::actions::Record> {
+        self.stream
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| crate::actions::Record::decode(b).unwrap())
+            .collect()
+    }
+}
+
+fn set(version: u64) -> Option<Desired> {
+    Some(Desired::Set {
+        version,
+        value: Vec::new(),
+    })
+}
+
+#[tokio::test]
+async fn a_step_is_written_as_an_intent_taken_under_its_key_and_its_outcome_written() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    // Nothing desired yet: it reports what it sees, and waits.
+    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    assert_eq!(setup.cell.observed().unwrap().acted_on, 0);
+    vm.desired = set(3);
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Took {
+            step: "start".to_owned(),
+            verdict: Verdict::Done
+        }
+    );
+    let acted = setup.plugin.acted.lock().unwrap().clone();
+    assert_eq!(acted.len(), 1);
+    let (step, version, epoch, key) = &acted[0];
+    assert_eq!((step.as_str(), *version, *epoch), ("start", 3, 7));
+    use crate::actions::Record;
+    let records = setup.records();
+    let Some(intent_at) = records.iter().position(|r| matches!(r, Record::Intent(_))) else {
+        panic!("{records:?}")
+    };
+    assert_eq!(key, &format!("{VM}/3/start/{intent_at}"));
+    assert!(matches!(
+        records.last(),
+        Some(Record::Outcome(o)) if o.intent == intent_at as u64 && o.result == Verdict::Done
+    ));
+    // The next round reports it at the version acted on, and takes nothing.
+    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    let observed = setup.cell.observed().unwrap();
+    assert_eq!(
+        (observed.acted_on, observed.status),
+        (3, json!({"on": true}))
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_taken_or_reported_unless_the_claim_is_held() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    for state in [State::InDoubt, State::Lost] {
+        setup.state.send_replace(state);
+        assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    }
+    assert!(setup.plugin.acted.lock().unwrap().is_empty());
+    assert!(setup.cell.observed().is_none());
+    assert!(
+        setup
+            .records()
+            .iter()
+            .all(|r| !matches!(r, crate::actions::Record::Intent(_)))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_step_moves_nothing_on() {
+    let setup = Setup::new();
+    *setup.plugin.verdict.lock().unwrap() = Some(Verdict::Failed);
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    let round = vm.round().await.unwrap();
+    assert_eq!(
+        round,
+        Round::Took {
+            step: "start".to_owned(),
+            verdict: Verdict::Failed
+        }
+    );
+    assert_eq!(vm.acted_on, 0);
+}
+
+#[tokio::test]
+async fn an_intent_left_open_is_probed_by_its_key_not_taken_again() {
+    let setup = Setup::new();
+    // A driver wrote the intent and was lost before its outcome.
+    let lost_intent = {
+        let host = held_for_tests("h1.vm-qemu", 1, true);
+        let (mut log, _) = ActionLog::open(setup.stream.clone(), &host, "h1")
+            .await
+            .unwrap();
+        log.intent(Intent {
+            resource: VM.to_owned(),
+            epoch: 6,
+            desired_version: 3,
+            step: "start".to_owned(),
+        })
+        .await
+        .unwrap()
+    };
+    *setup.plugin.happened.lock().unwrap() = true;
+    *setup.plugin.on.lock().unwrap() = true;
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    assert_eq!(
+        *setup.plugin.probed.lock().unwrap(),
+        [format!("{VM}/3/start/{lost_intent}")]
+    );
+    assert!(setup.plugin.acted.lock().unwrap().is_empty());
+    // Found done, so its version counts as acted on.
+    assert_eq!(vm.acted_on, 3);
+    assert!(setup.records().iter().any(|r| matches!(
+        r,
+        crate::actions::Record::Outcome(o) if o.intent == lost_intent && o.result == Verdict::Done
+    )));
+}
+
+#[tokio::test]
+async fn a_restart_starts_from_the_observed_floor() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.desired = set(5);
+    vm.round().await.unwrap();
+    vm.round().await.unwrap();
+    assert_eq!(setup.cell.observed().unwrap().acted_on, 5);
+    // The driver restarts, and the cache it reads is behind.
+    *setup.plugin.on.lock().unwrap() = false;
+    let mut again = setup.resource().await;
+    assert_eq!(again.acted_on, 5);
+    again.desired = set(4);
+    assert_eq!(again.round().await.unwrap(), Round::Waited);
+    assert_eq!(setup.plugin.acted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_resource_taken_off_the_index_is_stopped_then_finished() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    vm.round().await.unwrap();
+    assert!(*setup.plugin.on.lock().unwrap());
+    vm.placed = false;
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Took {
+            step: "stop".to_owned(),
+            verdict: Verdict::Done
+        }
+    );
+    assert_eq!(vm.round().await.unwrap(), Round::Finished);
+    // Not while the claim is in doubt: nothing was reported or released.
+    setup.state.send_replace(State::InDoubt);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+}
+
+#[test]
+fn a_new_index_says_what_to_claim_and_what_to_let_go() {
+    let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+    let (claim, release) = changes(&set(&["a", "b"]), &set(&["b", "c", "d"]));
+    assert_eq!(claim, ["c", "d"]);
+    assert_eq!(release, ["a"]);
+    let (claim, release) = changes(&set(&["a"]), &set(&["a"]));
+    assert!(claim.is_empty() && release.is_empty());
+}
