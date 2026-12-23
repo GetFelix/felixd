@@ -43,6 +43,15 @@ cargo test -p felixd --test cluster --test fence
 plus the other `FELIX_*` variables the README lists. With Podman, set `COMPOSE` and `FELIXD_COMPOSE` to
 `podman compose`. The test leaves the killed broker running again at the end.
 
+The `fuzz` job runs `fuzz/`, the reader the agent runs over a worker process's frames, under libFuzzer
+for two minutes. It is a crate of its own with a pinned nightly toolchain, since cargo-fuzz needs one. To
+run it locally, for as long as you like:
+
+```
+cargo install cargo-fuzz --version =0.13.2 --locked
+cd fuzz && cargo fuzz run worker_frames -- -max_total_time=600
+```
+
 ## Running the scale test
 
 The `Scale` workflow measures how many workloads one Felix cluster carries. It starts three Felix brokers and three
