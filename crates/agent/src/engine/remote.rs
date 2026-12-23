@@ -52,6 +52,8 @@ pub(crate) struct Worker {
     next_instance: AtomicU64,
     /// The bound on nanoseconds per unit of fuel its deadlines assume.
     ns_per_fuel: u64,
+    /// Its call threads, which calls in flight share.
+    threads: u16,
     /// Instances that asked for one call at a time ([`Worker::alone`]).
     solo: AtomicUsize,
     /// Held across a call while any instance runs alone.
@@ -70,6 +72,13 @@ impl Watch {
     pub(crate) fn failed_after(&self) -> Option<Duration> {
         self.shared.lock().failed_after
     }
+
+    /// Whether the worker was lost other than by being stopped less than
+    /// `within` ago.
+    pub(crate) fn failed_within(&self, within: Duration) -> bool {
+        let state = self.shared.lock();
+        state.failed_after.is_some() && state.lost_at.is_some_and(|at| at.elapsed() < within)
+    }
 }
 
 #[derive(Default)]
@@ -80,15 +89,34 @@ struct Shared {
 #[derive(Default)]
 struct Waiting {
     in_flight: InFlight,
-    waiters: HashMap<u64, oneshot::Sender<std::result::Result<Answer, CallLost>>>,
+    waiters: HashMap<u64, Waiter>,
     /// Why the worker can take no more calls, once it cannot.
     lost: Option<String>,
-    /// The process, killed once the worker is lost. `None` for a worker a
-    /// test serves on a thread.
+    /// When it was lost.
+    lost_at: Option<Instant>,
+    /// The process until the worker is lost, when it is killed and handed
+    /// to tokio to reap. `None` for a worker a test serves on a thread.
     child: Option<Child>,
     /// How long the worker had run when it was lost, unless it was stopped.
     failed_after: Option<Duration>,
     started: Option<Instant>,
+}
+
+/// A call in flight: where its answer goes, the instance it is on, and the
+/// deadline it was given for itself, which calls sent after it wait out.
+struct Waiter {
+    answer: oneshot::Sender<std::result::Result<Answer, CallLost>>,
+    instance: Option<u64>,
+    own: Duration,
+}
+
+/// Kills `child` and leaves it to tokio, which reaps it once it has exited,
+/// so a lost or stopped worker leaves no zombie behind a pool that keeps
+/// its [`Watch`].
+fn end(child: Option<Child>) {
+    if let Some(mut child) = child {
+        let _ = child.start_kill();
+    }
 }
 
 impl Shared {
@@ -114,18 +142,17 @@ impl Shared {
                 Some((blamed, why)) if blamed == call => why,
                 _ => Lost::Ended,
             };
-            let _ = waiter.send(Err(CallLost {
+            let _ = waiter.answer.send(Err(CallLost {
                 why,
                 message: message.clone(),
                 alone,
             }));
         }
         state.lost = Some(message);
+        state.lost_at = Some(Instant::now());
         state.in_flight = InFlight::new();
         state.failed_after = state.started.map(|started| started.elapsed());
-        if let Some(child) = &mut state.child {
-            let _ = child.start_kill();
-        }
+        end(state.child.take());
         alone
     }
 
@@ -134,10 +161,9 @@ impl Shared {
         let mut state = self.lock();
         if state.lost.is_none() {
             state.lost = Some("the worker was stopped".to_owned());
+            state.lost_at = Some(Instant::now());
             state.waiters.clear();
-            if let Some(child) = &mut state.child {
-                let _ = child.start_kill();
-            }
+            end(state.child.take());
         }
     }
 
@@ -220,6 +246,7 @@ impl Worker {
             next_call: AtomicU64::new(1),
             next_instance: AtomicU64::new(1),
             ns_per_fuel,
+            threads,
             solo: AtomicUsize::new(0),
             one: tokio::sync::Mutex::new(()),
         }))
@@ -246,6 +273,7 @@ impl Worker {
     /// fuel takes at the node's bound on time per unit of fuel, and at least
     /// [`MIN_DEADLINE`]. Fuel already bounds how much a call computes, so
     /// this is there for a worker that stopped answering, not a slow step.
+    /// A call also waits out the calls ahead of it ([`Worker::waits`]).
     pub(crate) fn deadline(&self, fuel: u64) -> Duration {
         let nanos = fuel.saturating_mul(self.ns_per_fuel).saturating_mul(4);
         Duration::from_nanos(nanos).max(MIN_DEADLINE)
@@ -327,6 +355,7 @@ impl Worker {
     ) -> Result<Pending> {
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
         let kind = frames[0].kind();
+        let instance = frames[0].instance();
         let encoded = frames
             .iter()
             .map(|frame| worker::encode_call(id, frame))
@@ -337,14 +366,23 @@ impl Worker {
             .await
             .map_err(|_| anyhow::Error::from(self.shared.lost()))?;
         let (tx, rx) = oneshot::channel();
-        {
+        let deadline = {
             let mut state = self.shared.lock();
             if let Some(lost) = &state.lost {
                 return Err(CallLost::ended(lost.clone()).into());
             }
+            let waits = self.waits(&state, instance, deadline);
             state.in_flight.sent(id, kind);
-            state.waiters.insert(id, tx);
-        }
+            state.waiters.insert(
+                id,
+                Waiter {
+                    answer: tx,
+                    instance,
+                    own: deadline,
+                },
+            );
+            waits
+        };
         // Before the call is written, so the worker cannot answer it first.
         if let Some(fault) = fault {
             self.inject(fault);
@@ -356,6 +394,28 @@ impl Worker {
             deadline,
             rx,
         })
+    }
+
+    /// How long a call on `instance` with the deadline `own` may wait for its
+    /// answer, given the calls in flight: a busy worker is not one that
+    /// stopped answering. The calls on its instance run before it, so it
+    /// waits out their deadlines whole; the rest share the call threads with
+    /// it, so it waits out their deadlines over the threads. A drop behind a
+    /// long snapshot on its instance, or a step behind a neighbour's on a
+    /// worker with one thread, is not taken for a hang.
+    fn waits(&self, state: &Waiting, instance: Option<u64>, own: Duration) -> Duration {
+        let (same, others) = state.waiters.values().fold(
+            (Duration::ZERO, Duration::ZERO),
+            |(same, others), waiter| {
+                if instance.is_some() && waiter.instance == instance {
+                    (same.saturating_add(waiter.own), others)
+                } else {
+                    (same, others.saturating_add(waiter.own))
+                }
+            },
+        );
+        own.saturating_add(same)
+            .saturating_add(others / u32::from(self.threads.max(1)))
     }
 
     /// The answer to a call [`Worker::sent_call`] queued, waited for up to
@@ -560,7 +620,7 @@ async fn read_answers(mut read: OwnedReadHalf, shared: Arc<Shared>) {
         match answer {
             Ok(answer) => {
                 if let Some(waiter) = shared.lock().waiters.remove(&call) {
-                    let _ = waiter.send(Ok(answer));
+                    let _ = waiter.answer.send(Ok(answer));
                 }
             }
             Err(Unread { error, broke }) => {

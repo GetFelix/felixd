@@ -297,6 +297,21 @@ async fn a_worker_reports_a_step_too_large_to_write() {
 async fn fake_worker(
     then: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
 ) -> Arc<Worker> {
+    fake_worker_with(None, then).await
+}
+
+/// As [`fake_worker`], with `child` as the worker's process.
+async fn fake_worker_of(
+    child: tokio::process::Child,
+    then: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+) -> Arc<Worker> {
+    fake_worker_with(Some(child), then).await
+}
+
+async fn fake_worker_with(
+    child: Option<tokio::process::Child>,
+    then: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+) -> Arc<Worker> {
     use std::io::{Read, Write};
 
     use felixd_core::worker::{self, Answer, HEADER_BYTES, Header, Sandbox};
@@ -318,7 +333,7 @@ async fn fake_worker(
             .unwrap();
         then(theirs);
     });
-    Worker::connect(ours, None, 1, DEFAULT_NS_PER_FUEL)
+    Worker::connect(ours, child, 1, DEFAULT_NS_PER_FUEL)
         .await
         .unwrap()
 }
@@ -430,18 +445,18 @@ async fn a_call_past_its_deadline_is_lost_as_hung() {
     })
     .await;
     let started = std::time::Instant::now();
-    // The first may spend fuel for 8 s, so the second, given the floor of
-    // 5 s, misses its deadline first.
-    let first = worker.call(drop_call(1), 80_000_000);
+    // The first has the floor of 5 s; the second, sent behind it, waits that
+    // out before its own, so the first misses its deadline first.
+    let first = worker.call(drop_call(1), 0);
     let second = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        worker.call(drop_call(2), 0).await
+        worker.call(drop_call(2), 80_000_000).await
     };
     let (first, second) = tokio::join!(first, second);
     let (first, second) = (first.unwrap_err(), second.unwrap_err());
-    assert_eq!(lost(&second).why, Lost::Hung, "{second:#}");
-    assert!(!lost(&second).alone);
-    assert_eq!(lost(&first).why, Lost::Ended, "{first:#}");
+    assert_eq!(lost(&first).why, Lost::Hung, "{first:#}");
+    assert!(!lost(&first).alone);
+    assert_eq!(lost(&second).why, Lost::Ended, "{second:#}");
     assert!(started.elapsed() >= remote::MIN_DEADLINE);
     assert!(
         started.elapsed() < Duration::from_secs(8),
@@ -604,4 +619,91 @@ async fn neighbours_step_on_while_others_are_stopped_mid_step() {
         neighbour.inspect().await.unwrap().unwrap(),
         r#"{"count":300}"#
     );
+}
+
+/// A caller that stops waiting for a long call drops its instance, and the
+/// drop waits behind that call in the worker: it waits out the call's
+/// deadline before its own, and the worker its neighbours share lives.
+#[tokio::test]
+async fn a_drop_behind_a_long_call_does_not_kill_the_worker() {
+    use felixd_core::worker::{self, Answer};
+    use std::io::Write;
+    let worker = fake_worker(|mut theirs| {
+        // The first call runs 7 s, within its 20 s deadline; the drop behind
+        // it on the same instance is answered after it.
+        let first = read_call(&mut theirs);
+        let second = read_call(&mut theirs);
+        std::thread::sleep(Duration::from_secs(7));
+        for call in [first, second] {
+            let _ = theirs.write_all(&worker::encode_answer(call, &Answer::Done).unwrap());
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    })
+    .await;
+    let long = tokio::time::timeout(
+        Duration::from_millis(100),
+        worker.call(drop_call(1), 200_000_000),
+    );
+    assert!(long.await.is_err());
+    worker.forget(1);
+    tokio::time::sleep(Duration::from_millis(7500)).await;
+    assert!(!worker.is_lost(), "the worker was killed");
+}
+
+/// On a worker with one call thread, a short call behind a neighbour's long
+/// one waits out the long call's deadline before its own: a busy worker is
+/// not one that stopped answering.
+#[tokio::test]
+async fn a_short_call_behind_a_neighbour_s_long_one_on_one_thread_is_not_lost() {
+    use felixd_core::worker::{self, Answer};
+    use std::io::Write;
+    let worker = fake_worker(|mut theirs| {
+        // A 7 s call, within its 10 s deadline, then the short one.
+        let long = read_call(&mut theirs);
+        let short = read_call(&mut theirs);
+        std::thread::sleep(Duration::from_secs(7));
+        for call in [long, short] {
+            let _ = theirs.write_all(&worker::encode_answer(call, &Answer::Done).unwrap());
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    })
+    .await;
+    let long = tokio::spawn({
+        let worker = worker.clone();
+        async move { worker.call(drop_call(1), 100_000_000).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let short = worker.call(drop_call(2), 0).await;
+    assert!(matches!(short, Ok(Answer::Done)), "{short:?}");
+    assert!(matches!(long.await.unwrap(), Ok(Answer::Done)));
+    assert!(!worker.is_lost());
+}
+
+/// A stopped worker's process is killed and reaped: a pool that keeps its
+/// watch keeps no zombie.
+#[tokio::test]
+async fn a_stopped_worker_leaves_no_zombie() {
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let worker = fake_worker_of(child, |theirs| {
+        std::thread::sleep(Duration::from_secs(5));
+        drop(theirs);
+    })
+    .await;
+    let watch = worker.watch();
+    drop(worker);
+    // A zombie keeps its /proc entry until it is reaped.
+    let reaped = || std::fs::metadata(format!("/proc/{pid}")).is_err();
+    for _ in 0..50 {
+        if reaped() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(reaped(), "worker process {pid} was not reaped");
+    assert_eq!(watch.failed_after(), None);
 }
