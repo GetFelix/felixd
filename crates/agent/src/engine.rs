@@ -607,7 +607,6 @@ impl Instance {
         }
     }
 
-    /// The fuel the last step that returned spent.
     /// Injects `fault` into the instance's worker at its next step. An
     /// instance in this process has no worker, and ignores it.
     pub(crate) fn inject(&mut self, fault: Injected) {
@@ -628,6 +627,7 @@ impl Instance {
         }
     }
 
+    /// The fuel the last step that returned spent.
     pub(crate) fn step_fuel(&self) -> u64 {
         match &self.inner {
             Inner::Local { workload, .. } => workload.as_ref().map_or(0, Workload::step_fuel),
@@ -707,10 +707,10 @@ impl From<Vec<Bytes>> for Chunks {
 }
 
 /// A call that did not run to its end, such as one that panicked on a
-/// blocking thread, or a call on an instance an earlier one lost. A caller
-/// that takes a failure as the workload's own tells them apart by it.
-/// A call that did not run to its end, which says nothing about the workload
-/// unless [`CallLost::why`] says so.
+/// blocking thread, a call on an instance an earlier one lost, or a call
+/// whose worker was lost. It says nothing about the workload unless
+/// [`CallLost::why`] says so, and a caller that takes a failure as the
+/// workload's own tells them apart by it.
 #[derive(Clone, Debug)]
 pub(crate) struct CallLost {
     pub(crate) why: Lost,
