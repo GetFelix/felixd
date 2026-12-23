@@ -254,8 +254,9 @@ input 11 output 0: changed
 A decision is an output, a rejection or an effect request, and each change is
 `changed`, `added` or `removed`, counted under the output's name, `rejection`
 or `request <kind>`. `--json` prints the same as one object for a script.
-`--what-if` exits with 0 whatever it finds, and `--from` takes an input or a
-time, as `--to` does. It writes nothing and calls no effect: a recorded
+`--what-if` exits with 0 whatever it finds, and with an error when the range held
+no recorded decision to compare. `--from` takes an input or a time, as `--to`
+does. It writes nothing and calls no effect: a recorded
 response goes to the new module only when it asked the same request at the
 same place, and a request it makes that the history never answered is listed
 as unanswered, with the changed decisions after it marked. See

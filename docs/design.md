@@ -1273,6 +1273,9 @@ otherwise the first 16 bytes in hex with the length, and its sha256 in
 and every changed input, for scripts, `fx` and mission control. The exit
 status is 0 whatever changed, as for `--placements`: a changed decision is
 the answer, not a failure. Use `--diff` to gate on "nothing changes".
+A range with no recorded decision to compare is an error, since a report over
+no inputs would read as a pass, and a `--to` past the last recorded decision
+is said in the report and in `asked_end`.
 Without `--module` the workload's own modules run, upgrades included, and
 every decision matches, which checks the replay itself.
 
