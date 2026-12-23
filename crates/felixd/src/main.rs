@@ -530,6 +530,13 @@ enum Command {
         /// first: admission refuses it while a node cannot read it (#76).
         #[arg(long)]
         render: bool,
+        /// Keep the latest output named NAME of each key in cache `views`,
+        /// under `<id>/<key>`, for clients to read by key instead of the
+        /// output stream. An output with an empty payload deletes its key. An
+        /// upgrade that names none keeps the spec's. Upgrade every node
+        /// first: admission refuses it while a node cannot read it.
+        #[arg(long, value_name = "NAME")]
+        view: Option<String>,
         /// Replicas of felixd's caches and the workload's output and snapshot
         /// streams. More than one makes them `Quorum`. Use 1 against a single
         /// broker. Caches that already exist keep their replicas.
@@ -1052,6 +1059,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             on,
             labels,
             render,
+            view,
             replication_factor,
             wait_secs,
             dry_run,
@@ -1135,6 +1143,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 on: (!on.is_empty()).then(|| on.into_iter().collect()),
                 labels: (!labels.is_empty()).then(|| labels.into_iter().collect()),
                 render: render.then_some(true),
+                view,
             };
             if let Some(effects) = &named.effects {
                 effects.validate()?;
@@ -1198,6 +1207,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     spec.on = settings.on;
                     spec.labels = settings.labels;
                     spec.render = settings.render;
+                    spec.view = settings.view;
                     if dry_run {
                         eprintln!(
                             "workload {id}: a dry run; admission decides a new workload, and \
@@ -1393,6 +1403,14 @@ async fn felixd(cli: Cli) -> Result<()> {
                 wide_publish: grant_wide_publish,
             };
             felixd_agent::admin::ensure_grants(&settings, extras).await?;
+            // Made here too, so `init` on a namespace admission already runs
+            // in adds it.
+            felixd_agent::admin::ensure_cache(
+                &settings,
+                names::VIEWS,
+                felixd_agent::admin::StreamKind { replication_factor },
+            )
+            .await?;
             if let Lookup::Value(Some(found)) = felix
                 .cache_lookup(names::WORKLOADS, names::ADMISSION)
                 .await?

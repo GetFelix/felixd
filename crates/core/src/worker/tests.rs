@@ -889,6 +889,7 @@ fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
         reads: 0,
         abi: None,
         record: None,
+        view: None,
     }
 }
 

@@ -687,7 +687,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   the initial state, its outputs dropped, instead of restoring the state of the module before it
   (#380); absent otherwise. A spec admission created has `owner`, the principal whose request for
   it admission first accepted, which admission sets and a request may not (#380); absent for a
-  workload admission did not create or created before it recorded owners. A spec that needs a record level has
+  workload admission did not create or created before it recorded owners. A spec with a view has
+  `view`, the name of the outputs its holder folds into cache `views` (see below); absent when it
+  keeps none. A spec that needs a record level has
   `reads`, the level, which `felixd run` writes as the highest that any of its fields needs (see
   [Record levels](#record-levels)); absent when it needs none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
@@ -724,6 +726,18 @@ refuses a manifest of another format, of more than 64 MiB, or whose chunk count 
 length, then checks each chunk's length and hash, and the joined bytes against the key. A writer
 stores the chunks first and the manifest last. A manifest for a module of 8 MiB or less is refused, so each module has one representation.
 
+The `views` cache holds each view's entries and cursor in binary, version byte first
+(`felixd_core::views`). A workload whose spec has `view` gets, for each key of its outputs under
+that name, an entry under `<id>/<key>`: the version (1), the offset of the output record on the
+workload's output stream (8), then a flag (1): 1 followed by the payload to the end, 0 for an
+output with an empty payload, which deleted the key, or 2 for a payload too large for a cache
+value, which is read from the output record. A key that is not UTF-8 gets no entry. The cursor,
+under `<id>` alone, is the version (1) and the offset of the first output not yet folded (8). The
+holder folds outputs in order after they land, writes an entry only over one from an earlier
+offset, and moves the cursor only forward, each conditional on the version it read, so folding
+again, or two holders folding at once, leaves the same entries. Entries outlive the workload; an
+operator removes them.
+
 ## Record levels
 
 A build reads records up to a level, a number in the core crate raised by hand whenever a build
@@ -741,10 +755,11 @@ without one is level 0.
 | 5 | An upgrade's `provisional` in a spec |
 | 6 | An upgrade's `from_start` in a spec |
 | 7 | A spec's `owner` |
+| 8 | A spec's `view` |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 7 when it has
-an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 8 when it has a
+view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its
 snapshots, level 2 when it lists node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so

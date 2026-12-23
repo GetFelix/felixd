@@ -1430,7 +1430,7 @@ reaches none of them.
 
 | Principal | May |
 |---|---|
-| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
+| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs`, `nodes` and `views` ([Views](#views)). A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
 | Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`. A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
@@ -3713,6 +3713,41 @@ rebooting the machine.
 Sources: Pike, TUHS mailing list, 2023-01-31; Raymond, *The Art of Unix
 Programming*, ch. 20; Trickey, "APE: The ANSI/POSIX Environment"; the OCI
 runtime and image specifications.
+
+## Views
+
+A workload's state is read by replaying it or from a snapshot's rendering,
+and its outputs by reading the stream. A client that wants one key's current
+value, such as a name in NineLives' name service, should not have to do
+either. A spec's `view` names the outputs whose latest per key the holder
+keeps in cache `views` (`felixd run --view NAME`, record level 8).
+
+- **The holder folds.** Beside the work, for as long as it holds the
+  workload, the holder reads its output stream from the view's cursor and
+  writes each keyed output under that name as the entry for `<id>/<key>`,
+  then moves the cursor. Only outputs that landed are folded, so a stale
+  holder's refused writes never reach the view.
+- **Folding again changes nothing.** An entry names the output offset it came
+  from and is written only over one from an earlier offset; the cursor only
+  moves forward. Both are conditional on the version read, so a new holder
+  that folds again from an older cursor, or two holders at once, end with the
+  same cache. An output with an empty payload deletes its key, and its entry
+  stays as a deletion, so an older output folded late cannot bring the key
+  back.
+- **The node's token writes it.** Felix's lease templates grant a lease token
+  single cache keys, and a cache grant names a cache whole, so a holder's
+  token cannot be limited to its own view's keys: the node role writes all of
+  `views`. A node could write another workload's entries, so an entry is a
+  claim the stream backs: it names the output record it came from, which only
+  the workload's holder writes, and a reader that must be sure reads that
+  record. What a view leaves out, an entry not yet folded, the stream shows
+  too.
+- **Readers.** Every key of a view starts with `<id>/`, so a grant on that
+  prefix of `views` lets a principal read one view and no other.
+- **What it is not.** It folds one workload's outputs of one name. It indexes
+  nothing else, joins nothing, and is not a record: the stream is, and the
+  view is rebuilt from it by removing the cursor. Entries outlive the
+  workload until an operator removes them.
 
 ## History without recomputation
 
