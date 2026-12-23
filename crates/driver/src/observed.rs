@@ -178,7 +178,8 @@ impl<V: Events> Reporter<V> {
     }
 
     /// Writes what the driver found of `resource`, which it holds under
-    /// `claim`, having acted on desired version `acted_on`, then its event.
+    /// `claim`, having acted on desired version `acted_on`: its event, then
+    /// its entry.
     /// An entry already past `acted_on`, or written by a later claim, is
     /// left as it is. An entry unchanged is not written again.
     pub async fn report(
@@ -219,12 +220,17 @@ impl<V: Events> Reporter<V> {
                 return Ok(observed);
             }
         }
-        entry.put(observed.encode()).await?;
+        // The event goes first. A driver lost between the two leaves an
+        // event whose entry is not written yet; its next report of the same
+        // state finds the entry different and writes both, so the event is
+        // repeated, never missing. A folding controller takes a repeat of the
+        // same entry as no change.
         let event = Event {
             resource: claim.key.clone(),
             observed: observed.clone(),
         };
         self.events.publish(&claim.key, event.encode()).await?;
+        entry.put(observed.encode()).await?;
         Ok(observed)
     }
 }

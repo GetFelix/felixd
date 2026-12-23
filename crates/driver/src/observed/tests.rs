@@ -106,7 +106,7 @@ fn entries_and_events_read_back_and_another_format_is_refused() {
 }
 
 #[tokio::test]
-async fn a_report_writes_the_entry_then_its_event() {
+async fn a_report_writes_its_event_then_the_entry() {
     let reporter = reporter();
     let cell = Cell::new(VM);
     let claim = held_for_tests(VM, 3, true);
@@ -133,6 +133,38 @@ async fn a_report_writes_the_entry_then_its_event() {
         }]
     );
     assert_eq!(Reporter::<Stream>::floor(&cell).await.unwrap(), 5);
+}
+
+/// Publishes nothing: a driver lost before it wrote the entry.
+struct Lost;
+
+impl Events for Lost {
+    async fn publish(&self, _: &str, _: Vec<u8>) -> Result<u64> {
+        anyhow::bail!("the driver was lost")
+    }
+}
+
+#[tokio::test]
+async fn an_event_is_never_missing_for_an_entry() {
+    let cell = Cell::new(VM);
+    let claim = held_for_tests(VM, 3, true);
+    let lost = Reporter {
+        host: "h1".to_owned(),
+        events: Lost,
+    };
+    assert!(
+        lost.report(&cell, &claim, 5, json!("running"))
+            .await
+            .is_err()
+    );
+    assert!(cell.observed().is_none(), "no entry without its event");
+    let reporter = reporter();
+    reporter
+        .report(&cell, &claim, 5, json!("running"))
+        .await
+        .unwrap();
+    assert_eq!(reporter.events.events().len(), 1);
+    assert!(cell.observed().is_some());
 }
 
 #[tokio::test]
