@@ -16,14 +16,22 @@
 //! claim's token, whose template names the host's stream. A [`Reporter`]
 //! never moves an entry back: it refuses a desired version below the one
 //! the entry already names ([`Behind`]), and an entry a later claim wrote
-//! ([`Superseded`]).
+//! ([`Superseded`]). It writes the entry only while it is still at the version
+//! it read: a lease token works until it expires, so a driver that was slow
+//! could otherwise write over the next holder's entry.
+//!
+//! An event goes out before its entry, so one may repeat, and one from a
+//! driver that has just lost the resource names an entry that was never
+//! written. Two hosts' streams have no order between them either. So a
+//! controller that folds events keeps, per resource, the one with the highest
+//! epoch, and the latest of those.
 
 use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use felix_client::{AckMode, Client};
+use felix_client::{AckMode, CacheCondition, Client};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::Claim;
@@ -113,8 +121,15 @@ fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
 pub trait Entry: Send + Sync {
     /// The resource's key.
     fn key(&self) -> &str;
-    fn get(&self) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
-    fn put(&self, value: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
+    /// The entry and its version.
+    fn get(&self) -> impl Future<Output = Result<Option<(Vec<u8>, u64)>>> + Send;
+    /// Writes the entry if it is still at version `read`, or still absent
+    /// with `None`. False, with nothing written, if it is not.
+    fn put_if(
+        &self,
+        value: Vec<u8>,
+        read: Option<u64>,
+    ) -> impl Future<Output = Result<bool>> + Send;
 }
 
 /// A host's event stream.
@@ -174,14 +189,15 @@ impl<V: Events> Reporter<V> {
     /// driver never acts on a desired entry below it, so a cache that is
     /// behind cannot move it back.
     pub async fn floor(entry: &impl Entry) -> Result<u64> {
-        Ok(current(entry).await?.map_or(0, |o| o.acted_on))
+        Ok(current(entry).await?.map_or(0, |(o, _)| o.acted_on))
     }
 
     /// Writes what the driver found of `resource`, which it holds under
     /// `claim`, having acted on desired version `acted_on`: its event, then
     /// its entry.
     /// An entry already past `acted_on`, or written by a later claim, is
-    /// left as it is. An entry unchanged is not written again.
+    /// left as it is. An entry unchanged is not written again. One that
+    /// changed since it was read is an error: report again.
     pub async fn report(
         &self,
         entry: &impl Entry,
@@ -201,25 +217,16 @@ impl<V: Events> Reporter<V> {
             epoch: claim.epoch,
             host: self.host.clone(),
         };
-        if let Some(now) = current(entry).await? {
-            if now.epoch > claim.epoch {
-                return Err(Superseded {
-                    resource: claim.key.clone(),
-                    epoch: now.epoch,
+        let read = match current(entry).await? {
+            Some((now, version)) => {
+                may_replace(&now, &observed, &claim.key)?;
+                if now == observed {
+                    return Ok(observed);
                 }
-                .into());
+                Some(version)
             }
-            if now.acted_on > acted_on {
-                return Err(Behind {
-                    resource: claim.key.clone(),
-                    floor: now.acted_on,
-                }
-                .into());
-            }
-            if now == observed {
-                return Ok(observed);
-            }
-        }
+            None => None,
+        };
         // The event goes first. A driver lost between the two leaves an
         // event whose entry is not written yet; its next report of the same
         // state finds the entry different and writes both, so the event is
@@ -230,16 +237,42 @@ impl<V: Events> Reporter<V> {
             observed: observed.clone(),
         };
         self.events.publish(&claim.key, event.encode()).await?;
-        entry.put(observed.encode()).await?;
+        if !entry.put_if(observed.encode(), read).await? {
+            if let Some((now, _)) = current(entry).await? {
+                may_replace(&now, &observed, &claim.key)?;
+            }
+            bail!("{} changed while it was reported", claim.key);
+        }
         Ok(observed)
     }
 }
 
-async fn current(entry: &impl Entry) -> Result<Option<Observed>> {
+/// Whether `new` may take the place of `now`: not over a later claim's entry,
+/// nor back to an older desired version.
+fn may_replace(now: &Observed, new: &Observed, resource: &str) -> Result<()> {
+    if now.epoch > new.epoch {
+        return Err(Superseded {
+            resource: resource.to_owned(),
+            epoch: now.epoch,
+        }
+        .into());
+    }
+    if now.acted_on > new.acted_on {
+        return Err(Behind {
+            resource: resource.to_owned(),
+            floor: now.acted_on,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// `entry` as it stands, and its version.
+async fn current(entry: &impl Entry) -> Result<Option<(Observed, u64)>> {
     entry
         .get()
         .await?
-        .map(|bytes| Observed::decode(&bytes))
+        .map(|(bytes, version)| Observed::decode(&bytes).map(|o| (o, version)))
         .transpose()
         .with_context(|| format!("reading {}'s observed entry", entry.key()))
 }
@@ -280,25 +313,28 @@ impl Entry for Felix {
         &self.key
     }
 
-    async fn get(&self) -> Result<Option<Vec<u8>>> {
+    async fn get(&self) -> Result<Option<(Vec<u8>, u64)>> {
         Ok(self
             .reader
-            .cache_get(&self.tenant, &self.namespace, crate::OBSERVED, &self.key)
+            .cache_get_versioned(&self.tenant, &self.namespace, crate::OBSERVED, &self.key)
             .await?
-            .map(|b| b.to_vec()))
+            .map(|v| (v.value.to_vec(), v.version)))
     }
 
-    async fn put(&self, value: Vec<u8>) -> Result<()> {
-        self.writer
-            .cache_put(
+    async fn put_if(&self, value: Vec<u8>, read: Option<u64>) -> Result<bool> {
+        let written = self
+            .writer
+            .cache_put_if(
                 &self.tenant,
                 &self.namespace,
                 crate::OBSERVED,
                 &self.key,
                 Bytes::from(value),
                 None,
+                read.map_or(CacheCondition::Absent, CacheCondition::Version),
             )
-            .await
+            .await?;
+        Ok(written.applied)
     }
 }
 

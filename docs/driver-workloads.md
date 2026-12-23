@@ -221,8 +221,11 @@ A driver writes two things:
   desired version it last acted on (like Kubernetes' `observedGeneration`),
   the token it holds and the host. No host clock goes in it; when something
   was seen is the log's order. Controllers read this as the current picture.
-- An event on `obs.<host>` for each change, so controllers that need a
-  recorded, replayable view fold the stream instead of reading the cache.
+- An event on `obs.<host>.<plugin>` for each change, so controllers that need
+  a recorded, replayable view fold the stream instead of reading the cache.
+  Events of two hosts have no order between them, and a driver that has just
+  lost a resource can still publish one. A controller keeps, per resource, the
+  event with the highest epoch, and the latest of those.
   This is the same choice the scheduler makes with `sys.facts`
   ([The scheduler's facts](design.md#the-schedulers-facts)).
 
