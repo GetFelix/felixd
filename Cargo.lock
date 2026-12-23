@@ -797,7 +797,10 @@ dependencies = [
  "anyhow",
  "bytes",
  "felix-client",
+ "felixd-agent",
  "felixd-core",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
