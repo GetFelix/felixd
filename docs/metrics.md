@@ -37,6 +37,7 @@ scrape_configs:
 | `felixd_workers` | gauge | worker processes the node runs Wasm in, one per owner, module, effects and inputs (#379); 0 with `--workers off` |
 | `felixd_worker_restarts_total{reason}` | counter | worker processes lost and replaced, by `reason`: `crash` (it ended), `hang` (a call missed its deadline and it was killed) or `protocol` (an answer broke the protocol) |
 | `felixd_worker_bytes_total{direction}` | counter | bytes of frames between the node and its workers, `sent` or `received` |
+| `felixd_revocations_followed` | gauge | on the node holding admission's lease only: 1 while it copies the tenant's revocations from Felix, 0 when it could not read the feed or append (#394). At 0 the log says why |
 | `felixd_node_degraded` | gauge | 1 while the node can't reach Felix: a call to Felix failed, or a read of its drain mark is still waiting, and no call was answered for two thirds of the lease TTL. The leases it holds are paused by then. Back to 0 at the next answer |
 | `felixd_node_degraded_total` | counter | times the node found it couldn't reach Felix |
 | `felixd_leases_held` | gauge | workloads the node holds the lease of and runs |

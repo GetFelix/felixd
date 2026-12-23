@@ -10,6 +10,7 @@ fn metrics(max_workloads: usize) -> Metrics {
         workers: AtomicU64::new(0),
         worker_losses: Default::default(),
         worker_bytes: Default::default(),
+        revocations_followed: AtomicU64::new(UNKNOWN),
         node_degraded: AtomicBool::new(false),
         node_degraded_times: AtomicU64::new(0),
         leases_held: AtomicI64::new(0),
@@ -573,5 +574,19 @@ fn a_resume_is_timed_for_the_node_and_kept_per_workload() {
     assert!(
         !text.contains("felixd_workload_resume_seconds{workload=\"_other\""),
         "{text}"
+    );
+}
+
+/// Only the node holding admission's lease says whether revocations are
+/// followed (#394).
+#[test]
+fn only_admissions_holder_says_whether_revocations_are_followed() {
+    let m = metrics(1);
+    assert!(!m.render().contains("felixd_revocations_followed"));
+    m.revocations_followed.store(0, Ordering::Relaxed);
+    let text = m.render();
+    assert_eq!(
+        line(&text, "felixd_revocations_followed "),
+        "felixd_revocations_followed 0"
     );
 }

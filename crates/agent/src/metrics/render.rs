@@ -46,6 +46,16 @@ impl Metrics {
             "felixd_workers {}",
             self.workers.load(Ordering::Relaxed)
         );
+        let followed = self.revocations_followed.load(Ordering::Relaxed);
+        if followed != super::UNKNOWN {
+            family(
+                &mut out,
+                "felixd_revocations_followed",
+                "gauge",
+                "1 while this node, holding admission's lease, copies Felix's revocations; 0 when it cannot.",
+            );
+            let _ = writeln!(out, "felixd_revocations_followed {followed}");
+        }
         family(
             &mut out,
             "felixd_worker_restarts_total",

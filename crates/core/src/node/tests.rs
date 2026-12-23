@@ -476,3 +476,55 @@ fn a_node_that_claims_system_workloads_takes_no_user_workload() {
     assert!(!String::from_utf8_lossy(&all.encode()).contains("claims"));
     assert!(all.takes(id("w")));
 }
+
+#[test]
+fn a_node_that_claims_what_is_placed_on_its_labels_takes_nothing_else() {
+    let none = BTreeSet::new();
+    let own: Labels = [
+        ("trust".to_owned(), "tenant-a".to_owned()),
+        (crate::labels::ARCH.to_owned(), "x86_64".to_owned()),
+    ]
+    .into();
+    let info = NodeInfo {
+        claims: Claims::Labelled,
+        machine: None,
+        resources: Default::default(),
+        labels: own,
+        version: "0.0.0".into(),
+        max_workloads: 4,
+        held: 0,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        abi: None,
+        serves: BTreeSet::new(),
+        reads: READS,
+    };
+    let bytes = info.encode();
+    assert!(String::from_utf8_lossy(&bytes).contains(r#""claims":"labelled""#));
+    assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
+    let placed = |pairs: &[(&str, &str)]| -> Labels {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let on_a = placed(&[("trust", "tenant-a")]);
+    let on_b = placed(&[("trust", "tenant-b")]);
+    let nothing = Labels::new();
+    let on = |id, on| Needs {
+        id,
+        on,
+        ..needs(None, &none)
+    };
+    // Placed on its label: taken, the node's own arch label aside.
+    assert!(info.takes(on("w", &on_a)));
+    // Placed on another tenant's label, on no label, or a system workload
+    // that lists none: left to other nodes.
+    assert!(!info.takes(on("w", &on_b)));
+    assert!(!info.takes(on("w", &nothing)));
+    assert!(!info.takes(on(names::SCHEDULER, &nothing)));
+    // And by the word the flag takes.
+    assert_eq!("labelled".parse::<Claims>(), Ok(Claims::Labelled));
+    assert_eq!(Claims::Labelled.name(), "labelled");
+}
