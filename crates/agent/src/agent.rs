@@ -44,6 +44,7 @@ use crate::output::{self as output_log, Recorded, record_failure};
 use crate::placement;
 use crate::reach::{self, Reach};
 use crate::resources;
+use crate::revocations;
 use crate::runner::{
     Divergence, LostLease, ModuleMissing, Modules, NeedsOperator, Outcome, run_workload,
 };
@@ -167,7 +168,43 @@ pub enum Workers {
         /// assumes: a call that may spend `f` fuel is given `4 × f ×
         /// ns_per_fuel`, and at least 5 s.
         ns_per_fuel: u64,
+        /// Whether the node refuses to start, and refuses a worker, unless
+        /// the worker applies `no_new_privs`, seccomp and Landlock
+        /// (`--workers required`).
+        required: bool,
     },
+}
+
+/// The engine of a node that runs Wasm in workers. It starts one worker
+/// first, to say what of the sandbox this machine gives, or with
+/// `required`, to refuse to start without all of it. The agent also makes
+/// itself undumpable, so a worker of the same uid that got past its filter
+/// could not trace it or read its memory through `/proc`.
+async fn workers(ns_per_fuel: u64, required: bool) -> Result<Engine> {
+    let exe = std::env::current_exe().context("finding this binary to run workers")?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(%error, "could not make the agent undumpable");
+    }
+    let engine = Engine::pooled(&exe, ns_per_fuel, required);
+    let sandbox = engine
+        .try_worker()
+        .await
+        .context("starting a worker to check its sandbox")?
+        .unwrap_or_default();
+    let missing = sandbox.missing();
+    if missing.is_empty() {
+        tracing::info!("workloads run in sandboxed worker processes, one per key");
+    } else {
+        tracing::warn!(
+            ?missing,
+            "workloads run in worker processes, one per key, without all of the sandbox; \
+             --workers required refuses to start without it"
+        );
+    }
+    Ok(engine)
 }
 
 /// The bound on nanoseconds per unit of fuel a node assumes when none is set.
@@ -586,6 +623,13 @@ struct Task {
 /// Refuses a configuration the node cannot run with.
 fn check(config: &AgentConfig) -> Result<()> {
     labels::validate_given(&config.labels)?;
+    // With no label of its own to be placed on, the node would claim every
+    // workload, which is not what an operator keeping it for one tenant
+    // means (ninelives#348).
+    anyhow::ensure!(
+        config.claims != Claims::Labelled || !config.labels.is_empty(),
+        "--claims labelled needs at least one --label: the node claims only workloads placed on its labels"
+    );
     felixd_core::schedule::check_fact_fits(
         &config.node_id,
         config.placement.max_workloads,
@@ -638,18 +682,18 @@ pub async fn run(
         None => None,
     };
     let felix = Felix::connect(settings).await?;
+    let engine = match config.workers {
+        Workers::Off => Engine::new()?,
+        Workers::On {
+            ns_per_fuel,
+            required,
+        } => workers(ns_per_fuel, required).await?,
+    };
     let node = Arc::new(Node {
         felix,
         gate: Gate::default(),
         projector,
-        modules: Modules::new(match config.workers {
-            Workers::Off => Engine::new()?,
-            Workers::On { ns_per_fuel } => {
-                let exe = std::env::current_exe().context("finding this binary to run workers")?;
-                tracing::info!("workloads run in worker processes, one per key, unsandboxed");
-                Engine::pooled(&exe, ns_per_fuel)
-            }
-        }),
+        modules: Modules::new(engine),
         node_id: config.node_id,
         timing: config.lease,
         max_workloads: config.placement.max_workloads,
@@ -1255,13 +1299,16 @@ fn apply(
         placed
     });
     // Nor a user workload on a node that claims system workloads only: the
-    // operator keeps this machine for the control plane (#395).
-    let wanted = wanted.filter(|_| {
-        let takes = node.claimable.takes(&id);
+    // operator keeps this machine for the control plane (#395). Nor, on a
+    // node that claims what is placed on its labels, a workload placed
+    // elsewhere: the operator keeps this machine for one tenant (ninelives#348).
+    let wanted = wanted.filter(|spec| {
+        let takes = node.claimable.takes(&id, Some(&spec.on), &node.labels);
         if !takes {
             tracing::debug!(
                 workload = %id,
-                "leaving a user workload to other nodes: this node claims system workloads only"
+                claims = node.claimable.name(),
+                "leaving a workload to other nodes: this node does not claim it"
             );
         }
         takes
@@ -1480,7 +1527,12 @@ async fn own(
                         let (stop_projecting, stopped) = watch::channel(false);
                         let task = tokio::spawn(async move {
                             let AdmissionCredential { settings, felix } = &*credential;
-                            admission::project(felix, settings, stopped).await;
+                            // And the copy of Felix's revocations that
+                            // admission reads beside its requests (#394).
+                            tokio::join!(
+                                admission::project(felix, settings, stopped.clone()),
+                                revocations::copy(felix, settings, stopped),
+                            );
                         });
                         (stop_projecting, task)
                     });

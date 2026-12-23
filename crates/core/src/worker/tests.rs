@@ -928,6 +928,26 @@ fn a_key_separates_whatever_admission_grants_apart() {
     assert_ne!(Key::of("b", &spec(None, &["orders"]), MODULE), unowned);
 }
 
+/// A sandbox names the measures it lacks, in a fixed order.
+#[test]
+fn a_sandbox_names_what_it_lacks() {
+    assert_eq!(
+        Sandbox::default().missing(),
+        ["no_new_privs", "seccomp", "landlock"]
+    );
+    let whole = Sandbox {
+        no_new_privs: true,
+        seccomp: true,
+        landlock: true,
+    };
+    assert!(whole.missing().is_empty());
+    let no_landlock = Sandbox {
+        landlock: false,
+        ..whole
+    };
+    assert_eq!(no_landlock.missing(), ["landlock"]);
+}
+
 /// A step's answer of empty outputs, `count` of them, as a worker would
 /// frame it: a few bytes each, which decode to far more.
 fn empty_outputs(count: u32) -> Vec<u8> {

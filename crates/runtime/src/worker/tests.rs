@@ -240,6 +240,14 @@ fn a_worker_ends_at_the_end_of_its_channel_or_a_frame_out_of_order() {
     assert!(driver.close().is_err());
 }
 
+/// The worker's seccomp filters build for this architecture.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_filters_build() {
+    let filters = sandbox::filters().unwrap();
+    assert!(filters.iter().all(|filter| !filter.is_empty()));
+}
+
 /// A call on an instance the agent never made breaks the protocol. Left
 /// unanswered it would wait for good, so the worker ends the channel, which
 /// the agent counts as losing every call there.

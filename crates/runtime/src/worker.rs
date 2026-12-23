@@ -7,8 +7,9 @@
 //! One thread reads frames. Each call runs on one of the threads the agent
 //! asked for in `hello`, so calls on different instances run at once. Calls
 //! on one instance run one after another in the order they came, so a drop
-//! sent behind a call the agent stopped waiting for runs after it. Compiled modules are
-//! kept per worker. Nothing here is sandboxed yet (step 5 of the proposal).
+//! sent behind a call the agent stopped waiting for runs after it. Compiled
+//! modules are kept per worker. On Linux the process sandboxes itself before
+//! it reads a frame ([`sandbox`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -28,6 +29,9 @@ use felixd_core::worker::{
 };
 use felixd_core::workload::{Failure, FailureKind, WorkloadError};
 
+#[cfg(target_os = "linux")]
+pub mod sandbox;
+
 /// The stack each call thread gets: the size the agent gives the threads it
 /// runs workloads on, so a deep recursion overflows at the same depth in a
 /// worker as in process.
@@ -39,33 +43,53 @@ pub fn build_id() -> String {
     format!("felixd-{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Serves the agent on stdin until it closes it.
+/// Serves the agent on stdin until it closes it, in the sandbox on Linux.
+/// The engine is made first, so whatever it opens at start is open before
+/// the sandbox closes the door.
 pub fn serve_stdin() -> Result<()> {
     let fd = std::io::stdin()
         .as_fd()
         .try_clone_to_owned()
         .context("taking the channel on stdin")?;
-    serve(UnixStream::from(fd))
+    let channel = UnixStream::from(fd);
+    let reader = channel.try_clone().context("cloning the channel")?;
+    let runtime = Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    #[cfg(target_os = "linux")]
+    let applied = sandbox::apply();
+    #[cfg(not(target_os = "linux"))]
+    let applied = Sandbox::default();
+    serve_with((reader, channel), runtime, applied)
 }
 
-/// Serves the agent on `channel` until it closes it.
+/// Serves the agent on `channel` until it closes it, unsandboxed, as a test
+/// does on a thread.
 pub fn serve(channel: UnixStream) -> Result<()> {
-    let mut reader = channel.try_clone().context("cloning the channel")?;
-    let writer = Arc::new(Mutex::new(channel));
+    let reader = channel.try_clone().context("cloning the channel")?;
+    let runtime = Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    serve_with((reader, channel), runtime, Sandbox::default())
+}
+
+/// Serves the agent on a channel, as the ends to read and write, with
+/// `runtime`, saying in `ready` that the process is in `applied`.
+fn serve_with(
+    (mut reader, writer): (UnixStream, UnixStream),
+    runtime: Runtime,
+    applied: Sandbox,
+) -> Result<()> {
+    let writer = Arc::new(Mutex::new(writer));
     let Some((call, frame)) = read_call(&mut reader)? else {
         return Ok(());
     };
     let Call::Hello { threads, .. } = frame else {
         bail!("the first frame is a {:?}, not a hello", frame.kind());
     };
-    let runtime = Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     send(
         &writer,
         call,
         &Answer::Ready {
             abi: crate::abi(),
             build: build_id(),
-            sandbox: Sandbox::default(),
+            sandbox: applied,
         },
     )?;
     let state = Arc::new(State {

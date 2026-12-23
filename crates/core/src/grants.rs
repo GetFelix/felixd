@@ -95,6 +95,11 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("stream.subscribe", stream(namespace, &decisions)),
             ("stream.subscribe", stream(&sys, names::SPECS)),
             ("stream.publish", stream(&sys, names::SPECS)),
+            // Copying the tenant's revocations from Felix's feed, with the
+            // grants and assignments that reached each principal (#394).
+            ("stream.subscribe", stream(&sys, names::REVOCATIONS)),
+            ("stream.publish", stream(&sys, names::REVOCATIONS)),
+            ("rbac.view", format!("tenant:{tenant}")),
             ("cache.read", cache(names::MODULES)),
             ("cache.read", cache(names::WORKLOADS)),
             ("cache.write", cache(names::WORKLOADS)),

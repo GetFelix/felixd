@@ -28,30 +28,45 @@ const DRAIN_FORMAT: u32 = 1;
 /// level 8 adds a spec's `view` (records.md, Record levels).
 pub const READS: u32 = 8;
 
-/// Which workloads a node claims (#395): every one it has room for, or
-/// only the system workloads, [`names::SYSTEM`], as on a machine that runs
-/// the control plane and no user workloads. The node applies it itself,
-/// before it claims, whatever an assignment says, and says it in its
-/// `nodes` entry and its facts, so the scheduler gives it no user workload
-/// and does not count its room for them. It needs no record level: no spec
-/// asks for it, and the node's own refusal holds whoever reads it. A build
-/// that ignores it only waits for such a node as for any assignee, for up
-/// to `--assignment-bound-ms`, and so does a scheduler module from before
-/// it, which still assigns user workloads there.
+/// Which workloads a node claims (#395): every one it has room for; only
+/// the system workloads, [`names::SYSTEM`], as on a machine that runs the
+/// control plane and no user workloads; or only the workloads placed on its
+/// labels (ninelives#348), as on a worker kept for one tenant. The node applies it
+/// itself, before it claims, whatever an assignment says, and says it in
+/// its `nodes` entry and its facts, so the scheduler gives it no other
+/// workload and does not count its room for them. It needs no record level:
+/// no spec asks for it, and the node's own refusal holds whoever reads it.
+/// A build that ignores it only waits for such a node as for any assignee,
+/// for up to `--assignment-bound-ms`, and so does a scheduler module from
+/// before it, which still assigns other workloads there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Claims {
     #[default]
     All,
     System,
+    /// Only a workload whose spec lists every label the operator gave the
+    /// node, each with the node's value ([`crate::labels::ARCH`] aside, which
+    /// the node sets itself). With the label `trust=tenant-a`, the node runs
+    /// a workload placed on `trust=tenant-a` and nothing else: no workload
+    /// that lists no labels, and no system workload.
+    Labelled,
 }
 
 impl Claims {
-    /// Whether a node that claims these may claim workload `id`.
-    pub fn takes(self, id: &str) -> bool {
+    /// Whether a node that claims these, with labels `own`, may claim
+    /// workload `id` whose spec lists the labels `on`. `None` is a spec the
+    /// caller does not have the labels of, which only a node that claims
+    /// all or system takes.
+    pub fn takes(self, id: &str, on: Option<&Labels>, own: &Labels) -> bool {
         match self {
             Claims::All => true,
             Claims::System => names::is_system(id),
+            Claims::Labelled => on.is_some_and(|on| {
+                own.iter()
+                    .filter(|(key, _)| key.as_str() != crate::labels::ARCH)
+                    .all(|(key, value)| on.get(key) == Some(value))
+            }),
         }
     }
 
@@ -64,6 +79,7 @@ impl Claims {
         match self {
             Claims::All => "all",
             Claims::System => "system",
+            Claims::Labelled => "labelled",
         }
     }
 }
@@ -75,7 +91,8 @@ impl std::str::FromStr for Claims {
         match word {
             "all" => Ok(Claims::All),
             "system" => Ok(Claims::System),
-            other => Err(format!("{other:?} is not all or system")),
+            "labelled" => Ok(Claims::Labelled),
+            other => Err(format!("{other:?} is not all, system or labelled")),
         }
     }
 }
@@ -290,7 +307,7 @@ impl NodeInfo {
             })
             && needs.bound.is_subset(&self.serves)
             && crate::labels::matches(&self.labels, needs.on)
-            && self.claims.takes(needs.id)
+            && self.claims.takes(needs.id, Some(needs.on), &self.labels)
     }
 
     pub fn encode(&self) -> Vec<u8> {

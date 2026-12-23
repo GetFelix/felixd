@@ -139,7 +139,7 @@ The agent's own flags, all optional:
 | `--metrics-max-workloads` | 100 | Workloads that get their own metric series |
 | `--admission-token-file` (`FELIXD_ADMISSION_TOKEN_FILE`) | the node's own token | Broker token of admission's credential, for a node that runs admission |
 | `--refresh-token-file` (`FELIXD_REFRESH_TOKEN_FILE`) | off | Refresh token for the node token. With it the agent [refreshes its own token](#refreshing-the-node-token) |
-| `--workers` (`FELIXD_WORKERS`) | `off` | `on` runs Wasm in a worker process, `felixd worker`, which the agent starts from its own binary with an empty environment and which holds no token, key or connection to Felix. Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. Workers are not sandboxed yet, so this is a step toward the [proposal](proposals/379-credential-free-workers.md), not its isolation |
+| `--workers` (`FELIXD_WORKERS`) | `off` | Where Wasm runs. `on` runs it in worker processes, `felixd worker`, which the agent starts from its own binary with an empty environment and which hold no token, key or connection to Felix; each sandboxes itself as far as the platform allows ([Worker processes](#worker-processes)). Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. `required` does the same and refuses to start, and refuses any worker, unless the worker applies `no_new_privs`, seccomp and Landlock |
 | `--worker-ns-per-fuel` (`FELIXD_WORKER_NS_PER_FUEL`) | `25` | With workers on, the bound on nanoseconds per unit of fuel a call's deadline assumes. A call that may spend F fuel (`fuel_per_call` for a step, `snapshot_fuel` for a snapshot or restore) is given 4 × F × this, and at least 5 s; a compile gets 120 s. A call that waits behind others in the same worker is given the time they may take as well. A worker that misses a deadline is killed. Raise it on a slow or overloaded machine whose workloads are released for hanging |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
@@ -168,6 +168,39 @@ With metrics on, `felixd_token_expiry_seconds` says how long the node token has 
 before it reaches 0: a revoked or spent refresh token (HTTP 403) does not recover until the file is
 replaced.
 
+### Worker processes
+
+With `--workers on` or `required` ([#379](proposals/379-credential-free-workers.md)), each
+worker puts itself in a sandbox on Linux before it reads anything from the agent, and says in
+its first answer what it applied. The agent starts one worker when it starts, logs what the
+machine gives, and with `required` refuses to start without all of it.
+
+- **`no_new_privs`.**
+- **Landlock**: a ruleset that handles every filesystem and network right the kernel knows and
+  grants none, and, from Linux 6.12, keeps signals and abstract sockets inside the worker. A
+  kernel with Landlock but without the newer rights still counts.
+- **seccomp**: filters that kill the worker on any system call outside a short list (reading
+  and writing its channel, memory, threads, signals, time and randomness, and the anonymous
+  files wasmtime keeps memory images in). `clone` is allowed only for a thread in the worker's
+  own namespaces, `tgkill` only within the worker, `prctl` only to name a thread and `fcntl`
+  only to seal a memory image. `clone3` fails with `ENOSYS`, so the C library falls back to
+  `clone`, and every open fails with `EACCES`, as Landlock would make it.
+- The worker also asks for `SIGKILL` when the agent ends and raises its own `oom_score_adj` to
+  500, and the agent makes itself undumpable, so a worker that got past its filter could not read
+  its memory through `/proc`.
+
+A platform that runs felixd's workers under a seccomp program of its own has to let a worker
+make these calls once, at start: `prctl` with `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS` and
+`PR_SET_NAME`; `openat` and `write` on `/proc/self/oom_score_adj` (a refusal is ignored);
+`landlock_create_ruleset`, `landlock_restrict_self`; and `seccomp` with
+`SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC`, twice.
+
+A call has a deadline of 4 × its fuel × `--worker-ns-per-fuel`, and at least 5 s; a compile has
+120 s. A worker that misses one, crashes or breaks the protocol is killed and replaced. Its
+workloads resume in place; a step that takes its worker down twice in a row is handled as a host
+trap, three missed deadlines in a row release the workload as `degraded`, and a broken protocol
+stops it for an operator ([When a workload needs you](#when-a-workload-needs-you)).
+
 ## Who may do what
 
 Felix decides, with RBAC policies on each token. felixd needs a different set for each job, so use
@@ -179,7 +212,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Principal | Used by | May |
 |---|---|---|
 | Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to `sys.facts`, and to a workload's streams with the lease token of a workload it holds ([Lease tokens](#lease-tokens)); write `leases`, `epochs`, `nodes` and `views`, the outputs of a held workload whose spec has a view |
-| Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads |
+| Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
 | Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
 | Operator | `felixd init`, `drain`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache |
@@ -562,6 +595,15 @@ workloads only; such a workload waits until a node that claims all comes up. The
 `--claims all` (or `FELIXD_CLAIMS`). Upgrade the scheduler module along with the agents: an older
 one still assigns user workloads to such a node, and other nodes claim them once
 `--assignment-bound-ms` has passed.
+
+`felixd agent --claims labelled` keeps a node for one tenant (ninelives#348): it claims only a workload whose
+spec lists every `--label` the node has, each with the node's value. With `--label
+trust=tenant-a`, place the tenant's workloads with `felixd run --on trust=tenant-a`; the node runs
+those and nothing else, no workload that lists no labels and no system workload, and the scheduler
+gives it no other. Moving the label moves the tenant: restart the node with another value, and its
+workloads go to a node that has their label. `felixd ps` shows `(labelled)` after its id. The node
+refuses to start with `--claims labelled` and no `--label`. Which tenant gets its own nodes, and
+refusing a tenant's spec that is not placed on them, is the operator's and admission's to decide.
 
 `felixd run --label team=payments` puts the operator's own labels on a workload's spec (#101), for
 `felixd ps --label team=payments` to show only the workloads that have them; repeat either for
