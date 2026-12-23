@@ -759,6 +759,10 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
     let refresh = PathBuf::from(std::env::var("FELIXD_GRANTS_DIR").unwrap())
         .join("felixd-driver-refresh.jwt");
     if !refresh.exists() {
+        assert!(
+            std::env::var_os("FELIXD_REQUIRE_FELIX").is_none(),
+            "FELIXD_REQUIRE_FELIX is set but the test stack minted no driver token"
+        );
         eprintln!("skipping: the test stack minted no driver token");
         return;
     }
