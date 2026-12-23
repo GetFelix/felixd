@@ -47,13 +47,24 @@ fn a_worker_sandboxes_itself_and_still_runs_threads() {
     }
 }
 
-/// Opening a file, from the main thread or another, making a socket,
-/// starting a program and signalling the agent each kill the worker.
+/// Opening a file, from the main thread or another, is refused with
+/// `EACCES`, as Landlock would refuse it, so a C library that opens a file
+/// it can do without carries on. Making a socket, starting a program and
+/// signalling the agent each kill the worker.
 #[test]
-fn what_the_filter_does_not_list_kills_the_worker() {
+fn what_the_filter_does_not_list_is_refused_or_kills_the_worker() {
     for (case, what) in [
         (2, "opening a file"),
         (3, "opening a file from a second thread"),
+    ] {
+        let output = probe(case);
+        assert!(!output.status.success(), "{what} worked: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Permission denied"),
+            "{what} was not refused: {output:?}"
+        );
+    }
+    for (case, what) in [
         (4, "making a socket"),
         (5, "starting a program"),
         (6, "signalling its parent"),
