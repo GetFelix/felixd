@@ -791,6 +791,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "felixd-driver"
+version = "0.2.0-preview.2"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "felix-client",
+ "felixd-agent",
+ "felixd-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "felixd-runtime"
 version = "0.2.0-preview.2"
 dependencies = [
