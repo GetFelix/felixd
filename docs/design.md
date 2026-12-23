@@ -3270,9 +3270,11 @@ Proposed (#382, the rest, one pull request each, in this order):
    starts the call, so it can say for certain that it never did, and the request is answered
    `timeout`, which 0013 allows only on that word from the target; or it gives the outcome it
    recorded, written as the response; or it cannot tell, and the request is answered `unknown` as
-   now. A service keeps the keys it started, with their outcomes, for at least the limit; it
-   deduplicates on them already. A service that cannot be reached holds the request, as for a
-   perform.
+   now. It says that it never did only once its own clock is past the deadline, and refuses the key
+   from then on, so a perform still on its way, or a clock set back, starts nothing after the
+   answer. A service keeps the keys it started, with their outcomes, for at least the limit; it
+   deduplicates on them already. One that restarted without them cannot tell. A service that cannot
+   be reached holds the request, as for a perform.
 3. **The resource and the workload's key on the request.** Workload contract 0.4 adds two optional
    fields to `effect-request`: `target`, the stable id of what the call acts on (`vm/7f3c…`,
    `bmc/rack3-u12`), and `key`, the bytes the target deduplicates on, which a workload derives from
