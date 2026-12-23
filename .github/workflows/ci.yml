@@ -33,6 +33,8 @@ jobs:
       - run: cargo test --workspace --lib --bins --locked
       - run: scripts/check-no-faults.sh
       - run: scripts/check-no-faults.sh release
+      # felixd-core as another project uses it, with a lock file of its own.
+      - run: scripts/check-core-alone.sh
 
   # The reader the agent runs over a worker's frames (#379), under libFuzzer for
   # a fixed time. cargo-fuzz needs a nightly compiler, pinned in
