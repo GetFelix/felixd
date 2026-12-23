@@ -964,22 +964,29 @@ async fn admission_does_not_hand_an_operator_s_workload_to_a_requester() {
     let _a = t.start_agent();
 
     let more = (2 * Limits::default().fuel_per_call).to_string();
-    let status = t.run("legacy", &counter, INPUT, &["--fuel", &more]);
-    assert!(
-        !status.success(),
-        "a requester took over the operator's workload"
-    );
+    // Asked twice: the first skip record must not count as admission's
+    // record of the workload for the second.
+    for _ in 0..2 {
+        let status = t.run("legacy", &counter, INPUT, &["--fuel", &more]);
+        assert!(
+            !status.success(),
+            "a requester took over the operator's workload"
+        );
+    }
     let recorded: Vec<SpecRecord> = records(&t)
         .await
         .into_iter()
         .map(|(_, r)| r)
         .filter(|r| r.id == "legacy")
         .collect();
-    let [direct, skipped] = &recorded[..] else {
-        panic!("not two records of legacy: {recorded:?}");
+    let [direct, skipped @ ..] = &recorded[..] else {
+        panic!("no records of legacy");
     };
+    assert_eq!(skipped.len(), 2, "{recorded:?}");
     assert!(direct.admitted.is_none() && direct.spec.owner.is_none());
-    assert!(skipped.admitted.is_some() && skipped.skipped, "{skipped:?}");
+    for skipped in skipped {
+        assert!(skipped.admitted.is_some() && skipped.skipped, "{skipped:?}");
+    }
     let cached = t.felix.cache_get(names::WORKLOADS, "legacy").await.unwrap();
     let cached = WorkloadSpec::decode(&cached.unwrap()).unwrap();
     assert_eq!(cached.owner, None);
@@ -1014,7 +1021,9 @@ async fn claiming_an_operator_s_workload_does_not_let_a_requester_read_it() {
 
     let spy = |t: &TestFelix| t.run("spy", &counter, "wl.legacy.out", &[]);
     assert!(!spy(&t).success(), "nobody's workload was readable");
-    assert!(!t.run("legacy", &counter, INPUT, &[]).success());
+    for _ in 0..2 {
+        assert!(!t.run("legacy", &counter, INPUT, &[]).success());
+    }
     assert!(!spy(&t).success(), "a claimed workload was readable");
     let spied: Vec<SpecRecord> = records(&t)
         .await

@@ -646,7 +646,7 @@ async fn unowned_by_admission(
     let Some(at) = current.record.filter(|_| current.owner.is_none()) else {
         return Ok(None);
     };
-    if specs::read_record(felix, id, at).await?.admitted.is_some() {
+    if records_admission(&specs::read_record(felix, id, at).await?) {
         return Ok(None);
     }
     // An operator's direct change, such as an upgrade, of a workload
@@ -658,7 +658,7 @@ async fn unowned_by_admission(
     while next < tail {
         let (page, after) = felix.read_page(names::SPECS, next, tail).await?;
         let admitted = page.iter().any(|r| {
-            SpecRecord::decode(&r.payload).is_ok_and(|r| r.id == id && r.admitted.is_some())
+            SpecRecord::decode(&r.payload).is_ok_and(|r| r.id == id && records_admission(&r))
         });
         if admitted {
             return Ok(None);
@@ -670,6 +670,14 @@ async fn unowned_by_admission(
          {}:{at}, so admission may not hand it to a requester; an operator changes it directly",
         names::SPECS
     )))
+}
+
+/// Whether `record` shows that admission created or changed its workload:
+/// it names an accepting decision and was recorded, not skipped. A skip
+/// record names a decision too, but nothing of it ran, so it shows only that
+/// someone asked.
+fn records_admission(record: &SpecRecord) -> bool {
+    record.admitted.is_some() && !record.skipped
 }
 
 /// Why accepted spec `accepted` of workload `id` may not be recorded for

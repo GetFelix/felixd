@@ -29,7 +29,8 @@ it: `felixd init` writes it.
   times the default, memory at most 1 GiB, snapshot fuel at most ten times the default, the module
   at most 64 MiB and the replication factor 1 to 7. The request names no owner.
 - **Owners (#380):** the requester of the first request admission accepts for an id owns that
-  workload. A later request for it is a change, a stop included, accepted only from the owner or a
+  workload, and so does the requester of a first request refused only for what it reads (see
+  Inputs). A later request for it is a change, a stop included, accepted only from the owner or a
   principal the policy lists as an operator (`Policy::operators`, empty by default); anyone else's
   is rejected as `not_owner`, and the detail names the owner. The accepted spec names the owner in
   `owner`, at record level 7, and a change keeps it. A decision reads nothing but its request,
@@ -62,8 +63,9 @@ The node holding admission's lease records each accepted decision on `sys.specs`
 the module in `modules` has the hash and length the request gave and creating the workload's
 streams. It skips, for good, an accepted spec that would give an owner to a workload that has
 none and whose every spec an operator wrote directly, such as one run before admission: admission
-learns of a workload only from requests, so it would take the first requester as its creator. An
-operator still changes such a workload directly. A node runs a spec record written after admission's own only if it names an accepting
+learns of a workload only from requests, so it would take the first requester as its creator. A
+skip record names a decision but recorded nothing, so it does not count as a spec admission wrote.
+An operator still changes such a workload directly. A node runs a spec record written after admission's own only if it names an accepting
 decision for exactly that spec.
 
 ## Allowing only some requesters
@@ -113,7 +115,8 @@ so a replay with it can start from one.
 The admission of felixd 0.2 kept no state and declared no snapshot layout, so this one cannot
 restore its snapshots. Switch with an upgrade from the start, which builds the owners over every
 request before the input it names. `sys.intake` is never trimmed, so every workload admission ever
-accepted gets the owner of its first accepted request:
+accepted gets the owner of its first accepted request, or of its first request refused only for
+what it reads:
 
 ```
 felixd run --id admission --input sys.intake --upgrade-at <an input ahead of the live one> \
@@ -175,7 +178,9 @@ while a stop is still accepted from its owner or an operator.
 
 Upgrade every node first. Decisions gain `owned_inputs`, which a node of an older build ignores:
 it would record a spec that reads a workload an operator wrote directly once its requester has
-claimed that workload's id. Specs are unchanged and no record level is raised. A `felixd run` of
+claimed that workload's id. To find such a spec afterwards, look in `felixd ps` for a workload
+that reads another workload's stream, the policy does not share that stream, and the other
+workload has another owner or none; stop it. Specs are unchanged and no record level is raised. A `felixd run` of
 an older build shows the new rejection as reason code 0 rather than `not_reader`.
 
 ## Build
