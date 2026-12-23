@@ -82,3 +82,28 @@ fn json_names_the_module_and_the_start() {
     assert_eq!(value["started_from"], "the initial state");
     assert_eq!(value["changed_inputs"], 1);
 }
+
+#[test]
+fn a_range_cut_short_by_the_recorded_decisions_says_so() {
+    let report = WhatIf {
+        from: 0,
+        end: 4,
+        inputs: 4,
+        asked_end: Some(9),
+        ..WhatIf::default()
+    };
+    let printed = render(&report, None);
+    assert!(
+        printed.contains(
+            "--to asked for inputs below 9, but the recorded decisions end at 4: nothing past \
+             them was compared\n"
+        ),
+        "{printed}"
+    );
+    assert_eq!(report.to_json()["asked_end"], 9);
+    let whole = WhatIf {
+        asked_end: None,
+        ..report
+    };
+    assert!(!render(&whole, None).contains("--to asked"));
+}

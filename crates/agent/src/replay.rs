@@ -24,6 +24,7 @@ use felixd_core::spec::{Limits, RunsUnder, WorkloadSpec};
 use felixd_core::whatif::{Decisions, Tracker, WhatIf};
 use felixd_core::worker::Key;
 
+use crate::as_of;
 use crate::check::{judged, module_bytes, read_held};
 use crate::engine::{Engine, Instance};
 use crate::faults;
@@ -571,6 +572,7 @@ pub async fn what_if(
     };
     let mut feed = Feed::new(&felix, id, &spec);
     let input_tail = felix.tail(feed.stream()).await?;
+    let to_given = to.is_some();
     let end = end_of(&felix, feed.stream(), to, input_tail).await?;
     let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
     let (mut workload, start, kept, mut upgrades) =
@@ -583,6 +585,7 @@ pub async fn what_if(
         first..end,
     )
     .map_err(|e| anyhow!("{} holds a record that does not decode: {e}", spec.output))?;
+    let asked = end;
     let end = end.min(recorded.end());
     let tracker = std::cell::RefCell::new(Tracker::new(&recorded, from, first));
     run_admitted(
@@ -599,7 +602,19 @@ pub async fn what_if(
     )
     .await
     .map_err(|e| older_than_snapshots(e, &start, &kept, from, 1))?;
-    Ok((tracker.into_inner().finish(end.max(from)), start))
+    let mut report = tracker.into_inner().finish(end.max(from));
+    // A report of no differences over no inputs would read as a pass.
+    if report.inputs == 0 {
+        bail!(
+            "compared no input: {} records no decision of an input from {from} below {}",
+            spec.output,
+            asked.max(from)
+        );
+    }
+    if to_given && end < asked {
+        report.asked_end = Some(asked);
+    }
+    Ok((report, start))
 }
 
 /// What a skipped input does when it is run again ([`skipped`]).
@@ -714,10 +729,7 @@ async fn end_of(felix: &Felix, stream: &str, to: Option<Target>, input_tail: u64
             }
             Ok(offset + 1)
         }
-        Some(Target::Time(micros)) => Ok(replay::end_for_time(
-            felix.offset_for_time(stream, micros).await?,
-            input_tail,
-        )),
+        Some(Target::Time(micros)) => as_of::end_before(felix, stream, micros).await,
     }
 }
 
@@ -728,11 +740,7 @@ async fn first_of(felix: &Felix, id: &str, spec: &WorkloadSpec, from: Target) ->
         Target::Offset(offset) => Ok(offset),
         Target::Time(micros) => {
             let feed = Feed::new(felix, id, spec);
-            let tail = felix.tail(feed.stream()).await?;
-            Ok(replay::end_for_time(
-                felix.offset_for_time(feed.stream(), micros).await?,
-                tail,
-            ))
+            as_of::end_before(felix, feed.stream(), micros).await
         }
     }
 }
