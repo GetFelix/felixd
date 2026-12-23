@@ -245,3 +245,11 @@ fn a_worker_ends_at_the_end_of_its_channel_or_a_frame_out_of_order() {
     driver.send(9, &Call::RestoreChunk(vec![1]));
     assert!(driver.close().is_err());
 }
+
+/// The worker's seccomp filters build for this architecture.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_filters_build() {
+    let filters = sandbox::filters().unwrap();
+    assert!(filters.iter().all(|filter| !filter.is_empty()));
+}

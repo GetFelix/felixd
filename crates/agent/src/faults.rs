@@ -119,6 +119,9 @@
 //!   that breaks the protocol.
 //! - `worker-fault-times=N`: each `worker-*-at` fault does what it does the
 //!   first N times instead of once.
+//! - `sandbox-probe=N`: `felixd worker` puts itself in the worker's sandbox
+//!   and then tries what case N of [`crate::probe`] names, instead of
+//!   serving the agent, for a test that checks the sandbox stops it.
 //! - `fail-transient=1`: every attempt to run a workload on this node fails
 //!   with an error that is retried, as when Felix cannot be reached, so the
 //!   workload is stuck here and only here.
@@ -554,6 +557,11 @@ pub(crate) fn fail_after_first_step(offset: u64) -> bool {
     static FAILED_THROUGH: AtomicU64 = AtomicU64::new(0);
     fault("fail-after-first-step") == Some(1)
         && FAILED_THROUGH.fetch_max(offset + 1, Ordering::Relaxed) <= offset
+}
+
+/// The sandbox probe case `felixd worker` runs instead of serving the agent.
+pub(crate) fn sandbox_probe() -> Option<u64> {
+    fault("sandbox-probe")
 }
 
 /// The fault to inject into the worker of the step at `offset`, the first

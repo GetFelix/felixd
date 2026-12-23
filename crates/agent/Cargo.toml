@@ -30,6 +30,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
 tracing = { workspace = true }
 ureq = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 felixd-testkit = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

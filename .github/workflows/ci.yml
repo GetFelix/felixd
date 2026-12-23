@@ -60,13 +60,16 @@ jobs:
         if: failure()
         run: docker compose -f tests/felix/compose.yaml logs --no-color
 
-  # The integration suite again with every agent running Wasm in worker
-  # processes (#379), so `--workers on` stays as correct as the default.
+  # The integration suite again with every agent running Wasm in sandboxed
+  # worker processes (#379), so workers stay as correct as the default. With
+  # `required` an agent refuses to start unless each worker applies
+  # no_new_privs, seccomp and Landlock, so a call the filter misses fails
+  # the run.
   integration-workers:
     runs-on: ubuntu-latest
     env:
       FELIXD_REQUIRE_FELIX: "1"
-      FELIXD_WORKERS: "on"
+      FELIXD_WORKERS: "required"
       FELIX_BROKERS: 127.0.0.1:5000
       FELIX_AUTH_TENANT: dev
       FELIX_AUTH_TOKEN_FILE: /tmp/felix/client.jwt

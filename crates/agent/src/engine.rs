@@ -139,11 +139,23 @@ impl Engine {
 
     /// An engine whose Wasm runs in worker processes, `exe worker`, one per
     /// key, each with a call thread per core.
-    pub(crate) fn pooled(exe: &Path, ns_per_fuel: u64) -> Engine {
+    pub(crate) fn pooled(exe: &Path, ns_per_fuel: u64, required: bool) -> Engine {
         let threads = u16::try_from(cores()).unwrap_or(u16::MAX);
         let start = Start::Exe(exe.to_owned());
+        let pool = Pool::new(start, threads, cores(), (ns_per_fuel, required));
         Engine {
-            backend: Backend::Pool(Pool::new(start, threads, cores(), ns_per_fuel)),
+            backend: Backend::Pool(pool),
+        }
+    }
+
+    /// Starts one worker and stops it again, to learn what of its sandbox
+    /// this machine gives. `None` for an engine that runs Wasm in process.
+    /// Fails if the worker cannot start, or, with the whole sandbox
+    /// required, lacks part of it.
+    pub(crate) async fn try_worker(&self) -> Result<Option<felixd_core::worker::Sandbox>> {
+        match &self.backend {
+            Backend::Local { .. } => Ok(None),
+            Backend::Pool(pool) => Ok(Some(pool.worker().await?.sandbox())),
         }
     }
 
@@ -157,7 +169,7 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn pooled_by(start: Start) -> Engine {
         Engine {
-            backend: Backend::Pool(Pool::new(start, 2, 2, DEFAULT_NS_PER_FUEL)),
+            backend: Backend::Pool(Pool::new(start, 2, 2, (DEFAULT_NS_PER_FUEL, false))),
         }
     }
 

@@ -139,7 +139,7 @@ The agent's own flags, all optional:
 | `--metrics-max-workloads` | 100 | Workloads that get their own metric series |
 | `--admission-token-file` (`FELIXD_ADMISSION_TOKEN_FILE`) | the node's own token | Broker token of admission's credential, for a node that runs admission |
 | `--refresh-token-file` (`FELIXD_REFRESH_TOKEN_FILE`) | off | Refresh token for the node token. With it the agent [refreshes its own token](#refreshing-the-node-token) |
-| `--workers` (`FELIXD_WORKERS`) | `off` | `on` runs Wasm in a worker process, `felixd worker`, which the agent starts from its own binary with an empty environment and which holds no token, key or connection to Felix. Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. Workers are not sandboxed yet, so this is a step toward the [proposal](proposals/379-credential-free-workers.md), not its isolation |
+| `--workers` (`FELIXD_WORKERS`) | `off` | Where Wasm runs. `on` runs it in worker processes, `felixd worker`, which the agent starts from its own binary with an empty environment and which hold no token, key or connection to Felix; each sandboxes itself as far as the platform allows ([Worker processes](#worker-processes)). Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. `required` does the same and refuses to start, and refuses any worker, unless the worker applies `no_new_privs`, seccomp and Landlock |
 | `--worker-ns-per-fuel` (`FELIXD_WORKER_NS_PER_FUEL`) | `25` | With workers on, the bound on nanoseconds per unit of fuel a call's deadline assumes. A call that may spend F fuel (`fuel_per_call` for a step, `snapshot_fuel` for a snapshot or restore) is given 4 × F × this, and at least 5 s; a compile gets 120 s. A worker that misses a deadline is killed. Raise it on a slow or overloaded machine whose workloads are released for hanging |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
@@ -167,6 +167,37 @@ command never spends the chain.
 With metrics on, `felixd_token_expiry_seconds` says how long the node token has left. Alert well
 before it reaches 0: a revoked or spent refresh token (HTTP 403) does not recover until the file is
 replaced.
+
+### Worker processes
+
+With `--workers on` or `required` ([#379](proposals/379-credential-free-workers.md)), each
+worker puts itself in a sandbox on Linux before it reads anything from the agent, and says in
+its first answer what it applied. The agent starts one worker when it starts, logs what the
+machine gives, and with `required` refuses to start without all of it.
+
+- **`no_new_privs`.**
+- **Landlock**: a ruleset that handles every filesystem and network right the kernel knows and
+  grants none, and, from Linux 6.12, keeps signals and abstract sockets inside the worker. A
+  kernel with Landlock but without the newer rights still counts.
+- **seccomp**: a filter that kills the worker on any system call outside a short list (reading
+  and writing its channel, memory, threads, signals, time and randomness). `clone` is allowed
+  only for a thread in the worker's own namespaces, `tgkill` only to its own threads and `prctl`
+  only to name a thread; `clone3` fails with `ENOSYS`, so the C library falls back to `clone`.
+- The worker also asks for `SIGKILL` when the agent ends and raises its own `oom_score_adj` to
+  500, and the agent makes itself undumpable, so a worker that got past its filter could not read
+  its memory through `/proc`.
+
+A platform that runs felixd's workers under a seccomp program of its own has to let a worker
+make these calls once, at start: `prctl` with `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS` and
+`PR_SET_NAME`; `openat` and `write` on `/proc/self/oom_score_adj` (a refusal is ignored);
+`landlock_create_ruleset`, `landlock_restrict_self`; and `seccomp` with
+`SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC`, twice.
+
+A call has a deadline of 4 × its fuel × `--worker-ns-per-fuel`, and at least 5 s; a compile has
+120 s. A worker that misses one, crashes or breaks the protocol is killed and replaced. Its
+workloads resume in place; a step that takes its worker down twice in a row is handled as a host
+trap, three missed deadlines in a row release the workload as `degraded`, and a broken protocol
+stops it for an operator ([When a workload needs you](#when-a-workload-needs-you)).
 
 ## Who may do what
 

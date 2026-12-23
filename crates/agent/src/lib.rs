@@ -54,8 +54,19 @@ pub mod settings;
 pub mod submit;
 pub mod tls;
 
-/// What `felixd worker` runs: [`felixd_runtime::worker`].
+/// The worker loop: [`felixd_runtime::worker`].
 pub use felixd_runtime::worker;
+
+/// What `felixd worker` runs: the worker loop on stdin, or, in a build
+/// with the `faults` feature, the sandbox probe `sandbox-probe` names.
+pub fn worker_main() -> anyhow::Result<()> {
+    if let Some(case) = faults::sandbox_probe() {
+        return probe::run(case);
+    }
+    worker::serve_stdin()
+}
+
+mod probe;
 
 mod engine;
 mod faults;

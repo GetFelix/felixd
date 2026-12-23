@@ -142,8 +142,11 @@ enum Command {
         /// The node adds its instruction set as `arch` itself.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
         labels: Vec<(String, String)>,
-        /// Where Wasm runs: `off`, in this process; `on`, in a worker
-        /// process that holds no credentials (#379), not yet sandboxed.
+        /// Where Wasm runs: `off`, in this process; `on`, in worker
+        /// processes that hold no credentials and sandbox themselves as far
+        /// as the platform allows (#379); `required`, the same, refusing to
+        /// start unless each worker applies no_new_privs, seccomp and
+        /// Landlock.
         #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
         workers: WorkersArg,
         /// With workers on, the bound on nanoseconds per unit of fuel a
@@ -646,10 +649,11 @@ enum Command {
 const THREAD_STACK: usize = felixd_agent::worker::THREAD_STACK;
 
 /// `--workers`.
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum WorkersArg {
     Off,
     On,
+    Required,
 }
 
 fn main() -> Result<()> {
@@ -657,7 +661,7 @@ fn main() -> Result<()> {
     if let Command::Worker = cli.command {
         // No runtime and no log setup: a worker reads frames and runs Wasm,
         // and writes nothing but its answers and, on stderr, its errors.
-        return felixd_agent::worker::serve_stdin();
+        return felixd_agent::worker_main();
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -740,8 +744,9 @@ async fn felixd(cli: Cli) -> Result<()> {
                 labels: labels.into_iter().collect(),
                 workers: match workers {
                     WorkersArg::Off => Workers::Off,
-                    WorkersArg::On => Workers::On {
+                    WorkersArg::On | WorkersArg::Required => Workers::On {
                         ns_per_fuel: worker_ns_per_fuel,
+                        required: workers == WorkersArg::Required,
                     },
                 },
             };

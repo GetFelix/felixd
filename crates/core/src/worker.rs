@@ -248,6 +248,18 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    /// The measures not applied, by name, for a log line or a refusal.
+    pub fn missing(self) -> Vec<&'static str> {
+        [
+            ("no_new_privs", self.no_new_privs),
+            ("seccomp", self.seccomp),
+            ("landlock", self.landlock),
+        ]
+        .into_iter()
+        .filter_map(|(name, applied)| (!applied).then_some(name))
+        .collect()
+    }
+
     fn flags(self) -> u8 {
         u8::from(self.no_new_privs) | u8::from(self.seccomp) << 1 | u8::from(self.landlock) << 2
     }

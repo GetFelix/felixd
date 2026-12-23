@@ -163,7 +163,43 @@ pub enum Workers {
         /// assumes: a call that may spend `f` fuel is given `4 × f ×
         /// ns_per_fuel`, and at least 5 s.
         ns_per_fuel: u64,
+        /// Whether the node refuses to start, and refuses a worker, unless
+        /// the worker applies `no_new_privs`, seccomp and Landlock
+        /// (`--workers required`).
+        required: bool,
     },
+}
+
+/// The engine of a node that runs Wasm in workers. It starts one worker
+/// first, to say what of the sandbox this machine gives, or with
+/// `required`, to refuse to start without all of it. The agent also makes
+/// itself undumpable, so a worker of the same uid that got past its filter
+/// could not trace it or read its memory through `/proc`.
+async fn workers(ns_per_fuel: u64, required: bool) -> Result<Engine> {
+    let exe = std::env::current_exe().context("finding this binary to run workers")?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(%error, "could not make the agent undumpable");
+    }
+    let engine = Engine::pooled(&exe, ns_per_fuel, required);
+    let sandbox = engine
+        .try_worker()
+        .await
+        .context("starting a worker to check its sandbox")?
+        .unwrap_or_default();
+    let missing = sandbox.missing();
+    if missing.is_empty() {
+        tracing::info!("workloads run in sandboxed worker processes, one per key");
+    } else {
+        tracing::warn!(
+            ?missing,
+            "workloads run in worker processes, one per key, without all of the sandbox; \
+             --workers required refuses to start without it"
+        );
+    }
+    Ok(engine)
 }
 
 /// The bound on nanoseconds per unit of fuel a node assumes when none is set.
@@ -631,18 +667,18 @@ pub async fn run(
         None => None,
     };
     let felix = Felix::connect(settings).await?;
+    let engine = match config.workers {
+        Workers::Off => Engine::new()?,
+        Workers::On {
+            ns_per_fuel,
+            required,
+        } => workers(ns_per_fuel, required).await?,
+    };
     let node = Arc::new(Node {
         felix,
         gate: Gate::default(),
         projector,
-        modules: Modules::new(match config.workers {
-            Workers::Off => Engine::new()?,
-            Workers::On { ns_per_fuel } => {
-                let exe = std::env::current_exe().context("finding this binary to run workers")?;
-                tracing::info!("workloads run in worker processes, one per key, unsandboxed");
-                Engine::pooled(&exe, ns_per_fuel)
-            }
-        }),
+        modules: Modules::new(engine),
         node_id: config.node_id,
         timing: config.lease,
         max_workloads: config.placement.max_workloads,

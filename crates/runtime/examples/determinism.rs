@@ -47,6 +47,11 @@ fn main() -> ExitCode {
         [command, dir] if command == "components" => components(Path::new(dir)),
         [command, dir] if command == "digest" => digest(Path::new(dir), false),
         [command, dir] if command == "digest-worker" => digest(Path::new(dir), true),
+        // The worker `digest-worker` starts: this program again, serving its
+        // stdin in the worker's sandbox, as `felixd worker` does.
+        [command] if command == "serve-worker" => {
+            felixd_runtime::worker::serve_stdin().map_err(|e| format!("{e:#}"))
+        }
         _ => Err(
             "usage: determinism components DIR | determinism digest DIR | determinism digest-worker DIR"
                 .to_string(),
@@ -312,23 +317,43 @@ impl Engine {
     }
 }
 
-/// A worker served on a thread, over a socket pair, driven as an agent
-/// drives one: each answer's header is admitted against the call before its
-/// body is read, and the body is checked against the call.
+/// A worker process, this program run as `serve-worker`, in the worker's
+/// sandbox on Linux, driven as an agent drives one: each answer's header is
+/// admitted against the call before its body is read, and the body is
+/// checked against the call. A system call the sandbox does not allow kills
+/// the worker, and the digest fails.
 struct Remote {
     channel: UnixStream,
+    _worker: Worker,
     next_call: u64,
     next_instance: u64,
     modules: Vec<(String, String)>,
     limits: Limits,
 }
 
+/// The worker process, killed when the remote is dropped.
+struct Worker(std::process::Child);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Remote {
     fn start() -> Result<Remote, String> {
         let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
-        std::thread::spawn(move || felixd_runtime::worker::serve(theirs));
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let child = std::process::Command::new(exe)
+            .arg("serve-worker")
+            .env_clear()
+            .stdin(std::os::fd::OwnedFd::from(theirs))
+            .spawn()
+            .map_err(|e| format!("starting the worker: {e}"))?;
         let mut remote = Remote {
             channel: ours,
+            _worker: Worker(child),
             next_call: 0,
             next_instance: 0,
             modules: Vec::new(),
@@ -340,7 +365,11 @@ impl Remote {
             build: build.clone(),
             threads: 1,
         })?;
-        worker::check_ready(&ready, &felixd_runtime::abi(), &build).map_err(|e| e.to_string())?;
+        let sandbox = worker::check_ready(&ready, &felixd_runtime::abi(), &build)
+            .map_err(|e| e.to_string())?;
+        if cfg!(target_os = "linux") && !(sandbox.no_new_privs && sandbox.seccomp) {
+            return Err(format!("the worker's sandbox is missing: {sandbox:?}"));
+        }
         Ok(remote)
     }
 
