@@ -300,11 +300,35 @@ by another key's version (GetFelix/felix#3611), and the incarnation in an
 action key for felixd#133. Creating, starting, stopping and growing a VM need
 neither.
 
-What NineLives' shape changes: resource keys and host keys are Felix
-identifiers (letters, digits, `-`, `_`, `.`), since a lease key is expanded
-into a stream name or a cache key; events are per host and plugin,
-`obs.<host>.<plugin>`, not per host; and a driver holds a host claim besides
-its resource claims.
+**Names.** A lease key is expanded into a stream name or a cache key, so
+every key is a Felix identifier: letters, digits, `-`, `_` and `.`.
+
+- A plugin is named by its stream name, such as `vm-qemu` for
+  `ninelives:vm-qemu`: unique in the cluster, checked when it is installed,
+  and with no `.`, so a host key `<host>.<plugin>` splits at its last `.`
+  whatever the host is called.
+- A resource key is the plugin's to shape, and starts with `<plugin>.`, since
+  every plugin shares `driver-leases` and `driver-epochs` and ids repeat
+  across plugins and kinds. NineLives uses `<plugin>.<kind>.<id>`, such as
+  `vm-qemu.vm.vm-7f3c`. A claimer is made for one plugin and refuses a key
+  without its prefix.
+
+**When a target has seen a higher epoch.** A target refuses an epoch below
+the highest it has seen for the resource. If `driver-epochs` is lost, and
+the action log that carries the epochs cannot be read, every new claim on
+the resource is below it and is refused forever. A driver that a target
+refuses with the highest epoch it holds may raise the resource's counter to
+that floor, a conditional write that only moves it forward, and claim again
+above it. Only a principal that may write `driver-epochs` can, which is
+every driver: raising adds nothing to what that grant already allows. What
+it guards against is a wrong or hostile floor from a target, which could use
+up the counter: a floor above 2^48 is refused. Claims take epochs one at a
+time, so no honest counter gets near it, and a counter raised to it still
+has the rest of the range for claims.
+
+What NineLives' shape changes: keys as above; events are per host and
+plugin, `obs.<host>.<plugin>`, not per host; and a driver holds a host claim
+besides its resource claims.
 
 ## Open questions
 
