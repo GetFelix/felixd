@@ -1,7 +1,9 @@
 use felixd_core::output::{Requested, validate_name, validate_request};
 use felixd_core::response::Response;
 use felixd_core::snapshot::{MAX_CHUNK_BYTES, MAX_CHUNKS};
-use thiserror::Error;
+use felixd_core::workload::{
+    Emit, Failure, FailureKind, Output, Request, Stepped, WorkloadError, hold,
+};
 use wasmtime::{Store, Trap};
 
 use crate::bindings::Guest;
@@ -45,112 +47,6 @@ pub struct Input<'a> {
     /// response stream (#71). When set, the step is given this response and
     /// not `key`, `payload` or `publisher`.
     pub response: Option<&'a Response>,
-}
-
-/// A record for a named output.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Output {
-    /// Valid by [`validate_name`].
-    pub name: String,
-    pub key: Option<Vec<u8>>,
-    pub payload: Vec<u8>,
-}
-
-impl Output {
-    /// An output under the default name with no key.
-    pub fn unnamed(payload: Vec<u8>) -> Output {
-        Output {
-            name: felixd_core::output::DEFAULT_NAME.to_owned(),
-            key: None,
-            payload,
-        }
-    }
-}
-
-/// A request for an effect (#71), of a kind and naming a credential the
-/// spec binds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Request {
-    /// A versioned interface, valid by
-    /// [`felixd_core::output::validate_effect_kind`].
-    pub kind: String,
-    pub credential: Option<String>,
-    pub body: Vec<u8>,
-    /// Asked for at the spec's bound on outstanding requests, so it is
-    /// written held: never performed, and answered `held`.
-    pub held: bool,
-}
-
-/// One of a step's outputs: a record, or a request for an effect.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Emit {
-    Record(Output),
-    Request(Request),
-}
-
-impl From<Output> for Emit {
-    fn from(output: Output) -> Emit {
-        Emit::Record(output)
-    }
-}
-
-impl Emit {
-    /// The record, unless this is a request.
-    pub fn record(&self) -> Option<&Output> {
-        match self {
-            Emit::Record(output) => Some(output),
-            Emit::Request(_) => None,
-        }
-    }
-}
-
-/// What one step produced.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Stepped {
-    /// The outputs, in order.
-    Outputs(Vec<Emit>),
-    /// The workload rejected the input and carries on.
-    Rejected { code: u32, detail: String },
-}
-
-/// Why a workload was stopped.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failure {
-    pub kind: FailureKind,
-    pub message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FailureKind {
-    OutOfFuel,
-    Trap,
-    /// The guest overflowed its stack. How deep a stack goes depends on the
-    /// build and the instruction set, so it is the one trap that can depend
-    /// on the host (design.md, Trap classes).
-    StackOverflow,
-    /// The workload returned `poison`.
-    Poison,
-    /// The workload returned something the contract does not allow, such
-    /// as an invalid output name, an effect request or a chunk too large.
-    Contract,
-    /// The host could not give memory the caps allowed ([`HostResource`]).
-    /// It says nothing about the input: this node later, or another node,
-    /// may get past the same call. The instance cannot be entered again.
-    Host,
-}
-
-#[derive(Debug, Error)]
-pub enum WorkloadError {
-    /// This call failed the workload, or an earlier one did. The failure is
-    /// deterministic, so running it again elsewhere would fail the same way,
-    /// except a [`FailureKind::StackOverflow`] or [`FailureKind::Host`].
-    #[error("workload failed: {}", .0.message)]
-    Failed(Failure),
-    /// A snapshot ran out of `limits.snapshot_fuel`. The workload has not
-    /// failed and nothing was taken, but the trap leaves this instance
-    /// unusable: the caller drops it and resumes from the last snapshot.
-    #[error("snapshot ran out of fuel")]
-    SnapshotOutOfFuel,
 }
 
 /// What a call produced, when the guest did not trap.
@@ -360,25 +256,6 @@ impl Workload {
             }
         }
     }
-}
-
-/// Marks the requests in `stepped` asked for while `outstanding` requests
-/// were outstanding and `bound` reached as held, in order, and returns how
-/// many are outstanding after it.
-fn hold(stepped: &mut Stepped, mut outstanding: u64, bound: Option<u32>) -> u64 {
-    let Stepped::Outputs(outputs) = stepped else {
-        return outstanding;
-    };
-    for output in outputs {
-        if let Emit::Request(request) = output {
-            if bound.is_some_and(|bound| outstanding >= u64::from(bound)) {
-                request.held = true;
-            } else {
-                outstanding += 1;
-            }
-        }
-    }
-    outstanding
 }
 
 /// What a guest returned from `step`, in the host's own types so both

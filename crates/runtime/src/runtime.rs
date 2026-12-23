@@ -1,5 +1,5 @@
 use felixd_core::module::{CodeError, check_code};
-use thiserror::Error;
+use felixd_core::workload::LoadError;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, WasmFeatures};
 
@@ -62,40 +62,6 @@ impl Compiled {
     }
 }
 
-/// Why a component could not be loaded.
-#[derive(Debug, Error)]
-pub enum LoadError {
-    #[error("the module is not a valid component: {0}")]
-    Invalid(String),
-    /// The module holds more code than the compiler is given, by one of the
-    /// bounds in [`felixd_core::module`]. Every node refuses it alike.
-    #[error("the module is not compiled: {0}")]
-    TooMuchCode(CodeError),
-    /// A workload gets nothing from the host, not even a clock or randomness.
-    #[error("the component imports {}, but workloads may import nothing", .0.join(", "))]
-    Imports(Vec<String>),
-    /// The component is a workload of the 0.1 contract, which this build
-    /// does not run. It needs a rebuild, not a retry.
-    #[error("the component is built against felixd:workload@0.1.0, rebuild it against 0.3")]
-    Contract01,
-    /// A workload of a contract version newer than this build knows. Another
-    /// node may run it, so it needs a newer felixd, not a rebuild.
-    #[error(
-        "the component is built against a workload contract this build does not know ({}); \
-         upgrade felixd, which runs 0.3 and 0.2",
-        .0.join(", ")
-    )]
-    UnknownContract(Vec<String>),
-    #[error(
-        "the component does not export the step and state interfaces of felixd:workload@0.3.0 \
-         or 0.2.0; it exports {}",
-        found(.0)
-    )]
-    NotAWorkload(Vec<String>),
-    #[error("the component does not implement the workload world: {0}")]
-    Instantiate(String),
-}
-
 /// The wasmtime version this build links, pinned in the workspace manifest.
 /// A float or trap that differs across versions would differ on a replay,
 /// so a divergence record names it.
@@ -124,14 +90,6 @@ pub fn abi() -> String {
 
 /// The top-level functions a 0.1 workload exports.
 const CONTRACT_01: [&str; 4] = ["step", "snapshot", "restore", "inspect"];
-
-fn found(exports: &[String]) -> String {
-    if exports.is_empty() {
-        "nothing".to_owned()
-    } else {
-        exports.join(", ")
-    }
-}
 
 impl Runtime {
     pub fn new() -> wasmtime::Result<Runtime> {
