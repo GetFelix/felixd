@@ -5,8 +5,9 @@
 //! closes the channel.
 //!
 //! One thread reads frames. Each call runs on one of the threads the agent
-//! asked for in `hello`, so calls on different instances run at once; the
-//! agent never sends two calls on one instance together. Compiled modules are
+//! asked for in `hello`, so calls on different instances run at once. Calls
+//! on one instance run one after another in the order they came, so a drop
+//! sent behind a call the agent stopped waiting for runs after it. Compiled modules are
 //! kept per worker. Nothing here is sandboxed yet (step 5 of the proposal).
 
 use std::collections::{HashMap, VecDeque};
@@ -74,11 +75,13 @@ pub fn serve(channel: UnixStream) -> Result<()> {
     });
     let (jobs, queue) = mpsc::channel::<Job>();
     let queue = Arc::new(Mutex::new(queue));
+    let order = Arc::new(Order::default());
     let mut pool = Vec::new();
     for n in 0..threads.max(1) {
         let queue = queue.clone();
         let state = state.clone();
         let writer = writer.clone();
+        let order = order.clone();
         pool.push(
             thread::Builder::new()
                 .name(format!("worker-call-{n}"))
@@ -86,25 +89,37 @@ pub fn serve(channel: UnixStream) -> Result<()> {
                 .spawn(move || {
                     loop {
                         let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                        let Ok(Job { call, frame }) = job else {
+                        let Ok(mut job) = job else {
                             return;
                         };
-                        // A call it cannot answer would leave the agent
-                        // waiting, so the channel ends instead, which loses
-                        // every call in flight there.
-                        let answer =
-                            std::panic::catch_unwind(AssertUnwindSafe(|| state.answer(frame)));
-                        let fatal = match answer {
-                            Ok(Ok(answer)) => match send(&writer, call, &answer) {
-                                Ok(()) => continue,
-                                Err(error) => format!("{error:#}"),
-                            },
-                            Ok(Err(broken)) => broken,
-                            Err(_) => format!("call {call} panicked"),
-                        };
-                        eprintln!("felixd worker: {fatal}; ending the channel");
-                        let _ = lock(&writer).shutdown(Shutdown::Both);
-                        return;
+                        // The calls queued behind this one on its instance
+                        // run here after it, in the order they came.
+                        loop {
+                            let instance = job.frame.instance();
+                            let Job { call, frame } = job;
+                            // A call it cannot answer would leave the agent
+                            // waiting, so the channel ends instead, which
+                            // loses every call in flight there.
+                            let answer =
+                                std::panic::catch_unwind(AssertUnwindSafe(|| state.answer(frame)));
+                            let fatal = match answer {
+                                Ok(Ok(answer)) => match send(&writer, call, &answer) {
+                                    Ok(()) => None,
+                                    Err(error) => Some(format!("{error:#}")),
+                                },
+                                Ok(Err(broken)) => Some(broken),
+                                Err(_) => Some(format!("call {call} panicked")),
+                            };
+                            if let Some(fatal) = fatal {
+                                eprintln!("felixd worker: {fatal}; ending the channel");
+                                let _ = lock(&writer).shutdown(Shutdown::Both);
+                                return;
+                            }
+                            match instance.and_then(|i| order.next(i)) {
+                                Some(next) => job = next,
+                                None => break,
+                            }
+                        }
                     }
                 })
                 .context("starting a call thread")?,
@@ -144,7 +159,17 @@ pub fn serve(channel: UnixStream) -> Result<()> {
             (Call::Hello { .. }, None) => bail!("a second hello"),
             (frame, None) => Work::Call(frame),
         };
-        if jobs.send(Job { call, frame }).is_err() {
+        let job = Job { call, frame };
+        // A call on an instance with a call running waits for it, so the
+        // calls on one instance run in the order the agent sent them: a
+        // drop never runs before the step it follows.
+        let job = match job.frame.instance() {
+            Some(instance) => order.start(instance, job),
+            None => Some(job),
+        };
+        if let Some(job) = job
+            && jobs.send(job).is_err()
+        {
             break;
         }
     }
@@ -160,6 +185,42 @@ struct Job {
     frame: Work,
 }
 
+/// The calls waiting on each instance that has one running, in the order
+/// they came.
+#[derive(Default)]
+struct Order {
+    waiting: Mutex<HashMap<u64, VecDeque<Job>>>,
+}
+
+impl Order {
+    /// `job`, on `instance`, to run now, or `None` when it waits behind the
+    /// call running there.
+    fn start(&self, instance: u64, job: Job) -> Option<Job> {
+        let mut waiting = lock(&self.waiting);
+        match waiting.get_mut(&instance) {
+            Some(queue) => {
+                queue.push_back(job);
+                None
+            }
+            None => {
+                waiting.insert(instance, VecDeque::new());
+                Some(job)
+            }
+        }
+    }
+
+    /// The next call on `instance` once its running one has answered, or
+    /// `None` when none waits and it has none running.
+    fn next(&self, instance: u64) -> Option<Job> {
+        let mut waiting = lock(&self.waiting);
+        let next = waiting.get_mut(&instance)?.pop_front();
+        if next.is_none() {
+            waiting.remove(&instance);
+        }
+        next
+    }
+}
+
 /// A call as a call thread runs it.
 enum Work {
     Call(Call),
@@ -169,6 +230,29 @@ enum Work {
 struct Restore {
     instance: u64,
     chunks: Vec<Vec<u8>>,
+}
+
+impl Work {
+    /// The instance the call is on, if any.
+    fn instance(&self) -> Option<u64> {
+        match self {
+            Work::Restore(restore) => Some(restore.instance),
+            Work::Call(call) => match call {
+                Call::Instantiate { instance, .. }
+                | Call::RunUnder { instance, .. }
+                | Call::SetOutstanding { instance, .. }
+                | Call::Step { instance, .. }
+                | Call::Snapshot { instance }
+                | Call::NextChunk { instance }
+                | Call::Inspect { instance }
+                | Call::Drop { instance } => Some(*instance),
+                Call::Hello { .. }
+                | Call::Compile { .. }
+                | Call::Restore { .. }
+                | Call::RestoreChunk(_) => None,
+            },
+        }
+    }
 }
 
 impl From<Restore> for Work {

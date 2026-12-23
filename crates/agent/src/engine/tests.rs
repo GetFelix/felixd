@@ -580,3 +580,28 @@ async fn a_call_dropped_while_it_is_written_leaves_the_channel_whole() {
         .expect("the neighbour's step was answered");
     stepped.unwrap().unwrap();
 }
+
+/// Workloads stopped mid-step, their instances dropped right after, leave
+/// the neighbours in their worker stepping: each drop runs after the step
+/// it follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn neighbours_step_on_while_others_are_stopped_mid_step() {
+    let engine = worker_engine().await;
+    let bytes = felixd_testkit::workload("counter");
+    let mut neighbour = load_as(&engine, "tenant", bytes.clone(), RunsUnder::default()).await;
+    for round in 0..300 {
+        let mut stopped = load_as(&engine, "tenant", bytes.clone(), RunsUnder::default()).await;
+        let cut = tokio::time::timeout(Duration::ZERO, stopped.step(input(0))).await;
+        drop(cut);
+        drop(stopped);
+        neighbour
+            .step(input(round))
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e:#}"))
+            .unwrap();
+    }
+    assert_eq!(
+        neighbour.inspect().await.unwrap().unwrap(),
+        r#"{"count":300}"#
+    );
+}
