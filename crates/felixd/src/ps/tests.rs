@@ -946,3 +946,29 @@ fn a_node_that_claims_system_workloads_only_says_so_and_a_user_workload_with_no_
     assert!(!printed.contains("w: a user workload"), "{printed}");
     assert!(printed.contains("\nn "), "{printed}");
 }
+
+#[test]
+fn a_node_that_claims_what_is_placed_on_its_labels_says_so_and_a_workload_it_leaves_does_too() {
+    let mut kept = node("kept", true, false, 1);
+    let info = kept.info.as_mut().unwrap();
+    info.claims = Claims::Labelled;
+    info.labels
+        .insert("trust".to_owned(), "tenant-a".to_owned());
+    let mut placed = workload("a1", State::Running, Some(Lease::held("kept", 1)));
+    placed.on.insert("trust".to_owned(), "tenant-a".to_owned());
+    let report = Report {
+        workloads: vec![placed, workload("w", State::Waiting, None)],
+        nodes: vec![kept],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(printed.contains("\nkept (labelled) "), "{printed}");
+    assert!(
+        printed.contains(
+            "w: every node that is up claims system workloads only or only workloads placed on all its labels\n"
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains("a1: every node"), "{printed}");
+}

@@ -587,7 +587,8 @@ nodes whose value for that label no other member's node has, then off the machin
 a node without the label shares no value. `spread` is left out when the group has none, and needs
 no record level: a scheduler that does not read it spreads over machines alone. A fact with
 `claims` `"system"` is given only admission and the scheduler, and its room is not counted for any
-other workload (#395); `claims` is left out when it is `"all"`. It needs no record level: the node
+other workload (#395), and one with `"labelled"` only a workload whose spec lists every label of
+the node's, `arch` aside (ninelives#348); `claims` is left out when it is `"all"`. It needs no record level: the node
 claims nothing else whatever it is assigned, and a scheduler that does not read it only assigns
 user workloads there that other nodes claim once `--assignment-bound-ms` has passed. The
 scheduler reads neither `assignments`, `held_at` nor `cores`. Reading further into `wl.scheduler.out` alone does not make a node
@@ -709,7 +710,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   and where the kernel says none, and needs no record level: only `felixd ps` and the agent's
   warning read it.
   `claims` is as in its facts (#395), left out when `"all"`; a node waits on no assignee whose
-  entry says `"system"` for a workload other than admission and the scheduler.
+  entry says `"system"` for a workload other than admission and the scheduler, nor on one that
+  says `"labelled"` for a workload not placed on all its labels.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
   `felixd undrain` deletes it. While it is there the node gives up its leases and claims nothing.
