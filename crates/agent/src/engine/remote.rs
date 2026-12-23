@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::{CallLost, Injected, Lost};
@@ -38,9 +38,15 @@ const READY_DEADLINE: Duration = Duration::from_secs(30);
 /// for the default 50,000,000 fuel of a call, with the margin of four.
 pub(crate) const DEFAULT_NS_PER_FUEL: u64 = 25;
 
+/// How many calls can wait for the writer at once, each with all its frames.
+const QUEUED_CALLS: usize = 16;
+
 /// A running worker process.
 pub(crate) struct Worker {
-    writer: tokio::sync::Mutex<OwnedWriteHalf>,
+    /// Whole calls, every frame of each encoded, for [`write_calls`]. A call
+    /// goes in at once or not at all, so a caller dropped partway through
+    /// never leaves part of a frame, or part of a restore, on the channel.
+    writer: mpsc::Sender<Vec<Vec<u8>>>,
     shared: Arc<Shared>,
     next_call: AtomicU64,
     next_instance: AtomicU64,
@@ -204,10 +210,12 @@ impl Worker {
             state.started = Some(Instant::now());
         }
         tokio::spawn(read_answers(read, shared.clone()));
+        let (writer, calls) = mpsc::channel(QUEUED_CALLS);
+        tokio::spawn(write_calls(write, calls, shared.clone()));
         let running = RUNNING.fetch_add(1, Ordering::Relaxed) + 1;
         crate::metrics::workers(running as usize);
         Ok(Arc::new(Worker {
-            writer: tokio::sync::Mutex::new(write),
+            writer,
             shared,
             next_call: AtomicU64::new(1),
             next_instance: AtomicU64::new(1),
@@ -247,6 +255,13 @@ impl Worker {
     /// already checked against the call's kind.
     pub(crate) async fn call(&self, call: Call, fuel: u64) -> Result<Answer> {
         self.send(vec![call], self.deadline(fuel), None).await
+    }
+
+    /// Sends `call`, which may spend `fuel`, and returns once it is queued
+    /// whole, for a caller that must know the worker has the call before it
+    /// waits, such as for an instance to drop if it is not waited for.
+    pub(crate) async fn sent_call(&self, call: Call, fuel: u64) -> Result<Pending> {
+        self.sent(vec![call], self.deadline(fuel), None).await
     }
 
     /// Sends a compile and waits for its answer.
@@ -296,38 +311,68 @@ impl Worker {
         } else {
             None
         };
+        let pending = self.sent(frames, deadline, fault).await?;
+        self.answer(pending).await
+    }
+
+    /// Queues `frames` under one call, the first of which is the call, and
+    /// returns what its answer will come on. The only wait is for room in
+    /// the queue, before anything is recorded or sent, so a caller dropped
+    /// there sends nothing, and one dropped later has sent the whole call.
+    async fn sent(
+        &self,
+        frames: Vec<Call>,
+        deadline: Duration,
+        fault: Option<Injected>,
+    ) -> Result<Pending> {
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
+        let kind = frames[0].kind();
+        let encoded = frames
+            .iter()
+            .map(|frame| worker::encode_call(id, frame))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let room = self
+            .writer
+            .reserve()
+            .await
+            .map_err(|_| anyhow::Error::from(self.shared.lost()))?;
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.shared.lock();
             if let Some(lost) = &state.lost {
                 return Err(CallLost::ended(lost.clone()).into());
             }
-            state.in_flight.sent(id, frames[0].kind());
+            state.in_flight.sent(id, kind);
             state.waiters.insert(id, tx);
         }
         // Before the call is written, so the worker cannot answer it first.
         if let Some(fault) = fault {
             self.inject(fault);
         }
-        let mut writer = self.writer.lock().await;
-        for frame in &frames {
-            let bytes = worker::encode_call(id, frame)?;
-            if let Err(error) = writer.write_all(&bytes).await {
-                drop(writer);
-                self.shared
-                    .lose(None, 0, format!("writing to the worker: {error}"));
-                return Err(self.shared.lost().into());
-            }
-        }
-        drop(writer);
+        room.send(encoded);
+        Ok(Pending {
+            id,
+            kind,
+            deadline,
+            rx,
+        })
+    }
+
+    /// The answer to a call [`Worker::sent_call`] queued, waited for up to
+    /// its deadline. A call past it kills the worker.
+    pub(crate) async fn answer(&self, pending: Pending) -> Result<Answer> {
+        let Pending {
+            id,
+            kind,
+            deadline,
+            rx,
+        } = pending;
         match tokio::time::timeout(deadline, rx).await {
             Ok(Ok(answer)) => Ok(answer?),
             Ok(Err(_)) => Err(self.shared.lost().into()),
             Err(_) => {
                 let message = format!(
-                    "the worker did not answer a {:?} within its {deadline:?} deadline",
-                    frames[0].kind()
+                    "the worker did not answer a {kind:?} within its {deadline:?} deadline"
                 );
                 let alone = self.shared.lose(Some((id, Lost::Hung)), 0, message.clone());
                 Err(CallLost {
@@ -421,6 +466,32 @@ pub(crate) struct Alone {
 impl Drop for Alone {
     fn drop(&mut self) {
         self.worker.solo.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A call queued whole, and what its answer will come on.
+pub(crate) struct Pending {
+    id: u64,
+    kind: Kind,
+    deadline: Duration,
+    rx: oneshot::Receiver<std::result::Result<Answer, CallLost>>,
+}
+
+/// Writes each call's frames whole, in the order they were queued, until
+/// the worker is dropped or a write fails, which loses every call in
+/// flight.
+async fn write_calls(
+    mut write: OwnedWriteHalf,
+    mut calls: mpsc::Receiver<Vec<Vec<u8>>>,
+    shared: Arc<Shared>,
+) {
+    while let Some(frames) = calls.recv().await {
+        for frame in frames {
+            if let Err(error) = write.write_all(&frame).await {
+                shared.lose(None, 0, format!("writing to the worker: {error}"));
+                return;
+            }
+        }
     }
 }
 

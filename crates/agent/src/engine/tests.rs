@@ -558,3 +558,25 @@ async fn instances_in_one_worker_keep_their_own_state() {
         b.inspect().await.unwrap().unwrap()
     );
 }
+
+/// A call dropped while its frames are being written, as a stop or a lost
+/// lease drops a restore, goes out whole or not at all, so the worker never
+/// takes a neighbour's frames as the rest of it, and the neighbour's next
+/// call is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_while_it_is_written_leaves_the_channel_whole() {
+    let engine = worker_engine().await;
+    let bytes = felixd_testkit::workload("counter");
+    let mut first = load_as(&engine, "tenant", bytes.clone(), RunsUnder::default()).await;
+    let mut second = load_as(&engine, "tenant", bytes, RunsUnder::default()).await;
+    let chunks: Vec<Bytes> = (0..64).map(|_| Bytes::from(vec![7; 1 << 20])).collect();
+    let restore = tokio::time::timeout(Duration::from_millis(2), first.restore(chunks, 0)).await;
+    assert!(restore.is_err(), "the restore finished in 2 ms");
+    // Within less than the shortest call deadline, so the answer cannot be
+    // a replaced worker's.
+    let within = remote::MIN_DEADLINE / 2;
+    let stepped = tokio::time::timeout(within, second.step(input(0)))
+        .await
+        .expect("the neighbour's step was answered");
+    stepped.unwrap().unwrap();
+}

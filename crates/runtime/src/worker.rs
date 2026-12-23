@@ -11,8 +11,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::panic::AssertUnwindSafe;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -87,10 +89,22 @@ pub fn serve(channel: UnixStream) -> Result<()> {
                         let Ok(Job { call, frame }) = job else {
                             return;
                         };
-                        let answer = state.answer(frame);
-                        if send(&writer, call, &answer).is_err() {
-                            return;
-                        }
+                        // A call it cannot answer would leave the agent
+                        // waiting, so the channel ends instead, which loses
+                        // every call in flight there.
+                        let answer =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| state.answer(frame)));
+                        let fatal = match answer {
+                            Ok(Ok(answer)) => match send(&writer, call, &answer) {
+                                Ok(()) => continue,
+                                Err(error) => format!("{error:#}"),
+                            },
+                            Ok(Err(broken)) => broken,
+                            Err(_) => format!("call {call} panicked"),
+                        };
+                        eprintln!("felixd worker: {fatal}; ending the channel");
+                        let _ = lock(&writer).shutdown(Shutdown::Both);
+                        return;
                     }
                 })
                 .context("starting a call thread")?,
@@ -177,7 +191,8 @@ struct Slot {
 }
 
 impl State {
-    fn answer(&self, work: Work) -> Answer {
+    /// The answer to `work`, or why the agent broke the protocol with it.
+    fn answer(&self, work: Work) -> Result<Answer, String> {
         match work {
             Work::Restore(Restore { instance, chunks }) => self.on(instance, |slot| {
                 let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
@@ -190,8 +205,8 @@ impl State {
         }
     }
 
-    fn call(&self, call: Call) -> Answer {
-        match call {
+    fn call(&self, call: Call) -> Result<Answer, String> {
+        Ok(match call {
             Call::Compile { module, bytes } => match self.runtime.compile(&bytes) {
                 Ok(compiled) => {
                     let contract = compiled.contract().to_owned();
@@ -206,9 +221,9 @@ impl State {
                 under,
             } => {
                 let Some(compiled) = lock(&self.compiled).get(&module).cloned() else {
-                    return Answer::NotLoaded(felixd_core::workload::LoadError::Instantiate(
+                    return Ok(Answer::NotLoaded(felixd_core::workload::LoadError::Instantiate(
                         format!("module {module} was not compiled in this worker"),
-                    ));
+                    )));
                 };
                 match self.runtime.instantiate(&compiled, under.limits) {
                     Ok(mut workload) => {
@@ -226,11 +241,11 @@ impl State {
             Call::RunUnder { instance, under } => self.on(instance, |slot| {
                 slot.workload.run_under(&under);
                 Answer::Done
-            }),
+            })?,
             Call::SetOutstanding { instance, count } => self.on(instance, |slot| {
                 slot.workload.set_outstanding(count);
                 Answer::Done
-            }),
+            })?,
             Call::Step { instance, input } => self.on(instance, |slot| {
                 let stepped = slot.workload.step(Input {
                     stream: &input.stream,
@@ -260,7 +275,7 @@ impl State {
                     }
                     Err(error) => failed(error),
                 }
-            }),
+            })?,
             Call::Snapshot { instance } => self.on(instance, |slot| {
                 match slot.workload.snapshot() {
                     Ok(chunks) => {
@@ -269,11 +284,11 @@ impl State {
                     }
                     Err(error) => failed(error),
                 }
-            }),
+            })?,
             Call::NextChunk { instance } => self.on(instance, |slot| match slot.chunks.pop_front() {
                 Some(chunk) => Answer::Chunk(chunk),
                 None => Answer::ChunksDone,
-            }),
+            })?,
             Call::Inspect { instance } => self.on(instance, |slot| match slot.workload.inspect() {
                 Ok(text) if text.len() <= MAX_TEXT_BYTES => Answer::Inspected(text),
                 Ok(text) => Answer::Failed(WorkloadError::Failed(Failure {
@@ -284,7 +299,7 @@ impl State {
                     ),
                 })),
                 Err(error) => failed(error),
-            }),
+            })?,
             Call::Drop { instance } => {
                 lock(&self.instances).remove(&instance);
                 Answer::Done
@@ -292,21 +307,20 @@ impl State {
             Call::Hello { .. } | Call::Restore { .. } | Call::RestoreChunk(_) => {
                 unreachable!("the reader handles these")
             }
-        }
+        })
     }
 
-    /// Runs `f` on instance `instance`. An instance the agent never made is
-    /// the agent's bug; the answer it gets says so as a contract failure,
-    /// which it treats as a lost call.
-    fn on(&self, instance: u64, f: impl FnOnce(&mut Slot) -> Answer) -> Answer {
+    /// Runs `f` on instance `instance`. An instance the agent never made, or
+    /// has dropped, is the agent's bug: the protocol is broken, and the
+    /// worker ends its channel, which the agent counts as a lost call.
+    fn on(&self, instance: u64, f: impl FnOnce(&mut Slot) -> Answer) -> Result<Answer, String> {
         let Some(slot) = lock(&self.instances).get(&instance).cloned() else {
-            return Answer::Failed(WorkloadError::Failed(Failure {
-                kind: FailureKind::Host,
-                message: format!("instance {instance} is not in this worker"),
-            }));
+            return Err(format!(
+                "a call on instance {instance}, which is not in this worker"
+            ));
         };
         let mut slot = lock(&slot);
-        f(&mut slot)
+        Ok(f(&mut slot))
     }
 }
 
