@@ -1759,7 +1759,7 @@ things. Its own need is the output tail of the oldest snapshot it keeps, where a
 resume of that snapshot and `felixd check --from-snapshot` read from. Everything
 the resume reads back stays above it, and so does the last trim record, which is
 written after a snapshot. The other is the lowest floor, on this `.out`, of the
-workloads that read it. Two rules guard it:
+workloads that read it, and of its own view ([Views](#views)). Two rules guard it:
 
 - The holder cuts the head only once its last trim record carries the first
   claim's spec ([Spec lineage](#spec-lineage)). A stream whose first claim
@@ -3724,7 +3724,8 @@ keeps in cache `views` (`felixd run --view NAME`, record level 8).
 
 - **The holder folds.** Beside the work, for as long as it holds the
   workload, the holder reads its output stream from the view's cursor and
-  writes each keyed output under that name as the entry for `<id>/<key>`,
+  writes each keyed output under that name as the entry for
+  `<id>/<name>/<key>`,
   then moves the cursor. Only outputs that landed are folded, so a stale
   holder's refused writes never reach the view.
 - **Folding again changes nothing.** An entry names the output offset it came
@@ -3740,13 +3741,23 @@ keeps in cache `views` (`felixd run --view NAME`, record level 8).
   `views`. A node could write another workload's entries, so an entry is a
   claim the stream backs: it names the output record it came from, which only
   the workload's holder writes, and a reader that must be sure reads that
-  record. What a view leaves out, an entry not yet folded, the stream shows
+  record, for as long as `.out` keeps it. A payload too large for a cache
+  value is only there too, so a workload with such outputs keeps its `.out`
+  whole. What a view leaves out, an entry not yet folded, the stream shows
   too.
-- **Readers.** Every key of a view starts with `<id>/`, so a grant on that
+- **Another name is another view.** The name is in the keys, so a spec that
+  comes to name other outputs folds those from the start and mixes none into
+  the view before, whose entries stay as they were.
+- **Trims wait for it.** With `keep_snapshots`, the holder trims `.out` no
+  further than the view has folded, so a view that is behind loses nothing. A
+  view asked for after a trim starts at the oldest output still held: a key
+  whose last output was trimmed before is not in it.
+- **Readers.** Every key of a view starts with `<id>/<name>/`, so a grant on that
   prefix of `views` lets a principal read one view and no other.
 - **What it is not.** It folds one workload's outputs of one name. It indexes
   nothing else, joins nothing, and is not a record: the stream is, and the
-  view is rebuilt from it by removing the cursor. Entries outlive the
+  view is rebuilt from it by removing the cursor. A workload that stops may
+  leave its last outputs unfolded until it runs again. Entries outlive the
   workload until an operator removes them.
 
 ## History without recomputation

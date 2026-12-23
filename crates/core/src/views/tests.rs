@@ -84,6 +84,16 @@ fn only_keyed_outputs_of_the_views_name_fold() {
         fold("entry", 9, &output("entry", Some(&[0xff, 0xfe]), b"x")),
         Folded::NotText
     );
+    let longest = vec![b'k'; MAX_KEY_BYTES];
+    assert!(matches!(
+        fold("entry", 9, &output("entry", Some(&longest), b"x")),
+        Folded::Entry { .. }
+    ));
+    let longer = vec![b'k'; MAX_KEY_BYTES + 1];
+    assert_eq!(
+        fold("entry", 9, &output("entry", Some(&longer), b"x")),
+        Folded::KeyTooLong
+    );
     assert_eq!(
         fold("entry", 9, &output::encode_claim(1, "n")),
         Folded::Nothing
@@ -107,8 +117,15 @@ fn only_a_later_output_replaces_an_entry() {
 
 #[test]
 fn keys_of_one_view_share_a_prefix_no_cursor_has() {
-    assert_eq!(entry_key("names", "/svc/orders"), "names//svc/orders");
-    assert!(entry_key("names", "").starts_with(&prefix("names")));
-    assert!(!cursor_key("names").starts_with(&prefix("names")));
-    assert!(!entry_key("names-2", "x").starts_with(&prefix("names")));
+    let prefix = prefix("names", "entry");
+    assert_eq!(
+        entry_key("names", "entry", "/svc/orders"),
+        "names/entry//svc/orders"
+    );
+    assert!(entry_key("names", "entry", "").starts_with(&prefix));
+    assert!(!cursor_key("names", "entry").starts_with(&prefix));
+    assert!(!entry_key("names-2", "entry", "x").starts_with(&prefix));
+    // Outputs of another name are another view.
+    assert!(!entry_key("names", "entry-2", "x").starts_with(&prefix));
+    assert_ne!(cursor_key("names", "entry"), cursor_key("names", "entry-2"));
 }

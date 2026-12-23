@@ -728,11 +728,11 @@ stores the chunks first and the manifest last. A manifest for a module of 8 MiB 
 
 The `views` cache holds each view's entries and cursor in binary, version byte first
 (`felixd_core::views`). A workload whose spec has `view` gets, for each key of its outputs under
-that name, an entry under `<id>/<key>`: the version (1), the offset of the output record on the
+that name, an entry under `<id>/<name>/<key>`: the version (1), the offset of the output record on the
 workload's output stream (8), then a flag (1): 1 followed by the payload to the end, 0 for an
 output with an empty payload, which deleted the key, or 2 for a payload too large for a cache
-value, which is read from the output record. A key that is not UTF-8 gets no entry. The cursor,
-under `<id>` alone, is the version (1) and the offset of the first output not yet folded (8). The
+value, which is read from the output record. A key that is not UTF-8, or is longer than 4 KiB, gets no entry. The cursor,
+under `<id>/<name>`, is the version (1) and the offset of the first output not yet folded (8). The
 holder folds outputs in order after they land, writes an entry only over one from an earlier
 offset, and moves the cursor only forward, each conditional on the version it read, so folding
 again, or two holders folding at once, leaves the same entries. Entries outlive the workload; an

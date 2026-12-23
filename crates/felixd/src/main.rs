@@ -531,7 +531,7 @@ enum Command {
         #[arg(long)]
         render: bool,
         /// Keep the latest output named NAME of each key in cache `views`,
-        /// under `<id>/<key>`, for clients to read by key instead of the
+        /// under `<id>/<NAME>/<key>`, for clients to read by key instead of the
         /// output stream. An output with an empty payload deletes its key. An
         /// upgrade that names none keeps the spec's. Upgrade every node
         /// first: admission refuses it while a node cannot read it.

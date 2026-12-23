@@ -1,7 +1,8 @@
 //! Views: the latest of a workload's keyed outputs of one name, by key, in
-//! cache [`names::VIEWS`], so a client reads one key instead of the stream.
+//! cache [`crate::names::VIEWS`], so a client reads one key instead of the
+//! stream.
 //!
-//! The cache is [`crate::names::VIEWS`]. A spec's [`view`](crate::spec::WorkloadSpec::view) names the outputs to
+//! A spec's [`view`](crate::spec::WorkloadSpec::view) names the outputs to
 //! fold. Its holder reads them from the output stream after they land and
 //! writes each as an [`Entry`] under [`entry_key`], keeping the stream offset
 //! it came from, and the next offset to read under [`cursor_key`]. An entry
@@ -13,7 +14,8 @@
 //!
 //! The cache is a view of the log, not a record. Each entry names the output
 //! record it came from, so a reader can check it against the stream, which
-//! only the workload's holder writes.
+//! only the workload's holder writes, for as long as the stream keeps the
+//! record.
 
 use crate::codec::DecodeError;
 use crate::output;
@@ -21,20 +23,26 @@ use crate::output;
 /// The version byte of an [`Entry`] and a [`Cursor`].
 pub const VERSION: u8 = 1;
 
-/// The key of workload `id`'s entry for output key `key`.
-pub fn entry_key(id: &str, key: &str) -> String {
-    format!("{id}/{key}")
+/// The longest output key a view takes, in bytes. A key is in every request
+/// for its entry, so one near the size of a request could not be read back.
+pub const MAX_KEY_BYTES: usize = 4096;
+
+/// The key of the entry for output key `key` in workload `id`'s view of the
+/// outputs named `view`. The name is in it, so a spec that comes to name other
+/// outputs starts a view of its own and mixes none into the one before.
+pub fn entry_key(id: &str, view: &str, key: &str) -> String {
+    format!("{id}/{view}/{key}")
 }
 
-/// The key under which workload `id`'s view keeps its [`Cursor`]. A workload
-/// id holds no `/`, so no entry key is a cursor key.
-pub fn cursor_key(id: &str) -> String {
-    id.to_owned()
+/// The key under which that view keeps its [`Cursor`]. Neither a workload id
+/// nor an output name holds a `/`, so no entry key is a cursor key.
+pub fn cursor_key(id: &str, view: &str) -> String {
+    format!("{id}/{view}")
 }
 
-/// The prefix of every entry key of workload `id`'s view.
-pub fn prefix(id: &str) -> String {
-    format!("{id}/")
+/// The prefix of every entry key of that view.
+pub fn prefix(id: &str, view: &str) -> String {
+    format!("{id}/{view}/")
 }
 
 /// One key's latest output.
@@ -146,6 +154,9 @@ pub enum Folded {
     /// An output under the view's name whose key is not UTF-8, which a cache
     /// key must be. Passed over.
     NotText,
+    /// An output under the view's name whose key is longer than
+    /// [`MAX_KEY_BYTES`]. Passed over.
+    KeyTooLong,
     /// The entry for `key`.
     Entry { key: String, entry: Entry },
 }
@@ -166,6 +177,9 @@ pub fn fold(view: &str, offset: u64, record: &[u8]) -> Folded {
     let Ok(key) = std::str::from_utf8(key) else {
         return Folded::NotText;
     };
+    if key.len() > MAX_KEY_BYTES {
+        return Folded::KeyTooLong;
+    }
     Folded::Entry {
         key: key.to_owned(),
         entry: Entry {

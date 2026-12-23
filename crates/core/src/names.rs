@@ -15,8 +15,8 @@ pub const MODULES: &str = "modules";
 /// operator lifts it.
 pub const DRAINS: &str = "drains";
 /// Cache of views: the latest keyed output of one name of each workload
-/// whose spec asks for it, keyed by `<id>/<key>`, and each view's cursor
-/// under the workload id ([`crate::views`]).
+/// whose spec asks for it, keyed by `<id>/<name>/<key>`, and each
+/// view's cursor under `<id>/<name>` ([`crate::views`]).
 pub const VIEWS: &str = "views";
 
 /// Streams named with this prefix live in the system namespace

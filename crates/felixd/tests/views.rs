@@ -15,7 +15,7 @@ use crate::common::TestFelix;
 
 async fn value(t: &TestFelix, key: &str) -> Option<Value> {
     t.felix
-        .cache_get(names::VIEWS, &views::entry_key(ID, key))
+        .cache_get(names::VIEWS, &views::entry_key(ID, "entry", key))
         .await
         .unwrap()
         .map(|bytes| Entry::decode(&bytes).unwrap().value)
@@ -54,7 +54,7 @@ async fn a_view_keeps_the_latest_output_of_each_key_across_a_change_of_holder() 
     // Every entry names the output it came from.
     let orders = t
         .felix
-        .cache_get(names::VIEWS, &views::entry_key(ID, "/svc/orders"))
+        .cache_get(names::VIEWS, &views::entry_key(ID, "entry", "/svc/orders"))
         .await
         .unwrap()
         .unwrap();
@@ -82,7 +82,7 @@ async fn a_view_keeps_the_latest_output_of_each_key_across_a_change_of_holder() 
         || async {
             let cursor = t
                 .felix
-                .cache_get(names::VIEWS, &views::cursor_key(ID))
+                .cache_get(names::VIEWS, &views::cursor_key(ID, "entry"))
                 .await
                 .unwrap()?;
             (Cursor::decode(&cursor).unwrap().next >= tail).then_some(())
