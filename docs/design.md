@@ -3255,6 +3255,36 @@ record; the deadline is not on the start record, so a later holder cannot tell f
 a started call could no longer start; credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).
 
+Proposed (#382, the rest, one pull request each, in this order):
+
+1. **A start that names its kind and deadline.** A new record on `.resp`, kind 3, start with a
+   deadline: the request's id, the deadline (8, microseconds since the Unix epoch) and the kind, to
+   the end. The executor writes it in place of kind 2 for a kind a service performs, and only while
+   every node that is up reads the record level that adds it, as a holder writes a host trap only
+   while every node reads level 1. A claim that answers lost requests then fences only the services
+   of their kinds, and a lost request of a kind no service performs, such as the test target's,
+   fences none.
+2. **Settling a lost request instead of guessing.** With the kind and deadline on the start, a new
+   holder asks that kind's service about the request once its deadline has passed: a new call,
+   `Settle`, with the tenant, the domain, the key and the deadline. Past the deadline a service never
+   starts the call, so it can say for certain that it never did, and the request is answered
+   `timeout`, which 0013 allows only on that word from the target; or it gives the outcome it
+   recorded, written as the response; or it cannot tell, and the request is answered `unknown` as
+   now. A service keeps the keys it started, with their outcomes, for at least the limit; it
+   deduplicates on them already. A service that cannot be reached holds the request, as for a
+   perform.
+3. **The resource and the workload's key on the request.** Workload contract 0.4 adds two optional
+   fields to `effect-request`: `target`, the stable id of what the call acts on (`vm/7f3c…`,
+   `bmc/rack3-u12`), and `key`, the bytes the target deduplicates on, which a workload derives from
+   the resource and its intent so a request reissued after `unknown` names the same key. Request
+   records (kinds 10 and 12) carry them as optional fields after the body's length, at a new record
+   level that a spec on contract 0.4 needs. The service call carries both; with no key, the key is
+   the effect id, as now. A target checks that `target` belongs to the tenant before it acts.
+4. **Signed replies.** A service signs the request's key and its outcome with its machine's
+   identity, and the executor writes the signature beside the outcome, so a holder that was broken
+   into cannot record an outcome the service did not give. It waits for machine keys to be issued
+   (NineLives #16) and is not built until then.
+
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P
 with Op because 9P took too many round trips for interactive use at WAN
