@@ -21,7 +21,7 @@ use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, WorkloadError};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 
-use crate::engine::{Engine, Instance};
+use crate::engine::{Chunks, Engine, Instance};
 use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
@@ -1458,7 +1458,7 @@ impl Steps<'_> {
                 self.rebuild(&mut next, upgrade.at).await?;
             } else {
                 let chunks = self.workload.snapshot().await?.map_err(failed)?;
-                next.restore(chunks, self.workload.outstanding())
+                next.restore(chunks.all().await?, self.workload.outstanding())
                     .await?
                     .map_err(failed)?;
             }
@@ -1521,7 +1521,7 @@ impl Steps<'_> {
             return Err(LostLease.into());
         }
         let started = Instant::now();
-        let chunks = match self.workload.snapshot().await? {
+        let mut chunks = match self.workload.snapshot().await? {
             Ok(chunks) => chunks,
             Err(WorkloadError::SnapshotOutOfFuel) => {
                 // Nothing has been written, so the previous snapshot is still
@@ -1549,16 +1549,21 @@ impl Steps<'_> {
             epoch: self.fence.epoch(),
         };
         let rendering = if self.spec.render {
-            self.render(input_offset, &chunks).await?
+            // Rendering restores the whole state in a fresh instance, so a
+            // spec that renders holds its snapshot whole.
+            let all = chunks.all().await?;
+            let rendering = self.render(input_offset, &all).await?;
+            chunks = Chunks::from(all);
+            rendering
         } else {
             None
         };
         faults::before_snapshot_write();
-        let manifest = match self
-            .write_snapshot(taken, &chunks, rendering.as_deref())
+        let (manifest, bytes) = match self
+            .write_snapshot(taken, &mut chunks, rendering.as_deref())
             .await
         {
-            Ok(manifest) => manifest,
+            Ok(written) => written,
             Err(error) if error.is::<HeldForUpgrade>() => {
                 tracing::info!(
                     workload = self.snap_stream,
@@ -1572,7 +1577,7 @@ impl Steps<'_> {
         };
         metrics::snapshot(Some(started.elapsed()));
         if let Some(m) = &self.metrics {
-            m.snapshot_size(chunks.iter().map(|c| c.len() as u64).sum());
+            m.snapshot_size(bytes);
         }
         self.previous = Some(manifest);
         faults::after_snapshot();
@@ -1755,14 +1760,6 @@ impl Steps<'_> {
         }
     }
 
-    /// Writes the chunks the previous manifest does not hold, then the
-    /// manifest, which is what makes them a snapshot. Each write is a
-    /// `publish_if` at the snapshot stream's tail, so a stale owner cannot
-    /// write after a later owner's records. Records found at the tail from
-    /// epochs up to this owner's are a stale owner's that landed first, which
-    /// determinism makes correct, so it writes after them. One from a later
-    /// epoch means this owner is superseded. Chunks that land without their
-    /// manifest are inert.
     /// What the workload's `inspect` returns for the state `chunks` hold,
     /// for a spec that renders its snapshots (#76). It
     /// runs in a fresh instance restored from them, so the instance that
@@ -1808,110 +1805,144 @@ impl Steps<'_> {
         Ok(rendering)
     }
 
-    /// Writes the snapshot `chunks` hold, then its manifest, and `rendering`
-    /// right after the manifest in the same write when it fits there.
+    /// Writes the chunks the previous manifest does not hold, then the
+    /// manifest, which is what makes them a snapshot, with `rendering` right
+    /// after it in the same write when it fits there. Chunks are taken from
+    /// `chunks` one at a time and written in batches as they fill, so this
+    /// holds at most one write's worth of the snapshot, however many chunks
+    /// it has. Returns the manifest and the bytes the chunks held.
+    ///
+    /// Each write is a `publish_if` at the snapshot stream's tail, so a
+    /// stale owner cannot write after a later owner's records. Records found
+    /// at the tail from epochs up to this owner's are a stale owner's that
+    /// landed first, which determinism makes correct, so it writes after
+    /// them. One from a later epoch means this owner is superseded. Chunks
+    /// that land without their manifest are inert.
     async fn write_snapshot(
         &mut self,
         taken: Taken,
-        chunks: &[Bytes],
+        chunks: &mut Chunks,
         rendering: Option<&str>,
-    ) -> Result<Manifest> {
-        let refs: Vec<&[u8]> = chunks.iter().map(|c| c.as_ref()).collect();
-        let plan = snapshot::plan(self.previous.as_ref(), &refs);
-        let records: Vec<Vec<u8>> = plan
-            .write
-            .iter()
-            .map(|&i| snapshot::encode_chunk(taken.epoch, &plan.hashes[i], &chunks[i]))
-            .collect();
-        let mut written_at = Vec::with_capacity(records.len());
+    ) -> Result<(Manifest, u64)> {
+        let mut planner = snapshot::Planner::new(self.previous.as_ref());
+        let mut written_at = Vec::new();
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut bytes = 0;
+        let mut total = 0;
+        while let Some(chunk) = chunks.next().await? {
+            total += chunk.len() as u64;
+            let Some(hash) = planner.add(&chunk) else {
+                continue;
+            };
+            let record = snapshot::encode_chunk(taken.epoch, &hash, &chunk);
+            drop(chunk);
+            if !batch.is_empty() && bytes + record.len() > MAX_WRITE_BYTES {
+                let at = self.write_chunks(&batch).await?;
+                written_at.extend(at..at + batch.len() as u64);
+                batch.clear();
+                bytes = 0;
+            }
+            bytes += record.len();
+            batch.push(record);
+        }
+        let abi = self.spec.abi_at(taken.header.input_offset);
         loop {
-            let next = written_at.len();
-            let mut end = next;
-            let mut bytes = 0;
-            while end < records.len()
-                && (end == next || bytes + records[end].len() <= MAX_WRITE_BYTES)
-            {
-                bytes += records[end].len();
-                end += 1;
+            // The manifest goes in the same write as the last chunks when it
+            // fits, at the offsets they land at if the write succeeds.
+            let at: Vec<u64> = written_at
+                .iter()
+                .copied()
+                .chain((0..batch.len() as u64).map(|i| self.snap_tail + i))
+                .collect();
+            let manifest = planner
+                .manifest(taken, abi, &at)
+                .expect("one offset per chunk written");
+            let record = snapshot::encode_manifest(&manifest);
+            if !batch.is_empty() && bytes + record.len() > MAX_WRITE_BYTES {
+                let at = self.write_chunks(&batch).await?;
+                written_at.extend(at..at + batch.len() as u64);
+                batch.clear();
+                bytes = 0;
+                continue;
             }
-            let mut batch = records[next..end].to_vec();
             let chunks_written = batch.len() as u64;
-            let mut manifest = None;
-            if end == records.len() {
-                // The manifest goes in the same write as the last chunks when
-                // it fits, at the offsets they land at if the write succeeds.
-                let at: Vec<u64> = written_at
-                    .iter()
-                    .copied()
-                    .chain((0..batch.len() as u64).map(|i| self.snap_tail + i))
-                    .collect();
-                let m = plan
-                    .manifest(taken, self.spec.abi_at(taken.header.input_offset), &at)
-                    .expect("one offset per chunk written");
-                let record = snapshot::encode_manifest(&m);
-                if batch.is_empty() || bytes + record.len() <= MAX_WRITE_BYTES {
-                    let bytes = bytes + record.len();
-                    batch.push(record);
-                    manifest = Some(m);
-                    if let Some(text) = rendering {
-                        let record = snapshot::encode_rendering(
-                            taken.epoch,
-                            taken.header.input_offset,
-                            text,
-                        );
-                        if bytes + record.len() <= MAX_WRITE_BYTES {
-                            batch.push(record);
-                        } else {
-                            tracing::warn!(
-                                workload = self.snap_stream,
-                                input = taken.header.input_offset,
-                                "a snapshot's rendering did not fit in its manifest's write and was left out"
-                            );
-                        }
-                    }
+            let mut last = batch.clone();
+            let with_manifest = bytes + record.len();
+            last.push(record);
+            if let Some(text) = rendering {
+                let record =
+                    snapshot::encode_rendering(taken.epoch, taken.header.input_offset, text);
+                if with_manifest + record.len() <= MAX_WRITE_BYTES {
+                    last.push(record);
+                } else {
+                    tracing::warn!(
+                        workload = self.snap_stream,
+                        input = taken.header.input_offset,
+                        "a snapshot's rendering did not fit in its manifest's write and was left out"
+                    );
                 }
             }
-            if !self.fence.held().await {
-                return Err(LostLease.into());
+            // A write refused at a moved tail is made again with the manifest
+            // built for the new offsets.
+            if let Some(offset) = self.try_write(last).await? {
+                written_at.extend(offset..offset + chunks_written);
+                return Ok((manifest, total));
             }
-            let count = batch.len() as u64;
-            match self
-                .felix
-                .publish_if(self.snap_stream, batch, self.snap_tail)
-                .await?
-            {
-                ConditionalWrite::Written { offset } => {
-                    if offset != self.snap_tail {
-                        return Err(poison(format!(
-                            "{} wrote at {offset}, expected {}",
-                            self.snap_stream, self.snap_tail
-                        )));
+        }
+    }
+
+    /// Writes chunk records at the tail, again after each refusal that
+    /// leaves this owner free to write, and returns where they landed.
+    async fn write_chunks(&mut self, batch: &[Vec<u8>]) -> Result<u64> {
+        loop {
+            if let Some(offset) = self.try_write(batch.to_vec()).await? {
+                return Ok(offset);
+            }
+        }
+    }
+
+    /// One `publish_if` of `batch` at the snapshot stream's tail: where it
+    /// landed, or `None` when a record of an earlier or the same epoch moved
+    /// the tail first, after which the caller writes again.
+    async fn try_write(&mut self, batch: Vec<Vec<u8>>) -> Result<Option<u64>> {
+        if !self.fence.held().await {
+            return Err(LostLease.into());
+        }
+        let count = batch.len() as u64;
+        match self
+            .felix
+            .publish_if(self.snap_stream, batch, self.snap_tail)
+            .await?
+        {
+            ConditionalWrite::Written { offset } => {
+                if offset != self.snap_tail {
+                    return Err(poison(format!(
+                        "{} wrote at {offset}, expected {}",
+                        self.snap_stream, self.snap_tail
+                    )));
+                }
+                self.snap_tail = offset + count;
+                Ok(Some(offset))
+            }
+            ConditionalWrite::Refused { tail } => {
+                let found = self
+                    .felix
+                    .read_range(self.snap_stream, self.snap_tail, tail)
+                    .await?;
+                for found in &found {
+                    let decoded = snapshot::decode(&found.payload);
+                    if let Ok(snapshot::Record::Upgrade(pending)) = decoded
+                        && pending.binds(self.spec.record)
+                    {
+                        return Err(HeldForUpgrade.into());
                     }
-                    written_at.extend(offset..offset + chunks_written);
-                    self.snap_tail = offset + count;
-                    if let Some(manifest) = manifest {
-                        return Ok(manifest);
+                    let epoch = decoded.map_or(0, |r| r.epoch());
+                    if epoch > self.fence.epoch() {
+                        return Err(Superseded(epoch).into());
                     }
                 }
-                ConditionalWrite::Refused { tail } => {
-                    let found = self
-                        .felix
-                        .read_range(self.snap_stream, self.snap_tail, tail)
-                        .await?;
-                    for found in &found {
-                        let decoded = snapshot::decode(&found.payload);
-                        if let Ok(snapshot::Record::Upgrade(pending)) = decoded
-                            && pending.binds(self.spec.record)
-                        {
-                            return Err(HeldForUpgrade.into());
-                        }
-                        let epoch = decoded.map_or(0, |r| r.epoch());
-                        if epoch > self.fence.epoch() {
-                            return Err(Superseded(epoch).into());
-                        }
-                    }
-                    self.snap_tail = tail.max(self.snap_tail);
-                }
+                self.snap_tail = tail.max(self.snap_tail);
+                Ok(None)
             }
         }
     }

@@ -52,7 +52,13 @@ jobs:
           workspaces: fuzz
       - run: cargo fmt --check
       - run: cargo install cargo-fuzz --version =0.13.2 --locked
-      - run: cargo fuzz run worker_frames -- -max_total_time=120
+      # Refuses a Cargo.lock out of step with Cargo.toml, so the run builds
+      # what the lock names.
+      - run: cargo fetch --locked
+      # Starts from a frame of every kind (seeds/, written by the core test
+      # write_fuzz_seeds), and lets inputs grow past libFuzzer's default of
+      # 4 KiB to the largest frame, so the bounds on big frames are reached.
+      - run: mkdir -p corpus && cargo fuzz run worker_frames corpus seeds/worker_frames -- -max_total_time=120 -max_len=9437184
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

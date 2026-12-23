@@ -113,7 +113,7 @@ impl<'a> Upgrades<'a> {
                         upgrade.at
                     )
                 })?;
-                next.restore(chunks, workload.outstanding())
+                next.restore(chunks.all().await?, workload.outstanding())
                     .await?
                     .with_context(|| {
                         format!(

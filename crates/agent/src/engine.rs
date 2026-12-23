@@ -7,6 +7,7 @@
 //! one is the workload's or the module's own failure, the same on every node
 //! unless [`felixd_runtime::FailureKind`] says otherwise.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
@@ -138,10 +139,18 @@ impl Instance {
         .await
     }
 
-    /// The state's chunks, as [`Workload::snapshot`].
-    pub(crate) async fn snapshot(&mut self) -> Result<Result<Vec<Bytes>, WorkloadError>> {
-        self.call(|w| Ok(w.snapshot()?.into_iter().map(Bytes::from).collect()))
-            .await
+    /// The state's chunks, as [`Workload::snapshot`], to be taken one at a
+    /// time.
+    pub(crate) async fn snapshot(&mut self) -> Result<Result<Chunks, WorkloadError>> {
+        self.call(|w| {
+            Ok(Chunks::from(
+                w.snapshot()?
+                    .into_iter()
+                    .map(Bytes::from)
+                    .collect::<Vec<_>>(),
+            ))
+        })
+        .await
     }
 
     /// Restores a snapshot into this instance, which must be fresh, and
@@ -218,6 +227,39 @@ impl Instance {
                 let workload = self.workload.as_mut().ok_or_else(CallLost::earlier)?;
                 Ok(call(workload))
             }
+        }
+    }
+}
+
+/// A snapshot's chunks, taken one at a time, so a caller that writes them
+/// need not hold them all. Run in this process the snapshot is already
+/// whole in memory; from a worker process each chunk will be pulled when it
+/// is asked for (#379).
+#[derive(Debug, Default)]
+pub(crate) struct Chunks {
+    chunks: VecDeque<Bytes>,
+}
+
+impl Chunks {
+    /// The next chunk, or `None` after the last.
+    pub(crate) async fn next(&mut self) -> Result<Option<Bytes>> {
+        Ok(self.chunks.pop_front())
+    }
+
+    /// Every chunk left, for a caller that needs the whole state at once.
+    pub(crate) async fn all(mut self) -> Result<Vec<Bytes>> {
+        let mut all = Vec::with_capacity(self.chunks.len());
+        while let Some(chunk) = self.next().await? {
+            all.push(chunk);
+        }
+        Ok(all)
+    }
+}
+
+impl From<Vec<Bytes>> for Chunks {
+    fn from(chunks: Vec<Bytes>) -> Chunks {
+        Chunks {
+            chunks: chunks.into(),
         }
     }
 }

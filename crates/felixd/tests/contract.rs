@@ -751,6 +751,33 @@ async fn chunked_snapshots_write_only_changed_chunks_and_restore_identically() {
     diff_passes(&t, ID);
 }
 
+/// A snapshot larger than one write goes out in several, a write's worth
+/// at a time, and its manifest names chunks from all of them. The next
+/// snapshot writes only the chunk that changed, and a new owner restores
+/// the state whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_over_one_write_is_written_in_several_and_restores() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("faulty", &["--snapshot-every", "1"]).await;
+    let mut first = t.start_agent();
+    // Five chunks of 3 MiB: 15 MiB, which takes three writes.
+    t.publish_all(INPUT, inputs(&["wide:5", "touch:2"])).await;
+    eventually("two snapshots", Duration::from_secs(120), || async {
+        (snapshot_layout(&t).await.matches('M').count() >= 2).then_some(())
+    })
+    .await;
+    assert_eq!(snapshot_layout(&t).await, "CCCCCMCM");
+    first.kill();
+
+    let _second = t.start_agent();
+    t.publish_all(INPUT, inputs(&["touch:2", "touch:4"])).await;
+    assert_uninterrupted(&t, &module, 4).await;
+    let touched: Vec<Vec<u8>> = t.outputs(OUTPUT).await.into_iter().map(|r| r.1).collect();
+    let last = output::decode(&touched[touched.len() - 2]).unwrap();
+    assert_eq!(last.output().unwrap().1.payload, b"2");
+    diff_passes(&t, ID);
+}
+
 /// What `felixd at` prints for workload `ID`, with `args`: whether it
 /// succeeded, stdout and stderr.
 fn at(t: &TestFelix, args: &[&str]) -> (bool, String, String) {
