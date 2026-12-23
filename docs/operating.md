@@ -179,10 +179,12 @@ machine gives, and with `required` refuses to start without all of it.
 - **Landlock**: a ruleset that handles every filesystem and network right the kernel knows and
   grants none, and, from Linux 6.12, keeps signals and abstract sockets inside the worker. A
   kernel with Landlock but without the newer rights still counts.
-- **seccomp**: a filter that kills the worker on any system call outside a short list (reading
-  and writing its channel, memory, threads, signals, time and randomness). `clone` is allowed
-  only for a thread in the worker's own namespaces, `tgkill` only to its own threads and `prctl`
-  only to name a thread; `clone3` fails with `ENOSYS`, so the C library falls back to `clone`.
+- **seccomp**: filters that kill the worker on any system call outside a short list (reading
+  and writing its channel, memory, threads, signals, time and randomness, and the anonymous
+  files wasmtime keeps memory images in). `clone` is allowed only for a thread in the worker's
+  own namespaces, `tgkill` only within the worker, `prctl` only to name a thread and `fcntl`
+  only to seal a memory image. `clone3` fails with `ENOSYS`, so the C library falls back to
+  `clone`, and every open fails with `EACCES`, as Landlock would make it.
 - The worker also asks for `SIGKILL` when the agent ends and raises its own `oom_score_adj` to
   500, and the agent makes itself undumpable, so a worker that got past its filter could not read
   its memory through `/proc`.
