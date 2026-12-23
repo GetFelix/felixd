@@ -110,6 +110,15 @@
 //! - `host-trap-at=K`: the first time this process steps input offset `K`,
 //!   the step traps as a stack overflow would, a trap that can depend on the
 //!   host, before the module runs it.
+//! - `worker-crash-at=K`: with workers on, the first time this process
+//!   steps input offset `K`, the worker is killed with the step in flight,
+//!   as a crash in wasmtime would end it (#379).
+//! - `worker-hang-at=K`: the same, but the worker is stopped with `SIGSTOP`,
+//!   so the step misses its deadline and the agent kills it.
+//! - `worker-garbage-at=K`: the same, but the step's answer is taken as one
+//!   that breaks the protocol.
+//! - `worker-fault-times=N`: each `worker-*-at` fault does what it does the
+//!   first N times instead of once.
 //! - `fail-transient=1`: every attempt to run a workload on this node fails
 //!   with an error that is retried, as when Felix cannot be reached, so the
 //!   workload is stuck here and only here.
@@ -545,6 +554,22 @@ pub(crate) fn fail_after_first_step(offset: u64) -> bool {
     static FAILED_THROUGH: AtomicU64 = AtomicU64::new(0);
     fault("fail-after-first-step") == Some(1)
         && FAILED_THROUGH.fetch_max(offset + 1, Ordering::Relaxed) <= offset
+}
+
+/// The fault to inject into the worker of the step at `offset`, the first
+/// `worker-fault-times` times this process steps it (#379).
+pub(crate) fn worker_fault_at(offset: u64) -> Option<crate::engine::Injected> {
+    use crate::engine::Injected;
+    static INJECTED: AtomicU64 = AtomicU64::new(0);
+    let injected = [
+        ("worker-crash-at", Injected::Crash),
+        ("worker-hang-at", Injected::Hang),
+        ("worker-garbage-at", Injected::Garbage),
+    ]
+    .into_iter()
+    .find_map(|(name, injected)| (fault(name) == Some(offset)).then_some(injected))?;
+    let times = fault("worker-fault-times").unwrap_or(1);
+    (INJECTED.fetch_add(1, Ordering::Relaxed) < times).then_some(injected)
 }
 
 /// Whether the step at `offset` traps as if its stack overflowed on this

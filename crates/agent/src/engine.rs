@@ -26,7 +26,19 @@ mod pool;
 mod remote;
 
 pub(crate) use pool::{Pool, Start};
-pub(crate) use remote::Worker;
+pub(crate) use remote::{Alone, DEFAULT_NS_PER_FUEL, Worker};
+
+/// A fault a test injects into a worker at a step (#379).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Injected {
+    /// The worker is killed with the step in flight.
+    Crash,
+    /// The worker is stopped with the step in flight, so it misses the
+    /// step's deadline.
+    Hang,
+    /// The step's answer is taken as one that breaks the protocol.
+    Garbage,
+}
 
 /// Compiles modules and makes instances of them. Clones share the limits on
 /// blocking work, or the worker process.
@@ -127,10 +139,11 @@ impl Engine {
 
     /// An engine whose Wasm runs in worker processes, `exe worker`, one per
     /// key, each with a call thread per core.
-    pub(crate) fn pooled(exe: &Path) -> Engine {
+    pub(crate) fn pooled(exe: &Path, ns_per_fuel: u64) -> Engine {
         let threads = u16::try_from(cores()).unwrap_or(u16::MAX);
+        let start = Start::Exe(exe.to_owned());
         Engine {
-            backend: Backend::Pool(Pool::new(Start::Exe(exe.to_owned()), threads, cores())),
+            backend: Backend::Pool(Pool::new(start, threads, cores(), ns_per_fuel)),
         }
     }
 
@@ -144,7 +157,7 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn pooled_by(start: Start) -> Engine {
         Engine {
-            backend: Backend::Pool(Pool::new(start, 2, 2)),
+            backend: Backend::Pool(Pool::new(start, 2, 2, DEFAULT_NS_PER_FUEL)),
         }
     }
 
@@ -187,7 +200,7 @@ impl Engine {
                     runtime.compile(&bytes)
                 })
                 .await
-                .map_err(|e| CallLost(e.to_string()))?
+                .map_err(|e| CallLost::ended(e.to_string()))?
                 .map(Compiled::Local))
             }
             Backend::Pool(_) => anyhow::bail!("a pool compiles a module for a key"),
@@ -215,13 +228,13 @@ impl Engine {
                 })),
             (Backend::Pool(_), Compiled::Worker { worker, module, .. }) => {
                 let id = worker.instance_id();
-                let answer = worker
-                    .call(Call::Instantiate {
-                        instance: id,
-                        module: module.clone(),
-                        under: under.clone(),
-                    })
-                    .await?;
+                let fuel = under.limits.fuel_per_call;
+                let instantiate = Call::Instantiate {
+                    instance: id,
+                    module: module.clone(),
+                    under: under.clone(),
+                };
+                let answer = worker.call(instantiate, fuel).await?;
                 Ok(match answer {
                     Answer::Instantiated => Ok(Instance {
                         inner: Inner::Worker(Remote {
@@ -230,6 +243,8 @@ impl Engine {
                             under,
                             outstanding: 0,
                             step_fuel: 0,
+                            injected: None,
+                            alone: None,
                         }),
                     }),
                     Answer::NotLoaded(error) => Err(error),
@@ -284,6 +299,10 @@ struct Remote {
     under: RunsUnder,
     outstanding: u64,
     step_fuel: u64,
+    /// A fault to inject at the next step.
+    injected: Option<Injected>,
+    /// Held while the holder asks for its worker's calls one at a time.
+    alone: Option<Alone>,
 }
 
 impl Drop for Remote {
@@ -300,13 +319,18 @@ impl Remote {
             outstanding: self.outstanding,
             answers_outstanding: input.answers_outstanding(),
         };
-        let answer = self
-            .worker
-            .call(Call::Step {
-                instance: self.id,
-                input: input.to_frame(),
-            })
-            .await?;
+        let step = Call::Step {
+            instance: self.id,
+            input: input.to_frame(),
+        };
+        let fuel = self.under.limits.fuel_per_call;
+        let fault = self.injected.take();
+        let answer = self.worker.call_injected(step, fuel, fault).await?;
+        if fault == Some(Injected::Garbage) {
+            return Err(self
+                .worker
+                .broke("injected: an answer that breaks the protocol"));
+        }
         match answer {
             Answer::Stepped(step) => {
                 let outstanding = felixd_core::worker::check_stepped(&step, check)
@@ -339,9 +363,9 @@ impl Remote {
         }
     }
 
-    async fn done(&self, call: Call) -> Result<Result<(), WorkloadError>> {
+    async fn done(&self, call: Call, fuel: u64) -> Result<Result<(), WorkloadError>> {
         let kind = call.kind();
-        match self.worker.call(call).await? {
+        match self.worker.call(call, fuel).await? {
             Answer::Done => Ok(Ok(())),
             Answer::Failed(error) => Ok(Err(error)),
             other => Err(self
@@ -355,7 +379,8 @@ impl Remote {
         chunks: Vec<Bytes>,
         outstanding: u64,
     ) -> Result<Result<(), WorkloadError>> {
-        let answer = self.worker.restore(self.id, chunks).await?;
+        let fuel = self.under.limits.snapshot_fuel;
+        let answer = self.worker.restore(self.id, chunks, fuel).await?;
         match answer {
             Answer::Done => {}
             Answer::Failed(error) => return Ok(Err(error)),
@@ -370,10 +395,13 @@ impl Remote {
     }
 
     async fn set_outstanding(&mut self, count: u64) -> Result<()> {
-        self.done(Call::SetOutstanding {
-            instance: self.id,
-            count,
-        })
+        self.done(
+            Call::SetOutstanding {
+                instance: self.id,
+                count,
+            },
+            0,
+        )
         .await?
         .map_err(|e| self.worker.broke(e))?;
         self.outstanding = count;
@@ -381,9 +409,10 @@ impl Remote {
     }
 
     async fn inspect(&self) -> Result<Result<String, WorkloadError>> {
+        let fuel = self.under.limits.fuel_per_call;
         match self
             .worker
-            .call(Call::Inspect { instance: self.id })
+            .call(Call::Inspect { instance: self.id }, fuel)
             .await?
         {
             Answer::Inspected(text) => Ok(Ok(text)),
@@ -438,10 +467,14 @@ impl Instance {
     /// time.
     pub(crate) async fn snapshot(&mut self) -> Result<Result<Chunks, WorkloadError>> {
         if let Inner::Worker(remote) = &mut self.inner {
+            let fuel = remote.under.limits.snapshot_fuel;
             return Ok(remote
-                .done(Call::Snapshot {
-                    instance: remote.id,
-                })
+                .done(
+                    Call::Snapshot {
+                        instance: remote.id,
+                    },
+                    fuel,
+                )
                 .await?
                 .map(|()| Chunks {
                     source: Source::Worker {
@@ -520,11 +553,12 @@ impl Instance {
                     .run_under(&under);
             }
             Inner::Worker(remote) => {
+                let run_under = Call::RunUnder {
+                    instance: remote.id,
+                    under: under.clone(),
+                };
                 remote
-                    .done(Call::RunUnder {
-                        instance: remote.id,
-                        under: under.clone(),
-                    })
+                    .done(run_under, 0)
                     .await?
                     .map_err(|e| remote.worker.broke(e))?;
                 remote.under = under;
@@ -556,6 +590,26 @@ impl Instance {
     }
 
     /// The fuel the last step that returned spent.
+    /// Injects `fault` into the instance's worker at its next step. An
+    /// instance in this process has no worker, and ignores it.
+    pub(crate) fn inject(&mut self, fault: Injected) {
+        if let Inner::Worker(remote) = &mut self.inner {
+            remote.injected = Some(fault);
+        }
+    }
+
+    /// Asks that the instance's worker take one call at a time while `alone`
+    /// is set, so that a worker lost meanwhile is lost on one call.
+    pub(crate) fn set_alone(&mut self, alone: bool) {
+        if let Inner::Worker(remote) = &mut self.inner {
+            if alone && remote.alone.is_none() {
+                remote.alone = Some(remote.worker.alone());
+            } else if !alone {
+                remote.alone = None;
+            }
+        }
+    }
+
     pub(crate) fn step_fuel(&self) -> u64 {
         match &self.inner {
             Inner::Local { workload, .. } => workload.as_ref().map_or(0, Workload::step_fuel),
@@ -637,18 +691,47 @@ impl From<Vec<Bytes>> for Chunks {
 /// A call that did not run to its end, such as one that panicked on a
 /// blocking thread, or a call on an instance an earlier one lost. A caller
 /// that takes a failure as the workload's own tells them apart by it.
-#[derive(Debug)]
-pub(crate) struct CallLost(pub(crate) String);
+/// A call that did not run to its end, which says nothing about the workload
+/// unless [`CallLost::why`] says so.
+#[derive(Clone, Debug)]
+pub(crate) struct CallLost {
+    pub(crate) why: Lost,
+    pub(crate) message: String,
+    /// Whether this was the only call in flight in its worker when the
+    /// worker was lost, so the loss is this call's.
+    pub(crate) alone: bool,
+}
+
+/// How a call was lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    /// The worker ended, by a crash, a signal or being stopped, or this
+    /// process lost the call.
+    Ended,
+    /// The call missed its deadline and its worker was killed.
+    Hung,
+    /// The worker's answer to this call broke the protocol, and the worker
+    /// was killed.
+    Broke,
+}
 
 impl CallLost {
+    pub(crate) fn ended(message: impl Into<String>) -> CallLost {
+        CallLost {
+            why: Lost::Ended,
+            message: message.into(),
+            alone: false,
+        }
+    }
+
     fn earlier() -> CallLost {
-        CallLost("the workload was lost by an earlier call".to_owned())
+        CallLost::ended("the workload was lost by an earlier call")
     }
 }
 
 impl fmt::Display for CallLost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -674,7 +757,7 @@ where
         (value, out)
     })
     .await
-    .map_err(|e| CallLost(e.to_string()))?;
+    .map_err(|e| CallLost::ended(e.to_string()))?;
     *slot = Some(value);
     Ok(out)
 }

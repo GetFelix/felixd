@@ -282,3 +282,67 @@ async fn a_long_healthy_attempt_does_not_count_toward_the_streak() {
     // there.
     assert_eq!(start.elapsed(), Duration::from_secs(12) + BOUND);
 }
+
+/// A holder whose calls keep missing their deadline gives up at once on the
+/// third, long before the stuck bound, and lets the workload go.
+#[tokio::test(start_paused = true)]
+async fn a_hang_error_ends_the_retries_at_once() {
+    let start = Instant::now();
+    let attempts = Cell::new(0);
+    let progress = Progress::default();
+    let result: Result<()> = retry(
+        BOUND,
+        DELAY,
+        &progress,
+        || async {
+            attempts.set(attempts.get() + 1);
+            if progress.hung() >= HANGS_TO_RELEASE {
+                return Err(Hung("missed".to_owned()).into());
+            }
+            anyhow::bail!("hung once")
+        },
+        sink,
+    )
+    .await;
+    let error = result.unwrap_err();
+    assert!(error.is::<Hung>(), "{error:#}");
+    assert_eq!(attempts.get(), 3);
+    assert!(start.elapsed() < BOUND);
+}
+
+/// Hangs count in a row: progress starts the count over, and replaying a
+/// step the stream covers is not progress.
+#[test]
+fn hangs_count_until_progress() {
+    let progress = Progress::default();
+    assert_eq!(progress.hung(), 1);
+    progress.stepped(4, false, false);
+    assert_eq!(progress.hung(), 2);
+    progress.stepped(5, true, true);
+    assert_eq!(progress.hung(), 1);
+}
+
+/// Losses with the worker alone count per step, and start over at another.
+#[test]
+fn crashes_count_at_one_step_in_a_row() {
+    let progress = Progress::default();
+    assert_eq!(progress.crashed(7), 1);
+    assert_eq!(progress.crashed(7), 2);
+    assert_eq!(progress.crashed(9), 1);
+    assert_eq!(progress.crashed(7), 1);
+}
+
+/// A step lost beside others is stepped alone until the holder is past the
+/// furthest such step.
+#[test]
+fn a_step_lost_beside_others_is_stepped_alone_until_passed() {
+    let progress = Progress::default();
+    assert_eq!(progress.alone_through(), None);
+    progress.lost_with_others(10);
+    progress.lost_with_others(8);
+    assert_eq!(progress.alone_through(), Some(10));
+    assert!(!progress.passed_alone(9));
+    assert!(progress.passed_alone(10));
+    assert_eq!(progress.alone_through(), None);
+    assert!(!progress.passed_alone(11));
+}

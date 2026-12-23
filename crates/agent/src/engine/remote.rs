@@ -1,15 +1,17 @@
 //! The agent's end of a worker process (#379): it starts `felixd worker`,
 //! sends calls and checks every answer before it hands one on. The worker is
-//! untrusted from its first frame, so an answer that breaks the protocol, or
-//! a channel that ends, loses every call in flight on it ([`CallLost`]).
+//! untrusted from its first frame, so an answer that breaks the protocol, a
+//! call that misses its deadline, or a channel that ends, loses every call in
+//! flight on it ([`CallLost`]) and kills the process.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -19,8 +21,22 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
-use super::CallLost;
+use super::{CallLost, Injected, Lost};
+
+/// The least time a call is given, however little fuel it may spend.
+pub(crate) const MIN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The time a compile is given: a compile spends no fuel.
+pub(crate) const COMPILE_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The time a new worker is given to say it is ready.
+const READY_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The bound on time per unit of fuel a node assumes when none is set: 5 s
+/// for the default 50,000,000 fuel of a call, with the margin of four.
+pub(crate) const DEFAULT_NS_PER_FUEL: u64 = 25;
 
 /// A running worker process.
 pub(crate) struct Worker {
@@ -28,9 +44,26 @@ pub(crate) struct Worker {
     shared: Arc<Shared>,
     next_call: AtomicU64,
     next_instance: AtomicU64,
-    /// Killed when the worker is dropped. `None` for a worker a test serves
-    /// on a thread.
-    _child: Option<Child>,
+    /// The bound on nanoseconds per unit of fuel its deadlines assume.
+    ns_per_fuel: u64,
+    /// Instances that asked for one call at a time ([`Worker::alone`]).
+    solo: AtomicUsize,
+    /// Held across a call while any instance runs alone.
+    one: tokio::sync::Mutex<()>,
+}
+
+/// What a pool keeps of a worker it no longer holds: whether it failed, and
+/// after how long.
+pub(crate) struct Watch {
+    shared: Arc<Shared>,
+}
+
+impl Watch {
+    /// How long the worker had run when it was lost, if it was lost other
+    /// than by being stopped.
+    pub(crate) fn failed_after(&self) -> Option<Duration> {
+        self.shared.lock().failed_after
+    }
 }
 
 #[derive(Default)]
@@ -41,9 +74,15 @@ struct Shared {
 #[derive(Default)]
 struct Waiting {
     in_flight: InFlight,
-    waiters: HashMap<u64, oneshot::Sender<Answer>>,
+    waiters: HashMap<u64, oneshot::Sender<std::result::Result<Answer, CallLost>>>,
     /// Why the worker can take no more calls, once it cannot.
     lost: Option<String>,
+    /// The process, killed once the worker is lost. `None` for a worker a
+    /// test serves on a thread.
+    child: Option<Child>,
+    /// How long the worker had run when it was lost, unless it was stopped.
+    failed_after: Option<Duration>,
+    started: Option<Instant>,
 }
 
 impl Shared {
@@ -51,17 +90,54 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ends every call in flight: their waiters are dropped, so each gets
-    /// [`CallLost`] with `reason`.
-    fn lose(&self, reason: String) {
+    /// Ends every call in flight and kills the process. The call `blamed`
+    /// names, if it is in flight, ends as it says; the rest as
+    /// [`Lost::Ended`]. `others` counts calls in flight that are not waiting
+    /// any more, such as the one whose answer broke the protocol. Returns
+    /// whether exactly one call was in flight, so the loss is that call's.
+    fn lose(&self, blamed: Option<(u64, Lost)>, others: usize, message: String) -> bool {
         let mut state = self.lock();
-        state.lost.get_or_insert(reason);
-        state.waiters.clear();
+        if state.lost.is_some() {
+            return false;
+        }
+        let calls = state.waiters.len() + others;
+        let alone = calls == 1;
+        tracing::warn!(%message, calls, kinds = ?state.in_flight, "a worker process was lost");
+        for (call, waiter) in state.waiters.drain() {
+            let why = match blamed {
+                Some((blamed, why)) if blamed == call => why,
+                _ => Lost::Ended,
+            };
+            let _ = waiter.send(Err(CallLost {
+                why,
+                message: message.clone(),
+                alone,
+            }));
+        }
+        state.lost = Some(message);
         state.in_flight = InFlight::new();
+        state.failed_after = state.started.map(|started| started.elapsed());
+        if let Some(child) = &mut state.child {
+            let _ = child.start_kill();
+        }
+        alone
     }
 
+    /// Ends the worker because nothing holds it any more.
+    fn stop(&self) {
+        let mut state = self.lock();
+        if state.lost.is_none() {
+            state.lost = Some("the worker was stopped".to_owned());
+            state.waiters.clear();
+            if let Some(child) = &mut state.child {
+                let _ = child.start_kill();
+            }
+        }
+    }
+
+    /// What a call gets once the worker is lost.
     fn lost(&self) -> CallLost {
-        CallLost(
+        CallLost::ended(
             self.lock()
                 .lost
                 .clone()
@@ -75,7 +151,7 @@ impl Worker {
     /// this build. Its channel is its stdin; its environment is empty, so it
     /// learns no broker address or token file; its stdout goes nowhere and
     /// its stderr, its log, is the agent's.
-    pub(crate) async fn start(exe: &Path, threads: u16) -> Result<Arc<Worker>> {
+    pub(crate) async fn start(exe: &Path, threads: u16, ns_per_fuel: u64) -> Result<Arc<Worker>> {
         let (ours, theirs) = StdUnixStream::pair().context("making the worker's channel")?;
         let mut child = Command::new(exe);
         child
@@ -88,7 +164,7 @@ impl Worker {
         let child = child
             .spawn()
             .with_context(|| format!("starting {} worker", exe.display()))?;
-        Worker::connect(ours, Some(child), threads).await
+        Worker::connect(ours, Some(child), threads, ns_per_fuel).await
     }
 
     /// Says hello on `channel`, checks the worker's ready, and starts
@@ -97,6 +173,7 @@ impl Worker {
         channel: StdUnixStream,
         child: Option<Child>,
         threads: u16,
+        ns_per_fuel: u64,
     ) -> Result<Arc<Worker>> {
         channel.set_nonblocking(true)?;
         let (mut read, mut write) = UnixStream::from_std(channel)?.into_split();
@@ -111,13 +188,21 @@ impl Worker {
             .context("saying hello to the worker")?;
         let mut in_flight = InFlight::new();
         in_flight.sent(0, Kind::Hello);
-        let ready = read_answer(&mut read, &mut |header| in_flight.admit(header))
+        let mut admit = |header: &Header| in_flight.admit(header);
+        let ready = tokio::time::timeout(READY_DEADLINE, read_answer(&mut read, &mut admit))
             .await
+            .context("the worker did not say it was ready")?
+            .map_err(|e| e.error)
             .context("waiting for the worker's ready")?;
         let sandbox =
             worker::check_ready(&ready, &felixd_runtime::abi(), &crate::worker::build_id())?;
         tracing::info!(?sandbox, threads, "a worker process is ready");
         let shared = Arc::new(Shared::default());
+        {
+            let mut state = shared.lock();
+            state.child = child;
+            state.started = Some(Instant::now());
+        }
         tokio::spawn(read_answers(read, shared.clone()));
         let running = RUNNING.fetch_add(1, Ordering::Relaxed) + 1;
         crate::metrics::workers(running as usize);
@@ -126,7 +211,9 @@ impl Worker {
             shared,
             next_call: AtomicU64::new(1),
             next_instance: AtomicU64::new(1),
-            _child: child,
+            ns_per_fuel,
+            solo: AtomicUsize::new(0),
+            one: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -135,64 +222,165 @@ impl Worker {
         self.shared.lock().lost.is_some()
     }
 
+    /// A handle that outlives the worker, to tell later whether it failed.
+    pub(crate) fn watch(&self) -> Watch {
+        Watch {
+            shared: self.shared.clone(),
+        }
+    }
+
     /// A handle for a new instance.
     pub(crate) fn instance_id(&self) -> u64 {
         self.next_instance.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Sends `call` and waits for its answer, already checked against the
-    /// call's kind.
-    pub(crate) async fn call(&self, call: Call) -> Result<Answer> {
-        self.send(vec![call]).await
+    /// The deadline of a call that may spend `fuel`: four times what the
+    /// fuel takes at the node's bound on time per unit of fuel, and at least
+    /// [`MIN_DEADLINE`]. Fuel already bounds how much a call computes, so
+    /// this is there for a worker that stopped answering, not a slow step.
+    pub(crate) fn deadline(&self, fuel: u64) -> Duration {
+        let nanos = fuel.saturating_mul(self.ns_per_fuel).saturating_mul(4);
+        Duration::from_nanos(nanos).max(MIN_DEADLINE)
+    }
+
+    /// Sends `call`, which may spend `fuel`, and waits for its answer,
+    /// already checked against the call's kind.
+    pub(crate) async fn call(&self, call: Call, fuel: u64) -> Result<Answer> {
+        self.send(vec![call], self.deadline(fuel), None).await
+    }
+
+    /// Sends a compile and waits for its answer.
+    pub(crate) async fn compile(&self, call: Call) -> Result<Answer> {
+        self.send(vec![call], COMPILE_DEADLINE, None).await
+    }
+
+    /// Sends `call` as [`Worker::call`] does, and does `fault` to the
+    /// process once the call is in flight, before it is written.
+    pub(crate) async fn call_injected(
+        &self,
+        call: Call,
+        fuel: u64,
+        fault: Option<Injected>,
+    ) -> Result<Answer> {
+        self.send(vec![call], self.deadline(fuel), fault).await
     }
 
     /// Restores `chunks` into `instance`: the restore and its chunks go out
-    /// as one run of frames under one call.
-    pub(crate) async fn restore(&self, instance: u64, chunks: Vec<Bytes>) -> Result<Answer> {
+    /// as one run of frames under one call, which may spend `fuel`.
+    pub(crate) async fn restore(
+        &self,
+        instance: u64,
+        chunks: Vec<Bytes>,
+        fuel: u64,
+    ) -> Result<Answer> {
         let count = u32::try_from(chunks.len()).context("too many chunks to restore")?;
         let mut frames = vec![Call::Restore {
             instance,
             chunks: count,
         }];
         frames.extend(chunks.into_iter().map(|c| Call::RestoreChunk(c.to_vec())));
-        self.send(frames).await
+        self.send(frames, self.deadline(fuel), None).await
     }
 
     /// Writes `frames` under one call, the first of which is the call, and
-    /// waits for its answer.
-    async fn send(&self, frames: Vec<Call>) -> Result<Answer> {
+    /// waits up to `deadline` for its answer. A call past its deadline kills
+    /// the worker.
+    async fn send(
+        &self,
+        frames: Vec<Call>,
+        deadline: Duration,
+        fault: Option<Injected>,
+    ) -> Result<Answer> {
+        let _one = if self.solo.load(Ordering::SeqCst) > 0 {
+            Some(self.one.lock().await)
+        } else {
+            None
+        };
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.shared.lock();
             if let Some(lost) = &state.lost {
-                return Err(CallLost(lost.clone()).into());
+                return Err(CallLost::ended(lost.clone()).into());
             }
             state.in_flight.sent(id, frames[0].kind());
             state.waiters.insert(id, tx);
+        }
+        // Before the call is written, so the worker cannot answer it first.
+        if let Some(fault) = fault {
+            self.inject(fault);
         }
         let mut writer = self.writer.lock().await;
         for frame in &frames {
             let bytes = worker::encode_call(id, frame)?;
             if let Err(error) = writer.write_all(&bytes).await {
                 drop(writer);
-                self.shared.lose(format!("writing to the worker: {error}"));
+                self.shared
+                    .lose(None, 0, format!("writing to the worker: {error}"));
                 return Err(self.shared.lost().into());
             }
         }
         drop(writer);
-        rx.await.map_err(|_| self.shared.lost().into())
+        match tokio::time::timeout(deadline, rx).await {
+            Ok(Ok(answer)) => Ok(answer?),
+            Ok(Err(_)) => Err(self.shared.lost().into()),
+            Err(_) => {
+                let message = format!(
+                    "the worker did not answer a {:?} within its {deadline:?} deadline",
+                    frames[0].kind()
+                );
+                let alone = self.shared.lose(Some((id, Lost::Hung)), 0, message.clone());
+                Err(CallLost {
+                    why: Lost::Hung,
+                    message,
+                    alone,
+                }
+                .into())
+            }
+        }
+    }
+
+    /// Does an injected fault to the process: kills it, or stops it so that
+    /// it hangs. A worker on a thread has no process to do it to.
+    fn inject(&self, fault: Injected) {
+        let state = self.shared.lock();
+        let Some(pid) = state.child.as_ref().and_then(Child::id) else {
+            return;
+        };
+        let signal = match fault {
+            Injected::Crash => "-KILL",
+            Injected::Hang => "-STOP",
+            Injected::Garbage => return,
+        };
+        tracing::warn!(?fault, pid, "injected worker fault");
+        let _ = std::process::Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status();
+    }
+
+    /// Runs every call of the worker one at a time until the returned guard
+    /// is dropped, so a loss while it is held is the one call's. A holder
+    /// whose step was lost with others in flight takes this until it is past
+    /// that step again.
+    pub(crate) fn alone(self: &Arc<Self>) -> Alone {
+        self.solo.fetch_add(1, Ordering::SeqCst);
+        Alone {
+            worker: self.clone(),
+        }
     }
 
     /// Drops `instance` in the worker without waiting, for a handle being
     /// dropped. A worker already lost has nothing to drop.
     pub(crate) fn forget(self: &Arc<Self>, instance: u64) {
+        if self.is_lost() {
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let worker = self.clone();
         handle.spawn(async move {
-            let _ = worker.call(Call::Drop { instance }).await;
+            let _ = worker.call(Call::Drop { instance }, 0).await;
         });
     }
 
@@ -202,7 +390,7 @@ impl Worker {
         instance: u64,
         pull: &mut SnapshotPull,
     ) -> Result<Option<Bytes>> {
-        let answer = self.call(Call::NextChunk { instance }).await?;
+        let answer = self.call(Call::NextChunk { instance }, 0).await?;
         let index = pull.next(&answer).map_err(|e| self.broke(e))?;
         Ok(match (index, answer) {
             (Some(_), Answer::Chunk(chunk)) => Some(Bytes::from(chunk)),
@@ -211,11 +399,28 @@ impl Worker {
     }
 
     /// Ends the worker over an answer that breaks the protocol, and returns
-    /// the error every call on it now gets.
+    /// the error the call it answered gets: [`Lost::Broke`]. Every other
+    /// call in flight ends as [`Lost::Ended`].
     pub(crate) fn broke(&self, why: impl std::fmt::Display) -> anyhow::Error {
-        self.shared
-            .lose(format!("the worker broke the protocol: {why}"));
-        self.shared.lost().into()
+        let message = format!("the worker broke the protocol: {why}");
+        self.shared.lose(None, 1, message.clone());
+        CallLost {
+            why: Lost::Broke,
+            message,
+            alone: false,
+        }
+        .into()
+    }
+}
+
+/// While held, every call of its worker runs one at a time.
+pub(crate) struct Alone {
+    worker: Arc<Worker>,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        self.worker.solo.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -224,10 +429,18 @@ static RUNNING: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.shared.lose("the worker was stopped".to_owned());
+        self.shared.stop();
         let running = RUNNING.fetch_sub(1, Ordering::Relaxed) - 1;
         crate::metrics::workers(running as usize);
     }
+}
+
+/// Why an answer could not be read.
+struct Unread {
+    error: anyhow::Error,
+    /// `Some` when the channel was readable but the frame broke the
+    /// protocol, with the call it answers once its header was read.
+    broke: Option<Option<u64>>,
 }
 
 /// Reads one answer, checking its header with `admit` before the body is
@@ -235,24 +448,36 @@ impl Drop for Worker {
 async fn read_answer(
     read: &mut OwnedReadHalf,
     admit: &mut impl FnMut(&Header) -> std::result::Result<Kind, worker::FrameError>,
-) -> Result<Answer> {
+) -> std::result::Result<Answer, Unread> {
+    let ended = |error: std::io::Error, what: &str| Unread {
+        error: anyhow::Error::new(error).context(what.to_owned()),
+        broke: None,
+    };
     let mut head = [0; HEADER_BYTES];
     read.read_exact(&mut head)
         .await
-        .context("the worker's channel ended")?;
-    let header = Header::read(&head)?;
-    let call = admit(&header)?;
+        .map_err(|e| ended(e, "the worker's channel ended"))?;
+    let header = Header::read(&head).map_err(|e| Unread {
+        error: e.into(),
+        broke: Some(None),
+    })?;
+    let broke = |error: anyhow::Error| Unread {
+        error,
+        broke: Some(Some(header.call)),
+    };
+    let call = admit(&header).map_err(|e| broke(e.into()))?;
     let mut body = vec![0; header.body];
     read.read_exact(&mut body)
         .await
-        .context("the worker's channel ended in a frame")?;
-    let answer = worker::decode_answer(&header, body)?;
-    worker::check_answer(call, &answer)?;
+        .map_err(|e| ended(e, "the worker's channel ended in a frame"))?;
+    let answer = worker::decode_answer(&header, body).map_err(|e| broke(e.into()))?;
+    worker::check_answer(call, &answer).map_err(|e| broke(e.into()))?;
     Ok(answer)
 }
 
 /// Hands each answer to the call that waits for it, until the channel ends
-/// or an answer breaks the protocol, which loses every call in flight.
+/// or an answer breaks the protocol, which loses every call in flight: the
+/// call whose answer it was as [`Lost::Broke`], the rest as [`Lost::Ended`].
 async fn read_answers(mut read: OwnedReadHalf, shared: Arc<Shared>) {
     loop {
         let mut call = 0;
@@ -264,12 +489,31 @@ async fn read_answers(mut read: OwnedReadHalf, shared: Arc<Shared>) {
         match answer {
             Ok(answer) => {
                 if let Some(waiter) = shared.lock().waiters.remove(&call) {
-                    let _ = waiter.send(answer);
+                    let _ = waiter.send(Ok(answer));
                 }
             }
-            Err(error) => {
-                tracing::warn!(%error, "a worker process was lost");
-                shared.lose(format!("{error:#}"));
+            Err(Unread { error, broke }) => {
+                match broke {
+                    Some(named) => {
+                        // The call the frame names, or else the one call in
+                        // flight, whose answer it was.
+                        let call = {
+                            let state = shared.lock();
+                            let mut waiting = state.waiters.keys();
+                            named
+                                .filter(|call| state.waiters.contains_key(call))
+                                .or_else(|| {
+                                    waiting.next().copied().filter(|_| waiting.next().is_none())
+                                })
+                        };
+                        shared.lose(
+                            call.map(|call| (call, Lost::Broke)),
+                            0,
+                            format!("the worker broke the protocol: {error:#}"),
+                        )
+                    }
+                    None => shared.lose(None, 0, format!("{error:#}")),
+                };
                 return;
             }
         }

@@ -146,6 +146,16 @@ enum Command {
         /// process that holds no credentials (#379), not yet sandboxed.
         #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
         workers: WorkersArg,
+        /// With workers on, the bound on nanoseconds per unit of fuel a
+        /// call's deadline assumes: a call that may spend F fuel is given
+        /// 4 × F × this, and at least 5 s, before its worker is killed.
+        #[arg(
+            long,
+            env = "FELIXD_WORKER_NS_PER_FUEL",
+            default_value_t = felixd_agent::agent::DEFAULT_WORKER_NS_PER_FUEL,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        worker_ns_per_fuel: u64,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -684,6 +694,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             refresh_token_file,
             labels,
             workers,
+            worker_ns_per_fuel,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -729,7 +740,9 @@ async fn felixd(cli: Cli) -> Result<()> {
                 labels: labels.into_iter().collect(),
                 workers: match workers {
                     WorkersArg::Off => Workers::Off,
-                    WorkersArg::On => Workers::On,
+                    WorkersArg::On => Workers::On {
+                        ns_per_fuel: worker_ns_per_fuel,
+                    },
                 },
             };
             let ran = match connection.settings() {

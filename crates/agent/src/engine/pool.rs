@@ -3,11 +3,14 @@
 //! its worker reaches only copies of itself. A worker is started when its
 //! key's module is first compiled, compiles that one module once, and lives
 //! while a compiled module or an instance in it is held: the pool keeps only
-//! a weak reference, so a key nothing uses any more has no process.
+//! a weak reference, so a key nothing uses any more has no process. A worker
+//! that was lost is replaced at the key's next compile, after a wait that
+//! doubles from 100 ms to 10 s while its workers keep being lost young.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -15,6 +18,7 @@ use felixd_core::worker::{Answer, Call, Key};
 use felixd_runtime::LoadError;
 use tokio::sync::Semaphore;
 
+use super::remote::Watch;
 use super::{Compiled, Worker};
 
 /// How a pool starts a worker.
@@ -27,22 +31,37 @@ pub(crate) enum Start {
 }
 
 impl Start {
-    async fn worker(&self, threads: u16) -> Result<Arc<Worker>> {
+    async fn worker(&self, threads: u16, ns_per_fuel: u64) -> Result<Arc<Worker>> {
         match self {
-            Start::Exe(exe) => Worker::start(exe, threads).await,
+            Start::Exe(exe) => Worker::start(exe, threads, ns_per_fuel).await,
             #[cfg(test)]
             Start::Thread => {
                 let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
                 std::thread::spawn(move || crate::worker::serve(theirs));
-                Worker::connect(ours, None, threads).await
+                Worker::connect(ours, None, threads, ns_per_fuel).await
             }
         }
     }
 }
 
+/// The first wait before a lost worker is replaced.
+const FIRST_RESTART: Duration = Duration::from_millis(100);
+
+/// The longest wait before a lost worker is replaced. A worker that ran this
+/// long before it was lost starts the waits over.
+const LAST_RESTART: Duration = Duration::from_secs(10);
+
+/// How long to wait before replacing the `losses`th worker lost in a row.
+fn restart_wait(losses: u32) -> Duration {
+    FIRST_RESTART
+        .saturating_mul(1 << losses.saturating_sub(1).min(16))
+        .min(LAST_RESTART)
+}
+
 pub(crate) struct Pool {
     start: Start,
     threads: u16,
+    ns_per_fuel: u64,
     slots: Mutex<HashMap<Key, Arc<Slot>>>,
     /// Compiles on the node at once, one per core. A key compiles one
     /// module, once, so one owner's many modules wait their turn like
@@ -53,14 +72,26 @@ pub(crate) struct Pool {
 /// One key's worker, once started and its module compiled there.
 #[derive(Default)]
 struct Slot {
-    worker: tokio::sync::Mutex<Option<(Weak<Worker>, String)>>,
+    worker: tokio::sync::Mutex<Started>,
+}
+
+#[derive(Default)]
+struct Started {
+    /// The worker and the contract its module implements.
+    worker: Option<(Weak<Worker>, String)>,
+    /// The last worker started, to tell whether it failed.
+    last: Option<Watch>,
+    /// Workers of the key lost in a row, each before it had run
+    /// [`LAST_RESTART`].
+    losses: u32,
 }
 
 impl Pool {
-    pub(crate) fn new(start: Start, threads: u16, cores: usize) -> Arc<Pool> {
+    pub(crate) fn new(start: Start, threads: u16, cores: usize, ns_per_fuel: u64) -> Arc<Pool> {
         Arc::new(Pool {
             start,
             threads,
+            ns_per_fuel,
             slots: Mutex::new(HashMap::new()),
             compiles: Semaphore::new(cores),
         })
@@ -77,7 +108,17 @@ impl Pool {
     #[cfg(test)]
     pub(crate) fn workers(&self) -> usize {
         let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots.values().filter(|slot| live(slot)).count()
+        slots
+            .values()
+            .filter(|slot| {
+                slot.worker.try_lock().map_or(true, |started| {
+                    started
+                        .worker
+                        .as_ref()
+                        .is_some_and(|(worker, _)| worker.strong_count() > 0)
+                })
+            })
+            .count()
     }
 
     /// `bytes`, the module `key` names, compiled in the key's worker. The
@@ -90,24 +131,35 @@ impl Pool {
     ) -> Result<Result<Compiled, LoadError>> {
         let slot = self.slot(key);
         let mut started = slot.worker.lock().await;
-        if let Some((worker, contract)) = &*started
+        if let Some((worker, contract)) = &started.worker
             && let Some(worker) = worker.upgrade()
             && !worker.is_lost()
         {
             return Ok(Ok(compiled(key, worker, contract.clone())));
         }
-        *started = None;
+        started.worker = None;
+        if let Some(lived) = started.last.take().and_then(|last| last.failed_after()) {
+            started.losses = if lived >= LAST_RESTART {
+                1
+            } else {
+                started.losses + 1
+            };
+            let wait = restart_wait(started.losses);
+            tracing::info!(?wait, losses = started.losses, "replacing a lost worker");
+            tokio::time::sleep(wait).await;
+        }
         let _permit = self.compiles.acquire().await?;
-        let worker = self.start.worker(self.threads).await?;
+        let worker = self.start.worker(self.threads, self.ns_per_fuel).await?;
+        started.last = Some(worker.watch());
         let answer = worker
-            .call(Call::Compile {
+            .compile(Call::Compile {
                 module: key.module.clone(),
                 bytes: bytes.to_vec(),
             })
             .await?;
         match answer {
             Answer::Compiled { contract } => {
-                *started = Some((Arc::downgrade(&worker), contract.clone()));
+                started.worker = Some((Arc::downgrade(&worker), contract.clone()));
                 Ok(Ok(compiled(key, worker, contract)))
             }
             Answer::NotLoaded(error) => Ok(Err(error)),
@@ -116,13 +168,20 @@ impl Pool {
     }
 }
 
-/// Whether `slot`'s worker is still held somewhere. A slot being started
-/// counts as live.
+/// Whether `slot`'s worker is still held somewhere, or failed, so the wait
+/// before the next one is kept. A slot being started counts as live.
 fn live(slot: &Slot) -> bool {
     match slot.worker.try_lock() {
-        Ok(started) => started
-            .as_ref()
-            .is_some_and(|(worker, _)| worker.strong_count() > 0),
+        Ok(started) => {
+            started
+                .worker
+                .as_ref()
+                .is_some_and(|(worker, _)| worker.strong_count() > 0)
+                || started
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.failed_after().is_some())
+        }
         Err(_) => true,
     }
 }
@@ -132,5 +191,33 @@ fn compiled(key: &Key, worker: Arc<Worker>, contract: String) -> Compiled {
         worker,
         module: key.module.clone(),
         contract,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wait before a lost worker is replaced doubles from 100 ms and
+    /// stops at 10 s.
+    #[test]
+    fn restarts_back_off_to_ten_seconds() {
+        let waits: Vec<_> = (1..=9).map(restart_wait).collect();
+        let ms = |ms| Duration::from_millis(ms);
+        assert_eq!(
+            waits,
+            [
+                ms(100),
+                ms(200),
+                ms(400),
+                ms(800),
+                ms(1600),
+                ms(3200),
+                ms(6400),
+                ms(10_000),
+                ms(10_000)
+            ]
+        );
+        assert_eq!(restart_wait(u32::MAX), LAST_RESTART);
     }
 }
