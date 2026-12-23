@@ -109,18 +109,22 @@ impl Plugin for Toy {
         claim: &State,
         acted_on: u64,
         placed: bool,
-    ) -> Option<String> {
-        if *claim != State::Held {
-            return None;
-        }
+    ) -> Next {
         if !placed {
-            return seen.then(|| "stop".to_owned());
+            return match seen {
+                true => Next::Step("stop".to_owned()),
+                false => Next::Release,
+            };
+        }
+        if *claim != State::Held {
+            return Next::Wait;
         }
         match desired {
             Some(Desired::Set { version, .. }) if *version >= acted_on && !seen => {
-                Some("start".to_owned())
+                Next::Step("start".to_owned())
             }
-            _ => None,
+            Some(Desired::Set { .. }) => Next::WaitFor(Duration::from_secs(30)),
+            _ => Next::Wait,
         }
     }
 
@@ -214,7 +218,7 @@ async fn a_step_is_written_as_an_intent_taken_under_its_key_and_its_outcome_writ
     let setup = Setup::new();
     let mut vm = setup.resource().await;
     // Nothing desired yet: it reports what it sees, and waits.
-    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
     assert_eq!(setup.cell.observed().unwrap().acted_on, 0);
     vm.desired = set(3);
     assert_eq!(
@@ -239,7 +243,10 @@ async fn a_step_is_written_as_an_intent_taken_under_its_key_and_its_outcome_writ
         Some(Record::Outcome(o)) if o.intent == intent_at as u64 && o.result == Verdict::Done
     ));
     // The next round reports it at the version acted on, and takes nothing.
-    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Waited(Some(Duration::from_secs(30)))
+    );
     let observed = setup.cell.observed().unwrap();
     assert_eq!(
         (observed.acted_on, observed.status),
@@ -254,7 +261,7 @@ async fn nothing_is_taken_or_reported_unless_the_claim_is_held() {
     vm.desired = set(3);
     for state in [State::InDoubt, State::Lost] {
         setup.state.send_replace(state);
-        assert_eq!(vm.round().await.unwrap(), Round::Waited);
+        assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
     }
     assert!(setup.plugin.acted.lock().unwrap().is_empty());
     assert!(setup.cell.observed().is_none());
@@ -305,7 +312,10 @@ async fn an_intent_left_open_is_probed_by_its_key_not_taken_again() {
     *setup.plugin.on.lock().unwrap() = true;
     let mut vm = setup.resource().await;
     vm.desired = set(3);
-    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Waited(Some(Duration::from_secs(30)))
+    );
     assert_eq!(
         *setup.plugin.probed.lock().unwrap(),
         [format!("{VM}/3/start/{lost_intent}")]
@@ -332,7 +342,10 @@ async fn a_restart_starts_from_the_observed_floor() {
     let mut again = setup.resource().await;
     assert_eq!(again.acted_on, 5);
     again.desired = set(4);
-    assert_eq!(again.round().await.unwrap(), Round::Waited);
+    assert_eq!(
+        again.round().await.unwrap(),
+        Round::Waited(Some(Duration::from_secs(30)))
+    );
     assert_eq!(setup.plugin.acted.lock().unwrap().len(), 1);
 }
 
@@ -354,7 +367,7 @@ async fn a_resource_taken_off_the_index_is_stopped_then_finished() {
     assert_eq!(vm.round().await.unwrap(), Round::Finished);
     // Not while the claim is in doubt: nothing was reported or released.
     setup.state.send_replace(State::InDoubt);
-    assert_eq!(vm.round().await.unwrap(), Round::Waited);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
 }
 
 #[test]

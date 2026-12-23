@@ -16,8 +16,8 @@
 //!    outcome. The step carries the claim's epoch, for a fenced target.
 //!
 //! What a round does when the claim is in doubt or lost is the plugin's
-//! call through [`Plugin::next`], with one rule here: nothing is taken or
-//! reported then. A claim the observed entry shows a later epoch for is
+//! call through [`Plugin::next`], with one rule here: nothing is taken,
+//! reported or released then. A claim the observed entry shows a later epoch for is
 //! [`Superseded`](crate::observed::Superseded), and ends the loop.
 //!
 //! The rounds' timing is the caller's: after a desired change, a claim
@@ -29,7 +29,7 @@
 //! what to let go. A resource taken off the index is not dropped at once: its
 //! loop goes on with `placed` false, so the plugin can stop what runs there
 //! first, and [`Round::Finished`] says when the plugin has nothing more to do
-//! for it, and its claim can be released.
+//! for it ([`Next::Release`]), and its claim can be released.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -54,13 +54,13 @@ pub trait Plugin: Send + Sync {
     /// What goes in the resource's observed entry.
     fn status(&self, seen: &Self::Seen) -> serde_json::Value;
 
-    /// The next step for `resource`, named in the plugin's own words, or
-    /// `None` to wait. `desired` is `None` until the first read. `acted_on`
+    /// What to do next for `resource`: a step named in the plugin's own
+    /// words, a wait, or letting the claim go. `desired` is `None` until the first read. `acted_on`
     /// is the desired version the driver last acted on: a desired entry below
     /// it is a cache that is behind. `placed` is false once the host's index
-    /// no longer lists the resource: the plugin stops what runs here, and
-    /// `None` then means nothing is left to do. No I/O: every rule is the
-    /// plugin's to test on its own.
+    /// no longer lists the resource: the plugin stops what runs here, then
+    /// answers [`Next::Release`]. No I/O: every rule is the plugin's to test
+    /// on its own.
     fn next(
         &self,
         resource: &str,
@@ -69,7 +69,7 @@ pub trait Plugin: Send + Sync {
         claim: &State,
         acted_on: u64,
         placed: bool,
-    ) -> Option<String>;
+    ) -> Next;
 
     /// Takes `step` on `resource` for desired `version`, under `epoch`, the
     /// claim's fencing token, deduplicated on `key`.
@@ -91,15 +91,29 @@ pub trait Plugin: Send + Sync {
     ) -> impl Future<Output = Result<Verdict>> + Send;
 }
 
+/// What a plugin wants next for a resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Take this step.
+    Step(String),
+    /// Nothing now; look again on the next round.
+    Wait,
+    /// Nothing for this long, unless something changes first.
+    WaitFor(Duration),
+    /// Nothing more to do here: release the claim. The loop ends.
+    Release,
+}
+
 /// What a round did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Round {
     /// Took `step`, with what came of it.
     Took { step: String, verdict: Verdict },
-    /// The plugin had no step, or the claim was not held.
-    Waited,
-    /// The resource is no longer placed here and the plugin has nothing more
-    /// to do for it: release its claim.
+    /// The plugin had no step, or the claim was not held. With a time, the
+    /// plugin asked for no round before it unless something changes.
+    Waited(Option<Duration>),
+    /// The plugin has nothing more to do for the resource: release its
+    /// claim.
     Finished,
 }
 
@@ -208,22 +222,23 @@ where
                 Err(error) => return Err(error),
             }
         }
-        let Some(step) = self.plugin.next(
+        let next = self.plugin.next(
             self.key(),
             self.desired.as_ref(),
             &seen,
             &state,
             self.acted_on,
             self.placed,
-        ) else {
-            if !self.placed && held {
-                return Ok(Round::Finished);
-            }
-            return Ok(Round::Waited);
-        };
+        );
         if !held {
-            return Ok(Round::Waited);
+            return Ok(Round::Waited(None));
         }
+        let step = match next {
+            Next::Step(step) => step,
+            Next::Wait => return Ok(Round::Waited(None)),
+            Next::WaitFor(wait) => return Ok(Round::Waited(Some(wait))),
+            Next::Release => return Ok(Round::Finished),
+        };
         let version = match &self.desired {
             Some(Desired::Set { version, .. }) => *version,
             // A step for a deleted or unread entry acts on what was last
@@ -342,6 +357,10 @@ where
             ) {
                 continue;
             }
+            let wait = match round {
+                Round::Waited(Some(wait)) => wait.min(every),
+                _ => every,
+            };
             tokio::select! {
                 desired = changes.recv() => {
                     self.desired = Some(desired.context("the desired watch ended")??);
@@ -349,7 +368,7 @@ where
                 changed = self.state.changed() => changed.context("the claim's holder stopped")?,
                 // A dropped sender leaves the resource as last placed.
                 _ = placed.changed() => {}
-                () = tokio::time::sleep(every) => {}
+                () = tokio::time::sleep(wait) => {}
                 _ = stop.wait_for(|stop| *stop) => return Ok(false),
             }
         }
