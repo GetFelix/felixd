@@ -5,7 +5,7 @@
 A node agent that runs programs across a cluster with
 [Felix](https://github.com/GetFelix/felix) as its only backend.
 
-> **Status:** 0.1.1, which is 0.1.0 with patched dependencies, on Felix 0.7.2. Milestones
+> **Status:** 0.1.2, which is 0.1.0 with patched dependencies and admission checking what a workload may read, on Felix 0.7.2. Milestones
 > 0 to 3 are done and most of 4 and 5. Agents hold a lease per workload, spread
 > workloads across nodes, and take a dead node's workloads over within one
 > lease TTL. A new owner fences the output stream with a claim record, so a
