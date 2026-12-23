@@ -605,16 +605,20 @@ async fn a_replay_to_a_time_below_the_inputs_held_is_refused() {
         assert!(!out.status.success(), "a replay to {to} succeeded");
         assert!(said.contains("no longer holds the inputs before"), "{said}");
     }
-    // A time just after the first input held ends at the first input
-    // appended after it, which needs only inputs that are held: the same
-    // state as a replay to the input before that one.
-    let after = held
-        .iter()
-        .find(|r| r.timestamp_micros > first_held)
-        .expect("an input appended after the first one held");
-    let (ok, by_time) = t.replay(&["--id", ID, "--to", &rfc3339(first_held + 1)]);
+    // A time whose inputs before it are held replays: the same state as a
+    // replay to the last of them. It is past the snapshots, all taken before
+    // the agent stopped, since a replay reaches back only to the oldest one
+    // kept, which can be past the oldest input held.
+    let after = &held[held.len() - 3];
+    let (ok, by_time) = t.replay(&["--id", ID, "--to", &rfc3339(after.timestamp_micros)]);
     assert!(ok, "{by_time}");
-    let last = (after.offset - 1).to_string();
+    let last = held
+        .iter()
+        .rev()
+        .find(|r| r.timestamp_micros < after.timestamp_micros)
+        .expect("an input appended before it")
+        .offset
+        .to_string();
     let (ok, by_offset) = t.replay(&["--id", ID, "--to", &last]);
     assert!(ok, "{by_offset}");
     assert_eq!(by_time, by_offset);
