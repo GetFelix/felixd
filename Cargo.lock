@@ -773,6 +773,7 @@ dependencies = [
 name = "felixd-runtime"
 version = "0.2.0-preview.2"
 dependencies = [
+ "anyhow",
  "felixd-core",
  "felixd-testkit",
  "thiserror",

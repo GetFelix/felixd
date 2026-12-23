@@ -16,12 +16,13 @@ use felixd_core::resume::{self, Found, LastOutput, Resume};
 use felixd_core::snapshot::{self, Manifest, SnapshotHeader, Taken};
 use felixd_core::spec::{Upgrade, WorkloadSpec};
 use felixd_core::trim::{self, Deleted, Owned, Trim};
+use felixd_core::worker::Key;
 use felixd_core::{MAX_WRITE_BYTES, names};
-use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, WorkloadError};
+use felixd_runtime::{Failure, FailureKind, LoadError, WorkloadError};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 
-use crate::engine::{Chunks, Engine, Instance};
+use crate::engine::{Chunks, Compiled, Engine, Instance, TooMuchOutput};
 use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
@@ -51,33 +52,45 @@ impl Modules {
         }
     }
 
-    /// The module `hash`, compiled once per node however many workloads ask
-    /// for it at once. A module built against the 0.1 contract is a
-    /// [`NeedsOperator`] error.
-    pub(crate) async fn compiled(&self, felix: &Felix, hash: &str) -> Result<Compiled> {
-        self.compiled
-            .get(hash, || async {
-                let bytes = match module_store::fetch(felix, hash).await? {
-                    Fetched::Found(bytes) => bytes,
-                    Fetched::Missing(what) => return Err(ModuleMissing(what).into()),
-                    Fetched::Corrupt(corrupt) => return Err(poison(corrupt)),
-                };
-                self.engine
-                    .compile(bytes)
-                    .await?
-                    .map_err(|error| match error {
-                        // A newer felixd may run it: upgrading this node is the fix.
-                        LoadError::Contract01 | LoadError::UnknownContract(_) => {
-                            NeedsOperator::new(
-                                OperatorReason::ModuleRefused,
-                                format!("module {hash}: {error}"),
-                            )
-                            .into()
-                        }
-                        error => poison(error),
-                    })
+    /// The module `hash`, compiled for workloads of key `key`. In process it
+    /// is compiled once per node however many workloads ask for it at once;
+    /// with workers, once in each key's worker. A module built against the
+    /// 0.1 contract is a [`NeedsOperator`] error.
+    pub(crate) async fn compiled(&self, felix: &Felix, hash: &str, key: &Key) -> Result<Compiled> {
+        let load = |bytes: Bytes| async move {
+            let compiled = if self.engine.per_key() {
+                self.engine.compile_for(key, bytes).await?
+            } else {
+                self.engine.compile(bytes).await?
+            };
+            compiled.map_err(|error| match error {
+                // A newer felixd may run it: upgrading this node is the fix.
+                LoadError::Contract01 | LoadError::UnknownContract(_) => NeedsOperator::new(
+                    OperatorReason::ModuleRefused,
+                    format!("module {hash}: {error}"),
+                )
+                .into(),
+                error => poison(error),
             })
+        };
+        if self.engine.per_key() {
+            // Each key's worker keeps its compiled module, and lives while a
+            // compiled module or an instance in it is held, so nothing is
+            // kept here: a key no workload uses has no process.
+            return load(fetch(felix, hash).await?).await;
+        }
+        self.compiled
+            .get(hash, || async { load(fetch(felix, hash).await?).await })
             .await
+    }
+}
+
+/// The module `hash` from the store, checked against its hash.
+async fn fetch(felix: &Felix, hash: &str) -> Result<Bytes> {
+    match module_store::fetch(felix, hash).await? {
+        Fetched::Found(bytes) => Ok(bytes),
+        Fetched::Missing(what) => Err(ModuleMissing(what).into()),
+        Fetched::Corrupt(corrupt) => Err(poison(corrupt)),
     }
 }
 
@@ -422,6 +435,14 @@ fn other_abi_at(spec: &WorkloadSpec, step: u64, own: &str) -> Option<OtherAbi> {
     })
 }
 
+/// A step whose records take `bytes`, more than one write holds: poison,
+/// since every node produces as much.
+fn too_much_output(offset: u64, bytes: u64) -> anyhow::Error {
+    poison(format!(
+        "input {offset} produced {bytes} bytes of output, more than the {MAX_WRITE_BYTES} one write may hold"
+    ))
+}
+
 /// How the step at `step` failed: a stack overflow is a [`HostTrap`], and
 /// anything else as [`failed`] has it.
 fn step_failed(step: u64, error: WorkloadError) -> anyhow::Error {
@@ -659,7 +680,9 @@ async fn run(
     // Every module the workload will run, so a missing one stops it now
     // and not at the input it takes over.
     for module in spec.modules() {
-        runtime.compiled(felix, module).await?;
+        runtime
+            .compiled(felix, module, &Key::of(id, spec, module))
+            .await?;
     }
 
     let snap_stream = names::snapshot_stream(id);
@@ -711,8 +734,9 @@ async fn run(
         .as_ref()
         .filter(|_| resume.restore)
         .map(|s| s.taken().header.input_offset);
+    let module = spec.module_at(taken.unwrap_or(0));
     let compiled = runtime
-        .compiled(felix, spec.module_at(taken.unwrap_or(0)))
+        .compiled(felix, module, &Key::of(id, spec, module))
         .await?;
     let mut workload = runtime
         .engine
@@ -1317,11 +1341,13 @@ impl Steps<'_> {
             .into());
         }
         let started = self.metrics.is_some().then(Instant::now);
-        let stepped = self
-            .workload
-            .step(input)
-            .await?
-            .map_err(|error| step_failed(offset, error))?;
+        let stepped = match self.workload.step(input).await {
+            Err(error) if error.is::<TooMuchOutput>() => {
+                let bytes = error.downcast_ref::<TooMuchOutput>().map_or(0, |t| t.bytes);
+                return Err(too_much_output(offset, bytes));
+            }
+            stepped => stepped?.map_err(|error| step_failed(offset, error))?,
+        };
         if let (Some(m), Some(started)) = (&self.metrics, started) {
             m.step(started.elapsed());
         }
@@ -1343,9 +1369,7 @@ impl Steps<'_> {
         }
         let bytes: usize = batch.iter().map(Vec::len).sum();
         if bytes > MAX_WRITE_BYTES {
-            return Err(poison(format!(
-                "input {offset} produced {bytes} bytes of output, more than the {MAX_WRITE_BYTES} one write may hold"
-            )));
+            return Err(too_much_output(offset, bytes as u64));
         }
         let wrote = !batch.is_empty();
         self.log.append(batch).await?;
@@ -1447,7 +1471,11 @@ impl Steps<'_> {
             let Some(upgrade) = self.upgrades.pop() else {
                 break;
             };
-            let compiled = self.modules.compiled(self.felix, &upgrade.module).await?;
+            let key = Key::of(self.id, self.spec, &upgrade.module);
+            let compiled = self
+                .modules
+                .compiled(self.felix, &upgrade.module, &key)
+                .await?;
             let mut next = self
                 .modules
                 .engine
@@ -1770,7 +1798,11 @@ impl Steps<'_> {
     async fn render(&self, input_offset: u64, chunks: &[Bytes]) -> Result<Option<String>> {
         let compiled = self
             .modules
-            .compiled(self.felix, self.spec.module_at(input_offset))
+            .compiled(
+                self.felix,
+                self.spec.module_at(input_offset),
+                &Key::of(self.id, self.spec, self.spec.module_at(input_offset)),
+            )
             .await?;
         let mut fresh = match self
             .modules

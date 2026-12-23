@@ -37,6 +37,17 @@ impl Metrics {
         );
         family(
             &mut out,
+            "felixd_workers",
+            "gauge",
+            "Worker processes this node runs Wasm in, one per owner, module, effects and inputs; 0 with --workers off.",
+        );
+        let _ = writeln!(
+            out,
+            "felixd_workers {}",
+            self.workers.load(Ordering::Relaxed)
+        );
+        family(
+            &mut out,
             "felixd_node_degraded",
             "gauge",
             "1 while this node can't reach Felix: a call failed and none was answered for two thirds of the lease TTL.",
