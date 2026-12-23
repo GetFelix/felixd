@@ -461,7 +461,10 @@ fn a_node_that_claims_system_workloads_takes_no_user_workload() {
     let bytes = info.encode();
     assert!(String::from_utf8_lossy(&bytes).contains(r#""claims":"system""#));
     assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
-    let id = |id| Needs { id, ..needs(None, &none) };
+    let id = |id| Needs {
+        id,
+        ..needs(None, &none)
+    };
     assert!(info.takes(id(names::ADMISSION)));
     assert!(info.takes(id(names::SCHEDULER)));
     assert!(!info.takes(id("w")));

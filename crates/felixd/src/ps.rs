@@ -3,10 +3,10 @@
 use std::fmt::Write;
 
 use felixd_agent::ps::{AssignmentLag, HeldAt, Node, PlacedBy, Reading, Report};
+use felixd_core::node::{Claims, NodeInfo};
 use felixd_core::placement::Authority;
 use felixd_core::spec::LEVELLED;
 use felixd_core::status::State;
-use felixd_core::node::{Claims, NodeInfo};
 use felixd_core::{labels, names, node};
 
 /// The report as two tables, workloads then nodes, each followed by the

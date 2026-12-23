@@ -2306,10 +2306,7 @@ fn a_node_that_starts_claiming_system_workloads_only_loses_its_user_workloads() 
     assert_eq!(f.run(1, "w"), vec![f.assign("w", Some("a"))]);
     f.fact(2, fact("b"));
     // a restarts with --claims system: w goes to b.
-    assert_eq!(
-        f.fact(3, system_only("a")),
-        vec![f.assign("w", Some("b"))]
-    );
+    assert_eq!(f.fact(3, system_only("a")), vec![f.assign("w", Some("b"))]);
 }
 
 #[test]

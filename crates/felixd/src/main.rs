@@ -146,7 +146,12 @@ enum Command {
         /// Upgrade the scheduler module along with the agents: an older one
         /// still assigns user workloads here, and they wait for
         /// `--assignment-bound-ms` before another node claims them (#395).
-        #[arg(long, env = "FELIXD_CLAIMS", value_name = "all|system", default_value = "all")]
+        #[arg(
+            long,
+            env = "FELIXD_CLAIMS",
+            value_name = "all|system",
+            default_value = "all"
+        )]
         claims: Claims,
     },
     /// Check output streams: replay each workload's module over its input and
