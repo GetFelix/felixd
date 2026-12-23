@@ -536,7 +536,10 @@ by the workload id (no key for a request that did not decode). Each payload is J
 `request`, the `sys.intake` offset it answers, `id`, `requester`, the request's publisher, `reads`,
 the record level the deciding module's build reads (#65), and `outcome`. `requester` is left out
 when the broker recorded none, and in decisions written before requesters were recorded, which read
-the same way. `reads` is left out by a module from before it, which reads level 1 at most:
+the same way. `reads` is left out by a module from before it, which reads level 1 at most.
+`owned_inputs` lists the inputs of an accepted spec it may read only because their workload has
+the spec's owner, which the node checks against the recorded owners before recording the spec; it
+is left out when there are none, and by a module from before it:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),

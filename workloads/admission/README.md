@@ -40,11 +40,21 @@ it: `felixd init` writes it.
   not the requester's. A workload stream (`wl.<id>.<kind>`, any name under `wl.`) is readable
   only by workloads of the same owner, or of the workload itself, unless the policy lists it in
   `Policy::shared_inputs`. Any other stream is readable by everyone by default; with
-  `Policy::listed_inputs_only` it too must be listed. A workload stream nobody owns, such as one
-  of a workload run before admission or not yet created, is nobody's to read. A request from an
+  `Policy::listed_inputs_only` it too must be listed. A workload stream admission knows no owner
+  for, such as one of a workload not yet created, is nobody's to read. A request from an
   operator is not held to this, and neither is a stop, which reads nothing. Anything else is
   rejected as `not_reader`, and the detail names the stream. For a change, the owner it is
-  checked against is the workload's owner, not the requester.
+  checked against is the workload's owner, not the requester. A creation refused only for what
+  it reads still makes its requester the owner, so rebuilding the owners over history never
+  leaves a running workload without one.
+
+  Admission learns of workloads only from requests, so it takes the first requester of a workload
+  an operator wrote directly for its owner, though the node then skips that spec (below). Each
+  accepted decision therefore lists the inputs it allowed as the owner's (`owned_inputs`), and the
+  node checks each against the workload's recorded spec before recording the decision: the
+  workload must be recorded as that owner's, or have been created through admission before it
+  recorded owners. Otherwise the node skips the spec for good, as it does a wrong module. Streams
+  the policy shares and an operator's requests are not listed, so the node does not check them.
 - **State:** the owners, a JSON map from workload id to principal, in 1 MiB snapshot chunks under
   the declared layout `felixd.admission.owners/1`.
 
@@ -163,9 +173,10 @@ while a stop is still accepted from its owner or an operator.
    workload that keeps a refused input keeps running on its old decision; nothing stops it for
    you.
 
-Nodes need no upgrade first: the spec and decision formats are unchanged and no record level is
-raised. A `felixd run` of an older build shows the new rejection as reason code 0 rather than
-`not_reader`.
+Upgrade every node first. Decisions gain `owned_inputs`, which a node of an older build ignores:
+it would record a spec that reads a workload an operator wrote directly once its requester has
+claimed that workload's id. Specs are unchanged and no record level is raised. A `felixd run` of
+an older build shows the new rejection as reason code 0 rather than `not_reader`.
 
 ## Build
 

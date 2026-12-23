@@ -90,6 +90,13 @@ pub struct Decision {
     /// which reads [`READS_UNSAID`] at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<u32>,
+    /// The inputs of an accepted spec that it may read only because their
+    /// workload has the spec's owner, not because the policy shares them.
+    /// Admission learns of workloads only from requests, so the projector
+    /// checks each against the workload's recorded owner before it records
+    /// the spec. Absent when there are none, and in decisions from before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_inputs: Vec<String>,
     #[serde(flatten)]
     pub outcome: Outcome,
 }
@@ -334,11 +341,21 @@ pub fn decide(
     publisher: Option<&str>,
     payload: &[u8],
 ) -> Decision {
+    let mut owned_inputs = Vec::new();
     let (id, outcome) = match Request::decode(payload) {
         Ok(request) => {
             let outcome = match check(policy, publisher, &request).and_then(|requester| {
                 let owner = own(policy, owners, &request.id, requester)?;
-                readable(policy, owners, &request, requester)?;
+                // Who owns a workload does not hang on what it reads: a
+                // creation refused only for its inputs still makes its
+                // requester the owner. Otherwise rebuilding the owners over
+                // history (`--from-start`) would leave a workload an older
+                // policy let read more without one, for anyone to take.
+                owners
+                    .workloads
+                    .entry(request.id.clone())
+                    .or_insert_with(|| owner.clone());
+                owned_inputs = readable(policy, owners, &request, requester)?;
                 Ok(owner)
             }) {
                 Ok(owner) => {
@@ -370,6 +387,10 @@ pub fn decide(
         id,
         requester: publisher.map(str::to_owned),
         reads: Some(node::READS),
+        owned_inputs: match outcome {
+            Outcome::Accepted { .. } => owned_inputs,
+            Outcome::Rejected { .. } => Vec::new(),
+        },
         outcome,
     }
 }
@@ -409,14 +430,19 @@ fn own(
 ///
 /// A stop reads nothing, so it is never refused here: an owner can always
 /// stop a workload that an older policy let read more.
+///
+/// Returns the inputs allowed only because their workload has the same
+/// owner, which the projector checks against the recorded owners
+/// ([`Decision::owned_inputs`]).
 fn readable(
     policy: &Policy,
     owners: &Owners,
     request: &Request,
     requester: &str,
-) -> Result<(), (Reason, String)> {
+) -> Result<Vec<String>, (Reason, String)> {
+    let mut owned = Vec::new();
     if request.spec.state == WorkloadState::Stopped || policy.operators.contains(&requester) {
-        return Ok(());
+        return Ok(owned);
     }
     // The owner this request leaves the workload with: the existing one for a
     // change (`own` has already checked the requester may make it), else the
@@ -428,7 +454,11 @@ fn readable(
         }
         let refused = match workload_of_stream(input) {
             Some(id) if id == request.id => false,
-            Some(id) => owners.owner(id) != Some(owner),
+            Some(id) if owners.owner(id) == Some(owner) => {
+                owned.push(input.clone());
+                false
+            }
+            Some(_) => true,
             None => policy.listed_inputs_only,
         };
         if refused {
@@ -442,14 +472,14 @@ fn readable(
             ));
         }
     }
-    Ok(())
+    Ok(owned)
 }
 
 /// The workload whose stream `stream` is taken to be, by its name: `id` in
 /// `wl.<id>.<kind>`. Ids have no dots, so the first one ends it. Any name
 /// under `wl.` counts, even one no workload writes, so a stream named like a
 /// workload's is never read as anyone's.
-fn workload_of_stream(stream: &str) -> Option<&str> {
+pub fn workload_of_stream(stream: &str) -> Option<&str> {
     let rest = stream.strip_prefix("wl.")?;
     Some(rest.split_once('.').map_or(rest, |(id, _kind)| id))
 }

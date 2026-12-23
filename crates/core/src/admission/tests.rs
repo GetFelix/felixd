@@ -675,10 +675,7 @@ fn a_workload_may_not_read_another_principals_workload_streams() {
         assert_eq!(rejected(refused), Reason::NotReader);
     }
     assert!(detail(&decisions[1]).contains("wl.a.out"), "{decisions:?}");
-    // A refused request owns nothing, so another principal can still take the id.
-    for id in ["b", "c", "d"] {
-        assert_eq!(owners.owner(id), None);
-    }
+    assert!(decisions[1].owned_inputs.is_empty());
     assert_eq!(Reason::NotReader.code(), 12);
     assert_eq!(Reason::NotReader.to_string(), "not_reader");
     assert_eq!(
@@ -702,6 +699,58 @@ fn a_workload_reads_its_owners_other_workloads_and_its_own_streams() {
     for accepted in &decisions {
         assert!(accepted.accepted().is_some(), "{accepted:?}");
     }
+    // Only the input read as the owner's is for the projector to check.
+    assert_eq!(decisions[1].owned_inputs, ["wl.a.out"]);
+    assert!(decisions[2].owned_inputs.is_empty());
+    let decoded = Decision::decode(&decisions[1].encode()).unwrap();
+    assert_eq!(decoded, decisions[1]);
+}
+
+#[test]
+fn a_creation_refused_for_its_inputs_still_owns_the_workload() {
+    // Rebuilding the owners over history under this rule refuses a creation
+    // an older policy accepted; the workload still runs on that decision, so
+    // it must keep its owner, or the next request from anyone would take it.
+    let mut owners = Owners::default();
+    let mut stop = request("b");
+    stop.spec.state = WorkloadState::Stopped;
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[
+            (ALICE, &request("a")),
+            (BOB, &reading("b", &["wl.a.out"])),
+            ("p:carol", &stop),
+            (BOB, &stop),
+        ],
+    );
+    assert_eq!(rejected(&decisions[1]), Reason::NotReader);
+    assert_eq!(owners.owner("b"), Some(BOB));
+    assert_eq!(rejected(&decisions[2]), Reason::NotOwner);
+    assert!(decisions[3].accepted().is_some());
+}
+
+#[test]
+fn shared_and_operator_reads_are_not_left_to_the_projector() {
+    let policy = Policy {
+        shared_inputs: &["wl.a.out"],
+        operators: &["p:ops"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &policy,
+        &mut owners,
+        &[
+            (ALICE, &request("a")),
+            (ALICE, &reading("b", &["wl.a.out"])),
+            ("p:ops", &reading("c", &["wl.b.out"])),
+        ],
+    );
+    assert!(decisions[1].accepted().is_some());
+    assert!(decisions[1].owned_inputs.is_empty());
+    assert!(decisions[2].accepted().is_some());
+    assert!(decisions[2].owned_inputs.is_empty());
 }
 
 #[test]

@@ -550,6 +550,7 @@ impl Projector {
             return Ok(());
         };
         let id = decision.id;
+        let owned_inputs = decision.owned_inputs;
         let mut record = SpecRecord::new(&id, spec.clone());
         record.admitted = Some(at);
         // Admission cannot read the cache, so presence and size are checked
@@ -557,6 +558,10 @@ impl Projector {
         // runs; the skip record says so for good, so no later projector
         // records it once the module turns up.
         let refused = match unowned_by_admission(felix, &id, &spec).await? {
+            Some(why) => Some(why),
+            None => owned_inputs_refused(felix, &id, &spec, &owned_inputs).await?,
+        };
+        let refused = match refused {
             Some(why) => Some(why),
             None => module_matches(felix, &spec.module, module_bytes)
                 .await?
@@ -665,6 +670,53 @@ async fn unowned_by_admission(
          {}:{at}, so admission may not hand it to a requester; an operator changes it directly",
         names::SPECS
     )))
+}
+
+/// Why accepted spec `accepted` of workload `id` may not be recorded for
+/// what it reads, if it may not: an input admission allowed because its
+/// workload has the spec's owner ([`Decision::owned_inputs`]) belongs to a
+/// workload whose recorded spec is not that owner's. Admission learns of
+/// workloads only from requests, so it can take a requester for the owner
+/// of a workload an operator wrote directly, whose request this projector
+/// then skips; reading that workload's streams must not follow from it. A
+/// workload admission created before it recorded owners has a decision, and
+/// admission rebuilt its owner from the requests, so its owner is trusted.
+async fn owned_inputs_refused(
+    felix: &Felix,
+    id: &str,
+    accepted: &WorkloadSpec,
+    owned_inputs: &[String],
+) -> Result<Option<String>> {
+    let Some(owner) = accepted.owner.as_deref() else {
+        return Ok(None);
+    };
+    for input in owned_inputs {
+        let Some(upstream) = felixd_core::admission::workload_of_stream(input) else {
+            continue;
+        };
+        if upstream == id {
+            continue;
+        }
+        let current = match felix.cache_get(names::WORKLOADS, upstream).await? {
+            Some(value) => WorkloadSpec::decode(&value).ok(),
+            None => None,
+        };
+        let trusted = match current.as_ref().map(|c| c.owner.as_deref()) {
+            Some(Some(recorded)) => recorded == owner,
+            Some(None) => unowned_by_admission(felix, upstream, accepted)
+                .await?
+                .is_none(),
+            None => false,
+        };
+        if !trusted {
+            return Ok(Some(format!(
+                "workload {id} reads {input}, which admission allowed as {owner}'s, but workload \
+                 {upstream} is not recorded as {owner}'s on {}",
+                names::WORKLOADS
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the `modules` cache holds a module hashing to `hash` of exactly
