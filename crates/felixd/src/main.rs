@@ -27,6 +27,7 @@ use felixd_agent::submit::{
 };
 use felixd_core::grants::Extras;
 use felixd_core::lease::LeaseTiming;
+use felixd_core::node::Claims;
 use felixd_core::placement::{self, FirstClaimWins};
 use felixd_core::spec::{
     Effects, Group, RestartIntensity, WorkloadSpec, WorkloadState, validate_group,
@@ -142,6 +143,20 @@ enum Command {
         /// The node adds its instruction set as `arch` itself.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
         labels: Vec<(String, String)>,
+        /// Which workloads this node claims: `all` it has room for, or
+        /// `system`, only admission and the scheduler, as on a machine kept
+        /// for the control plane. The node applies it itself, whatever an
+        /// assignment says, and the scheduler gives it no user workload.
+        /// Upgrade the scheduler module along with the agents: an older one
+        /// still assigns user workloads here, and they wait for
+        /// `--assignment-bound-ms` before another node claims them (#395).
+        #[arg(
+            long,
+            env = "FELIXD_CLAIMS",
+            value_name = "all|system",
+            default_value = "all"
+        )]
+        claims: Claims,
         /// Where Wasm runs: `off`, in this process; `on`, in a worker
         /// process that holds no credentials (#379), not yet sandboxed.
         #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
@@ -683,6 +698,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             admission_token_file,
             refresh_token_file,
             labels,
+            claims,
             workers,
         } => {
             let admission_token = admission_token_file
@@ -727,6 +743,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 degraded_backoff: Duration::from_millis(degraded_backoff_ms),
                 admission_token,
                 labels: labels.into_iter().collect(),
+                claims,
                 workers: match workers {
                     WorkersArg::Off => Workers::Off,
                     WorkersArg::On => Workers::On,

@@ -3,10 +3,11 @@
 use std::fmt::Write;
 
 use felixd_agent::ps::{AssignmentLag, HeldAt, Node, PlacedBy, Reading, Report};
+use felixd_core::node::{Claims, NodeInfo};
 use felixd_core::placement::Authority;
 use felixd_core::spec::LEVELLED;
 use felixd_core::status::State;
-use felixd_core::{labels, node};
+use felixd_core::{labels, names, node};
 
 /// The report as two tables, workloads then nodes, each followed by the
 /// details that do not fit in a column. While a scheduler runs, the
@@ -24,7 +25,9 @@ use felixd_core::{labels, node};
 /// that is up implements it, and one that binds an effect kind no node that
 /// is up performs names the kind. One whose memory cap is more than every
 /// node that is up may use says so, and one the operator labelled names its
-/// labels. Nodes up on one machine are named below the nodes table.
+/// labels. A user workload says so when every node that is up claims system
+/// workloads only, and such a node has `(system)` after its id. Nodes up on
+/// one machine are named below the nodes table.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -212,6 +215,22 @@ pub(crate) fn render(report: &Report) -> String {
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));
         }
+        // A node up that claims system workloads only never claims it (#395).
+        let up: Vec<&NodeInfo> = report
+            .nodes
+            .iter()
+            .filter(|n| n.up)
+            .filter_map(|n| n.info.as_ref())
+            .collect();
+        if !names::is_system(&w.id)
+            && !up.is_empty()
+            && up.iter().all(|info| !info.claims.takes(&w.id))
+        {
+            details.push(format!(
+                "{}: a user workload, and every node that is up claims system workloads only",
+                w.id
+            ));
+        }
     }
     table(&mut out, &rows);
     for line in details {
@@ -272,8 +291,13 @@ pub(crate) fn render(report: &Report) -> String {
             .as_ref()
             .map(|info| info.resources)
             .unwrap_or_default();
+        // A node that claims system workloads only says so by its id (#395).
+        let id = match &n.info {
+            Some(info) if info.claims == Claims::System => format!("{} (system)", n.id),
+            _ => n.id.clone(),
+        };
         let mut cells = vec![
-            n.id.clone(),
+            id,
             up.to_owned(),
             n.leases.to_string(),
             max,

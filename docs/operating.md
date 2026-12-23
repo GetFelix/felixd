@@ -553,6 +553,15 @@ Labels need record level 2, so `felixd run` refuses `--on` until every node that
 build; upgrade admission too, or it drops the labels and `felixd run` exits with an error saying
 the accepted spec differs.
 
+`felixd agent --claims system` keeps a node for the control plane (#395): it claims only
+admission and the scheduler, whatever an assignment says and with or without a scheduler, and the
+scheduler gives it no other workload and does not count its room for them. `felixd ps` shows
+`(system)` after its id, and says so of a user workload when every node that is up claims system
+workloads only; such a workload waits until a node that claims all comes up. The default is
+`--claims all` (or `FELIXD_CLAIMS`). Upgrade the scheduler module along with the agents: an older
+one still assigns user workloads to such a node, and other nodes claim them once
+`--assignment-bound-ms` has passed.
+
 `felixd run --label team=payments` puts the operator's own labels on a workload's spec (#101), for
 `felixd ps --label team=payments` to show only the workloads that have them; repeat either for
 more. These place nothing and the workload never sees them, so they need no record level and a node

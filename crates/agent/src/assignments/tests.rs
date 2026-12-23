@@ -409,6 +409,7 @@ async fn without_a_table_a_reader_starts_at_the_beginning() {
 #[test]
 fn a_fact_is_written_when_it_changes_or_the_interval_passes() {
     let fact = NodeFact {
+        claims: Default::default(),
         resources: Default::default(),
         leaves: Default::default(),
         drained: Default::default(),
