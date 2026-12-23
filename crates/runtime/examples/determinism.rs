@@ -9,6 +9,7 @@
 //! ```text
 //! cargo run -p felixd-runtime --example determinism -- components DIR
 //! cargo run -p felixd-runtime --example determinism -- digest DIR > digest.txt
+//! cargo run -p felixd-runtime --example determinism -- digest-worker DIR > worker.txt
 //! ```
 //!
 //! `components` builds the workloads into `DIR`, once, so both hosts run the
@@ -19,13 +20,21 @@
 //! memory run out. Stack depth is left out: how deep a guest gets before it
 //! overflows depends on the instruction set by design, which is why the
 //! identifier still names it.
+//!
+//! `digest-worker` does the same through a worker (#379), served on a thread
+//! and sent the frames an agent sends, with every answer checked as an agent
+//! checks it. Its lines must match `digest`'s on the same host.
 
 use std::fmt::Write as _;
+use std::io::{Read, Write as _};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use felixd_core::snapshot::sha256;
-use felixd_runtime::{Compiled, Input, Limits, Runtime, Workload, WorkloadError};
+use felixd_core::spec::{Effects, RunsUnder};
+use felixd_core::worker::{self, Answer, Call, HEADER_BYTES, Header, InFlight, StepCheck};
+use felixd_runtime::{Compiled, Input, Limits, Runtime, Stepped, Workload, WorkloadError};
 
 /// The workloads replayed, in the order the digest lists them.
 const WORKLOADS: [&str; 4] = ["counter", "window", "numeric", "faulty"];
@@ -36,8 +45,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [command, dir] if command == "components" => components(Path::new(dir)),
-        [command, dir] if command == "digest" => digest(Path::new(dir)),
-        _ => Err("usage: determinism components DIR | determinism digest DIR".to_string()),
+        [command, dir] if command == "digest" => digest(Path::new(dir), false),
+        [command, dir] if command == "digest-worker" => digest(Path::new(dir), true),
+        _ => Err(
+            "usage: determinism components DIR | determinism digest DIR | determinism digest-worker DIR"
+                .to_string(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -104,24 +117,277 @@ fn input(offset: u64, payload: &[u8]) -> Input<'_> {
     }
 }
 
-/// Runs `inputs` through `compiled` under `limits`, snapshotting every
+/// Where the workloads run: in this process, or in a worker on a thread.
+enum Engine {
+    Local(Runtime, Vec<(String, Compiled)>),
+    Worker(Remote),
+}
+
+/// An instance, in this process or a worker.
+enum Instance {
+    Local(Box<Workload>),
+    Worker(u64),
+}
+
+impl Engine {
+    fn compile(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Engine::Local(runtime, compiled) => {
+                let c = runtime
+                    .compile(bytes)
+                    .map_err(|e| format!("compile {name}: {e}"))?;
+                compiled.push((name.to_owned(), c));
+            }
+            Engine::Worker(remote) => {
+                let module = felixd_core::module::hash(bytes);
+                remote.modules.push((name.to_owned(), module.clone()));
+                match remote.call(Call::Compile {
+                    module,
+                    bytes: bytes.to_vec(),
+                })? {
+                    Answer::Compiled { .. } => {}
+                    other => return Err(format!("compile {name}: {other:?}")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fresh(&mut self, module: &str, limits: Limits) -> Result<Instance, String> {
+        match self {
+            Engine::Local(runtime, compiled) => {
+                let (_, c) = compiled
+                    .iter()
+                    .find(|(n, _)| n == module)
+                    .expect("compiled");
+                runtime
+                    .instantiate(c, limits)
+                    .map(|w| Instance::Local(Box::new(w)))
+                    .map_err(|e| format!("instantiate {module}: {e}"))
+            }
+            Engine::Worker(remote) => {
+                let (_, key) = remote
+                    .modules
+                    .iter()
+                    .find(|(n, _)| n == module)
+                    .expect("compiled")
+                    .clone();
+                remote.next_instance += 1;
+                let id = remote.next_instance;
+                remote.limits = limits;
+                match remote.call(Call::Instantiate {
+                    instance: id,
+                    module: key,
+                    under: RunsUnder {
+                        limits,
+                        effects: Effects::default(),
+                    },
+                })? {
+                    Answer::Instantiated => Ok(Instance::Worker(id)),
+                    other => Err(format!("instantiate {module}: {other:?}")),
+                }
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        wl: &mut Instance,
+        input: Input<'_>,
+    ) -> Result<Result<Stepped, WorkloadError>, String> {
+        match (self, wl) {
+            (Engine::Local(..), Instance::Local(w)) => Ok(w.step(input)),
+            (Engine::Worker(remote), Instance::Worker(id)) => {
+                let under = RunsUnder {
+                    limits: remote.limits,
+                    effects: Effects::default(),
+                };
+                let answer = remote.call(Call::Step {
+                    instance: *id,
+                    input: worker::Input {
+                        stream: input.stream.to_owned(),
+                        incarnation: input.incarnation,
+                        offset: input.offset,
+                        timestamp_micros: input.timestamp_micros,
+                        key: input.key.map(<[u8]>::to_vec),
+                        payload: input.payload.to_vec(),
+                        publisher: input.publisher.map(str::to_owned),
+                        response: input.response.cloned(),
+                    },
+                })?;
+                match answer {
+                    Answer::Stepped(step) => {
+                        worker::check_stepped(
+                            &step,
+                            StepCheck {
+                                under: &under,
+                                outstanding: 0,
+                                answers_outstanding: false,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Ok(Ok(step.stepped))
+                    }
+                    Answer::Failed(error) => Ok(Err(error)),
+                    other => Err(format!("a step answered {other:?}")),
+                }
+            }
+            _ => unreachable!("an instance of another engine"),
+        }
+    }
+
+    fn snapshot(
+        &mut self,
+        wl: &mut Instance,
+    ) -> Result<Result<Vec<Vec<u8>>, WorkloadError>, String> {
+        match (self, wl) {
+            (Engine::Local(..), Instance::Local(w)) => Ok(w.snapshot()),
+            (Engine::Worker(remote), Instance::Worker(id)) => {
+                match remote.call(Call::Snapshot { instance: *id })? {
+                    Answer::Done => {}
+                    Answer::Failed(error) => return Ok(Err(error)),
+                    other => return Err(format!("a snapshot answered {other:?}")),
+                }
+                let mut pull = worker::SnapshotPull::new();
+                let mut chunks = Vec::new();
+                loop {
+                    let answer = remote.call(Call::NextChunk { instance: *id })?;
+                    if pull.next(&answer).map_err(|e| e.to_string())?.is_none() {
+                        return Ok(Ok(chunks));
+                    }
+                    if let Answer::Chunk(chunk) = answer {
+                        chunks.push(chunk);
+                    }
+                }
+            }
+            _ => unreachable!("an instance of another engine"),
+        }
+    }
+
+    fn restore(
+        &mut self,
+        wl: &mut Instance,
+        chunks: &[Vec<u8>],
+    ) -> Result<Result<(), WorkloadError>, String> {
+        match (self, wl) {
+            (Engine::Local(..), Instance::Local(w)) => {
+                let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+                Ok(w.restore(&refs))
+            }
+            (Engine::Worker(remote), Instance::Worker(id)) => {
+                let call = remote.next_call;
+                remote.next_call += 1;
+                remote.send(
+                    call,
+                    &Call::Restore {
+                        instance: *id,
+                        chunks: chunks.len() as u32,
+                    },
+                )?;
+                for chunk in chunks {
+                    remote.send(call, &Call::RestoreChunk(chunk.clone()))?;
+                }
+                match remote.answer(call, worker::Kind::Restore)? {
+                    Answer::Done => Ok(Ok(())),
+                    Answer::Failed(error) => Ok(Err(error)),
+                    other => Err(format!("a restore answered {other:?}")),
+                }
+            }
+            _ => unreachable!("an instance of another engine"),
+        }
+    }
+
+    fn inspect(&mut self, wl: &mut Instance) -> Result<Result<String, WorkloadError>, String> {
+        match (self, wl) {
+            (Engine::Local(..), Instance::Local(w)) => Ok(w.inspect()),
+            (Engine::Worker(remote), Instance::Worker(id)) => {
+                match remote.call(Call::Inspect { instance: *id })? {
+                    Answer::Inspected(text) => Ok(Ok(text)),
+                    Answer::Failed(error) => Ok(Err(error)),
+                    other => Err(format!("an inspect answered {other:?}")),
+                }
+            }
+            _ => unreachable!("an instance of another engine"),
+        }
+    }
+}
+
+/// A worker served on a thread, over a socket pair, driven as an agent
+/// drives one: each answer's header is admitted against the call before its
+/// body is read, and the body is checked against the call.
+struct Remote {
+    channel: UnixStream,
+    next_call: u64,
+    next_instance: u64,
+    modules: Vec<(String, String)>,
+    limits: Limits,
+}
+
+impl Remote {
+    fn start() -> Result<Remote, String> {
+        let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || felixd_runtime::worker::serve(theirs));
+        let mut remote = Remote {
+            channel: ours,
+            next_call: 0,
+            next_instance: 0,
+            modules: Vec::new(),
+            limits: Limits::default(),
+        };
+        let build = felixd_runtime::worker::build_id();
+        let ready = remote.call(Call::Hello {
+            abi: felixd_runtime::abi(),
+            build: build.clone(),
+            threads: 1,
+        })?;
+        worker::check_ready(&ready, &felixd_runtime::abi(), &build).map_err(|e| e.to_string())?;
+        Ok(remote)
+    }
+
+    fn send(&mut self, call: u64, frame: &Call) -> Result<(), String> {
+        let bytes = worker::encode_call(call, frame).map_err(|e| e.to_string())?;
+        self.channel.write_all(&bytes).map_err(|e| e.to_string())
+    }
+
+    fn answer(&mut self, call: u64, kind: worker::Kind) -> Result<Answer, String> {
+        let mut in_flight = InFlight::new();
+        in_flight.sent(call, kind);
+        let mut head = [0; HEADER_BYTES];
+        self.channel
+            .read_exact(&mut head)
+            .map_err(|e| e.to_string())?;
+        let header = Header::read(&head).map_err(|e| e.to_string())?;
+        let kind = in_flight.admit(&header).map_err(|e| e.to_string())?;
+        let mut body = vec![0; header.body];
+        self.channel
+            .read_exact(&mut body)
+            .map_err(|e| e.to_string())?;
+        let answer = worker::decode_answer(&header, body).map_err(|e| e.to_string())?;
+        worker::check_answer(kind, &answer).map_err(|e| e.to_string())?;
+        Ok(answer)
+    }
+
+    fn call(&mut self, frame: Call) -> Result<Answer, String> {
+        let call = self.next_call;
+        self.next_call += 1;
+        self.send(call, &frame)?;
+        self.answer(call, frame.kind())
+    }
+}
+
+/// Runs `inputs` through `module` under `limits`, snapshotting every
 /// [`SNAPSHOT_EVERY`] inputs and carrying on from a restored instance. Stops
 /// at the first failure.
 fn replay(
-    (runtime, out): (&Runtime, &mut Digest),
-    compiled: &Compiled,
+    (engine, out): (&mut Engine, &mut Digest),
+    module: &str,
     name: &str,
     limits: Limits,
     inputs: &[Vec<u8>],
 ) -> Result<(), String> {
-    let fresh = || {
-        runtime
-            .instantiate(compiled, limits)
-            .map_err(|e| format!("instantiate {name}: {e}"))
-    };
-    let mut wl: Workload = fresh()?;
+    let mut wl = engine.fresh(module, limits)?;
     for (offset, payload) in (0..).zip(inputs) {
-        match wl.step(input(offset, payload)) {
+        match engine.step(&mut wl, input(offset, payload))? {
             Ok(stepped) => {
                 let digest = hex(&sha256(format!("{stepped:?}").as_bytes()));
                 out.line(format!("{name} {offset} step {digest}"));
@@ -133,19 +399,19 @@ fn replay(
             Err(e) => return Err(format!("{name} at {offset}: {e}")),
         }
         if (offset + 1) % SNAPSHOT_EVERY == 0 {
-            let chunks = wl
-                .snapshot()
+            let chunks = engine
+                .snapshot(&mut wl)?
                 .map_err(|e| format!("snapshot {name} at {offset}: {e}"))?;
             out.line(format!(
                 "{name} {offset} snapshot {}",
                 chunks_digest(&chunks)
             ));
-            wl = fresh()?;
-            let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
-            wl.restore(&refs)
+            wl = engine.fresh(module, limits)?;
+            engine
+                .restore(&mut wl, &chunks)?
                 .map_err(|e| format!("restore {name} at {offset}: {e}"))?;
-            let again = wl
-                .snapshot()
+            let again = engine
+                .snapshot(&mut wl)?
                 .map_err(|e| format!("snapshot {name} after restore at {offset}: {e}"))?;
             if again != chunks {
                 return Err(format!(
@@ -154,7 +420,9 @@ fn replay(
             }
         }
     }
-    let inspect = wl.inspect().map_err(|e| format!("inspect {name}: {e}"))?;
+    let inspect = engine
+        .inspect(&mut wl)?
+        .map_err(|e| format!("inspect {name}: {e}"))?;
     out.line(format!(
         "{name} inspect {}",
         hex(&sha256(inspect.as_bytes()))
@@ -238,46 +506,48 @@ fn window_inputs() -> Vec<Vec<u8>> {
     inputs
 }
 
-fn digest(dir: &Path) -> Result<(), String> {
+fn digest(dir: &Path, in_worker: bool) -> Result<(), String> {
     eprintln!(
-        "determinism: replaying under wasmtime {} on {}",
+        "determinism: replaying under wasmtime {} on {}{}",
         felixd_runtime::WASMTIME_VERSION,
-        std::env::consts::ARCH
+        std::env::consts::ARCH,
+        if in_worker { ", in a worker" } else { "" }
     );
-    let runtime = Runtime::new().map_err(|e| format!("start the runtime: {e}"))?;
+    let mut engine = if in_worker {
+        Engine::Worker(Remote::start()?)
+    } else {
+        Engine::Local(
+            Runtime::new().map_err(|e| format!("start the runtime: {e}"))?,
+            Vec::new(),
+        )
+    };
     let mut out = Digest { lines: Vec::new() };
-    let mut compiled = Vec::new();
     for name in WORKLOADS {
         let from = path(dir, name);
         let bytes = std::fs::read(&from).map_err(|e| format!("read {}: {e}", from.display()))?;
         out.line(format!("{name} module {}", hex(&sha256(&bytes))));
-        let c = runtime
-            .compile(&bytes)
-            .map_err(|e| format!("compile {name}: {e}"))?;
-        compiled.push(c);
+        engine.compile(name, &bytes)?;
     }
-    let [counter, window, numeric, faulty] = compiled.as_slice() else {
-        unreachable!("one compiled component per workload");
-    };
+    let e = &mut engine;
     let defaults = Limits::default();
     let counter_inputs: Vec<Vec<u8>> = (0..300u32).map(|i| i.to_le_bytes().to_vec()).collect();
     replay(
-        (&runtime, &mut out),
-        counter,
+        (e, &mut out),
+        "counter",
         "counter",
         defaults,
         &counter_inputs,
     )?;
     replay(
-        (&runtime, &mut out),
-        window,
+        (e, &mut out),
+        "window",
         "window",
         defaults,
         &window_inputs(),
     )?;
     replay(
-        (&runtime, &mut out),
-        numeric,
+        (e, &mut out),
+        "numeric",
         "numeric",
         defaults,
         &numeric_inputs(),
@@ -291,7 +561,7 @@ fn digest(dir: &Path) -> Result<(), String> {
     let loops: Vec<Vec<u8>> = (1..200u32)
         .map(|i| [vec![1], (i * 1_000).to_le_bytes().to_vec()].concat())
         .collect();
-    replay((&runtime, &mut out), numeric, "numeric-fuel", fuel, &loops)?;
+    replay((e, &mut out), "numeric", "numeric-fuel", fuel, &loops)?;
     // Where memory runs out: a page at a time under a small cap.
     let memory = Limits {
         max_memory_bytes: 4 << 20,
@@ -300,18 +570,12 @@ fn digest(dir: &Path) -> Result<(), String> {
     let pages: Vec<Vec<u8>> = (0..200)
         .map(|_| [vec![2], 1u32.to_le_bytes().to_vec()].concat())
         .collect();
-    replay(
-        (&runtime, &mut out),
-        numeric,
-        "numeric-memory",
-        memory,
-        &pages,
-    )?;
+    replay((e, &mut out), "numeric", "numeric-memory", memory, &pages)?;
     // Traps that depend only on the inputs, each on a fresh instance.
     for case in ["trap", "poison", "spin", "grow"] {
         let name = format!("faulty-{case}");
         let inputs = [b"hello".to_vec(), case.as_bytes().to_vec()];
-        replay((&runtime, &mut out), faulty, &name, defaults, &inputs)?;
+        replay((e, &mut out), "faulty", &name, defaults, &inputs)?;
     }
 
     let total = hex(&sha256(out.lines.join("\n").as_bytes()));

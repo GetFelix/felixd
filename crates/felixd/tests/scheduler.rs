@@ -136,7 +136,43 @@ async fn scheduler_with(t: &TestFelix, nodes: &[&str], more: &[&str]) -> String 
     })
     .await;
     facts_from(t, nodes).await;
+    // Claimed is not running: a scheduler that starts slowly, as in a
+    // worker, catches up on its inputs side by side, and a test that
+    // submits now could have its spec read before the nodes' facts.
+    eventually(
+        "the scheduler to take in every node's fact",
+        SOON,
+        || async {
+            let heard = merged_facts(t).await;
+            nodes
+                .iter()
+                .all(|n| heard.iter().any(|f| f == n))
+                .then_some(())
+        },
+    )
+    .await;
     holder
+}
+
+/// The node of every fact the scheduler has taken into its merge log.
+async fn merged_facts(t: &TestFelix) -> Vec<String> {
+    let offsets: BTreeSet<u64> = t
+        .read_readable(&names::merge_stream(names::SCHEDULER))
+        .await
+        .iter()
+        .filter_map(|(_, r)| match felixd_core::merge::decode(r) {
+            Ok(felixd_core::merge::Record::Entry { entry, .. }) if entry.input == FACTS_INPUT => {
+                Some(entry.offset)
+            }
+            _ => None,
+        })
+        .collect();
+    t.read_readable(names::FACTS)
+        .await
+        .into_iter()
+        .filter(|(offset, _)| offsets.contains(offset))
+        .filter_map(|(_, r)| NodeFact::decode(&r).ok().map(|f| f.node))
+        .collect()
 }
 
 /// Waits for `id` to be held and checks it is held by its assignee.
@@ -180,6 +216,28 @@ async fn fake_fact(t: &TestFelix, node: &str) {
     t.felix.publish(names::FACTS, fact.encode()).await.unwrap();
     facts_from(t, &[node]).await;
 }
+
+/// As [`fake_fact`], and waits until the running scheduler has taken the
+/// fact in.
+async fn fake_fact_heard(t: &TestFelix, node: &str) {
+    fake_fact(t, node).await;
+    // The scheduler reads its two inputs side by side, so a spec appended
+    // after this fact can still reach it first, as when it is catching up
+    // after a slow start. Tests that submit next mean the fact to come
+    // first, so wait until the scheduler has taken it into its merge log.
+    eventually("the scheduler to take the fact in", SOON, || async {
+        merged_facts(t)
+            .await
+            .iter()
+            .any(|f| f == node)
+            .then_some(())
+    })
+    .await;
+}
+
+/// `sys.facts`'s place among the scheduler's inputs, as [`run_scheduler`]
+/// lists them.
+const FACTS_INPUT: u16 = 1;
 
 /// A `nodes` entry for a node that is not running, rewritten every renewal
 /// interval as a live node's is, until dropped.
@@ -444,7 +502,7 @@ async fn a_workload_assigned_to_a_dead_node_is_claimed_at_once() {
     let _agents: Vec<Agent> = nodes.iter().map(|n| start(&t, n, bound)).collect();
     scheduler_on(&t, &nodes).await;
     // It said it was there, but it has no `nodes` entry.
-    fake_fact(&t, "a-ghost").await;
+    fake_fact_heard(&t, "a-ghost").await;
     assigned_to(&t, "dead", "a-ghost").await;
     let took = claimed_by(&t, "dead", &nodes, bound).await;
     assert!(took < bound / 2, "claimed {took:?} after the assignment");
@@ -461,7 +519,7 @@ async fn a_workload_assigned_to_a_full_node_is_claimed_at_once() {
     scheduler_on(&t, &nodes).await;
     // Its fact is out of date: its `nodes` entry says it is full.
     let _entry = fake_entry(&t, "a-full", 64).await;
-    fake_fact(&t, "a-full").await;
+    fake_fact_heard(&t, "a-full").await;
     assigned_to(&t, "full", "a-full").await;
     let took = claimed_by(&t, "full", &nodes, bound).await;
     assert!(took < bound / 2, "claimed {took:?} after the assignment");
@@ -542,7 +600,7 @@ async fn an_assignee_that_never_claims_is_passed_over_after_the_bound() {
     scheduler_on(&t, &nodes).await;
     // This one looks able in `nodes` too, but never claims anything.
     let _entry = fake_entry(&t, "a-stuck", 0).await;
-    fake_fact(&t, "a-stuck").await;
+    fake_fact_heard(&t, "a-stuck").await;
     // The bound runs from when a node first saw the workload free, which is
     // after it was submitted.
     let submitted = Instant::now();

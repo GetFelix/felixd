@@ -239,7 +239,13 @@ impl TestFelix {
     /// agent does.
     pub(crate) async fn publish_if(&self, stream: &str, records: Vec<Vec<u8>>, at: u64) {
         assert_eq!(self.felix.tail(stream).await.unwrap(), at);
-        let written = self.felix.publish_if(stream, records, at).await.unwrap();
+        // A shard still opening refuses a write it did not make; wait that
+        // out rather than fail the test on it.
+        let written = self
+            .felix
+            .publish_if_ready(stream, records, at)
+            .await
+            .unwrap();
         assert!(
             matches!(written, felix_client::ConditionalWrite::Written { offset } if offset == at),
             "{written:?}"
@@ -390,7 +396,7 @@ impl TestFelix {
             let tail = self.felix.tail(names::SPECS).await.unwrap();
             let sent = self
                 .felix
-                .publish_if(names::SPECS, vec![record.clone()], tail)
+                .publish_if_ready(names::SPECS, vec![record.clone()], tail)
                 .await
                 .unwrap();
             if let ConditionalWrite::Written { offset } = sent {

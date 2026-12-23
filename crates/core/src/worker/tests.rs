@@ -180,6 +180,8 @@ fn answers() -> Vec<Answer> {
         }),
         Answer::TooMuchOutput {
             bytes: MAX_WRITE_BYTES as u64 + 1,
+            step_fuel: 5,
+            outstanding: 1,
         },
         Answer::Failed(WorkloadError::Failed(Failure {
             kind: FailureKind::StackOverflow,
@@ -419,7 +421,11 @@ fn only_a_snapshot_runs_out_of_snapshot_fuel() {
 
 #[test]
 fn too_much_output_must_be_too_much() {
-    let at = |bytes| Answer::TooMuchOutput { bytes };
+    let at = |bytes| Answer::TooMuchOutput {
+        bytes,
+        step_fuel: 0,
+        outstanding: 0,
+    };
     assert!(check_answer(Kind::Step, &at(MAX_WRITE_BYTES as u64)).is_err());
     assert_eq!(
         check_answer(Kind::Step, &at(MAX_WRITE_BYTES as u64 + 1)),
@@ -689,7 +695,7 @@ fn bodies_are_decoded_strictly() {
     };
     // Bytes after the last field.
     assert!(refuse(Kind::Snapshot, &[0; 9]).is_err());
-    assert!(refuse(Kind::TooMuchOutput, &[0xff; 9]).is_err());
+    assert!(refuse(Kind::TooMuchOutput, &[0xff; 25]).is_err());
     // A field past the end.
     assert!(refuse(Kind::SetOutstanding, &[0; 15]).is_err());
     // A flag that is not 0 or 1, unknown sandbox bits, an unknown tag.
@@ -856,6 +862,69 @@ fn every_frame_this_build_writes_is_read_back_exactly() {
         let frame = encode_answer(n as u64, answer).unwrap();
         assert_eq!(read(&frame), Some(frame));
     }
+}
+
+fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
+    use crate::spec::{WorkloadSpec, WorkloadState};
+    WorkloadSpec {
+        owner: owner.map(str::to_owned),
+        on: Default::default(),
+        labels: Default::default(),
+        render: false,
+        module: MODULE.to_owned(),
+        inputs: inputs.iter().map(|i| (*i).to_owned()).collect(),
+        output: "wl.a.out".to_owned(),
+        snapshot_every: 10,
+        snapshot_every_ms: None,
+        snapshot_every_fuel: None,
+        keep_snapshots: None,
+        restart_intensity: None,
+        upgrades: Vec::new(),
+        state: WorkloadState::Running,
+        group: None,
+        limits: Limits::default(),
+        failure: None,
+        effects: Default::default(),
+        skips: Default::default(),
+        reads: 0,
+        abi: None,
+        record: None,
+    }
+}
+
+#[test]
+fn a_key_separates_whatever_admission_grants_apart() {
+    let base = Key::of("a", &spec(Some("billing"), &["orders"]), MODULE);
+    // Another workload of the same owner, module, effects and inputs shares.
+    assert_eq!(
+        Key::of("b", &spec(Some("billing"), &["orders"]), MODULE),
+        base
+    );
+    // Any difference separates.
+    assert_ne!(
+        Key::of("a", &spec(Some("other"), &["orders"]), MODULE),
+        base
+    );
+    assert_ne!(
+        Key::of("a", &spec(Some("billing"), &["payments"]), MODULE),
+        base
+    );
+    assert_ne!(
+        Key::of("a", &spec(Some("billing"), &["orders"]), &"1".repeat(64)),
+        base
+    );
+    let mut bound = spec(Some("billing"), &["orders"]);
+    bound.effects.kinds.insert(KIND.to_owned());
+    assert_ne!(Key::of("a", &bound, MODULE), base);
+    let mut credential = spec(Some("billing"), &["orders"]);
+    credential.effects.credentials.insert("billing".to_owned());
+    assert_ne!(Key::of("a", &credential, MODULE), base);
+    // A workload with no owner shares with nothing else, and never with an
+    // owner of the same name.
+    let unowned = Key::of("billing", &spec(None, &["orders"]), MODULE);
+    assert_eq!(unowned.principal, Principal::Unowned("billing".to_owned()));
+    assert_ne!(unowned, base);
+    assert_ne!(Key::of("b", &spec(None, &["orders"]), MODULE), unowned);
 }
 
 /// A step's answer of empty outputs, `count` of them, as a worker would

@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use connection::Connection;
 use felixd_agent::admission;
-use felixd_agent::agent::AgentConfig;
+use felixd_agent::agent::{AgentConfig, Workers};
 use felixd_agent::check::{Origin, check};
 use felixd_agent::drain;
 use felixd_agent::felix::{Felix, Lookup};
@@ -45,6 +45,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run Wasm for the agent that started this process, over the socket on
+    /// stdin. The agent starts it; it is not run by hand.
+    #[command(hide = true)]
+    Worker,
     /// Run workloads on this node: claim the lease of each one that is free
     /// and run it while the lease holds.
     Agent {
@@ -153,6 +157,10 @@ enum Command {
             default_value = "all"
         )]
         claims: Claims,
+        /// Where Wasm runs: `off`, in this process; `on`, in a worker
+        /// process that holds no credentials (#379), not yet sandboxed.
+        #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
+        workers: WorkersArg,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -640,25 +648,39 @@ enum Command {
 /// so the agent aborted on a stack overflow. 8 MiB, the usual size of a main
 /// thread's stack, leaves room for that chain with margin; it is reserved,
 /// not used, until a thread needs it.
-const THREAD_STACK: usize = 8 * 1024 * 1024;
+const THREAD_STACK: usize = felixd_agent::worker::THREAD_STACK;
+
+/// `--workers`.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum WorkersArg {
+    Off,
+    On,
+}
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Command::Worker = cli.command {
+        // No runtime and no log setup: a worker reads frames and runs Wasm,
+        // and writes nothing but its answers and, on stderr, its errors.
+        return felixd_agent::worker::serve_stdin();
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(THREAD_STACK)
         .build()
         .context("starting the runtime")?
-        .block_on(felixd())
+        .block_on(felixd(cli))
 }
 
-async fn felixd() -> Result<()> {
+async fn felixd(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "felixd=info,felixd_agent=info".into()),
         )
         .init();
-    match Cli::parse().command {
+    match cli.command {
+        Command::Worker => unreachable!("main serves a worker"),
         Command::Agent {
             connection,
             node_id,
@@ -677,6 +699,7 @@ async fn felixd() -> Result<()> {
             refresh_token_file,
             labels,
             claims,
+            workers,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -721,6 +744,10 @@ async fn felixd() -> Result<()> {
                 admission_token,
                 labels: labels.into_iter().collect(),
                 claims,
+                workers: match workers {
+                    WorkersArg::Off => Workers::Off,
+                    WorkersArg::On => Workers::On,
+                },
             };
             let ran = match connection.settings() {
                 Ok(settings) => felixd_agent::agent::run(&settings, config, shutdown).await,
