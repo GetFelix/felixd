@@ -34,14 +34,20 @@ impl Entry for Cell {
         &self.key
     }
 
-    async fn get(&self) -> Result<Option<Vec<u8>>> {
-        Ok(self.value.lock().unwrap().clone())
+    async fn get(&self) -> Result<Option<(Vec<u8>, u64)>> {
+        let version = u64::from(*self.puts.lock().unwrap());
+        Ok(self.value.lock().unwrap().clone().map(|v| (v, version)))
     }
 
-    async fn put(&self, value: Vec<u8>) -> Result<()> {
-        *self.puts.lock().unwrap() += 1;
-        *self.value.lock().unwrap() = Some(value);
-        Ok(())
+    async fn put_if(&self, value: Vec<u8>, read: Option<u64>) -> Result<bool> {
+        let mut now = self.value.lock().unwrap();
+        let mut puts = self.puts.lock().unwrap();
+        if read != now.as_ref().map(|_| u64::from(*puts)) {
+            return Ok(false);
+        }
+        *puts += 1;
+        *now = Some(value);
+        Ok(true)
     }
 }
 
@@ -232,6 +238,53 @@ async fn an_entry_a_later_claim_wrote_is_left_alone() {
         .await
         .unwrap();
     assert_eq!(cell.observed().unwrap().epoch, 5);
+}
+
+/// Another driver writes the entry while this one's event is on its way.
+struct Overtaken<'a> {
+    cell: &'a Cell,
+    by: Observed,
+}
+
+impl Events for Overtaken<'_> {
+    async fn publish(&self, _: &str, _: Vec<u8>) -> Result<u64> {
+        *self.cell.puts.lock().unwrap() += 1;
+        *self.cell.value.lock().unwrap() = Some(self.by.encode());
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn a_slow_driver_does_not_write_over_the_next_holders_entry() {
+    for before in [false, true] {
+        let cell = Cell::new(VM);
+        let claim = held_for_tests(VM, 3, true);
+        if before {
+            reporter()
+                .report(&cell, &claim, 5, json!("starting"))
+                .await
+                .unwrap();
+        }
+        let by = Observed {
+            status: json!("running"),
+            acted_on: 6,
+            epoch: 4,
+            host: "h2".to_owned(),
+        };
+        let slow = Reporter {
+            host: "h1".to_owned(),
+            events: Overtaken {
+                cell: &cell,
+                by: by.clone(),
+            },
+        };
+        let error = slow
+            .report(&cell, &claim, 6, json!("stopped"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.downcast_ref::<Superseded>().unwrap().epoch, 4);
+        assert_eq!(cell.observed(), Some(by));
+    }
 }
 
 #[tokio::test]
