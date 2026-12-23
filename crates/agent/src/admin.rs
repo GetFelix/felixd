@@ -313,6 +313,27 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> Result<(u16, String)> {
+    call_v1(
+        settings,
+        method,
+        &format!("tenants/{}/{path}", settings.tenant),
+        body,
+    )
+    .await
+}
+
+/// A `GET` of `path` under the control plane's `/v1/`, with the control
+/// plane token: the answer's status and body.
+pub(crate) async fn get_v1(settings: &Settings, path: &str) -> Result<(u16, String)> {
+    call_v1(settings, "GET", path, None).await
+}
+
+async fn call_v1(
+    settings: &Settings,
+    method: &'static str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(u16, String)> {
     let token = settings
         .controlplane_token
         .as_ref()
@@ -320,10 +341,8 @@ async fn call(
         .current();
     let authorization = format!("Bearer {}", token.expose());
     let url = format!(
-        "{}/v1/tenants/{}/{}",
+        "{}/v1/{path}",
         settings.controlplane_url.trim_end_matches('/'),
-        settings.tenant,
-        path
     );
     let agent = settings.controlplane_tls.agent()?;
     tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
