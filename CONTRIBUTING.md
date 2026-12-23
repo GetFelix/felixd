@@ -49,8 +49,11 @@ run it locally, for as long as you like:
 
 ```
 cargo install cargo-fuzz --version =0.13.2 --locked
-cd fuzz && cargo fuzz run worker_frames -- -max_total_time=600
+cd fuzz && mkdir -p corpus && cargo fuzz run worker_frames corpus seeds/worker_frames -- -max_total_time=600 -max_len=9437184
 ```
+
+`seeds/worker_frames` holds a frame of every call and answer. After the frames change, write them again
+with `FELIXD_FUZZ_SEEDS=$PWD/fuzz/seeds/worker_frames cargo test -p felixd-core --lib write_fuzz_seeds -- --ignored`.
 
 ## Running the scale test
 

@@ -926,3 +926,90 @@ fn a_key_separates_whatever_admission_grants_apart() {
     assert_ne!(unowned, base);
     assert_ne!(Key::of("b", &spec(None, &["orders"]), MODULE), unowned);
 }
+
+/// A step's answer of empty outputs, `count` of them, as a worker would
+/// frame it: a few bytes each, which decode to far more.
+fn empty_outputs(count: u32) -> Vec<u8> {
+    let mut body = vec![0];
+    body.extend(0u64.to_be_bytes());
+    body.extend(0u64.to_be_bytes());
+    body.extend(count.to_be_bytes());
+    for _ in 0..count {
+        // An output named "o", with no key and an empty payload.
+        body.extend([0, 1, b'o', 0]);
+        body.extend(0u32.to_be_bytes());
+    }
+    let mut frame = Vec::new();
+    // The length counts the call id and the kind with the body.
+    frame.extend((body.len() as u32 + 9).to_be_bytes());
+    frame.extend(7u64.to_be_bytes());
+    frame.push(Kind::Stepped as u8);
+    frame.extend(body);
+    frame
+}
+
+/// A frame of empty outputs is refused once their records would take more
+/// than one write, which bounds what it decodes to; one under that is read.
+#[test]
+fn a_step_answer_is_refused_past_one_writes_worth_of_records() {
+    // Each empty output named "o" is a 25-byte record.
+    let fits = (MAX_WRITE_BYTES / 25) as u32;
+    for (count, ok) in [(fits, true), (fits + 1, false), (1_000_000, false)] {
+        let frame = empty_outputs(count);
+        let header = header(&frame);
+        let decoded = decode_answer(&header, frame[HEADER_BYTES..].to_vec());
+        assert_eq!(decoded.is_ok(), ok, "{count} outputs: {decoded:?}");
+    }
+}
+
+/// A decoded step whose records take more than one write breaks the
+/// protocol, rather than reaching the runner as poison.
+#[test]
+fn a_step_over_one_write_does_not_pass_the_check() {
+    let over = stepped(vec![record("out", None, &vec![0; MAX_WRITE_BYTES])], 0, 0);
+    let error = check(&over, 0, false).unwrap_err();
+    assert!(error.to_string().contains("one write"), "{error}");
+}
+
+/// A refused module's names are cut to [`MAX_NAMES`] when encoded, and a
+/// frame with more is refused.
+#[test]
+fn a_list_of_names_is_bounded() {
+    let names: Vec<String> = (0..MAX_NAMES + 5).map(|n| format!("import-{n}")).collect();
+    let frame = encode_answer(3, &Answer::NotLoaded(LoadError::Imports(names.clone()))).unwrap();
+    let decoded = decode_answer(&header(&frame), frame[HEADER_BYTES..].to_vec()).unwrap();
+    assert_eq!(
+        decoded,
+        Answer::NotLoaded(LoadError::Imports(names[..MAX_NAMES].to_vec()))
+    );
+    // The same frame with its count raised past the bound.
+    let mut over = frame.clone();
+    let count = HEADER_BYTES + 1;
+    over[count..count + 4].copy_from_slice(&(MAX_NAMES as u32 + 1).to_be_bytes());
+    let error = decode_answer(&header(&over), over[HEADER_BYTES..].to_vec()).unwrap_err();
+    assert!(error.to_string().contains("names"), "{error}");
+}
+
+/// Writes a frame of every call and answer the tests know, and a step of
+/// many empty outputs, to the directory `FELIXD_FUZZ_SEEDS` names: the
+/// fuzz target's seeds, in `fuzz/seeds/worker_frames`. Run it by hand
+/// after the frames change.
+#[test]
+#[ignore = "writes the fuzz target's seeds"]
+fn write_fuzz_seeds() {
+    let dir = std::path::PathBuf::from(std::env::var("FELIXD_FUZZ_SEEDS").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut frames: Vec<Vec<u8>> = calls()
+        .iter()
+        .map(|call| encode_call(1, call).unwrap())
+        .collect();
+    frames.extend(
+        answers()
+            .iter()
+            .map(|answer| encode_answer(1, answer).unwrap()),
+    );
+    frames.push(empty_outputs(1_000));
+    for (n, frame) in frames.iter().enumerate() {
+        std::fs::write(dir.join(format!("{n:03}-{:?}", header(frame).kind)), frame).unwrap();
+    }
+}
