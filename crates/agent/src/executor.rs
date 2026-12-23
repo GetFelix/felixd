@@ -57,6 +57,7 @@ use crate::metrics::{self, WorkloadMetrics};
 use crate::runner::{LostLease, Superseded};
 
 pub mod fencing;
+pub mod services;
 
 use fencing::{Fenced, Targets, Token};
 
@@ -158,6 +159,7 @@ pub(crate) fn start(
                 id: &id,
                 fence: &fence,
                 targets: &targets,
+                services: services::configured(),
                 token: &token,
             };
             match serve(&serving, workload.as_deref(), &reached).await {
@@ -207,6 +209,8 @@ struct Serving<'a> {
     id: &'a str,
     fence: &'a Fence,
     targets: &'a Targets,
+    /// The node's executor services, if it has any.
+    services: Option<&'a services::Services>,
     token: &'a Token,
 }
 
@@ -278,6 +282,19 @@ async fn serve(
             continue;
         }
         faults::before_effect().await;
+        // A service is connected to before the start: one that cannot be
+        // reached never gets the call, so the executor starts again and
+        // answers nothing rather than `unknown`.
+        let connection = match serving.services.filter(|s| s.serves(requested.kind)) {
+            Some(services) => Some((
+                services,
+                services
+                    .connect(requested.kind)
+                    .await
+                    .with_context(|| format!("connecting to the service for {}", requested.kind))?,
+            )),
+            None => None,
+        };
         // A kind safe to perform again needs no start: with none, the next
         // executor performs it again if this one is lost before it answers.
         if !retry_safe(requested.kind) {
@@ -287,7 +304,14 @@ async fn serve(
             faults::after_effect_started();
         }
         let began = Instant::now();
-        let outcome = perform(&requested, serving.token, serving.targets, &request);
+        let outcome = match connection {
+            Some((services, stream)) => {
+                services
+                    .perform(stream, &requested, serving.token, &request)
+                    .await
+            }
+            None => perform(&requested, serving.token, serving.targets, &request),
+        };
         faults::after_effect_performed();
         let response = Response { request, outcome };
         writer
@@ -337,12 +361,18 @@ pub fn perform(
 /// stale holder that wakes after this has its requests refused there. A
 /// target already past the epoch has seen a later holder, so this one is
 /// [`Superseded`].
-fn fence_targets(serving: &Serving<'_>) -> Result<()> {
-    match serving
+async fn fence_targets(serving: &Serving<'_>) -> Result<()> {
+    let mut fenced = serving
         .targets
         .fence(serving.token)
-        .context("fencing the workload's targets")?
-    {
+        .context("fencing the workload's targets")?;
+    if let (Ok(()), Some(services)) = (fenced, serving.services) {
+        fenced = services
+            .fence(serving.token)
+            .await
+            .context("fencing the node's executor services")?;
+    }
+    match fenced {
         Ok(()) => Ok(()),
         Err(Fenced { at }) => Err(Superseded(at).into()),
     }
@@ -396,7 +426,7 @@ impl<'a> Writer<'a> {
             let head = felix.oldest_held(stream).await?;
             let last = writer.read(head, tail).await?;
             if last.is_some_and(|epoch| epoch == fence.epoch()) {
-                fence_targets(serving)?;
+                fence_targets(serving).await?;
                 writer.lost().await?;
                 return Ok(writer);
             }
@@ -404,7 +434,7 @@ impl<'a> Writer<'a> {
             match felix.publish_if(stream, vec![claim], tail).await? {
                 ConditionalWrite::Written { offset } if offset == tail => {
                     writer.tail = tail + 1;
-                    fence_targets(serving)?;
+                    fence_targets(serving).await?;
                     writer.lost().await?;
                     return Ok(writer);
                 }

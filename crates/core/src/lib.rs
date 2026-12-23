@@ -45,6 +45,7 @@ pub mod replay;
 pub mod response;
 pub mod resume;
 pub mod schedule;
+pub mod service;
 pub mod snapshot;
 pub mod spec;
 pub mod status;

@@ -26,6 +26,8 @@ felixd-agent = { workspace = true, features = ["faults"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 felixd-testkit = { workspace = true }
+felixd-service = { workspace = true }
+rustix = { workspace = true }
 ureq = { workspace = true }
 time = { workspace = true, features = ["formatting"] }
 
