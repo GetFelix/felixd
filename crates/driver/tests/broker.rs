@@ -89,6 +89,15 @@ async fn claims_take_rising_epochs_and_a_second_driver_fences_the_first_on_the_l
             ttl: Duration::from_secs(6),
         },
     };
+    // A new cache's shard answers once its leader is ready.
+    for cache in [felixd_driver::DRIVER_LEASES, felixd_driver::DRIVER_EPOCHS] {
+        let mut tries = 0;
+        while let Err(error) = claim::Store::get(&store, cache, "ready").await {
+            tries += 1;
+            assert!(tries < 100, "{cache} never answered: {error:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let (a, b) = (claimer("host-a"), claimer("host-b"));
     let vm = "vm-qemu.vm.vm-7f3c";
     let mut held = a.claim(vm).await.unwrap().expect("a free key is claimed");
@@ -120,6 +129,13 @@ async fn claims_take_rising_epochs_and_a_second_driver_fences_the_first_on_the_l
         desired_version: 3,
         step: "start".to_owned(),
     };
+    // So does a new stream's.
+    let mut tries = 0;
+    while let Err(error) = actions::Log::tail(&log).await {
+        tries += 1;
+        assert!(tries < 100, "the action log never answered: {error:#}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let (mut first, open) = ActionLog::open(log.clone(), 1, "host-a").await.unwrap();
     assert!(open.is_empty());
     let done = first.intent(start.clone()).await.unwrap();
