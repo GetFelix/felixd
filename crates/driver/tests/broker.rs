@@ -1,4 +1,4 @@
-//! Claims against a Felix broker, with the environment
+//! Claims, and the action log's stream calls, against a Felix broker, with the environment
 //! felixd's own broker tests use (`FELIX_BROKERS` and the rest). Skipped
 //! without it.
 
@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use felix_client::{Client, ClientConfig, ReconnectPolicy};
-use felixd_agent::admin::{StreamKind, ensure_cache, ensure_namespace};
+use felix_client::{Client, ClientConfig, ConditionalWrite, ReconnectPolicy};
+use felixd_agent::admin::{StreamKind, ensure_cache, ensure_namespace, ensure_stream};
 use felixd_agent::settings::{Secret, Settings};
 use felixd_core::lease::LeaseTiming;
+use felixd_driver::actions::{self, Log};
 use felixd_driver::claim::{self, Claimer, Tokens};
 
 async fn connect() -> Option<(Settings, Arc<Client>)> {
@@ -121,4 +122,48 @@ async fn claims_take_rising_epochs_without_a_lease_template() {
     assert!(b.raise(vm, 40).await.unwrap());
     b.release(taken).await.unwrap();
     assert_eq!(a.claim(vm).await.unwrap().unwrap().epoch, 41);
+}
+
+/// Through the test's own client: opening the log takes a host claim's lease
+/// token, which this broker has no template for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_action_log_appends_at_its_tail_and_reads_back_only_records() {
+    let Some((settings, client)) = connect().await else {
+        return;
+    };
+    let stream = actions::stream("h1", "vm-qemu");
+    ensure_stream(&settings, &stream, replicas()).await.unwrap();
+    let log = actions::Felix {
+        client,
+        tenant: settings.tenant.clone(),
+        namespace: settings.namespace.clone(),
+        stream,
+    };
+    // A new stream's shard answers once its leader is ready.
+    let mut tries = 0;
+    let tail = loop {
+        match log.tail().await {
+            Ok(tail) => break tail,
+            Err(error) => {
+                tries += 1;
+                assert!(tries < 100, "the action log never answered: {error:#}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    let ConditionalWrite::Written { offset } = log.append_if(b"one".to_vec(), tail).await.unwrap()
+    else {
+        panic!("an append at the tail is refused");
+    };
+    assert_eq!(offset, tail);
+    let stale = log.append_if(b"two".to_vec(), tail).await.unwrap();
+    assert!(
+        matches!(stale, ConditionalWrite::Refused { tail: now } if now > offset),
+        "{stale:?}"
+    );
+    let now = log.tail().await.unwrap();
+    assert!(now > offset);
+    // What comes before the first record, a leader's own entry, is left out.
+    let read = log.read(0, now).await.unwrap();
+    assert_eq!(read, vec![(offset, b"one".to_vec())]);
 }

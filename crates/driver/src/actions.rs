@@ -423,13 +423,27 @@ impl<L: Log> ActionLog<L> {
         bail!("the action log kept moving while it was being opened")
     }
 
-    /// Appends `intent` and returns its offset, which ends its key. After an
-    /// error, the same intent again returns the offset where the first one
-    /// landed, if it did.
+    /// Appends `intent` and returns its offset, which ends its key. The same
+    /// intent as one still open is a retry of it, and returns its offset: so
+    /// after an error it finds the first one if that landed, also when the
+    /// driver wrote about its other resources in between.
     pub async fn intent(&mut self, intent: Intent) -> Result<u64> {
+        if self.unsure.is_some() {
+            self.settle().await?;
+        }
+        if let Some(at) = self.open_at(&intent) {
+            // Nothing is appended, so look for a later claim here.
+            self.settle().await?;
+            return Ok(at);
+        }
         let at = self.append(Record::Intent(intent.clone())).await?;
         self.open.insert(at, intent);
         Ok(at)
+    }
+
+    fn open_at(&self, intent: &Intent) -> Option<u64> {
+        let mut open = self.open.iter();
+        open.find(|(_, open)| *open == intent).map(|(at, _)| *at)
     }
 
     /// Appends the outcome of the intent at `intent`.
