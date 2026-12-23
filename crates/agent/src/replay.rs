@@ -23,6 +23,7 @@ use felixd_core::snapshot::SnapshotHeader;
 use felixd_core::spec::{Limits, RunsUnder, WorkloadSpec};
 use felixd_core::whatif::{Decisions, Tracker, WhatIf};
 
+use crate::as_of;
 use crate::check::{judged, module_bytes, read_held};
 use crate::engine::{Engine, Instance};
 use crate::faults;
@@ -713,10 +714,7 @@ async fn end_of(felix: &Felix, stream: &str, to: Option<Target>, input_tail: u64
             }
             Ok(offset + 1)
         }
-        Some(Target::Time(micros)) => Ok(replay::end_for_time(
-            felix.offset_for_time(stream, micros).await?,
-            input_tail,
-        )),
+        Some(Target::Time(micros)) => as_of::end_before(felix, stream, micros).await,
     }
 }
 
@@ -727,11 +725,7 @@ async fn first_of(felix: &Felix, id: &str, spec: &WorkloadSpec, from: Target) ->
         Target::Offset(offset) => Ok(offset),
         Target::Time(micros) => {
             let feed = Feed::new(felix, id, spec);
-            let tail = felix.tail(feed.stream()).await?;
-            Ok(replay::end_for_time(
-                felix.offset_for_time(feed.stream(), micros).await?,
-                tail,
-            ))
+            as_of::end_before(felix, feed.stream(), micros).await
         }
     }
 }

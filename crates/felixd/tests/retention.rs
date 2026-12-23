@@ -565,3 +565,64 @@ async fn a_workload_added_after_the_input_was_deleted_is_left_to_an_operator() {
     assert_eq!(reason, OperatorReason::HistoryTrimmed);
     assert!(!parked(&t).await, "the first workload was parked");
 }
+
+/// Once the input's head is deleted, Felix answers a time before the
+/// inputs it holds with the oldest one it holds, though the inputs deleted
+/// below it may have been appended after that time. A replay to such a time
+/// is refused for that reason (#397). Before, it ended at the oldest input
+/// held, and printed a state with inputs from after the time whenever a
+/// snapshot sat just below it. A time after the oldest input held still
+/// replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_to_a_time_below_the_inputs_held_is_refused() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "counter",
+        &["--snapshot-every", "5", "--keep-snapshots", "1"],
+    )
+    .await;
+    let mut agent = t.start_agent_with_faults(DELETE_SHARED);
+    t.publish_all(INPUT, (0..30).map(count)).await;
+    eventually("the input deleted", Duration::from_secs(90), || async {
+        (t.readable_from(INPUT).await > 0).then_some(())
+    })
+    .await;
+    // With no agent, nothing deletes more, and the inputs after are held.
+    agent.kill();
+    t.publish_all(INPUT, (30..35).map(count)).await;
+    let oldest = t.readable_from(INPUT).await;
+    let tail = t.felix.tail(INPUT).await.unwrap();
+    let held = t.felix.read_range(INPUT, oldest, tail).await.unwrap();
+    let first_held = held[0].timestamp_micros;
+
+    for to in ["1970-01-01T00:00:00Z".to_owned(), rfc3339(first_held)] {
+        let out = t
+            .felixd(&["replay", "--id", ID, "--to", &to])
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "a replay to {to} succeeded");
+        assert!(said.contains("no longer holds the inputs before"), "{said}");
+    }
+    // A time just after the first input held ends at the first input
+    // appended after it, which needs only inputs that are held: the same
+    // state as a replay to the input before that one.
+    let after = held
+        .iter()
+        .find(|r| r.timestamp_micros > first_held)
+        .expect("an input appended after the first one held");
+    let (ok, by_time) = t.replay(&["--id", ID, "--to", &rfc3339(first_held + 1)]);
+    assert!(ok, "{by_time}");
+    let last = (after.offset - 1).to_string();
+    let (ok, by_offset) = t.replay(&["--id", ID, "--to", &last]);
+    assert!(ok, "{by_offset}");
+    assert_eq!(by_time, by_offset);
+}
+
+fn rfc3339(micros: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1000)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
