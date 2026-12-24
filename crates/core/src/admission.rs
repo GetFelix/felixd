@@ -90,6 +90,13 @@ pub struct Decision {
     /// which reads [`READS_UNSAID`] at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<u32>,
+    /// The inputs of an accepted spec that it may read only because their
+    /// workload has the spec's owner, not because the policy shares them.
+    /// Admission learns of workloads only from requests, so the projector
+    /// checks each against the workload's recorded owner before it records
+    /// the spec. Absent when there are none, and in decisions from before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_inputs: Vec<String>,
     #[serde(flatten)]
     pub outcome: Outcome,
 }
@@ -150,6 +157,10 @@ pub enum Reason {
     /// The workload exists and is owned by another principal, and the
     /// requester is not an operator the policy names (#380).
     NotOwner,
+    /// The spec reads a stream the requester may not have it read: another
+    /// principal's workload stream, or a stream the policy does not list as
+    /// shared.
+    NotReader,
     /// A reason a newer build wrote. Readers of an older build see the
     /// rejection and not an error.
     #[serde(other)]
@@ -171,6 +182,7 @@ impl Reason {
             Reason::NotPermitted => 9,
             Reason::EffectNotAllowed => 10,
             Reason::NotOwner => 11,
+            Reason::NotReader => 12,
             Reason::Unknown => 0,
         }
     }
@@ -190,6 +202,7 @@ impl std::fmt::Display for Reason {
             Reason::NotPermitted => "not_permitted",
             Reason::EffectNotAllowed => "effect_not_allowed",
             Reason::NotOwner => "not_owner",
+            Reason::NotReader => "not_reader",
             Reason::Unknown => "unknown",
         })
     }
@@ -255,6 +268,16 @@ pub struct Policy {
     /// it, exactly as the broker names them (#380). Empty means only each
     /// workload's owner may.
     pub operators: &'static [&'static str],
+    /// Streams any requester's workload may read, exactly as named in a
+    /// spec. A workload stream (`wl.<id>.*`) is read only by workloads of
+    /// the same owner unless it is listed here.
+    pub shared_inputs: &'static [&'static str],
+    /// Whether a stream that is no workload's (not `wl.<id>.*`) must be in
+    /// [`Policy::shared_inputs`] to be read. Off by default, so a workload
+    /// may read any such stream in the namespace; on where requesters must
+    /// not read each other's streams, since the agent reads every input with
+    /// the node's grant on the whole namespace, not the requester's.
+    pub listed_inputs_only: bool,
 }
 
 impl Default for Policy {
@@ -270,6 +293,8 @@ impl Default for Policy {
             effect_kinds: &[],
             credentials: &[],
             operators: &[],
+            shared_inputs: &[],
+            listed_inputs_only: false,
         }
     }
 }
@@ -316,11 +341,23 @@ pub fn decide(
     publisher: Option<&str>,
     payload: &[u8],
 ) -> Decision {
+    let mut owned_inputs = Vec::new();
     let (id, outcome) = match Request::decode(payload) {
         Ok(request) => {
-            let outcome = match check(policy, publisher, &request)
-                .and_then(|requester| own(policy, owners, &request.id, requester))
-            {
+            let outcome = match check(policy, publisher, &request).and_then(|requester| {
+                let owner = own(policy, owners, &request.id, requester)?;
+                // Who owns a workload does not hang on what it reads: a
+                // creation refused only for its inputs still makes its
+                // requester the owner. Otherwise rebuilding the owners over
+                // history (`--from-start`) would leave a workload an older
+                // policy let read more without one, for anyone to take.
+                owners
+                    .workloads
+                    .entry(request.id.clone())
+                    .or_insert_with(|| owner.clone());
+                owned_inputs = readable(policy, owners, &request, requester)?;
+                Ok(owner)
+            }) {
                 Ok(owner) => {
                     let mut spec = request.spec;
                     spec.owner = Some(owner.clone());
@@ -350,6 +387,10 @@ pub fn decide(
         id,
         requester: publisher.map(str::to_owned),
         reads: Some(node::READS),
+        owned_inputs: match outcome {
+            Outcome::Accepted { .. } => owned_inputs,
+            Outcome::Rejected { .. } => Vec::new(),
+        },
         outcome,
     }
 }
@@ -375,6 +416,72 @@ fn own(
             ),
         )),
     }
+}
+
+/// Checks that `requester` may have workload `request.id` read each of its
+/// inputs. The agent reads inputs with the node's grant on the whole
+/// namespace, so this is the only place a requester's own reach is checked:
+///
+/// - an operator's workload may read anything [`check`] allows;
+/// - a workload stream, `wl.<id>.<kind>`, only if `id` is the workload
+///   itself or one `owners` gives to the same principal as this request,
+///   or the policy lists the stream as shared;
+/// - any other stream, unless the policy reads only listed streams.
+///
+/// A stop reads nothing, so it is never refused here: an owner can always
+/// stop a workload that an older policy let read more.
+///
+/// Returns the inputs allowed only because their workload has the same
+/// owner, which the projector checks against the recorded owners
+/// ([`Decision::owned_inputs`]).
+fn readable(
+    policy: &Policy,
+    owners: &Owners,
+    request: &Request,
+    requester: &str,
+) -> Result<Vec<String>, (Reason, String)> {
+    let mut owned = Vec::new();
+    if request.spec.state == WorkloadState::Stopped || policy.operators.contains(&requester) {
+        return Ok(owned);
+    }
+    // The owner this request leaves the workload with: the existing one for a
+    // change (`own` has already checked the requester may make it), else the
+    // requester.
+    let owner = owners.owner(&request.id).unwrap_or(requester);
+    for input in &request.spec.inputs {
+        if policy.shared_inputs.contains(&input.as_str()) {
+            continue;
+        }
+        let refused = match workload_of_stream(input) {
+            Some(id) if id == request.id => false,
+            Some(id) if owners.owner(id) == Some(owner) => {
+                owned.push(input.clone());
+                false
+            }
+            Some(_) => true,
+            None => policy.listed_inputs_only,
+        };
+        if refused {
+            return Err((
+                Reason::NotReader,
+                format!(
+                    "workload {} may not read {input}: it is not {owner}'s and the policy does not \
+                     list it as shared",
+                    request.id
+                ),
+            ));
+        }
+    }
+    Ok(owned)
+}
+
+/// The workload whose stream `stream` is taken to be, by its name: `id` in
+/// `wl.<id>.<kind>`. Ids have no dots, so the first one ends it. Any name
+/// under `wl.` counts, even one no workload writes, so a stream named like a
+/// workload's is never read as anyone's.
+pub fn workload_of_stream(stream: &str) -> Option<&str> {
+    let rest = stream.strip_prefix("wl.")?;
+    Some(rest.split_once('.').map_or(rest, |(id, _kind)| id))
 }
 
 /// Checks the request against `policy`, and returns who asked.

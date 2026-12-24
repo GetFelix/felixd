@@ -697,3 +697,57 @@ async fn only_the_principal_that_created_a_workload_may_stop_it() {
         "the spec records of {id}"
     );
 }
+
+/// Another principal cannot have a workload of its own read the submitter's
+/// output, which the node would otherwise read for it with its own grant on
+/// the namespace; the submitter can.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_may_have_a_workload_read_its_workloads_output() {
+    let Some((t, roles)) = roles().await else {
+        return;
+    };
+    let (id, _input, _agent) = submitted(&t, roles, &[]).await;
+    let module = felixd_testkit::workload("counter");
+    let ask = |felix: Felix, reader: String| {
+        let module = module.clone();
+        let reads = admission::running(
+            &reader,
+            &felixd_core::module::hash(&module),
+            vec![names::output_stream(&id)],
+        );
+        async move {
+            admission::request(
+                &felix,
+                &reader,
+                module,
+                reads,
+                replication_factor(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let other = Felix::connect(&t.settings).await.unwrap();
+    match ask(other, format!("{id}-other")).await {
+        admission::Submitted::Rejected { reason, detail, .. } => {
+            assert_eq!(
+                reason,
+                felixd_core::admission::Reason::NotReader,
+                "{detail}"
+            );
+            assert!(detail.contains(&names::output_stream(&id)), "{detail}");
+        }
+        other => panic!("another principal's workload may read the output: {other}"),
+    }
+    let owner = Felix::connect(&roles.settings(&t, "submitter"))
+        .await
+        .unwrap();
+    // Under an id of its own: the refused request made the other principal
+    // the owner of the first.
+    let accepted = ask(owner, format!("{id}-reader")).await;
+    assert!(
+        matches!(accepted, admission::Submitted::Accepted { .. }),
+        "{accepted}"
+    );
+}

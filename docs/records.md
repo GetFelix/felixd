@@ -536,14 +536,20 @@ by the workload id (no key for a request that did not decode). Each payload is J
 `request`, the `sys.intake` offset it answers, `id`, `requester`, the request's publisher, `reads`,
 the record level the deciding module's build reads (#65), and `outcome`. `requester` is left out
 when the broker recorded none, and in decisions written before requesters were recorded, which read
-the same way. `reads` is left out by a module from before it, which reads level 1 at most:
+the same way. `reads` is left out by a module from before it, which reads level 1 at most.
+`owned_inputs` lists the inputs of an accepted spec it may read only because their workload has
+the spec's owner, which the node checks against the recorded owners before recording the spec; it
+is left out when there are none, and by a module from before it:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
-  `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list).
+  `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list),
+  `not_owner` (11, the workload is owned by another principal and the requester is not an
+  operator the policy lists) and `not_reader` (12, the spec reads a stream its owner may not have
+  it read: another principal's workload stream, or one the policy does not list as shared).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
 Every request gets exactly one decision. A reader refuses another format.
