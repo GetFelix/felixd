@@ -195,7 +195,6 @@ impl Services {
         }
     }
 
-    /// The call for `requested`, sent at `now`.
     /// The deadline of a call sent at `now`: the latest time its service may
     /// start it.
     pub fn deadline(&self, now: u64) -> u64 {
