@@ -137,3 +137,17 @@ async fn the_first_check_reads_one_decision_of_many_records() {
     );
     assert_eq!(resolve(&mut projector, verified_among(&all)).await.1, 1);
 }
+
+#[test]
+fn only_a_recorded_decision_shows_admission_made_a_workload() {
+    let spec = running("w", &"ab".repeat(32), vec!["in".to_owned()]);
+    let direct = SpecRecord::new("w", spec.clone());
+    assert!(!records_admission(&direct));
+    let mut admitted = SpecRecord::new("w", spec);
+    admitted.admitted = Some(3);
+    assert!(records_admission(&admitted));
+    // A spec the projector skipped names its decision too, but never ran.
+    let mut skipped = admitted.clone();
+    skipped.skipped = true;
+    assert!(!records_admission(&skipped));
+}
