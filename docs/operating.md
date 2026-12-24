@@ -358,7 +358,7 @@ holds the whole state in memory while it copies, as for `--render`. A copy that 
 in a namespace whose lease tokens do not cover `.arch` yet, is left out with a warning: run
 `felixd init` again to add it. `--keep-archive K` keeps the newest K archived snapshots and deletes
 the archive before them, with the same `--grant-trim` and `head_trim` needs as `--keep-snapshots`.
-Both need record level 10 on every node that is up.
+Both need record level 11 on every node that is up.
 
 **Lowering limits.** A `felixd run` whose `--fuel` or `--max-memory` is lower than the
 workload's spec first replays its last 500 inputs under the new limits, from the snapshot before
