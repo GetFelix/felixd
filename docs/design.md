@@ -3779,6 +3779,35 @@ chunk store (#77):
   ([Modules](#modules), #21). This store would share those chunks across
   modules and free them by reference count.
 
+Proposed (#77), one pull request each:
+
+1. **Collecting unreferenced module chunks.** Before any new store, free what the `modules` cache
+   leaks today: chunks no manifest names, from a put that failed part way or a module admission
+   rejected. Liveness is found by marking, not counted: a collector reads every spec in
+   `workloads` and the upgrades in each, marks the modules they name and their chunks, and deletes
+   a `<sha256>/<n>` key no live manifest names once it is older than a grace period (an hour), so
+   a put still under way is never collected. Counting references would need every writer to
+   update a count in the same step as its write, which a Felix cache cannot do across keys; a
+   mark is wrong only by keeping too much. It runs as `felixd gc --modules`, an operator
+   command with a dry run, not inside the agent.
+2. **Keyed addresses per tenant.** A new `chunks` cache in the workload namespace, keyed by
+   HMAC-SHA256 of the bytes under a 32-byte secret of the namespace's tenant. `felixd init`
+   makes the secret once and keeps it in a cache only the node and submitter roles of that
+   namespace read, beside the other credentials of #74. A manifest names chunks by keyed
+   address and keeps the plain sha256 of the whole module, which is what a spec names and what a
+   reader checks. Two tenants storing the same module get different addresses, and a probe of
+   the store with a known file's hash finds nothing. New module puts go here; old manifests
+   stay readable where they are.
+3. **Snapshot chunks in the store.** Archived snapshots (#76) first, whose chunks are written
+   whole and kept longest: an archived manifest names keyed addresses instead of offsets, so the
+   archive stream holds manifests only and the collector marks through them. `.snap` keeps its
+   chunks on the stream, which resume reads in one pass.
+4. **Runtimes per ABI** (#76, piece 3) are the store's next user, once a runtime can be loaded
+   from bytes.
+
+Deleting a tenant then means deleting its secret and its namespace's `chunks` cache; with the
+secret gone, nothing can compute an address to ask for what is left.
+
 Venti never deleted a block, which made it simple and made deletion
 impossible. Plain content hashes also let anyone who can probe the store
 confirm that someone else stored a known file.
