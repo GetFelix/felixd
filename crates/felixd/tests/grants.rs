@@ -708,14 +708,13 @@ async fn only_the_owner_may_have_a_workload_read_its_workloads_output() {
     };
     let (id, _input, _agent) = submitted(&t, roles, &[]).await;
     let module = felixd_testkit::workload("counter");
-    let reader = format!("{id}-reader");
-    let reads = admission::running(
-        &reader,
-        &felixd_core::module::hash(&module),
-        vec![names::output_stream(&id)],
-    );
-    let ask = |felix: Felix| {
-        let (reader, module, reads) = (reader.clone(), module.clone(), reads.clone());
+    let ask = |felix: Felix, reader: String| {
+        let module = module.clone();
+        let reads = admission::running(
+            &reader,
+            &felixd_core::module::hash(&module),
+            vec![names::output_stream(&id)],
+        );
         async move {
             admission::request(
                 &felix,
@@ -730,7 +729,7 @@ async fn only_the_owner_may_have_a_workload_read_its_workloads_output() {
         }
     };
     let other = Felix::connect(&t.settings).await.unwrap();
-    match ask(other).await {
+    match ask(other, format!("{id}-other")).await {
         admission::Submitted::Rejected { reason, detail, .. } => {
             assert_eq!(
                 reason,
@@ -744,7 +743,9 @@ async fn only_the_owner_may_have_a_workload_read_its_workloads_output() {
     let owner = Felix::connect(&roles.settings(&t, "submitter"))
         .await
         .unwrap();
-    let accepted = ask(owner).await;
+    // Under an id of its own: the refused request made the other principal
+    // the owner of the first.
+    let accepted = ask(owner, format!("{id}-reader")).await;
     assert!(
         matches!(accepted, admission::Submitted::Accepted { .. }),
         "{accepted}"
