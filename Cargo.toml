@@ -21,10 +21,10 @@ wit-component = "=0.262.0"
 wasmparser = { version = "=0.262.0", default-features = false, features = ["std", "component-model", "simd"] }
 anyhow = "=1.0.104"
 bytes = "=1.12.1"
-felix-client = "=0.8.0"
+felix-client = "=0.8.1"
 # The same release as felix-client, for the ALPN felixd offers when it builds the
 # brokers' TLS itself.
-felix-wire = "=0.8.0"
+felix-wire = "=0.8.1"
 # The versions felix-client already uses.
 quinn = { version = "=0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
