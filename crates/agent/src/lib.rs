@@ -66,6 +66,13 @@ pub fn worker_main() -> anyhow::Result<()> {
     worker::serve_stdin()
 }
 
+/// Sets where `felixd check` and `felixd replay` run the modules they
+/// replay: in this process, by default, or in worker processes as an agent
+/// does (#379). Call it once, before either runs.
+pub fn commands_run_wasm(workers: agent::Workers) {
+    engine::commands_run_wasm(workers);
+}
+
 mod as_of;
 mod engine;
 mod faults;

@@ -159,23 +159,9 @@ enum Command {
             default_value = "all"
         )]
         claims: Claims,
-        /// Where Wasm runs: `off`, in this process; `on`, in worker
-        /// processes that hold no credentials and sandbox themselves as far
-        /// as the platform allows (#379); `required`, the same, refusing to
-        /// start unless each worker applies no_new_privs, seccomp and
-        /// Landlock.
-        #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
-        workers: WorkersArg,
-        /// With workers on, the bound on nanoseconds per unit of fuel a
-        /// call's deadline assumes: a call that may spend F fuel is given
-        /// 4 × F × this, and at least 5 s, before its worker is killed.
-        #[arg(
-            long,
-            env = "FELIXD_WORKER_NS_PER_FUEL",
-            default_value_t = felixd_agent::agent::DEFAULT_WORKER_NS_PER_FUEL,
-            value_parser = clap::value_parser!(u64).range(1..)
-        )]
-        worker_ns_per_fuel: u64,
+
+        #[command(flatten)]
+        workers: WorkersArgs,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -206,6 +192,9 @@ enum Command {
         /// the head of the output stream.
         #[arg(long)]
         from_snapshot: bool,
+        /// Run the modules in worker processes, as an agent does.
+        #[command(flatten)]
+        workers: WorkersArgs,
     },
     /// Rebuild a workload's state as of an input offset or a time and print
     /// what its `inspect` returns, or with `--diff` compare the outputs a
@@ -282,6 +271,9 @@ enum Command {
         /// fails.
         #[arg(long, conflicts_with_all = ["to", "diff", "from_start"])]
         skipped: bool,
+        /// Run the modules in worker processes, as an agent does.
+        #[command(flatten)]
+        workers: WorkersArgs,
     },
     /// Print the determinism ABI this build implements, for `felixd run
     /// --abi`: what decides a workload's outputs besides its module, inputs
@@ -673,6 +665,39 @@ enum WorkersArg {
     Required,
 }
 
+/// Where Wasm runs, for the agent and for the commands that run modules.
+#[derive(Clone, Copy, Debug, clap::Args)]
+struct WorkersArgs {
+    /// Where Wasm runs: `off`, in this process; `on`, in worker processes
+    /// that hold no credentials and sandbox themselves as far as the
+    /// platform allows (#379); `required`, the same, refusing to start
+    /// unless each worker applies no_new_privs, seccomp and Landlock.
+    #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
+    workers: WorkersArg,
+    /// With workers on, the bound on nanoseconds per unit of fuel a call's
+    /// deadline assumes: a call that may spend F fuel is given 4 × F × this,
+    /// and at least 5 s, before its worker is killed.
+    #[arg(
+        long,
+        env = "FELIXD_WORKER_NS_PER_FUEL",
+        default_value_t = felixd_agent::agent::DEFAULT_WORKER_NS_PER_FUEL,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    worker_ns_per_fuel: u64,
+}
+
+impl WorkersArgs {
+    fn workers(self) -> Workers {
+        match self.workers {
+            WorkersArg::Off => Workers::Off,
+            WorkersArg::On | WorkersArg::Required => Workers::On {
+                ns_per_fuel: self.worker_ns_per_fuel,
+                required: self.workers == WorkersArg::Required,
+            },
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Command::Worker = cli.command {
@@ -695,6 +720,9 @@ async fn felixd(cli: Cli) -> Result<()> {
                 .unwrap_or_else(|_| "felixd=info,felixd_agent=info".into()),
         )
         .init();
+    if let Command::Check { workers, .. } | Command::Replay { workers, .. } = &cli.command {
+        felixd_agent::commands_run_wasm(workers.workers());
+    }
     match cli.command {
         Command::Worker => unreachable!("main serves a worker"),
         Command::Agent {
@@ -716,7 +744,6 @@ async fn felixd(cli: Cli) -> Result<()> {
             labels,
             claims,
             workers,
-            worker_ns_per_fuel,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -761,13 +788,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                 admission_token,
                 labels: labels.into_iter().collect(),
                 claims,
-                workers: match workers {
-                    WorkersArg::Off => Workers::Off,
-                    WorkersArg::On | WorkersArg::Required => Workers::On {
-                        ns_per_fuel: worker_ns_per_fuel,
-                        required: workers == WorkersArg::Required,
-                    },
-                },
+
+                workers: workers.workers(),
             };
             let ran = match connection.settings() {
                 Ok(settings) => felixd_agent::agent::run(&settings, config, shutdown).await,
@@ -787,6 +809,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             upstream,
             from_start,
             from_snapshot,
+            workers: _,
         } => {
             let origin = match (from_start, from_snapshot) {
                 (true, _) => Origin::Start,

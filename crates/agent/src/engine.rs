@@ -28,6 +28,14 @@ mod remote;
 pub(crate) use pool::{Pool, Start};
 pub(crate) use remote::{Alone, DEFAULT_NS_PER_FUEL, Worker};
 
+/// Where commands that replay modules run them, once set.
+static COMMAND_WORKERS: std::sync::OnceLock<crate::agent::Workers> = std::sync::OnceLock::new();
+
+/// Sets where `felixd check` and `felixd replay` run modules.
+pub(crate) fn commands_run_wasm(workers: crate::agent::Workers) {
+    let _ = COMMAND_WORKERS.set(workers);
+}
+
 /// A fault a test injects into a worker at a step (#379).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Injected {
@@ -124,6 +132,22 @@ impl Engine {
         })
     }
 
+    /// The engine of `felixd check` or `felixd replay`: in this process
+    /// ([`Engine::inline`]), unless [`commands_run_wasm`] said workers.
+    pub(crate) fn for_command() -> Result<Engine> {
+        match COMMAND_WORKERS.get() {
+            Some(&crate::agent::Workers::On {
+                ns_per_fuel,
+                required,
+            }) => {
+                let exe = std::env::current_exe()
+                    .map_err(|e| anyhow::anyhow!("finding this binary to run workers: {e}"))?;
+                Ok(Engine::pooled(&exe, ns_per_fuel, required))
+            }
+            _ => Engine::inline(),
+        }
+    }
+
     /// The engine of a command that steps one workload at a time and holds no
     /// lease. It runs on the caller's thread, because handing each input to
     /// another thread doubles the time of a replay of cheap steps. A panic in
@@ -138,8 +162,17 @@ impl Engine {
     }
 
     /// An engine whose Wasm runs in worker processes, `exe worker`, one per
-    /// key, each with a call thread per core.
+    /// key, each with a call thread per core. It makes this process
+    /// undumpable, an agent or a command that holds an operator's token, so
+    /// a worker of the same uid that got past its filter could not trace it
+    /// or read its memory through `/proc`.
     pub(crate) fn pooled(exe: &Path, ns_per_fuel: u64, required: bool) -> Engine {
+        #[cfg(target_os = "linux")]
+        if let Err(error) =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        {
+            tracing::warn!(%error, "could not make this process undumpable");
+        }
         let threads = u16::try_from(cores()).unwrap_or(u16::MAX);
         let start = Start::Exe(exe.to_owned());
         let pool = Pool::new(start, threads, cores(), (ns_per_fuel, required));
@@ -277,11 +310,12 @@ impl Engine {
         }
     }
 
-    /// Compiles `bytes` and instantiates it, for a caller that keeps no
-    /// compiled modules.
-    pub(crate) async fn load(&self, bytes: Bytes, under: RunsUnder) -> Result<Instance> {
+    /// Compiles `bytes`, the module `key` names, and instantiates it, for a
+    /// caller that keeps no compiled modules. In a pool it runs in the key's
+    /// worker.
+    pub(crate) async fn load(&self, key: &Key, bytes: Bytes, under: RunsUnder) -> Result<Instance> {
         let compiled = self
-            .compile(bytes)
+            .compile_for(key, bytes)
             .await?
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         self.instantiate(&compiled, under)

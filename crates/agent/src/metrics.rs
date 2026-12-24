@@ -415,6 +415,10 @@ pub(crate) struct Metrics {
     max_workloads: usize,
     draining: AtomicBool,
     workers: AtomicU64,
+    /// Worker processes lost, by [`LOSSES`].
+    worker_losses: [AtomicU64; LOSSES.len()],
+    /// Bytes of frames, sent and received.
+    worker_bytes: [AtomicU64; 2],
     /// Whether this node copies Felix's revocations: 1 or 0 while it holds
     /// admission's lease, [`UNKNOWN`] otherwise.
     revocations_followed: AtomicU64,
@@ -460,6 +464,8 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         max_workloads,
         draining: AtomicBool::new(false),
         workers: AtomicU64::new(0),
+        worker_losses: Default::default(),
+        worker_bytes: Default::default(),
         revocations_followed: AtomicU64::new(UNKNOWN),
         node_degraded: AtomicBool::new(false),
         node_degraded_times: AtomicU64::new(0),
@@ -535,6 +541,37 @@ pub(crate) fn diverged() {
 pub(crate) fn failed() {
     if let Some(m) = get() {
         m.failures.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Why a worker process was lost, as `felixd_worker_restarts_total` labels
+/// it.
+pub(crate) const LOSSES: [(crate::engine::Lost, &str); 3] = [
+    (crate::engine::Lost::Ended, "crash"),
+    (crate::engine::Lost::Hung, "hang"),
+    (crate::engine::Lost::Broke, "protocol"),
+];
+
+/// Notes a worker lost for `cause`; the pool replaces it at its key's next
+/// compile.
+pub(crate) fn worker_lost(cause: crate::engine::Lost) {
+    if let Some(m) = get() {
+        let at = LOSSES.iter().position(|(l, _)| *l == cause).unwrap_or(0);
+        m.worker_losses[at].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Which way frame bytes went between the agent and its workers.
+#[derive(Clone, Copy)]
+pub(crate) enum Direction {
+    Sent,
+    Received,
+}
+
+/// Notes `bytes` of frames gone `direction`.
+pub(crate) fn worker_bytes(direction: Direction, bytes: usize) {
+    if let Some(m) = get() {
+        m.worker_bytes[direction as usize].fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }
 

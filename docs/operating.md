@@ -186,14 +186,18 @@ machine gives, and with `required` refuses to start without all of it.
   only to seal a memory image. `clone3` fails with `ENOSYS`, so the C library falls back to
   `clone`, and every open fails with `EACCES`, as Landlock would make it.
 - The worker also asks for `SIGKILL` when the agent ends and raises its own `oom_score_adj` to
-  500, and the agent makes itself undumpable, so a worker that got past its filter could not read
-  its memory through `/proc`.
+  500. The agent, and `check` and `replay` with workers, make themselves undumpable, so a worker
+  that got past its filter could not read their memory through `/proc`.
 
 A platform that runs felixd's workers under a seccomp program of its own has to let a worker
 make these calls once, at start: `prctl` with `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS` and
 `PR_SET_NAME`; `openat` and `write` on `/proc/self/oom_score_adj` (a refusal is ignored);
 `landlock_create_ruleset`, `landlock_restrict_self`; and `seccomp` with
-`SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC`, twice.
+`SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC`, three times.
+
+`felixd check` and `felixd replay` take `--workers` too, and run each module they replay in a
+worker of its own key, with the same reports as in process. `on` says nothing when a machine
+gives only part of the sandbox; `required` refuses to run there.
 
 A call has a deadline of 4 × its fuel × `--worker-ns-per-fuel`, and at least 5 s; a compile has
 120 s. A worker that misses one, crashes or breaks the protocol is killed and replaced. Its
@@ -451,7 +455,11 @@ under Docker and under rootless Podman.
   `degraded: this node can't reach Felix` when it starts and `Felix answers this node again`
   when it ends.
 - **`felixd check`** replays every workload over its input and compares the result with its
-  output stream. Run it on a schedule. It exits 1 on anything it finds.
+  output stream. Run it on a schedule. It exits 1 on anything it finds. It runs each module in
+  its own process unless you pass `--workers on` (or `required`, or set `FELIXD_WORKERS`), which
+  runs it in a sandboxed worker as an agent does; `felixd replay` takes the same flag. Use it
+  where the machine running the check holds an operator token, so a module replayed there cannot
+  reach the token.
 
 ## When a workload needs you
 
