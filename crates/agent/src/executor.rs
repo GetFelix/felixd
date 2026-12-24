@@ -38,7 +38,8 @@
 //! requests `.out` no longer holds, so an executor that reads both from their
 //! heads neither performs a request again nor misses a start.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,6 +58,7 @@ use crate::metrics::{self, WorkloadMetrics};
 use crate::runner::{LostLease, Superseded};
 
 pub mod fencing;
+pub mod services;
 
 use fencing::{Fenced, Targets, Token};
 
@@ -158,6 +160,7 @@ pub(crate) fn start(
                 id: &id,
                 fence: &fence,
                 targets: &targets,
+                services: services::configured(),
                 token: &token,
             };
             match serve(&serving, workload.as_deref(), &reached).await {
@@ -207,6 +210,8 @@ struct Serving<'a> {
     id: &'a str,
     fence: &'a Fence,
     targets: &'a Targets,
+    /// The node's executor services, if it has any.
+    services: Option<&'a services::Services>,
     token: &'a Token,
 }
 
@@ -220,6 +225,15 @@ async fn serve(
     } = *serving;
     let stream = names::response_stream(id);
     let mut writer = Writer::claim(serving, &stream, workload).await?;
+    // The services fenced under this claim: those of the lost requests it
+    // answered, all of them when a lost request's start does not name its
+    // kind, and the rest each before the first request of its kinds. So a
+    // service that cannot be reached holds only the requests that would
+    // reach it.
+    let mut fenced: HashSet<PathBuf> = match serving.services {
+        Some(services) => writer.fenced.sockets(services),
+        None => HashSet::new(),
+    };
     let output = names::output_stream(id);
     let from = felix.oldest_held(&output).await?;
     if let Some(w) = workload {
@@ -254,11 +268,11 @@ async fn serve(
             header: written.header,
             epoch: written.epoch,
         };
-        // A request started and not answered was answered `unknown` on
-        // the claim. It is counted now, when its kind is known.
+        // A request started and not answered was answered on the claim. It
+        // is counted now, when its kind is known.
         if writer.answered.contains(&request) {
-            if writer.lost.remove(&request) {
-                metrics::effect(requested.kind, &Outcome::Unknown, None);
+            if let Some(outcome) = writer.lost.remove(&request) {
+                metrics::effect(requested.kind, &outcome, None);
             }
             reach();
             continue;
@@ -278,16 +292,52 @@ async fn serve(
             continue;
         }
         faults::before_effect().await;
+        // A service is connected to before the start: one that cannot be
+        // reached never gets the call, so the executor starts again and
+        // answers nothing rather than `unknown`.
+        let connection = match serving.services.filter(|s| s.serves(requested.kind)) {
+            Some(services) => {
+                fence_service(serving, services, requested.kind, &mut fenced).await?;
+                Some((
+                    services,
+                    services.connect(requested.kind).await.with_context(|| {
+                        format!("connecting to the service for {}", requested.kind)
+                    })?,
+                    services.deadline(services::now_micros()),
+                ))
+            }
+            None => None,
+        };
         // A kind safe to perform again needs no start: with none, the next
         // executor performs it again if this one is lost before it answers.
         if !retry_safe(requested.kind) {
-            writer
-                .append(response::encode_started(fence.epoch(), &request), request)
-                .await?;
+            // A call to a service names its kind and deadline on the start,
+            // once every node that is up reads it, so a later holder knows
+            // which service a lost one went to.
+            let start = match &connection {
+                Some((_, _, deadline)) if writer.service_starts => {
+                    response::encode_started_at_service(
+                        fence.epoch(),
+                        &request,
+                        requested.kind,
+                        *deadline,
+                        requested.key,
+                    )
+                }
+                _ => response::encode_started(fence.epoch(), &request),
+            };
+            writer.append(start, request).await?;
             faults::after_effect_started();
         }
         let began = Instant::now();
-        let outcome = perform(&requested, serving.token, serving.targets, &request);
+        let outcome = match connection {
+            Some((services, stream, deadline)) => {
+                services
+                    .perform(stream, &requested, serving.token, &request, deadline)
+                    .await
+            }
+            None => perform(&requested, serving.token, serving.targets, &request),
+        };
         faults::after_effect_performed();
         let response = Response { request, outcome };
         writer
@@ -337,14 +387,95 @@ pub fn perform(
 /// stale holder that wakes after this has its requests refused there. A
 /// target already past the epoch has seen a later holder, so this one is
 /// [`Superseded`].
-fn fence_targets(serving: &Serving<'_>) -> Result<()> {
-    match serving
+async fn fence_targets(serving: &Serving<'_>, at_claim: &FenceAt) -> Result<()> {
+    let fenced = serving
         .targets
         .fence(serving.token)
-        .context("fencing the workload's targets")?
+        .context("fencing the workload's targets")?;
+    if let Err(Fenced { at }) = fenced {
+        return Err(Superseded(at).into());
+    }
+    if let Some(services) = serving.services {
+        for socket in at_claim.sockets(services) {
+            if let Err(Fenced { at }) = services
+                .fence_one(&socket, serving.token)
+                .await
+                .context("fencing the node's executor services")?
+            {
+                return Err(Superseded(at).into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The services a claim fences before it answers its lost requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum FenceAt {
+    /// Those of these kinds: the kinds the lost requests' starts name.
+    Kinds(BTreeSet<String>),
+    /// Every one: a lost request's start does not say its kind.
+    #[default]
+    All,
+}
+
+impl FenceAt {
+    fn sockets(&self, services: &services::Services) -> HashSet<PathBuf> {
+        match self {
+            FenceAt::All => services.sockets().into_iter().cloned().collect(),
+            FenceAt::Kinds(kinds) => kinds
+                .iter()
+                .filter_map(|kind| services.socket_of(kind))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+/// Raises the service that performs `kind` to this holder's epoch, unless
+/// it was fenced under this claim already. One that cannot be reached is an
+/// error: the executor starts again, and performs nothing of that kind.
+async fn fence_service(
+    serving: &Serving<'_>,
+    services: &services::Services,
+    kind: &str,
+    fenced: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let Some(socket) = services.socket_of(kind) else {
+        return Ok(());
+    };
+    if fenced.contains(socket) {
+        return Ok(());
+    }
+    match services
+        .fence_one(socket, serving.token)
+        .await
+        .with_context(|| format!("fencing the service for {kind}"))?
     {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            fenced.insert(socket.clone());
+            Ok(())
+        }
         Err(Fenced { at }) => Err(Superseded(at).into()),
+    }
+}
+
+/// Whether every node that is up reads a start naming its service
+/// ([`response::STARTED_AT_SERVICE_READS`]). False when the nodes cannot be
+/// read: a start that names nothing is read by every build.
+async fn all_read_service_starts(felix: &Felix) -> bool {
+    match felix.entries(names::NODES).await {
+        Ok(entries) => felixd_core::node::behind(
+            entries
+                .iter()
+                .map(|(id, value)| (id.as_str(), value.as_ref())),
+            response::STARTED_AT_SERVICE_READS,
+        )
+        .is_empty(),
+        Err(error) => {
+            tracing::debug!(error = %format!("{error:#}"), "could not read nodes; starts name no service");
+            false
+        }
     }
 }
 
@@ -358,9 +489,16 @@ struct Writer<'a> {
     answered: HashSet<EffectId>,
     /// The requests a start on the stream names, in the order started.
     started: Vec<EffectId>,
+    /// The kinds the starts name, for calls to a service written as kind 3.
+    started_kinds: HashMap<EffectId, response::ServiceStart>,
     /// The requests this executor answered `unknown` on its claim and has
     /// not counted in the metrics yet, which wait for the request's kind.
-    lost: HashSet<EffectId>,
+    lost: HashMap<EffectId, Outcome>,
+    /// The services the claim fenced before it answered its lost requests.
+    fenced: FenceAt,
+    /// Whether every node that is up reads a start that names its service,
+    /// so this executor may write one.
+    service_starts: bool,
     workload: Option<&'a WorkloadMetrics>,
 }
 
@@ -388,7 +526,10 @@ impl<'a> Writer<'a> {
                 tail: 0,
                 answered: HashSet::new(),
                 started: Vec::new(),
-                lost: HashSet::new(),
+                started_kinds: HashMap::new(),
+                lost: HashMap::new(),
+                fenced: FenceAt::All,
+                service_starts: false,
                 workload,
             };
             // The holder deletes the head only below records about requests
@@ -396,16 +537,20 @@ impl<'a> Writer<'a> {
             let head = felix.oldest_held(stream).await?;
             let last = writer.read(head, tail).await?;
             if last.is_some_and(|epoch| epoch == fence.epoch()) {
-                fence_targets(serving)?;
-                writer.lost().await?;
+                writer.fenced = writer.to_fence();
+                fence_targets(serving, &writer.fenced).await?;
+                writer.service_starts = all_read_service_starts(felix).await;
+                writer.lost(serving).await?;
                 return Ok(writer);
             }
             let claim = response::encode_claim(fence.epoch(), fence.node());
             match felix.publish_if(stream, vec![claim], tail).await? {
                 ConditionalWrite::Written { offset } if offset == tail => {
                     writer.tail = tail + 1;
-                    fence_targets(serving)?;
-                    writer.lost().await?;
+                    writer.fenced = writer.to_fence();
+                    fence_targets(serving, &writer.fenced).await?;
+                    writer.service_starts = all_read_service_starts(felix).await;
+                    writer.lost(serving).await?;
                     return Ok(writer);
                 }
                 ConditionalWrite::Written { offset } => {
@@ -417,11 +562,30 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Answers `unknown` each request started and not answered: the
-    /// executor that started it was lost, and may have acted. That includes
-    /// one this holder's executor started before an error made it start
-    /// again.
-    async fn lost(&mut self) -> Result<()> {
+    /// The services to fence before the lost requests, those started and not
+    /// answered, are answered: their kinds' services, or every service when a
+    /// start does not name its kind.
+    fn to_fence(&self) -> FenceAt {
+        let mut kinds = BTreeSet::new();
+        for request in self.started.iter().filter(|r| !self.answered.contains(r)) {
+            match self.started_kinds.get(request) {
+                Some(start) => {
+                    kinds.insert(start.kind.clone());
+                }
+                None => return FenceAt::All,
+            }
+        }
+        FenceAt::Kinds(kinds)
+    }
+
+    /// Answers each request started and not answered: the executor that
+    /// started it was lost, and may have acted. That includes one this
+    /// holder's executor started before an error made it start again. A call
+    /// to a service whose start names it is settled with that service once
+    /// its deadline has passed: `timeout` when the service never started it,
+    /// what came of it when it did, and `unknown` when it cannot tell. Any
+    /// other is `unknown`, as is one whose service cannot be reached.
+    async fn lost(&mut self, serving: &Serving<'_>) -> Result<()> {
         let mut seen = HashSet::new();
         let lost: Vec<EffectId> = self
             .started
@@ -430,18 +594,47 @@ impl<'a> Writer<'a> {
             .copied()
             .collect();
         for request in lost {
+            let outcome = match (self.started_kinds.get(&request), serving.services) {
+                (Some(start), Some(services)) if services.serves(&start.kind) => {
+                    match services
+                        .settle(
+                            &start.kind,
+                            serving.token,
+                            &request,
+                            start.key.as_deref(),
+                            start.deadline,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        // `unknown` is true of any lost call, so a service
+                        // that cannot settle it holds nothing up.
+                        Err(e) => {
+                            tracing::warn!(
+                                stream = self.stream,
+                                request = ?request,
+                                kind = start.kind,
+                                "could not settle a lost call with its service: {e}"
+                            );
+                            Outcome::Unknown
+                        }
+                    }
+                }
+                _ => Outcome::Unknown,
+            };
             tracing::warn!(
                 stream = self.stream,
                 request = ?request,
-                "an effect's executor was lost after it started it, answering unknown"
+                outcome = ?outcome,
+                "an effect's executor was lost after it started it"
             );
             let response = Response {
                 request,
-                outcome: Outcome::Unknown,
+                outcome: outcome.clone(),
             };
             let record = response::encode(self.fence.epoch(), &response);
             self.append(record, request).await?;
-            self.lost.insert(request);
+            self.lost.insert(request, outcome);
         }
         Ok(())
     }
@@ -465,7 +658,14 @@ impl<'a> Writer<'a> {
                     response::Record::Response { response, .. } => {
                         self.answered.insert(response.request);
                     }
-                    response::Record::Started { request, .. } => self.started.push(*request),
+                    response::Record::Started {
+                        request, service, ..
+                    } => {
+                        self.started.push(*request);
+                        if let Some(service) = service {
+                            self.started_kinds.insert(*request, service.clone());
+                        }
+                    }
                     response::Record::Claim { .. } => {}
                 }
                 last = Some(decoded.epoch());
@@ -488,10 +688,10 @@ impl<'a> Writer<'a> {
     /// again if they already hold it: the write landed and its answer was
     /// lost.
     async fn append(&mut self, record: Vec<u8>, request: EffectId) -> Result<()> {
-        let started = matches!(
-            response::decode(&record),
-            Ok(response::Record::Started { .. })
-        );
+        let (started, kind) = match response::decode(&record) {
+            Ok(response::Record::Started { service, .. }) => (true, service),
+            _ => (false, None),
+        };
         loop {
             if !self.fence.held().await {
                 return Err(LostLease.into());
@@ -505,6 +705,9 @@ impl<'a> Writer<'a> {
                     self.tail += 1;
                     if started {
                         self.started.push(request);
+                        if let Some(kind) = kind {
+                            self.started_kinds.insert(request, kind);
+                        }
                     } else {
                         self.answered.insert(request);
                         self.counted();

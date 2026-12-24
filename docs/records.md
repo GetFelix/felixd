@@ -285,6 +285,24 @@ fails the workload as a contract failure. No spec binds any yet, and no executor
 build writes none ([design.md](design.md#effects)). A build from before kind 10 refuses it, as it
 does any kind it does not know.
 
+An addressed request, kind 13, is a request that names what it acts on, its key, or both (workload
+contract 0.4). After the credential it has:
+
+| Bytes | Field |
+|---|---|
+| 1 | target length, 0 for none |
+| target length | what the call acts on, such as `vm/7f3c`: 1 to 255 bytes of printable ASCII, no spaces |
+| 1 | key length, 0 for none |
+| key length | what the target deduplicates on in place of the effect id: 1 to 255 bytes of printable ASCII, no spaces |
+| rest | the body the workload returned |
+
+At least one of the two is set; a request with neither is kind 10. The call to an executor service
+carries the target, and the key as `namespace/workload/key:<key>` in place of the effect id, so a
+request the workload asks for again after `unknown` names the same key. Kind 14 is an addressed
+request that is held, as kind 12 is a held request. A build below record level 10 refuses both, so a
+spec whose module is on contract 0.4 and binds effects needs level 10: `felixd run` refuses it while
+a node that is up reads below, and a node below leaves the workload.
+
 A held request, kind 12, is a request asked for at the spec's bound on outstanding requests
 (`effects.max_outstanding`, #71). Its body is a request's, byte for byte. It is matched and compared
 like a request, and a step that asks for it again must hold it again. The executor never performs it:
@@ -458,6 +476,7 @@ effect requests. Each record is `version (1) | kind (1) | epoch (8) | body`, ver
 | 0, response | request input offset (8), request index (4), request epoch (8), outcome (1), outcome body |
 | 1, claim | node id, UTF-8, to the end of the record |
 | 2, start | request input offset (8), request index (4), request epoch (8) |
+| 3, start at a service | request input offset (8), request index (4), request epoch (8), deadline (8), kind length (1), kind, the key the request names, UTF-8, to the end of the record (empty when it names none) |
 
 The first three fields are the request's id: the header and epoch of the request record (kind 10 on
 `.out`). The outcomes are `ok` (0) with the result's bytes to the end of the record, `error` (1)
@@ -485,6 +504,13 @@ performs every request with no start, in the order they were written, so a reque
 most once. A kind safe to perform again, `felixd:time/now@0.1.0`, gets no start: one whose executor
 was lost before its response has neither, and the next executor performs it again and answers it as
 usual. A start an older build wrote for one is still answered `unknown`.
+A start for a call to an executor service (#382) is kind 3, which also names the kind and the
+latest time the service may start it, in microseconds since the Unix epoch, and the key the
+request names (kind 13 on `.out`), if any; the holder writes it only while every node that is up
+reads level 9, and kind 2 otherwise. A claim that answers lost requests fences the services their
+kind 3 starts name, and every service when one is kind 2. It then settles each such lost call with
+its service once the deadline has passed, sending the call's key: `timeout` when the service never
+started it, what came of it when it did, `unknown` when it cannot tell or cannot be reached.
 
 ## Dead letters
 
@@ -706,7 +732,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   the initial state, its outputs dropped, instead of restoring the state of the module before it
   (#380); absent otherwise. A spec admission created has `owner`, the principal whose request for
   it admission first accepted, which admission sets and a request may not (#380); absent for a
-  workload admission did not create or created before it recorded owners. A spec that needs a record level has
+  workload admission did not create or created before it recorded owners. A spec with a view has
+  `view`, the name of the outputs its holder folds into cache `views` (see below); absent when it
+  keeps none. A spec that needs a record level has
   `reads`, the level, which `felixd run` writes as the highest that any of its fields needs (see
   [Record levels](#record-levels)); absent when it needs none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
@@ -744,6 +772,18 @@ refuses a manifest of another format, of more than 64 MiB, or whose chunk count 
 length, then checks each chunk's length and hash, and the joined bytes against the key. A writer
 stores the chunks first and the manifest last. A manifest for a module of 8 MiB or less is refused, so each module has one representation.
 
+The `views` cache holds each view's entries and cursor in binary, version byte first
+(`felixd_core::views`). A workload whose spec has `view` gets, for each key of its outputs under
+that name, an entry under `<id>/<name>/<key>`: the version (1), the offset of the output record on the
+workload's output stream (8), then a flag (1): 1 followed by the payload to the end, 0 for an
+output with an empty payload, which deleted the key, or 2 for a payload too large for a cache
+value, which is read from the output record. A key that is not UTF-8, or is longer than 4 KiB, gets no entry. The cursor,
+under `<id>/<name>`, is the version (1) and the offset of the first output not yet folded (8). The
+holder folds outputs in order after they land, writes an entry only over one from an earlier
+offset, and moves the cursor only forward, each conditional on the version it read, so folding
+again, or two holders folding at once, leaves the same entries. Entries outlive the workload; an
+operator removes them.
+
 ## Record levels
 
 A build reads records up to a level, a number in the core crate raised by hand whenever a build
@@ -761,10 +801,13 @@ without one is level 0.
 | 5 | An upgrade's `provisional` in a spec |
 | 6 | An upgrade's `from_start` in a spec |
 | 7 | A spec's `owner` |
+| 8 | A spec's `view` |
+| 9 | Starts at a service (kind 3) on `wl.<id>.resp` |
+| 10 | Addressed requests (kinds 13 and 14) on output streams, from a module on workload contract 0.4 |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 7 when it has
-an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 8 when it has a
+view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its
 snapshots, level 2 when it lists node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped
 inputs. A node that is down is not counted, so

@@ -59,6 +59,8 @@ fn unanswered_requests_mark_what_follows() {
         credential: None,
         body: body.as_bytes().to_vec(),
         held: false,
+        target: None,
+        key: None,
     };
     let recorded = Decisions::from_pairs([(at(0), request("")), (at(1), out("a"))]);
     let mut tracker = Tracker::new(&recorded, 0, 0);

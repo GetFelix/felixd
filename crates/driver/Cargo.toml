@@ -8,6 +8,11 @@ repository.workspace = true
 publish.workspace = true
 readme = "README.md"
 
+[features]
+# Claim::for_tests, for a plugin's own tests. Off by default; never turn it
+# on outside dev-dependencies.
+test-util = []
+
 # Ranges, as for felixd-core: a driver in another project depends on this
 # crate and resolves it with its own lock file. felixd's Cargo.lock pins each
 # exactly; the versions here are the lowest felixd builds and tests with.
@@ -16,6 +21,8 @@ anyhow = "1.0.104"
 bytes = "1.12.1"
 felix-client = "0.8.0-preview.4"
 felixd-core = { workspace = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["sync", "time"] }
 tracing = "0.1.44"
 

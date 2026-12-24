@@ -18,6 +18,8 @@
 //! - `request:<kind>:<credential>:<body>`: returns an effect request of that
 //!   kind, naming that credential (none when it is empty). Neither is
 //!   checked here.
+//! - `addressed:<kind>:<target>:<key>:<body>`: as `request` with no
+//!   credential, naming that target and key (none when empty).
 //! - `named:<name>:<key>:<payload>`: one output with that name and key, no
 //!   key when it is empty. The name is not checked here.
 //! - `meta`: outputs the input's metadata as text: stream, incarnation,
@@ -39,7 +41,7 @@
 use std::cell::{Cell, RefCell};
 
 wit_bindgen::generate!({
-    path: "../../wit/0.3",
+    path: "../../wit/0.4",
     world: "workload",
 });
 
@@ -142,6 +144,8 @@ impl step::Guest for Faulty {
             b"request" => vec![Output::Request(EffectRequest {
                 kind: "felixd:http/fetch@0.1.0".to_string(),
                 credential: None,
+                target: None,
+                key: None,
                 body: Vec::new(),
             })],
             b"publisher" => vec![out(record
@@ -181,7 +185,24 @@ impl step::Guest for Faulty {
                         kind: format!("{namespace}:{path}"),
                         credential: (!credential.is_empty())
                             .then(|| String::from_utf8_lossy(credential).into_owned()),
+                        target: None,
+                        key: None,
                         body: body.to_vec(),
+                    })]
+                } else if let Some(rest) = payload.strip_prefix(b"addressed:") {
+                    let mut parts = rest.splitn(5, |&b| b == b':');
+                    let mut next =
+                        || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+                    let namespace = next();
+                    let path = next();
+                    let target = Some(next()).filter(|t| !t.is_empty());
+                    let key = Some(next()).filter(|k| !k.is_empty());
+                    vec![Output::Request(EffectRequest {
+                        kind: format!("{namespace}:{path}"),
+                        credential: None,
+                        target,
+                        key,
+                        body: parts.next().unwrap_or_default().to_vec(),
                     })]
                 } else if let Some(rest) = payload.strip_prefix(b"named:") {
                     let mut parts = rest.splitn(3, |&b| b == b':');

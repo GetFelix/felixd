@@ -292,6 +292,7 @@ async fn spec_for(t: &common::TestFelix, module: &[u8]) -> WorkloadSpec {
         reads: 0,
         abi: None,
         record: None,
+        view: None,
     }
 }
 

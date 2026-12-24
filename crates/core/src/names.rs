@@ -14,6 +14,28 @@ pub const MODULES: &str = "modules";
 /// Cache of drain marks, keyed by node id. No TTL: a mark stays until an
 /// operator lifts it.
 pub const DRAINS: &str = "drains";
+/// Cache of views: the latest keyed output of one name of each workload
+/// whose spec asks for it, keyed by `<id>/<name>/<key>`, and each
+/// view's cursor under `<id>/<name>` ([`crate::views`]).
+pub const VIEWS: &str = "views";
+
+/// The lease cache of drivers' resource claims, keyed by `<plugin>.<...>`
+/// (docs/driver-workloads.md, felixd-driver).
+pub const DRIVER_LEASES: &str = "driver-leases";
+/// The last epoch handed out for each resource claim: its fencing token.
+pub const DRIVER_EPOCHS: &str = "driver-epochs";
+/// The lease cache of drivers' host claims, keyed by `<host>.<plugin>`. Its
+/// lease tokens write the host's action log and events.
+pub const DRIVER_HOSTS: &str = "driver-hosts";
+/// The last epoch handed out for each host claim.
+pub const DRIVER_HOST_EPOCHS: &str = "driver-host-epochs";
+/// The cache of what drivers observe, one entry per resource under its
+/// claim key, written with the resource claim's lease token.
+pub const OBSERVED: &str = "observed";
+/// The cache of what controllers want of each resource, one entry per
+/// resource under its claim key, `<plugin>.<kind>.<id>`. A plugin's drivers
+/// read its own keys there.
+pub const DESIRED: &str = "desired";
 
 /// Streams named with this prefix live in the system namespace
 /// ([`system_namespace`]), apart from workload streams, so a grant on every

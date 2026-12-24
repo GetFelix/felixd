@@ -140,6 +140,8 @@ The agent's own flags, all optional:
 | `--admission-token-file` (`FELIXD_ADMISSION_TOKEN_FILE`) | the node's own token | Broker token of admission's credential, for a node that runs admission |
 | `--refresh-token-file` (`FELIXD_REFRESH_TOKEN_FILE`) | off | Refresh token for the node token. With it the agent [refreshes its own token](#refreshing-the-node-token) |
 | `--workers` (`FELIXD_WORKERS`) | `off` | Where Wasm runs. `on` runs it in worker processes, `felixd worker`, which the agent starts from its own binary with an empty environment and which hold no token, key or connection to Felix; each sandboxes itself as far as the platform allows ([Worker processes](#worker-processes)). Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. `required` does the same and refuses to start, and refuses any worker, unless the worker applies `no_new_privs`, seccomp and Landlock |
+| `--executor-service KIND=SOCKET` | none | An effect kind this node performs through a local executor service listening on the Unix socket. Repeat for several. The node then says it performs the kind. Run each service under its own user with only its kinds' credentials; it answers only the agent's user ([executor services](design.md#effects)) |
+| `--executor-service-limit-ms` (`FELIXD_EXECUTOR_SERVICE_LIMIT_MS`) | `30000` | How long an executor service may wait before it starts a call. Past it, the service does not start the call and the request is answered `timeout` |
 | `--worker-ns-per-fuel` (`FELIXD_WORKER_NS_PER_FUEL`) | `25` | With workers on, the bound on nanoseconds per unit of fuel a call's deadline assumes. A call that may spend F fuel (`fuel_per_call` for a step, `snapshot_fuel` for a snapshot or restore) is given 4 × F × this, and at least 5 s; a compile gets 120 s. A call that waits behind others in the same worker is given the time they may take as well. A worker that misses a deadline is killed. Raise it on a slow or overloaded machine whose workloads are released for hanging |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
@@ -186,14 +188,18 @@ machine gives, and with `required` refuses to start without all of it.
   only to seal a memory image. `clone3` fails with `ENOSYS`, so the C library falls back to
   `clone`, and every open fails with `EACCES`, as Landlock would make it.
 - The worker also asks for `SIGKILL` when the agent ends and raises its own `oom_score_adj` to
-  500, and the agent makes itself undumpable, so a worker that got past its filter could not read
-  its memory through `/proc`.
+  500. The agent, and `check` and `replay` with workers, make themselves undumpable, so a worker
+  that got past its filter could not read their memory through `/proc`.
 
 A platform that runs felixd's workers under a seccomp program of its own has to let a worker
 make these calls once, at start: `prctl` with `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS` and
 `PR_SET_NAME`; `openat` and `write` on `/proc/self/oom_score_adj` (a refusal is ignored);
 `landlock_create_ruleset`, `landlock_restrict_self`; and `seccomp` with
-`SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC`, twice.
+`SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC`, three times.
+
+`felixd check` and `felixd replay` take `--workers` too, and run each module they replay in a
+worker of its own key, with the same reports as in process. `on` says nothing when a machine
+gives only part of the sandbox; `required` refuses to run there.
 
 A call has a deadline of 4 × its fuel × `--worker-ns-per-fuel`, and at least 5 s; a compile has
 120 s. A worker that misses one, crashes or breaks the protocol is killed and replaced. Its
@@ -211,9 +217,10 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 
 | Principal | Used by | May |
 |---|---|---|
-| Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to `sys.facts`, and to a workload's streams with the lease token of a workload it holds ([Lease tokens](#lease-tokens)); write `leases`, `epochs` and `nodes` |
+| Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to `sys.facts`, and to a workload's streams with the lease token of a workload it holds ([Lease tokens](#lease-tokens)); write `leases`, `epochs`, `nodes` and `views`, the outputs of a held workload whose spec has a view |
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
+| Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log and events, or that resource's entry in `observed`. One principal per host and plugin, holding no other felixd role |
 | Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
 | Operator | `felixd init`, `drain`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache |
 
@@ -451,7 +458,11 @@ under Docker and under rootless Podman.
   `degraded: this node can't reach Felix` when it starts and `Felix answers this node again`
   when it ends.
 - **`felixd check`** replays every workload over its input and compares the result with its
-  output stream. Run it on a schedule. It exits 1 on anything it finds.
+  output stream. Run it on a schedule. It exits 1 on anything it finds. It runs each module in
+  its own process unless you pass `--workers on` (or `required`, or set `FELIXD_WORKERS`), which
+  runs it in a sandboxed worker as an agent does; `felixd replay` takes the same flag. Use it
+  where the machine running the check holds an operator token, so a module replayed there cannot
+  reach the token.
 
 ## When a workload needs you
 

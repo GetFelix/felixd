@@ -134,10 +134,23 @@ impl Shared {
     /// any more, such as the one whose answer broke the protocol. Returns
     /// whether exactly one call was in flight, so the loss is that call's.
     fn lose(&self, blamed: Option<(u64, Lost)>, others: usize, message: String) -> bool {
+        self.lose_as(Lost::Ended, blamed, others, message)
+    }
+
+    /// As [`Shared::lose`], counting the loss under `cause` for
+    /// `felixd_worker_restarts_total`.
+    fn lose_as(
+        &self,
+        cause: Lost,
+        blamed: Option<(u64, Lost)>,
+        others: usize,
+        message: String,
+    ) -> bool {
         let mut state = self.lock();
         if state.lost.is_some() {
             return false;
         }
+        crate::metrics::worker_lost(cause);
         let calls = state.waiters.len() + others;
         let alone = calls == 1;
         tracing::warn!(%message, calls, kinds = ?state.in_flight, "a worker process was lost");
@@ -232,7 +245,7 @@ impl Worker {
             .context("waiting for the worker's ready")?;
         let sandbox =
             worker::check_ready(&ready, &felixd_runtime::abi(), &crate::worker::build_id())?;
-        tracing::info!(?sandbox, threads, "a worker process is ready");
+        tracing::debug!(?sandbox, threads, "a worker process is ready");
         let shared = Arc::new(Shared::default());
         {
             let mut state = shared.lock();
@@ -444,7 +457,9 @@ impl Worker {
                 let message = format!(
                     "the worker did not answer a {kind:?} within its {deadline:?} deadline"
                 );
-                let alone = self.shared.lose(Some((id, Lost::Hung)), 0, message.clone());
+                let alone =
+                    self.shared
+                        .lose_as(Lost::Hung, Some((id, Lost::Hung)), 0, message.clone());
                 Err(CallLost {
                     why: Lost::Hung,
                     message,
@@ -518,7 +533,7 @@ impl Worker {
     /// call in flight ends as [`Lost::Ended`].
     pub(crate) fn broke(&self, why: impl std::fmt::Display) -> anyhow::Error {
         let message = format!("the worker broke the protocol: {why}");
-        self.shared.lose(None, 1, message.clone());
+        self.shared.lose_as(Lost::Broke, None, 1, message.clone());
         CallLost {
             why: Lost::Broke,
             message,
@@ -561,6 +576,7 @@ async fn write_calls(
                 shared.lose(None, 0, format!("writing to the worker: {error}"));
                 return;
             }
+            crate::metrics::worker_bytes(crate::metrics::Direction::Sent, frame.len());
         }
     }
 }
@@ -611,6 +627,10 @@ async fn read_answer(
     read.read_exact(&mut body)
         .await
         .map_err(|e| ended(e, "the worker's channel ended in a frame"))?;
+    crate::metrics::worker_bytes(
+        crate::metrics::Direction::Received,
+        HEADER_BYTES + header.body,
+    );
     let answer = worker::decode_answer(&header, body).map_err(|e| broke(e.into()))?;
     worker::check_answer(call, &answer).map_err(|e| broke(e.into()))?;
     Ok(answer)
@@ -647,7 +667,8 @@ async fn read_answers(mut read: OwnedReadHalf, shared: Arc<Shared>) {
                                     waiting.next().copied().filter(|_| waiting.next().is_none())
                                 })
                         };
-                        shared.lose(
+                        shared.lose_as(
+                            Lost::Broke,
                             call.map(|call| (call, Lost::Broke)),
                             0,
                             format!("the worker broke the protocol: {error:#}"),

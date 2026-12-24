@@ -4,17 +4,19 @@
 
 ## 0.2.0-preview.3 - 2026-12-24
 
-A preview on Felix 0.8.0, with admission checking what a workload may read and taking
-ownership only from recorded decisions, and Wasm workloads in sandboxed worker processes.
-Upgrade every node first, then admission's module, as the Security entries and
-workloads/admission/README.md say.
+A preview on Felix 0.8.1, with admission checking what a workload may read and taking
+ownership only from recorded decisions, Wasm workloads in sandboxed worker processes, cache
+views of a workload's latest outputs, effects through local executor services, and the
+`felixd-driver` runtime. Upgrade every node first, then admission's module, as the Security
+entries and workloads/admission/README.md say. This build reads records up to level 10:
+upgrade every node before a spec uses `view`, or a module on contract 0.4 binds effects.
 
 ### Security
 - With `--workers on`, two workloads share a worker process only when they have the same
   owner, or are the same workload when they have none, and the same module, effect kinds,
   credential names and inputs. The worker holds no broker token, key or connection to Felix,
-  so a module that escapes Wasm finds none of the node's credentials in its process. It still
-  runs as the agent's user, with what that user can reach, until the sandbox in a later step.
+  so a module that escapes Wasm finds none of the node's credentials in its process. It runs
+  as the agent's user, inside the sandbox below.
   `felixd_workers` reports how many worker processes a node runs (#379).
 - On Linux each worker puts itself in a sandbox before it reads anything from the agent:
   `no_new_privs`, a Landlock ruleset that grants no filesystem or network right, and a
@@ -35,12 +37,13 @@ workloads/admission/README.md say.
   that workload is recorded as the same owner's, so claiming the id of a workload an operator
   wrote directly does not open its streams. Decisions list those inputs as `owned_inputs`;
   upgrade every node before admission's module.
-- A node counts a workload as admission's only when admission recorded its spec. A spec a
-  node skipped no longer counts, so ownership is taken only from recorded decisions. Upgrade
-  every node before admission's module, as for `owned_inputs`.
 
 ### Added
 - `felixd agent --claims labelled` keeps a node for one tenant: it claims only workloads whose spec lists every `--label` the node has, so a worker labelled `trust=tenant-a` runs that tenant's workloads placed with `--on trust=tenant-a` and nothing else, system workloads included. The scheduler gives it no other workload, and `felixd ps` shows `(labelled)` after its id and says when a workload has no node up that would claim it (ninelives#348).
+- `felixd check` and `felixd replay` take `--workers off|on|required` (`FELIXD_WORKERS`),
+  and with workers run each module they replay in a sandboxed worker process as an agent
+  does, so a module replayed on a machine that holds an operator token cannot reach it. The
+  reports are the same in both modes (#379).
 - With `--workers on`, a worker that crashes, stops answering or breaks the protocol is
   killed and replaced, after a wait that doubles from 100 ms to 10 s while workers keep
   failing. A call past its deadline (4 × its fuel × `--worker-ns-per-fuel`, 25 ns by
@@ -49,20 +52,34 @@ workloads/admission/README.md say.
   in a row is handled as a host trap, three hangs in a row without progress release the
   workload as degraded, and an answer that breaks the protocol stops the workload for an
   operator with the new reason `worker_protocol` (#379).
+- With workers on, `felixd_worker_restarts_total{reason}` counts workers lost and replaced,
+  by `crash`, `hang` or `protocol`, and `felixd_worker_bytes_total{direction}` the bytes of
+  frames `sent` to and `received` from workers (#379).
 - `felixd agent --workers on` runs Wasm in a worker process, `felixd worker`, started
   from the agent's own binary with an empty environment, that holds no token, key or
-  connection to Felix. The agent checks every answer it sends back. Not sandboxed yet;
-  the default stays `off` (#379).
+  connection to Felix. The agent checks every answer it sends back.
+  The default is `off` (#379).
+- `felixd agent --executor-service KIND=SOCKET` performs an effect kind through a local executor service on a Unix socket, fenced on every claim like any target and handed the tenant, an idempotency key and a deadline (`--executor-service-limit-ms`). The new `felixd-service` crate is the service side: it answers only the agent's user and never starts a call past its deadline (#382).
+- Workload contract 0.4: an effect request can name its `target`, what the call acts on, and its `key`, what the target deduplicates on, so a request asked for again after `unknown` reaches the target as the same call. They are written as request record kinds 13 and 14 at record level 10; `felixd run` refuses a 0.4 module that binds effects while a node that is up reads below it. An executor service gets both, the key in place of the effect id. felixd still runs 0.3 and 0.2 workloads. The worker protocol is version 2 (#382).
 - The node holding admission's lease copies the tenant's revocations from Felix to a new system stream, `sys.revocations`, with the grants and role assignments that reached each principal, for admission to read (#394). `felixd init` creates the stream and gives admission's role `rbac.view` over the tenant. It reads Felix's feed for the tenant, or against a Felix without it the cluster's feed, which needs `node.view:cluster:*`; with neither it logs that revocations are not followed.
 - `felixd agent --claims system` keeps a node for the control plane: it claims only admission and
   the scheduler, whatever an assignment says, and says so in its `nodes` entry and its facts. The
   scheduler gives it no other workload, and `felixd ps` shows `(system)` after its id and says when
   a user workload has no node that would claim it. The default, `--claims all`, is as before (#395).
-`felixd-driver`, a crate for driver processes such as NineLives' VM driver: claims on a resource or a host, fenced by an epoch per key, with renewal, in-doubt and lost states, and raising the counter to a floor a target reports (ninelives#264).
+- `felixd-driver` writes a driver's action log, `drv.<host>.<plugin>.actions`: a claim record when a driver opens it, intents and outcomes, and checkpoints, each appended at the tail the driver last wrote, so a driver another has taken over from is refused (ninelives#264).
+- `felixd-driver`, a crate for driver processes such as NineLives' VM driver: claims on a resource or a host, fenced by an epoch per key, with renewal, in-doubt and lost states, and raising the counter to a floor a target reports (ninelives#264).
+- `felixd-driver` follows desired state: each resource's entry in the new `desired` cache, which `felixd init --grant-driver` creates and lets a plugin's drivers read under their own keys, handed out once per version, a value from compaction read again for its version, and a delete made while the watch was behind still seen (ninelives#264).
+- `felixd init --grant-driver <plugin>` creates the driver claim caches and `observed`, and grants role `driver-<plugin>` the plugin's keys in the resource claim caches and the lease templates through which a claim's token writes the host's action log and events, or the resource's observed entry. `felixd_core::grants::driver_host_policies` gives the rules each host's driver principal needs for its own host key (ninelives#264).
+- `felixd-driver` reports observed state: a resource's entry in `observed`, written with the resource claim's lease token, and an event on `obs.<host>.<plugin>` for each change, written with the host claim's. A report never moves an entry back to an older desired version or over a later claim's (ninelives#264).
+- `felixd-driver` runs a plugin's reconcile loop for each resource: it settles the resource's open intents by probing them, reports what it sees while the claim is held, and takes one step at a time through the action log under the claim's epoch. A host's resources can come from an index entry and change while the loops run; one taken off the index runs until the plugin has stopped it. A plugin's tests can build a claim with `Claim::for_tests` under the `test-util` feature (ninelives#264).
+- `felixd run --view NAME` keeps the latest output named `NAME` of each key in cache `views`, under `<id>/<NAME>/<key>`, so a client reads one key instead of the output stream. The holder folds outputs after they land; folding again, or after a change of holder, changes nothing. Needs record level 8. Run `felixd init` again on an existing namespace to create the cache and give nodes write on it.
 
 ### Changed
-- Felix 0.8.0 in place of 0.8.0-preview.4: felix-client and felix-wire 0.8.0, and the test
-  and deploy compose files on the 0.8.0 images (#439).
+- Felix 0.8.1 in place of 0.8.0-preview.4: felix-client and felix-wire 0.8.1, and the test
+  and deploy compose files on the 0.8.1 images (#439, #445).
+- A start for a call to an executor service names its kind and deadline (record kind 3 on the response stream, record level 9), once every node that is up reads it, so a claim with lost requests fences only their services (#382).
+- The executor fences an executor service before the first request of its kinds, not on every claim, so a service that is down holds only the requests that would reach it. A claim that answers a lost request still fences every service first (#382).
+- A new holder settles a call to an executor service that the last holder started and did not answer: once the call's deadline has passed it asks the service, and answers `timeout` when the service never started it, or what came of it when it did, instead of `unknown`. A service's `Target` opts in with `settle`, keeping the keys it started for at least the limit (#382).
 - `felixd-core` declares its dependencies as version ranges, not exact pins, so another project can depend on it from git for felixd's record formats and resolve it with its own lock file; felixd's lock file still pins each one. CI builds it that way from a fresh lock file and checks that it pulls in no agent, runtime, async runtime or Felix client.
 
 ### Fixed
@@ -81,6 +98,8 @@ workloads/admission/README.md say.
   ([docs/proposals/379-credential-free-workers.md](docs/proposals/379-credential-free-workers.md)).
 - `docs/proposals/394-revoked-grants.md`: how a principal revoked in Felix stops its workloads that rely on the revoked grant, through a log of the tenant's revocations that admission reads (#394).
 - Fault tests stop a snapshot's holder between two of its writes: a crash, after which the next owner resumes from the snapshot before; a lost lease, after which the old holder writes nothing more; and a record at the tail, after which the manifest is written again for its new offsets (#403).
+- A proposal for the two snapshot tiers of #76: an archive stream that keeps every Nth snapshot whole, with its time, under its own retention, `at` and `replay` reading both streams, and runtimes kept per determinism ABI once the chunk store exists ([docs/design.md](docs/design.md#history-without-recomputation)).
+- The driver workloads proposal says what a VM driver gets from felixd: a library crate, per-resource claims fenced by an epoch, a host claim for its action log and events, and how observed state is written (NineLives #264).
 
 ## 0.2.0-preview.2 - 2026-12-21
 
