@@ -8,6 +8,7 @@ fn perform() -> Perform {
         domain: "ops/power".to_owned(),
         epoch: 7,
         key: "ops/power/12:0:7".to_owned(),
+        target: Some("bmc/rack3-u12".to_owned()),
         deadline: 1_766_000_000_000_000,
         body: b"{\"on\":true}".to_vec(),
     }
@@ -22,8 +23,15 @@ fn calls_read_back_as_written() {
             epoch: 3,
         },
         Call::Perform(perform()),
+        Call::Settle {
+            tenant: "acme".to_owned(),
+            domain: "ops/power".to_owned(),
+            key: "ops/power/12:0:7".to_owned(),
+            deadline: 9,
+        },
         Call::Perform(Perform {
             credential: None,
+            target: None,
             body: Vec::new(),
             ..perform()
         }),
@@ -45,6 +53,7 @@ fn replies_read_back_as_written() {
         },
         Reply::Fenced { at: 8 },
         Reply::NotStarted,
+        Reply::Unknown,
     ];
     for reply in replies {
         assert_eq!(Reply::decode(&reply.encode()), Ok(reply));

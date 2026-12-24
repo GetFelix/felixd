@@ -75,6 +75,8 @@ const DIVERGENCE: u8 = 9;
 const REQUEST: u8 = 10;
 const HOST_TRAP: u8 = 11;
 const HELD_REQUEST: u8 = 12;
+const ADDRESSED_REQUEST: u8 = 13;
+const HELD_ADDRESSED_REQUEST: u8 = 14;
 
 mod divergence;
 
@@ -143,6 +145,15 @@ pub struct Requested<'a> {
     /// executor performs it and it is answered `held` (#71). Written as kind
     /// 12, the same fields as kind 10.
     pub held: bool,
+    /// What the call acts on, such as `vm/7f3c…`: a stable id the target
+    /// checks belongs to the tenant before it acts. Valid by
+    /// [`validate_request_target`]. Contract 0.4.
+    pub target: Option<&'a str>,
+    /// What the target deduplicates on, which the workload derives from the
+    /// resource and its intent, so a request it reissues after `unknown`
+    /// names the same key. Without it, the effect id is the key. Valid by
+    /// [`validate_request_key`]. Contract 0.4.
+    pub key: Option<&'a str>,
 }
 
 /// An effect's id: the header and epoch of the request record that asked for
@@ -391,6 +402,31 @@ pub enum InvalidRequest {
         "a bound on outstanding requests is at least 1, and bounds a spec that binds an effect kind"
     )]
     Bound,
+    #[error("an effect request's target is 1 to 255 bytes of printable ASCII")]
+    Target,
+    #[error("an effect request's key is 1 to 255 bytes of printable ASCII")]
+    Key,
+}
+
+/// Printable ASCII, 1 to 255 bytes: what a request's target and key are, so
+/// a log or an error can show them as they are.
+fn printable(value: &str) -> bool {
+    (1..=u8::MAX as usize).contains(&value.len())
+        && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Checks an effect request's target: 1 to 255 bytes of printable ASCII, no
+/// spaces.
+pub fn validate_request_target(target: &str) -> Result<(), InvalidRequest> {
+    printable(target)
+        .then_some(())
+        .ok_or(InvalidRequest::Target)
+}
+
+/// Checks an effect request's key: 1 to 255 bytes of printable ASCII, no
+/// spaces.
+pub fn validate_request_key(key: &str) -> Result<(), InvalidRequest> {
+    printable(key).then_some(()).ok_or(InvalidRequest::Key)
 }
 
 /// Checks an effect kind: a versioned WIT interface such as
@@ -427,6 +463,12 @@ pub fn validate_request(requested: &Requested<'_>) -> Result<(), InvalidRequest>
     validate_effect_kind(requested.kind)?;
     if let Some(credential) = requested.credential {
         validate_id(credential).map_err(|_| InvalidRequest::Credential)?;
+    }
+    if let Some(target) = requested.target {
+        validate_request_target(target)?;
+    }
+    if let Some(key) = requested.key {
+        validate_request_key(key)?;
     }
     Ok(())
 }
@@ -480,12 +522,14 @@ pub fn encode_request(
     let credential = requested.credential.unwrap_or("");
     let mut out =
         Vec::with_capacity(24 + requested.kind.len() + credential.len() + requested.body.len());
+    let addressed = requested.target.is_some() || requested.key.is_some();
     out.extend([
         VERSION,
-        if requested.held {
-            HELD_REQUEST
-        } else {
-            REQUEST
+        match (addressed, requested.held) {
+            (false, false) => REQUEST,
+            (false, true) => HELD_REQUEST,
+            (true, false) => ADDRESSED_REQUEST,
+            (true, true) => HELD_ADDRESSED_REQUEST,
         },
     ]);
     out.extend(epoch.to_be_bytes());
@@ -495,6 +539,15 @@ pub fn encode_request(
     out.extend(requested.kind.as_bytes());
     out.push(credential.len() as u8);
     out.extend(credential.as_bytes());
+    if addressed {
+        // Kinds 13 and 14: the target and the key, each a length byte and
+        // the bytes, 0 for none, before the body.
+        for field in [requested.target, requested.key] {
+            let field = field.unwrap_or("");
+            out.push(field.len() as u8);
+            out.extend(field.as_bytes());
+        }
+    }
     out.extend(requested.body);
     Ok(out)
 }
@@ -592,6 +645,12 @@ pub fn encode_degraded(
 /// from before levels may be from before kind 11 and refuse it. A holder
 /// writes one only while every node that is up reads at least this.
 pub const HOST_TRAP_READS: u32 = 1;
+
+/// The record level a node needs to read a request with a target or a key,
+/// kinds 13 and 14. Only a workload on contract 0.4 asks for one, and a spec
+/// whose module is on 0.4 is refused while a node that is up reads below
+/// this.
+pub const ADDRESSED_REQUEST_READS: u32 = 10;
 
 /// Builds the record a holder at `epoch` on `node` appends when it trapped at
 /// step `step` of spec record `spec` in a way that can depend on the host.
@@ -712,7 +771,7 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
             crate::trim::decode_body(body)?;
             Ok(Record::Trim { epoch, body })
         }
-        REQUEST | HELD_REQUEST => {
+        REQUEST | HELD_REQUEST | ADDRESSED_REQUEST | HELD_ADDRESSED_REQUEST => {
             let header = OutputHeader {
                 input_offset: r.u64()?,
                 index: r.u32()?,
@@ -728,11 +787,31 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                         .map_err(|_| DecodeError::InvalidRequest)?,
                 ),
             };
+            let addressed = matches!(kind, ADDRESSED_REQUEST | HELD_ADDRESSED_REQUEST);
+            let mut optional = || -> Result<Option<&str>, DecodeError> {
+                if !addressed {
+                    return Ok(None);
+                }
+                match r.u8()? {
+                    0 => Ok(None),
+                    len => Ok(Some(
+                        std::str::from_utf8(r.bytes(len.into())?)
+                            .map_err(|_| DecodeError::InvalidRequest)?,
+                    )),
+                }
+            };
+            let target = optional()?;
+            let key = optional()?;
+            if addressed && target.is_none() && key.is_none() {
+                return Err(DecodeError::InvalidRequest);
+            }
             let requested = Requested {
                 kind: effect,
                 credential,
                 body: r.rest(),
-                held: kind == HELD_REQUEST,
+                held: matches!(kind, HELD_REQUEST | HELD_ADDRESSED_REQUEST),
+                target,
+                key,
             };
             validate_request(&requested).map_err(|_| DecodeError::InvalidRequest)?;
             Ok(Record::Request(Written { header, epoch }, requested))
@@ -811,6 +890,8 @@ fn kind_after(version: u8, r: &mut Reader<'_>) -> Result<u8, DecodeError> {
                 | REQUEST
                 | HOST_TRAP
                 | HELD_REQUEST
+                | ADDRESSED_REQUEST
+                | HELD_ADDRESSED_REQUEST
         ) && version == VERSION)
     {
         return Err(DecodeError::UnknownKind(kind));

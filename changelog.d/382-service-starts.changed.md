@@ -1,0 +1,1 @@
+A start for a call to an executor service names its kind and deadline (record kind 3 on the response stream, record level 9), once every node that is up reads it, so a claim with lost requests fences only their services (#382).

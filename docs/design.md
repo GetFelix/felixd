@@ -3233,9 +3233,13 @@ through a local service instead of in the agent, one service per kind or set of 
 own user with only those kinds' credentials. `felixd agent --executor-service KIND=SOCKET` names
 the Unix socket of each; the node then says it performs the kind. The executor reaches a service
 with `felixd_core::service` calls, one per connection, a length-prefixed frame each way. To the
-executor a service is a fenced target: on each claim it raises every service to its epoch, after
-the test target and before anything else, and a service it cannot reach stops the executor, which
-starts again and answers nothing. A perform carries the token, the tenant, the credential's name
+executor a service is a fenced target: the holder raises a service to its epoch before the first
+request of its kinds under each claim, and on a claim that answers a lost request `unknown`, the
+services its start names (kind 3, at record level 9), or every service when a start does not name
+its kind. A service it cannot reach stops the
+executor, which starts again and answers nothing, so a service that is down holds only the requests
+that would reach it, and those after them on `.out`; a workload that binds none of its kinds, or
+asks for `now` before it, is answered as usual. A perform carries the token, the tenant, the credential's name
 (never a secret: the service resolves it), an idempotency key and a deadline. The key is the
 request's effect id, `namespace/id/<input offset>:<index>:<epoch>`, the same for every holder
 that performs it. The deadline is when the call was sent plus `--executor-service-limit-ms`;
@@ -3248,10 +3252,59 @@ connections from the agent's user (`SO_PEERCRED`), refuses a call past its deadl
 target sees it, and hands the rest to the service's `Target`, which compares and raises the epoch
 in one step with the action. Each node has its own service and a new holder fences the one on its
 node, so those epochs are kept with what is acted on, or in a store every node's service shares,
-never in the service alone: else a frozen holder that wakes on another node is not refused. Not yet: the resource a request acts on is in its body, not on the
-record; the deadline is not on the start record, so a later holder cannot tell from the log when
-a started call could no longer start; credentials are resolved by each service, not a credential
+never in the service alone: else a frozen holder that wakes on another node is not refused. Built too (#382, pieces 1 to 3 below): a start for a
+call to a service names its kind and deadline, once every node that is up reads it, and a claim
+settles such a lost call with its service once the deadline has passed, answering `timeout` when
+the service never started it and what came of it when it did; and a workload on contract 0.4 names
+what a request acts on and the key its target deduplicates on. Not yet: credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).
+
+Proposed (#382, the rest, one pull request each, in this order):
+
+1. **A start that names its kind and deadline.** Built. A new record on `.resp`, kind 3, start with a
+   deadline: the request's id, the deadline (8, microseconds since the Unix epoch) and the kind, to
+   the end. The executor writes it in place of kind 2 for a kind a service performs, and only while
+   every node that is up reads the record level that adds it, as a holder writes a host trap only
+   while every node reads level 1. A claim that answers lost requests then fences only the services
+   of their kinds, and a lost request of a kind no service performs, such as the test target's,
+   fences none.
+2. **Settling a lost request instead of guessing.** Built. With the kind and deadline on the start, a new
+   holder asks that kind's service about the request once its deadline has passed: a new call,
+   `Settle`, with the tenant, the domain, the key and the deadline. Past the deadline a service never
+   starts the call, so it can say for certain that it never did, and the request is answered
+   `timeout`, which 0013 allows only on that word from the target; or it gives the outcome it
+   recorded, written as the response; or it cannot tell, and the request is answered `unknown` as
+   now. The service says that it never did only once its own clock is past the deadline, and its target
+   refuses the key from then on for any call due by that deadline, so a perform still on its way, or a
+   clock set back, starts nothing after the answer. A later request that names the same key (piece 3)
+   is due later, and is a call that may start: `timeout` said that nothing happened. A target keeps the keys it started, with their outcomes, for at least the limit;
+   it deduplicates on them already. The holder that was lost may have run on another node and called
+   that node's service, so the keys are kept where the epochs are: with what is acted on, or in a
+   store every node's service shares. A `Target` that keeps them in its own memory, or restarted
+   without them, cannot tell, and one that does not keep them at all settles nothing. A service that
+   cannot be reached, or does not answer, leaves the request `unknown` too, which is true of any lost
+   call; the claim has just fenced that service, so this is rare, and holding the claim for it would
+   hold every request of the workload.
+3. **The resource and the workload's key on the request.** Built. Workload contract 0.4 adds two optional
+   fields to `effect-request`: `target`, the stable id of what the call acts on (`vm/7f3c…`,
+   `bmc/rack3-u12`), and `key`, the bytes the target deduplicates on, which a workload derives from
+   the resource and its intent so a request reissued after `unknown` names the same key. Request
+   records carry them as new kinds, 13 and 14 (held), with the target and key before the body, at
+   record level 10, which a spec whose module is on contract 0.4 and binds effects needs: `felixd
+   run` refuses it while a node that is up reads below, and a node below leaves it. Both are 1 to
+   255 bytes of printable ASCII, so a log shows them as they are. The service call carries both,
+   the key as `namespace/workload/key:<key>`, scoped to the workload; with no key, the key is the
+   effect id, as now, which starts with a digit and never reads as a named one. A start at a service
+   carries the key too, so a later holder settles the call with it. A target answers a key it has
+   finished with the outcome it had, so a key names one attempt at one intent: a request that is
+   answered `unknown` or `timeout` is asked for again with its key, and one answered `error` is tried
+   again with a new one. A target checks that `target`
+   belongs to the tenant before it acts. A spec admitted through admission is not checked for the
+   level yet, as admission does not compile the module.
+4. **Signed replies.** A service signs the request's key and its outcome with its machine's
+   identity, and the executor writes the signature beside the outcome, so a holder that was broken
+   into cannot record an outcome the service did not give. It waits for machine keys to be issued
+   (NineLives #16) and is not built until then.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P

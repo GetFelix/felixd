@@ -39,6 +39,12 @@ pub struct Request {
     /// Asked for at the spec's bound on outstanding requests, so it is
     /// written held: never performed, and answered `held`.
     pub held: bool,
+    /// What the call acts on, valid by
+    /// [`crate::output::validate_request_target`]. Contract 0.4.
+    pub target: Option<String>,
+    /// What the target deduplicates on in place of the effect id, valid by
+    /// [`crate::output::validate_request_key`]. Contract 0.4.
+    pub key: Option<String>,
 }
 
 /// One of a step's outputs: a record, or a request for an effect.
@@ -128,19 +134,19 @@ pub enum LoadError {
     Imports(Vec<String>),
     /// The component is a workload of the 0.1 contract, which this build
     /// does not run. It needs a rebuild, not a retry.
-    #[error("the component is built against felixd:workload@0.1.0, rebuild it against 0.3")]
+    #[error("the component is built against felixd:workload@0.1.0, rebuild it against 0.4")]
     Contract01,
     /// A workload of a contract version newer than this build knows. Another
     /// node may run it, so it needs a newer felixd, not a rebuild.
     #[error(
         "the component is built against a workload contract this build does not know ({}); \
-         upgrade felixd, which runs 0.3 and 0.2",
+         upgrade felixd, which runs 0.4, 0.3 and 0.2",
         .0.join(", ")
     )]
     UnknownContract(Vec<String>),
     #[error(
-        "the component does not export the step and state interfaces of felixd:workload@0.3.0 \
-         or 0.2.0; it exports {}",
+        "the component does not export the step and state interfaces of felixd:workload@0.4.0, \
+         0.3.0 or 0.2.0; it exports {}",
         found(.0)
     )]
     NotAWorkload(Vec<String>),

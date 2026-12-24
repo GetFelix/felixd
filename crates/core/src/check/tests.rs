@@ -373,6 +373,8 @@ fn request(credential: Option<&str>) -> Produced {
         credential: credential.map(str::to_owned),
         body: b"GET /".to_vec(),
         held: false,
+        target: None,
+        key: None,
     }
 }
 

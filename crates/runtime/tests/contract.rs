@@ -117,6 +117,8 @@ fn a_bound_effect_request_is_an_output() {
             credential: Some("gh-token".to_owned()),
             body: b"GET /".to_vec(),
             held: false,
+            target: None,
+            key: None,
         })])
     );
     let stepped = wl.step(input(1, b"request")).unwrap();
@@ -126,9 +128,34 @@ fn a_bound_effect_request_is_an_output() {
     );
 }
 
+/// Contract 0.4: a request names what it acts on and the key its target
+/// deduplicates on.
+#[test]
+fn a_request_names_its_target_and_key() {
+    let mut wl = load(Limits::default());
+    wl.set_effects(bound(&["felixd:http/fetch@0.1.0"], &[]));
+    let stepped = wl
+        .step(input(
+            0,
+            b"addressed:felixd:http/fetch@0.1.0:vm/7f3c:vm-7f3c-start-12:GET /",
+        ))
+        .unwrap();
+    assert_eq!(
+        stepped,
+        Stepped::Outputs(vec![Emit::Request(Request {
+            kind: "felixd:http/fetch@0.1.0".to_owned(),
+            credential: None,
+            body: b"GET /".to_vec(),
+            held: false,
+            target: Some("vm/7f3c".to_owned()),
+            key: Some("vm-7f3c-start-12".to_owned()),
+        })])
+    );
+}
+
 #[test]
 fn a_request_outside_what_the_spec_binds_breaks_the_contract() {
-    let cases: [(&[u8], &str); 4] = [
+    let cases: [(&[u8], &str); 6] = [
         (
             b"request:felixd:http/fetch@0.1.0:other:",
             "names the credential other, which the spec does not bind",
@@ -144,6 +171,14 @@ fn a_request_outside_what_the_spec_binds_breaks_the_contract() {
         (
             b"request:felixd:http/fetch@0.1.0:Not-Valid:",
             "a credential name is 1 to 64 characters",
+        ),
+        (
+            b"addressed:felixd:http/fetch@0.1.0:vm 7f3c::",
+            "an effect request's target is 1 to 255 bytes",
+        ),
+        (
+            b"addressed:felixd:http/fetch@0.1.0::caf\xc3\xa9:",
+            "an effect request's key is 1 to 255 bytes",
         ),
     ];
     for (step, want) in cases {
