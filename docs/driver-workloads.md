@@ -209,8 +209,9 @@ proves it still owns the resource but not that the desired entry is current.
 Proving that needs an intent write that applies only while the desired entry is
 still at the version the driver read, which is the guarded write in
 GetFelix/felix#3611 if it can name any key. Until then, destructive steps
-are open: the likely rule is to wait for a second read of the same version
-after a short delay, which narrows the window and does not close it. The
+are open, but for one rule: a delete that was read, and not delivered as a
+change, is acted on only after a second read a few seconds later finds the
+entry still gone, which narrows the window and does not close it. The
 version floor also fails if the cache is recreated (felixd#133).
 
 ## Reporting observed state
@@ -221,8 +222,11 @@ A driver writes two things:
   desired version it last acted on (like Kubernetes' `observedGeneration`),
   the token it holds and the host. No host clock goes in it; when something
   was seen is the log's order. Controllers read this as the current picture.
-- An event on `obs.<host>` for each change, so controllers that need a
-  recorded, replayable view fold the stream instead of reading the cache.
+- An event on `obs.<host>.<plugin>` for each change, so controllers that need
+  a recorded, replayable view fold the stream instead of reading the cache.
+  Events of two hosts have no order between them, and a driver that has just
+  lost a resource can still publish one. A controller keeps, per resource, the
+  event with the highest epoch, and the latest of those.
   This is the same choice the scheduler makes with `sys.facts`
   ([The scheduler's facts](design.md#the-schedulers-facts)).
 

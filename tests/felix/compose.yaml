@@ -82,12 +82,17 @@ services:
               {"subject":"role:node","object":"cache:dev/restricted/*","action":"cache.write"},
               {"subject":"p:felixd-node","object":"stream:dev/none/none","action":"stream.subscribe"},
               {"subject":"p:felixd-admission","object":"stream:dev/none/none","action":"stream.subscribe"},
-              {"subject":"p:felixd-submitter","object":"stream:dev/none/none","action":"stream.subscribe"}],
+              {"subject":"p:felixd-submitter","object":"stream:dev/none/none","action":"stream.subscribe"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-hosts/h1.vm-qemu","action":"cache.read"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-hosts/h1.vm-qemu","action":"cache.write"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-host-epochs/h1.vm-qemu","action":"cache.read"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-host-epochs/h1.vm-qemu","action":"cache.write"}],
             "groupings":[{"user":"p:broker","role":"role:broker"},{"user":"p:dev","role":"role:dev"},
               {"user":"p:node","role":"role:node"},
               {"user":"p:felixd-node","role":"role:felixd.granted.node"},
               {"user":"p:felixd-admission","role":"role:felixd.granted.admission"},
-              {"user":"p:felixd-submitter","role":"role:felixd.granted.submitter"}]}' \
+              {"user":"p:felixd-submitter","role":"role:felixd.granted.submitter"},
+              {"user":"p:felixd-driver","role":"role:felixd.granted.driver-vm-qemu"}]}' \
             "X-Felix-Bootstrap-Token: $$BT"
           [ -n "$$status" ] && break
           sleep 1
@@ -134,6 +139,11 @@ services:
           mint "{\"principal\":\"p:felixd-$$role\",\"audience\":\"felix-controlplane\"}"
           field refresh_token > "$$OUT/felixd-$$role-cp-refresh.jwt"
         done
+        # The vm-qemu driver on host h1 in namespace `granted`: its host key
+        # above, and its plugin's role, whose rules `felixd init
+        # --grant-driver vm-qemu` writes.
+        mint '{"principal":"p:felixd-driver","audience":"felix-broker","requested":["stream.publish","stream.subscribe","cache.read","cache.write"]}'
+        field refresh_token > "$$OUT/felixd-driver-refresh.jwt"
         # A node token's refresh chain with client.jwt's grants, which
         # tests/refresh.rs hands to an agent with no token file yet.
         mint '{"principal":"p:dev","audience":"felix-broker","requested":["stream.publish","stream.subscribe","stream.manage","cache.read","cache.write"]}'

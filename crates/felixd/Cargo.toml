@@ -26,6 +26,7 @@ felixd-agent = { workspace = true, features = ["faults"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 felixd-testkit = { workspace = true }
+felixd-driver = { path = "../driver" }
 ureq = { workspace = true }
 time = { workspace = true, features = ["formatting"] }
 
