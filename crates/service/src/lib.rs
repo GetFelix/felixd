@@ -43,9 +43,20 @@ pub trait Target: Send + Sync + 'static {
     /// once its deadline has passed by a holder that lost track of it. The
     /// target keeps the keys it started, with their outcomes, for at least
     /// the agent's limit; it deduplicates on them already.
+    ///
     /// [`Settled::NeverStarted`] lets the holder answer the request
-    /// `timeout`, so say it only for a key never started. By default a target
-    /// cannot tell.
+    /// `timeout`, which says that nothing happened, so it takes two things:
+    ///
+    /// - No node's service started the key. The holder that was lost may have
+    ///   run on another node and called the service there. Say it only if the
+    ///   keys are kept where the epochs are, with what is acted on or in a
+    ///   store every node's service shares, never from this process's own
+    ///   memory.
+    /// - The target refuses the key from then on, with
+    ///   [`Reply::NotStarted`], in one step with saying so: a perform that
+    ///   passed its deadline check may still be waiting for a thread.
+    ///
+    /// By default a target cannot tell.
     fn settle(&self, tenant: &str, domain: &str, key: &str) -> io::Result<Settled> {
         let _ = (tenant, domain, key);
         Ok(Settled::Unknown)
@@ -55,7 +66,8 @@ pub trait Target: Send + Sync + 'static {
 /// What a target knows of a call it was asked to settle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
-    /// It never started the call. Past the deadline it never will.
+    /// No node's service started the call, and none will: see
+    /// [`Target::settle`].
     NeverStarted,
     /// It started the call, and this is what came of it: [`Reply::Ok`] or
     /// [`Reply::Error`].

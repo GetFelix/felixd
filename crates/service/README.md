@@ -16,8 +16,11 @@ outcomes, for at least the agent's limit (`--executor-service-limit-ms`)
 answers `Settled::NeverStarted` for a key it never started, and the request
 is answered `timeout`, or `Settled::Finished` with what came of it. By
 default `Target::settle` cannot tell, and the request is answered `unknown`.
+The lost holder may have called another node's service, so a target says
+`NeverStarted` only from keys that every node's service shares, and refuses
+the key from then on.
 
-Keep those epochs with what is acted on, not in the service. Every node runs
+Keep the epochs with what is acted on, not in the service. Every node runs
 its own service, and a new holder fences the one on its own node, so a
 holder that was frozen elsewhere is refused only if both services share the
 epochs.

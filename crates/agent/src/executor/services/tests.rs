@@ -226,3 +226,16 @@ fn only_a_valid_kind_this_build_does_not_perform_goes_to_a_service() {
     assert!(Services::parse("test:svc/act@0.1.0").is_err());
     assert!(Services::parse("=/run/s.sock").is_err());
 }
+
+#[tokio::test]
+async fn a_deadline_further_off_than_the_limit_is_not_waited_for() {
+    let services = services(Path::new("/nowhere"), Duration::from_secs(1));
+    let far = services.deadline(now_micros()) + 3_600_000_000;
+    let settled = tokio::time::timeout(
+        Duration::from_millis(500),
+        services.settle(KIND, &token(2), &id(), far),
+    )
+    .await
+    .expect("answered at once");
+    assert!(settled.unwrap_err().to_string().contains("the limit"));
+}
