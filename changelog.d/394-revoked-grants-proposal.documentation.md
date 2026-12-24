@@ -1,1 +1,0 @@
-- `docs/proposals/394-revoked-grants.md`: how a principal revoked in Felix stops its workloads that rely on the revoked grant, through a log of the tenant's revocations that admission reads (#394).
