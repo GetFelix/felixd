@@ -17,7 +17,10 @@ use crate::settings::Settings;
 pub struct Rendered {
     /// The last input the state includes.
     pub input: u64,
-    /// The snapshot's offset on the workload's snapshot stream.
+    /// The stream the snapshot is on: the workload's snapshot stream, or its
+    /// archive (#76).
+    pub stream: String,
+    /// The snapshot's offset on `stream`.
     pub snapshot: u64,
     /// What `inspect` returned.
     pub text: String,
@@ -80,6 +83,7 @@ impl Finder {
             {
                 Found::Rendered(Rendered {
                     input,
+                    stream: String::new(),
                     snapshot: offset,
                     text,
                 })
@@ -115,7 +119,9 @@ async fn last_input(felix: &Felix, id: &str, to: Target) -> Result<u64> {
 }
 
 /// The state of workload `id` as of its latest snapshot of the input `to`
-/// names or below, or its latest snapshot, as rendered beside it.
+/// names or below, or its latest snapshot, as rendered beside it. The
+/// snapshot is the newer of the latest on the snapshot stream and the latest
+/// on the archive, which outlives the snapshot stream's retention (#76).
 pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Result<Rendered> {
     names::validate_id(id)?;
     let felix = Felix::connect(settings).await?;
@@ -123,25 +129,63 @@ pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Res
         Some(to) => Some(last_input(&felix, id, to).await?),
         None => None,
     };
-    let stream = names::snapshot_stream(id);
+    let snapshots = names::snapshot_stream(id);
+    let archive = names::archive_stream(id);
+    let on_snap = search(&felix, &snapshots, at).await?;
+    let on_archive = search(&felix, &archive, at).await?;
+    let input = |found: &Option<Found>| match found {
+        Some(Found::Rendered(r)) => Some(r.input),
+        Some(Found::Unrendered { input, .. }) => Some(*input),
+        None => None,
+    };
+    // The snapshot stream when both hold the same input: it is the one
+    // resume reads.
+    let (stream, found) = if input(&on_archive) > input(&on_snap) {
+        (archive, on_archive)
+    } else {
+        (snapshots.clone(), on_snap)
+    };
+    match (found, at, to) {
+        (Some(Found::Rendered(rendered)), ..) => Ok(Rendered { stream, ..rendered }),
+        (Some(Found::Unrendered { input, snapshot }), ..) => bail!(
+            "the snapshot of input {input}, at {stream}:{snapshot}, has no rendering: its spec \
+             did not render snapshots then (felixd run --render), or the rendering could not be \
+             had or was too long"
+        ),
+        // A cluster's first offsets are markers, so the input before the
+        // first one may be none of the workload's.
+        (None, Some(_), Some(Target::Time(_))) => {
+            bail!(
+                "{snapshots} holds no snapshot of an input appended before that time, nor does its archive"
+            )
+        }
+        (None, Some(at), _) => {
+            bail!("{snapshots} holds no snapshot of input {at} or below, nor does its archive")
+        }
+        (None, None, _) => bail!("{snapshots} holds no snapshot, nor does its archive"),
+    }
+}
+
+/// The latest snapshot of input `at` or below on `stream`, or its latest
+/// when `at` is `None`. `None` when it holds none, or does not exist, as an
+/// archive does not for a workload that never archived.
+async fn search(felix: &Felix, stream: &str, at: Option<u64>) -> Result<Option<Found>> {
+    let mut end = match felix.tail(stream).await {
+        Ok(tail) => tail,
+        Err(error) if crate::felix::not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut finder = Finder::new(at);
-    let mut end = felix.tail(&stream).await?;
     let mut window = 16;
     while end > 0 {
         let from = end.saturating_sub(window);
-        let (records, ended) = felix.read_back(&stream, from, end).await?;
+        let (records, ended) = felix.read_back(stream, from, end).await?;
         for record in records.iter().rev() {
             let found = finder
                 .see(record.offset, &record.payload)
                 .map_err(|e| anyhow::anyhow!("{stream}: {e:#}"))?;
-            match found {
-                None => {}
-                Some(Found::Rendered(rendered)) => return Ok(rendered),
-                Some(Found::Unrendered { input, snapshot }) => bail!(
-                    "the snapshot of input {input}, at {stream}:{snapshot}, has no rendering: \
-                     its spec did not render snapshots then (felixd run --render), or the \
-                     rendering could not be had or was too long"
-                ),
+            if found.is_some() {
+                return Ok(found);
             }
         }
         if ended {
@@ -150,15 +194,7 @@ pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Res
         end = from;
         window = window.saturating_mul(8);
     }
-    match (at, to) {
-        // A cluster's first offsets are markers, so the input before the
-        // first one may be none of the workload's.
-        (Some(_), Some(Target::Time(_))) => {
-            bail!("{stream} holds no snapshot of an input appended before that time")
-        }
-        (Some(at), _) => bail!("{stream} holds no snapshot of input {at} or below"),
-        (None, _) => bail!("{stream} holds no snapshot"),
-    }
+    Ok(None)
 }
 
 #[cfg(test)]

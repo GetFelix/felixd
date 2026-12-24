@@ -906,9 +906,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, to).await?;
             eprintln!(
                 "workload {id}: the state after input {}, from the snapshot at {}:{}",
-                rendered.input,
-                names::snapshot_stream(&id),
-                rendered.snapshot
+                rendered.input, rendered.stream, rendered.snapshot
             );
             println!("{}", rendered.text);
             Ok(())

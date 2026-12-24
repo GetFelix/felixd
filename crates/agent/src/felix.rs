@@ -880,7 +880,7 @@ where
     }
 }
 
-fn not_found(error: &anyhow::Error) -> bool {
+pub(crate) fn not_found(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<BrokerError>()
         .is_some_and(|broker| broker.code == ErrorCode::NotFound)

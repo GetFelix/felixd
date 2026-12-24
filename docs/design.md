@@ -3772,7 +3772,7 @@ Proposed (#76, the two tiers), one pull request each:
    init` again, and until then each copy fails with a warning. A holder's first snapshot after a
    claim is archived when the archive is empty or its newest snapshot is N snapshot intervals
    behind, so a holder that takes over neither archives on every claim nor waits a whole round.
-2. **`at` and `replay` read both.** `felixd at --to` takes the latest snapshot at or below the
+2. **`at` and `replay` read both.** Built for `at`; `replay` is not yet. `felixd at --to` takes the latest snapshot at or below the
    input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
    has been trimmed past it. `replay --from` may start from an archived snapshot when the inputs
    after it are still held; when they are not, it says which input it would need. Inputs are not

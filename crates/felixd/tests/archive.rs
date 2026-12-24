@@ -6,9 +6,10 @@
 mod common;
 
 use std::collections::HashMap;
+use std::process::Stdio;
 use std::time::Duration;
 
-use common::{ID, INPUT, eventually, test_felix};
+use common::{ID, INPUT, TestFelix, eventually, test_felix};
 use felixd_core::names;
 use felixd_core::snapshot::{self, Manifest};
 
@@ -92,4 +93,82 @@ async fn every_second_snapshot_is_archived_whole_and_the_archive_keeps_its_own_c
             assert!(chunks.contains(&chunk.offset) && chunk.offset < *offset);
         }
     }
+}
+
+fn at(t: &TestFelix, args: &[&str]) -> (bool, String, String) {
+    let out = t
+        .felixd(&["at", ID])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+    )
+}
+
+/// `felixd at` reads a past state from the archive once `.snap` no longer
+/// holds a snapshot of it, and from `.snap` while that is newer.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_reads_a_past_state_from_the_archive_after_the_snapshot_stream_drops_it() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1",
+            "--render",
+            "--keep-snapshots",
+            "1",
+            "--archive-every",
+            "3",
+        ],
+    )
+    .await;
+    let _agent = t.start_agent();
+    t.publish_all(
+        INPUT,
+        inputs(&["chunks:2", "touch:0", "touch:1", "touch:0"]),
+    )
+    .await;
+    let offsets: Vec<u64> = t.read_all(INPUT).await.iter().map(|(o, _)| *o).collect();
+    let snapshots = names::snapshot_stream(ID);
+    // The first and the fourth snapshot are archived. Once `.snap` trims, it
+    // holds none of the first two inputs: the newest snapshot keeps the
+    // chunks it shares with the third.
+    eventually("a trimmed snapshot stream", SOON, || async {
+        let (kept, _) = manifests(&t, &snapshots).await;
+        let (archived, _) = manifests(&t, &names::archive_stream(ID)).await;
+        (archived.len() == 2
+            && !kept.is_empty()
+            && kept
+                .iter()
+                .all(|(_, m)| m.taken.header.input_offset > offsets[1]))
+        .then_some(())
+    })
+    .await;
+    let (ok, past, said) = at(&t, &["--to", &offsets[1].to_string()]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!(
+            "after input {}, from the snapshot at {}:",
+            offsets[0],
+            names::archive_stream(ID)
+        )),
+        "{said}"
+    );
+    let (ok, latest, said) = at(&t, &[]);
+    assert!(ok, "{said}");
+    // The fourth is on both: `.snap` is read.
+    assert!(
+        said.contains(&format!(
+            "after input {}, from the snapshot at {snapshots}:",
+            offsets[3]
+        )),
+        "{said}"
+    );
+    assert_ne!(past, latest);
 }

@@ -30,6 +30,7 @@ fn find(at: Option<u64>, records: &[Vec<u8>]) -> Option<Found> {
 fn rendered(input: u64, snapshot: u64, text: &str) -> Option<Found> {
     Some(Found::Rendered(Rendered {
         input,
+        stream: String::new(),
         snapshot,
         text: text.to_owned(),
     }))

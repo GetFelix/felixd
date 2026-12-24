@@ -188,7 +188,10 @@ A workload run with `--render` writes its state beside each snapshot, as its
 latest snapshot, `--to 41` the state after the latest snapshot of input 41 or
 an earlier one, and `--to 2026-10-29T14:02:00Z` that of the last input
 appended before that time. It reads the snapshot stream alone: no module, no
-runtime and no replay, so it reads state from before an upgrade as it was.
+runtime and no replay, so it reads state from before an upgrade as it was. A
+workload run with `--archive-every N` keeps every Nth snapshot on an archive
+too, and `at` reads the newer of the two, so a past state stays readable after
+`--keep-snapshots` has trimmed it from the snapshot stream.
 
 To check an upgrade before it goes live, run the new version of a module over
 the recorded inputs and compare its outputs with the recorded ones. This builds
