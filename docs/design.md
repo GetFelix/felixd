@@ -3763,24 +3763,45 @@ Proposed (#76, the two tiers), one pull request each:
    has the holder copy every Nth snapshot it writes to it whole: every chunk, not only the ones
    that changed, then the manifest and the rendering if the spec has `render`. A whole snapshot
    stands alone, so the archive is trimmed at its head like any stream and never needs a chunk an
-   earlier archived snapshot held. The copy is written after the snapshot is on `.snap`, by the
-   same holder under its lease token, and a copy that fails is left out with a warning, as a
-   rendering is: resume never reads the archive. `--keep-archive N` keeps the newest N archived
-   snapshots, through the same retention pass as `keep_snapshots`, which then trims only `.snap`.
-   Both fields need a new record level, 10, as an older node would ignore them. The archive is a
-   stream the holder writes, so its lease token covers it: a namespace from before needs `felixd
-   init` again, and until then each copy fails with a warning. A holder's first snapshot after a
-   claim is archived when the archive is empty or its newest snapshot is N snapshot intervals
-   behind, so a holder that takes over neither archives on every claim nor waits a whole round.
+   earlier archived snapshot held. `--keep-archive N` keeps the archived snapshots of the newest N
+   inputs covered.
+   - *The time goes with it.* The copy also records the append time of the input the snapshot
+     covers, as a record of its own after the manifest and rendering. `at --to` a time works from
+     the inputs' append times today and refuses a time whose inputs Felix has deleted, which is
+     every time an archive is for.
+   - *The copy is made inline.* It is written after the snapshot is on `.snap`, from the state
+     already in memory, as a rendering is, so the holder holds the whole state for as long as it
+     takes to write, and steps wait for it. `keep_snapshots` alone never does that, so archive
+     only as often as a whole state's write can be afforded.
+   - *A copy that fails is left out* with a warning, as a rendering is: resume never reads the
+     archive, and the count starts again, so the next copy is a full round later. The holder
+     writes under its lease token with `publish_if` at the tail. A copy a superseded holder still
+     lands is a true one, so readers and `keep_archive` count the inputs covered, not the
+     manifests.
+   - *The first snapshot after a claim.* A new holder does not know how far the last one counted.
+     Its first snapshot is archived when the archive is empty, or its newest snapshot is N
+     snapshot intervals of inputs behind, or, with `snapshot_every_ms`, N intervals of time old
+     by the inputs' append times. So a holder that takes over neither archives on every claim nor
+     leaves a workload that moves often without an archive.
+   - *Its own retention.* The holder trims `.arch` below the lowest offset any kept archived
+     snapshot reads, with or without `keep_snapshots`. No record on `.out` names that floor, since
+     resume reads nothing there, and `keep_snapshots` goes on trimming what it does now.
+   - *Rights and upgrades.* `.arch` is one more stream the holder writes, so the node role needs its
+     lease template: run `felixd init` again before setting the field. Without it each copy is
+     refused, with the warning. Both fields need a new record level, 10, as an older node would
+     ignore them.
 2. **`at` and `replay` read both.** Built for `at`; `replay` is not yet. `felixd at --to` takes the latest snapshot at or below the
    input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
-   has been trimmed past it. `replay --from` may start from an archived snapshot when the inputs
-   after it are still held; when they are not, it says which input it would need. Inputs are not
-   kept for the archive: it is for reading past states, and a replay of old history needs the
-   inputs `keep_inputs` holds.
+   has been trimmed past it. A time whose inputs are deleted is answered from the archived
+   snapshots' own times: the latest one before it, and `at` says which input and time the state is
+   of, since later inputs before the time asked for may be missing from it. `replay --from` may
+   start from an archived snapshot when the inputs after it are still held; when they are not, it
+   says which input it would need. Inputs are not kept for the archive: it is for reading past
+   states, and a replay of old history needs a `keep_snapshots` high enough to hold its inputs.
+   Without `render` an archived state can be read only by replaying from it.
 3. **Runtimes kept per ABI.** Waits on the content-addressed store (#77): an archived snapshot
    names its determinism ABI already, and a runtime is kept while a retained snapshot or input
-   needs it.
+   needs it. The same goes for the module that wrote it.
 
 Plan 9's dump showed each past day as a directory that `cat` could read years
 later, without the file server that wrote it. Fossil kept frequent local

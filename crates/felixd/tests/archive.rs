@@ -93,6 +93,28 @@ async fn every_second_snapshot_is_archived_whole_and_the_archive_keeps_its_own_c
             assert!(chunks.contains(&chunk.offset) && chunk.offset < *offset);
         }
     }
+    // A stamp follows each archived manifest, with when its last input was
+    // appended.
+    let appended: HashMap<u64, u64> = t
+        .felix
+        .read_range(INPUT, 0, t.felix.tail(INPUT).await.unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.offset, r.timestamp_micros))
+        .collect();
+    let records: HashMap<u64, Vec<u8>> = t.read_readable(&archive).await.into_iter().collect();
+    for (offset, archived) in &archived {
+        let input = archived.taken.header.input_offset;
+        assert_eq!(
+            snapshot::decode(&records[&(offset + 1)]).unwrap(),
+            snapshot::Record::Stamp {
+                epoch: archived.taken.epoch,
+                input_offset: input,
+                micros: appended[&input],
+            }
+        );
+    }
 }
 
 fn at(t: &TestFelix, args: &[&str]) -> (bool, String, String) {

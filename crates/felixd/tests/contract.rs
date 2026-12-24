@@ -713,6 +713,7 @@ async fn snapshot_layout(t: &TestFelix) -> String {
             snapshot::Record::Whole(..) => 'W',
             snapshot::Record::Upgrade(_) => 'U',
             snapshot::Record::Rendering { .. } => 'R',
+            snapshot::Record::Stamp { .. } => 'S',
         })
         .collect()
 }
