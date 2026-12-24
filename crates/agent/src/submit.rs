@@ -11,7 +11,7 @@ use felixd_core::spec::{
     DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SpecRecord, Upgrade,
     WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
 };
-use felixd_core::{module, names, node};
+use felixd_core::{module, names, node, output};
 use felixd_runtime::Runtime;
 
 use crate::admin::{self, StreamKind};
@@ -121,6 +121,10 @@ pub struct Named {
     /// not asked for: a run then renders nothing, and an upgrade keeps the
     /// spec's.
     pub render: Option<bool>,
+    /// The outputs whose latest per key the holder keeps in cache `views`
+    /// ([`felixd_core::views`]). `None` was not asked for: a run keeps no
+    /// view, and an upgrade keeps the spec's.
+    pub view: Option<String>,
 }
 
 /// The settings a spec gets from a submission.
@@ -138,6 +142,7 @@ pub struct Resolved {
     pub on: Labels,
     pub labels: Labels,
     pub render: bool,
+    pub view: Option<String>,
 }
 
 impl Named {
@@ -189,6 +194,10 @@ impl Named {
                 .or_else(|| kept.map(|k| k.labels.clone()))
                 .unwrap_or_default(),
             render: self.render.or(kept.map(|k| k.render)).unwrap_or_default(),
+            view: self
+                .view
+                .clone()
+                .or_else(|| kept.and_then(|k| k.view.clone())),
         }
     }
 }
@@ -241,10 +250,11 @@ async fn write_or_plan(
     {
         bail!(why);
     }
-    Runtime::new()
+    let contract = Runtime::new()
         .map_err(|e| anyhow!("{e}"))?
         .compile(&submission.module)
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(|e| anyhow!("{e}"))?
+        .contract();
     let named = &submission.named;
     if named.snapshot_every == Some(0) {
         bail!("snapshot_every must be at least 1");
@@ -263,6 +273,10 @@ async fn write_or_plan(
     }
     if let Some(effects) = &named.effects {
         effects.validate()?;
+    }
+    if let Some(view) = &named.view {
+        felixd_core::output::validate_name(view)
+            .map_err(|_| anyhow!("a view names outputs: 1 to 64 bytes of a-z, 0-9 and '-'"))?;
     }
     if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
         bail!("skip an input and upgrade the module in two runs");
@@ -354,9 +368,23 @@ async fn write_or_plan(
         labels: resolved.labels,
         render: resolved.render,
         record: None,
+        view: resolved.view,
     };
     spec.say_reads();
-    ready_for(&felix, &submission.id, &spec).await?;
+    // A step on contract 0.4 can name a request's target and key, which only
+    // a build at level 10 reads on the output stream.
+    let mut needs = spec.reads_needed();
+    if contract == "0.4.0"
+        && !spec.effects.is_empty()
+        && needs.is_none_or(|(level, _)| level < output::ADDRESSED_REQUEST_READS)
+    {
+        needs = Some((
+            output::ADDRESSED_REQUEST_READS,
+            "a module on workload contract 0.4 that binds effects",
+        ));
+    }
+    spec.reads = needs.map_or(0, |(level, _)| level);
+    ready_for(&felix, &submission.id, needs).await?;
     // A new workload has nothing to conflict with, and its streams, just
     // created, may refuse reads until their leader has committed.
     let written = match previous {
@@ -422,6 +450,7 @@ async fn ensure_streams(
         names::EPOCHS,
         names::NODES,
         names::DRAINS,
+        names::VIEWS,
     ] {
         admin::ensure_cache(settings, cache, kind).await?;
     }
@@ -440,12 +469,12 @@ async fn ensure_streams(
     Ok(())
 }
 
-/// Refuses a spec that needs a record level some node that is up does not
-/// read (#65): that node would ignore or refuse what the spec asks for, so
+/// Refuses a spec that `needs` a record level, for what it names, that some
+/// node that is up does not read (#65): that node would ignore or refuse what the spec asks for, so
 /// the spec waits until it is upgraded. A node that is down is not counted;
 /// it reads the spec when it comes back, so upgrade it before it does.
-async fn ready_for(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
-    let Some((level, field)) = spec.reads_needed() else {
+async fn ready_for(felix: &Felix, id: &str, needs: Option<(u32, &str)>) -> Result<()> {
+    let Some((level, field)) = needs else {
         return Ok(());
     };
     let entries = felix.entries(names::NODES).await?;

@@ -209,8 +209,9 @@ proves it still owns the resource but not that the desired entry is current.
 Proving that needs an intent write that applies only while the desired entry is
 still at the version the driver read, which is the guarded write in
 GetFelix/felix#3611 if it can name any key. Until then, destructive steps
-are open: the likely rule is to wait for a second read of the same version
-after a short delay, which narrows the window and does not close it. The
+are open, but for one rule: a delete that was read, and not delivered as a
+change, is acted on only after a second read a few seconds later finds the
+entry still gone, which narrows the window and does not close it. The
 version floor also fails if the cache is recreated (felixd#133).
 
 ## Reporting observed state
@@ -221,8 +222,11 @@ A driver writes two things:
   desired version it last acted on (like Kubernetes' `observedGeneration`),
   the token it holds and the host. No host clock goes in it; when something
   was seen is the log's order. Controllers read this as the current picture.
-- An event on `obs.<host>` for each change, so controllers that need a
-  recorded, replayable view fold the stream instead of reading the cache.
+- An event on `obs.<host>.<plugin>` for each change, so controllers that need
+  a recorded, replayable view fold the stream instead of reading the cache.
+  Events of two hosts have no order between them, and a driver that has just
+  lost a resource can still publish one. A controller keeps, per resource, the
+  event with the highest epoch, and the latest of those.
   This is the same choice the scheduler makes with `sys.facts`
   ([The scheduler's facts](design.md#the-schedulers-facts)).
 
@@ -251,14 +255,113 @@ would need these:
   its own. It would cut needless moves. It would not make a move safe: that is
   fencing's job ([GetFelix/felix#3610](https://github.com/GetFelix/felix/issues/3610)).
 
+## The driver runtime (proposal, for NineLives #264)
+
+NineLives' first driver runs VMs: one process per host, started by init
+under its own user with no capabilities. What it needs from felixd, and how
+felixd's design answers each part:
+
+1. **A library, not a workload kind.** A driver is a separate process that
+   links a felixd crate, `felixd-driver`, built on the Felix client and
+   `felixd-core`, with no Wasm runtime and no agent. felixd does not start or
+   supervise it. This settles the first open question below for drivers.
+2. **Per-resource claims, fenced by an epoch.** `claim(resource)` claims a
+   lease in cache `driver-leases` under the resource's key and takes the next
+   epoch for it from `driver-epochs`, as a node takes a workload's
+   ([Leases](design.md#leases-and-failure-detection)). The epoch is the
+   fencing token: kept for the whole hold, above every earlier claim's, and
+   it survives the lease cache being recreated. The claim renews at a third
+   of the TTL and reports each change to the caller as held, in doubt (no
+   renewal landed for two thirds of the TTL, whether they fail or go
+   unanswered) or lost (a refused renewal). A renewal whose answer was lost
+   moves the version too, so a refused one is read back first: a lease that
+   still names this claim's epoch is still held. `release` deletes it at the
+   version held. One lease per VM to start, as NineLives
+   prefers. The epoch alone repeats if `driver-epochs` is lost too; carrying
+   it on every intent in the action log, as a node carries its epoch on every
+   output record, is how a later claim finds the highest one used, once the
+   resource's log can be named (open: a resource moves between hosts' logs).
+3. **One host claim per plugin, for the host's streams.** A resource's lease
+   token cannot write a stream named after the host: Felix's lease
+   templates name a stream or cache key after the lease's own key. So the
+   driver also claims `<host>.<plugin>` in cache `driver-hosts`, and that
+   lease's token writes the host's two streams through templates on
+   `drv.{driver-hosts}.actions` and `obs.{driver-hosts}`. Separate caches keep
+   a resource key from ever naming a host's stream.
+4. **The action log**, `drv.<host>.<plugin>.actions`: a claim record when the
+   host claim is taken, then intents and outcomes, each appended with
+   `publish_if` at the tail the driver read, so a driver that lost the host
+   claim cannot append after the new one. A checkpoint is a record on the
+   same stream, under the same condition, so a stale driver cannot move it
+   back. It names the offset to read from on start, no later than the oldest
+   intent still without an outcome, so none is left behind it.
+5. **Desired and observed state.** Desired entries are read with their
+   versions, and followed with a cache watch. A change delivered live has its
+   version as its offset. A value the watch delivers from what the cache
+   holds, at the start or after falling too far behind, may not: compaction
+   copies it to a later offset and keeps its version. The driver takes such a
+   value as word of a change and reads the key for its version, or one entry
+   would look like two and be acted on twice. Observed entries, one per resource in cache `observed`
+   under the resource's key, are written with the resource's lease token,
+   through a template on that cache's `{driver-leases}` key, so only the
+   resource's holder writes them. Events go to `obs.<host>.<plugin>` with the
+   host claim's token.
+
+Felix gaps, unchanged from above: deleting a disk waits for a write guarded
+by another key's version (GetFelix/felix#3611), and the incarnation in an
+action key for felixd#133. Creating, starting, stopping and growing a VM need
+neither.
+
+**Names.** A lease key is expanded into a stream name or a cache key, so
+every key is a Felix identifier: letters, digits, `-`, `_` and `.`.
+
+- A plugin is named by its stream name, such as `vm-qemu` for
+  `ninelives:vm-qemu`: unique in the cluster, checked when it is installed,
+  and with no `.`, so a host key `<host>.<plugin>` splits at its last `.`
+  whatever the host is called.
+- A resource key is the plugin's to shape, and starts with `<plugin>.`, since
+  every plugin shares `driver-leases` and `driver-epochs` and ids repeat
+  across plugins and kinds. NineLives uses `<plugin>.<kind>.<id>`, such as
+  `vm-qemu.vm.vm-7f3c`. A claimer is made for one plugin and refuses a key
+  without its prefix.
+- The claimer's check stops a mistake, not a driver that was broken into. The
+  grants do: a plugin's drivers may write `driver-leases/<plugin>.*` and
+  `driver-epochs/<plugin>.*` and no other keys there, and a host's driver
+  only its own `<host>.<plugin>` in `driver-hosts` and its epochs. Within one
+  plugin a driver can still claim any host's resource once its lease lapses,
+  as it must to take one over.
+
+**When a target has seen a higher epoch.** A target refuses an epoch below
+the highest it has seen for the resource. If `driver-epochs` is lost, and
+the action log that carries the epochs cannot be read, every new claim on
+the resource is below it and is refused forever. A target also refuses a
+driver that was replaced, so a refusal alone proves nothing: the driver first
+renews, which only the current holder can. If it still holds the claim, and the
+target named the highest epoch it holds, it may raise the resource's counter to
+that floor, a conditional write that only moves it forward, and claim again
+above it. Only a principal that may write `driver-epochs` can, which is
+every driver of the plugin: raising adds nothing to what that grant already allows. What
+it guards against is a wrong or hostile floor from a target, which could use
+up the counter: a floor above 2^48 is refused, and the resource waits for an
+operator. Claims take epochs one at a
+time, so no honest counter gets near it, and a counter raised to it still
+has the rest of the range for claims.
+
+What NineLives' shape changes: keys as above; events are per host and
+plugin, `obs.<host>.<plugin>`, not per host; and a driver holds a host claim
+besides its resource claims.
+
 ## Open questions
 
 - Is a driver a felixd workload kind with its own spec, or a separate process
   felixd supervises like a native program
   ([Native programs](design.md#native-programs-and-the-bootstrap-boundary))?
+  For NineLives' drivers: neither, a process of its own that links
+  `felixd-driver` ([The driver runtime](#the-driver-runtime-proposal-for-ninelives-264)).
 - One driver per host per resource type, or one per resource? One lease per VM
   is simple to reason about but means thousands of leases on a large host.
-- Which fencing token: the lease version, the epoch, or both?
+- Which fencing token: the lease version, the epoch, or both? Proposed: the
+  epoch, per resource.
 - Where the per-resource counter lives if leases are per host.
 - Destructive steps on a possibly stale desired entry (above).
 - What evidence a scheduler needs before moving a VM off a silent host.

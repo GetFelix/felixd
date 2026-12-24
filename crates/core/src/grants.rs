@@ -78,6 +78,10 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("cache.write", cache(names::LEASES)),
             ("cache.write", cache(names::EPOCHS)),
             ("cache.write", cache(names::NODES)),
+            // A holder folds its workload's outputs into its view. Felix
+            // grants a lease token single keys and names caches whole, so
+            // this is every view's keys (crate::views).
+            ("cache.write", cache(names::VIEWS)),
             // Not `workloads`: a failure stays on the output stream, and only
             // admission writes specs (#238). See [`retired_policies`].
         ]
@@ -153,12 +157,136 @@ pub fn wide_publish_policies(tenant: &str, namespace: &str) -> Vec<Policy> {
 }
 
 /// Grants `felixd init` writes only when asked.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extras {
     /// `--grant-trim`: [`trim_policies`].
     pub trim: bool,
     /// `--grant-wide-publish`: [`wide_publish_policies`].
     pub wide_publish: bool,
+    /// `--grant-driver <plugin>`, once per plugin: [`driver_policies`].
+    pub drivers: Vec<String>,
+}
+
+/// Why a plugin name cannot name a driver role: it must be a Felix
+/// identifier with no `.`, since a host claim's key `<host>.<plugin>` splits
+/// at its last `.` and a role name holds no dot.
+pub fn validate_plugin(plugin: &str) -> Result<(), String> {
+    let ok = !plugin.is_empty()
+        && plugin.len() <= names::MAX_ID_LEN
+        && plugin.as_bytes()[0].is_ascii_alphanumeric()
+        && plugin
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "plugin {plugin:?} is not 1 to {} letters, digits, '-' and '_', starting with a letter or digit",
+            names::MAX_ID_LEN
+        ))
+    }
+}
+
+/// The role of `plugin`'s drivers in `namespace`.
+pub fn driver_subject(namespace: &str, plugin: &str) -> String {
+    format!("role:felixd.{namespace}.driver-{plugin}")
+}
+
+/// The rules of `plugin`'s drivers, which `felixd init --grant-driver
+/// <plugin>` writes for role [`driver_subject`]: read and write the plugin's
+/// keys in the resource claim caches, `<plugin>.*`, and no other plugin's;
+/// read `driver-hosts` and `observed`; and the lease templates through which
+/// a host claim's token publishes to and reads `drv.<host>.<plugin>.actions`
+/// and publishes to `obs.<host>.<plugin>`, and a resource claim's token
+/// writes its entry in `observed`. A template grants nothing by itself, and
+/// what a host's driver may claim in `driver-hosts` is its own key alone,
+/// granted to its principal ([`driver_host_policies`]).
+pub fn driver_policies(tenant: &str, namespace: &str, plugin: &str) -> Vec<Policy> {
+    let cache = |name: &str| format!("cache:{tenant}/{namespace}/{name}");
+    let host = |kind: &str| {
+        format!(
+            "stream:{tenant}/{namespace}/{kind}.{{{}}}{}",
+            names::DRIVER_HOSTS,
+            if kind == "drv" { ".actions" } else { "" }
+        )
+    };
+    let mut rules: Vec<(&str, String)> = [names::DRIVER_LEASES, names::DRIVER_EPOCHS]
+        .into_iter()
+        .flat_map(|name| {
+            let keys = format!("{}/{plugin}.*", cache(name));
+            [("cache.read", keys.clone()), ("cache.write", keys)]
+        })
+        .collect();
+    rules.extend([
+        ("cache.read", cache(names::DRIVER_HOSTS)),
+        (
+            "cache.read",
+            format!("{}/{plugin}.*", cache(names::DESIRED)),
+        ),
+        ("stream.publish", host("drv")),
+        ("stream.subscribe", host("drv")),
+        ("stream.publish", host("obs")),
+        ("cache.read", cache(names::OBSERVED)),
+        (
+            "cache.write",
+            format!("{}/{{{}}}", cache(names::OBSERVED), names::DRIVER_LEASES),
+        ),
+    ]);
+    let subject = driver_subject(namespace, plugin);
+    rules
+        .into_iter()
+        .map(|(action, object)| Policy {
+            subject: subject.clone(),
+            object,
+            action: action.to_owned(),
+        })
+        .collect()
+}
+
+/// The rules of the driver principal `principal` of `plugin` on `host`: its
+/// own host claim, `<host>.<plugin>`, in `driver-hosts` and
+/// `driver-host-epochs`, and no other host's. Written by whoever makes the
+/// principal when the plugin is installed on the host, as `felixd init`
+/// knows no hosts. With [`driver_policies`] through the plugin's role, its
+/// host claim's token reaches that host's action log and events alone.
+///
+/// Refuses a host or plugin that is not plain names: each goes into an
+/// object as it is, where a `*` would grant every host's key.
+pub fn driver_host_policies(
+    tenant: &str,
+    namespace: &str,
+    principal: &str,
+    host: &str,
+    plugin: &str,
+) -> Result<Vec<Policy>, String> {
+    validate_plugin(plugin)?;
+    let label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !host.split('.').all(label) {
+        return Err(format!(
+            "host {host:?} is not letters, digits, '-' and '_', in parts separated by '.'"
+        ));
+    }
+    Ok([names::DRIVER_HOSTS, names::DRIVER_HOST_EPOCHS]
+        .into_iter()
+        .flat_map(|name| {
+            let key = format!("cache:{tenant}/{namespace}/{name}/{host}.{plugin}");
+            ["cache.read", "cache.write"].map(|action| Policy {
+                subject: principal.to_owned(),
+                object: key.clone(),
+                action: action.to_owned(),
+            })
+        })
+        .collect())
+}
+
+/// The plugin a felixd subject names a driver role of, if it does.
+fn driver_plugin<'a>(namespace: &str, subject: &'a str) -> Option<&'a str> {
+    subject.strip_prefix(&format!("role:felixd.{namespace}.driver-"))
 }
 
 /// The node role's grants to delete history under `keep_snapshots`, which
@@ -234,12 +362,19 @@ pub fn audit(
     let trim = trim_policies(tenant, namespace);
     let wide = wide_publish_policies(tenant, namespace);
     let retired = retired_policies(tenant, namespace);
+    let drivers = |subject: &str| {
+        driver_plugin(namespace, subject)
+            .filter(|plugin| validate_plugin(plugin).is_ok())
+            .map(|plugin| driver_policies(tenant, namespace, plugin))
+            .unwrap_or_default()
+    };
     for policy in held {
         if is_felixd_subject(namespace, &policy.subject)
             && !wanted.contains(policy)
             && !trim.contains(policy)
             && !wide.contains(policy)
             && !retired.contains(policy)
+            && !drivers(&policy.subject).contains(policy)
         {
             return Err(format!(
                 "{} holds {} on {}, which felixd does not grant it",
@@ -248,6 +383,10 @@ pub fn audit(
         }
     }
     let roles: Vec<String> = Role::ALL.iter().map(|r| r.subject(namespace)).collect();
+    let is_role = |role: &str| {
+        roles.iter().any(|r| r == role)
+            || driver_plugin(namespace, role).is_some_and(|p| validate_plugin(p).is_ok())
+    };
     for grouping in groupings {
         if is_felixd_subject(namespace, &grouping.user) {
             return Err(format!(
@@ -255,7 +394,7 @@ pub fn audit(
                 grouping.user, grouping.role
             ));
         }
-        if is_felixd_subject(namespace, &grouping.role) && !roles.contains(&grouping.role) {
+        if is_felixd_subject(namespace, &grouping.role) && !is_role(&grouping.role) {
             return Err(format!(
                 "{} is assigned to {}, which is not a felixd role",
                 grouping.user, grouping.role
@@ -263,7 +402,7 @@ pub fn audit(
         }
     }
     for (i, grouping) in groupings.iter().enumerate() {
-        let felixd = |g: &Grouping| roles.contains(&g.role);
+        let felixd = |g: &Grouping| is_role(&g.role);
         if felixd(grouping)
             && groupings[..i]
                 .iter()
@@ -280,6 +419,10 @@ pub fn audit(
     }
     if extras.trim {
         wanted.extend(trim);
+    }
+    for plugin in &extras.drivers {
+        validate_plugin(plugin)?;
+        wanted.extend(driver_policies(tenant, namespace, plugin));
     }
     Ok(wanted.into_iter().filter(|p| !held.contains(p)).collect())
 }

@@ -13,6 +13,7 @@ use crate::executor;
 use crate::readers;
 use crate::retention::{self, Deletion, Kind};
 use crate::snapshots;
+use crate::views;
 
 /// How many `.placed` offsets one trim of `.out` reads to trim `.placed`. One
 /// record per claim, so a page is many failovers; the rest waits for the next
@@ -93,7 +94,7 @@ impl Steps<'_> {
     }
 
     /// Trims `.out` below the lowest of this workload's own need and its
-    /// readers' floors. It lands at the tail this owner expects, so a
+    /// readers' floors, and of how far its view has folded. It lands at the tail this owner expects, so a
     /// superseded holder is refused, which a retry would undo. Once it lands,
     /// `.placed` follows ([`Self::delete_placed`]).
     async fn delete_output(&mut self, trim: &Trim, id: &str, known: &[Known]) -> Deletion {
@@ -104,6 +105,16 @@ impl Steps<'_> {
             rule::output_floor(need, &self.spec.output, known),
             self.answered.as_ref().map(executor::Answered::below),
         );
+        let floor = match &self.spec.view {
+            Some(view) => match views::folded_to(self.felix, id, view).await {
+                Ok(folded) => floor.min(folded),
+                Err(error) => {
+                    tracing::warn!(workload = id, %error, "finding how far the view has got failed, keeping .out");
+                    return Deletion::Later;
+                }
+            },
+            None => floor,
+        };
         if floor <= self.deleted.out_floor {
             return Deletion::Done { landed: None };
         }

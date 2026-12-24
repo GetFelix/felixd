@@ -125,7 +125,7 @@ pub async fn ensure_grants(settings: &Settings, extras: Extras) -> Result<()> {
         &settings.namespace,
         &held,
         &groupings,
-        extras,
+        extras.clone(),
     )
     .map_err(|why| anyhow::anyhow!("refusing to continue: {why}"))?;
     let trims = grants::trim_policies(&settings.tenant, &settings.namespace);

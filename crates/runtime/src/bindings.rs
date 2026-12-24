@@ -1,6 +1,7 @@
-//! Generated from `wit/0.2` and `wit/0.3`, one module per contract version.
-//! `step` and `state` differ between them only in `record-in`, so everything
-//! else is written once and expanded in each.
+//! Generated from `wit/0.2`, `wit/0.3` and `wit/0.4`, one module per
+//! contract version. `step` and `state` differ between them only in
+//! `record-in` and `effect-request`, so everything else is written once and
+//! expanded in each.
 
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker};
@@ -12,7 +13,7 @@ use crate::limiter::HostLimits;
 use crate::workload::{Emitted, Refused};
 
 macro_rules! contract {
-    ($version:ident, $dir:literal, $record_in:expr) => {
+    ($version:ident, $dir:literal, $record_in:expr, $addressed:expr) => {
         mod $version {
             use super::*;
 
@@ -84,11 +85,18 @@ macro_rules! contract {
                         key: addressed.key,
                         payload: addressed.payload,
                     },
-                    wit::Output::Request(request) => crate::workload::Emitted::Request {
-                        kind: request.kind,
-                        credential: request.credential,
-                        body: request.body,
-                    },
+                    wit::Output::Request(request) => {
+                        let addressed: fn(&wit::EffectRequest) -> (Option<String>, Option<String>) =
+                            $addressed;
+                        let (target, key) = addressed(&request);
+                        crate::workload::Emitted::Request {
+                            kind: request.kind,
+                            credential: request.credential,
+                            body: request.body,
+                            target,
+                            key,
+                        }
+                    }
                 }
             }
 
@@ -146,22 +154,44 @@ macro_rules! contract {
     };
 }
 
-contract!(v02, "../../wit/0.2", |input| wit::RecordIn {
-    key: input.key.map(<[u8]>::to_vec),
-    payload: input.payload.to_vec(),
-});
+contract!(
+    v02,
+    "../../wit/0.2",
+    |input| wit::RecordIn {
+        key: input.key.map(<[u8]>::to_vec),
+        payload: input.payload.to_vec(),
+    },
+    |_| (None, None)
+);
 
-contract!(v03, "../../wit/0.3", |input| wit::RecordIn {
-    key: input.key.map(<[u8]>::to_vec),
-    payload: input.payload.to_vec(),
-    publisher: input.publisher.map(str::to_owned),
-});
+contract!(
+    v03,
+    "../../wit/0.3",
+    |input| wit::RecordIn {
+        key: input.key.map(<[u8]>::to_vec),
+        payload: input.payload.to_vec(),
+        publisher: input.publisher.map(str::to_owned),
+    },
+    |_| (None, None)
+);
+
+contract!(
+    v04,
+    "../../wit/0.4",
+    |input| wit::RecordIn {
+        key: input.key.map(<[u8]>::to_vec),
+        payload: input.payload.to_vec(),
+        publisher: input.publisher.map(str::to_owned),
+    },
+    |request| (request.target.clone(), request.key.clone())
+);
 
 /// The contract version a component implements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Version {
     V02,
     V03,
+    V04,
 }
 
 impl Version {
@@ -170,6 +200,7 @@ impl Version {
         match self {
             Version::V02 => "0.2.0",
             Version::V03 => "0.3.0",
+            Version::V04 => "0.4.0",
         }
     }
 
@@ -178,6 +209,7 @@ impl Version {
         match self {
             Version::V02 => ("felixd:workload/step@0.2.0", "felixd:workload/state@0.2.0"),
             Version::V03 => ("felixd:workload/step@0.3.0", "felixd:workload/state@0.3.0"),
+            Version::V04 => ("felixd:workload/step@0.4.0", "felixd:workload/state@0.4.0"),
         }
     }
 }
@@ -186,6 +218,7 @@ impl Version {
 pub(crate) enum Guest {
     V02(v02::Workload),
     V03(v03::Workload),
+    V04(v04::Workload),
 }
 
 impl Guest {
@@ -198,6 +231,7 @@ impl Guest {
         Ok(match version {
             Version::V02 => Guest::V02(v02::instantiate(store, component, linker)?),
             Version::V03 => Guest::V03(v03::instantiate(store, component, linker)?),
+            Version::V04 => Guest::V04(v04::instantiate(store, component, linker)?),
         })
     }
 
@@ -209,6 +243,7 @@ impl Guest {
         match self {
             Guest::V02(guest) => v02::step(guest, store, input),
             Guest::V03(guest) => v03::step(guest, store, input),
+            Guest::V04(guest) => v04::step(guest, store, input),
         }
     }
 
@@ -216,6 +251,7 @@ impl Guest {
         match self {
             Guest::V02(guest) => v02::snapshot(guest, store),
             Guest::V03(guest) => v03::snapshot(guest, store),
+            Guest::V04(guest) => v04::snapshot(guest, store),
         }
     }
 
@@ -227,6 +263,7 @@ impl Guest {
         match self {
             Guest::V02(guest) => v02::snapshot_chunk(guest, store, index),
             Guest::V03(guest) => v03::snapshot_chunk(guest, store, index),
+            Guest::V04(guest) => v04::snapshot_chunk(guest, store, index),
         }
     }
 
@@ -238,6 +275,7 @@ impl Guest {
         match self {
             Guest::V02(guest) => v02::restore(guest, store, chunks),
             Guest::V03(guest) => v03::restore(guest, store, chunks),
+            Guest::V04(guest) => v04::restore(guest, store, chunks),
         }
     }
 
@@ -250,6 +288,7 @@ impl Guest {
         match self {
             Guest::V02(guest) => v02::restore_chunk(guest, store, index, chunk),
             Guest::V03(guest) => v03::restore_chunk(guest, store, index, chunk),
+            Guest::V04(guest) => v04::restore_chunk(guest, store, index, chunk),
         }
     }
 
@@ -257,6 +296,7 @@ impl Guest {
         match self {
             Guest::V02(guest) => v02::inspect(guest, store),
             Guest::V03(guest) => v03::inspect(guest, store),
+            Guest::V04(guest) => v04::inspect(guest, store),
         }
     }
 }

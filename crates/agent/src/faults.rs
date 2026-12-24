@@ -365,8 +365,8 @@ pub(crate) fn abi() -> String {
 }
 
 /// The effect kinds this node says its executor performs: its build's,
-/// and the test target's with `test-target=1`, or none with
-/// `serve-no-effects=1`.
+/// its executor services', and the test target's with `test-target=1`, or
+/// none with `serve-no-effects=1`.
 pub(crate) fn serves() -> BTreeSet<String> {
     if fault("serve-no-effects").is_some_and(|on| on != 0) {
         return BTreeSet::new();
@@ -377,6 +377,9 @@ pub(crate) fn serves() -> BTreeSet<String> {
         .collect();
     if test_target() {
         kinds.insert(crate::executor::fencing::TEST_ACTUATE.to_owned());
+    }
+    if let Some(services) = crate::executor::services::configured() {
+        kinds.extend(services.kinds().map(str::to_owned));
     }
     kinds
 }

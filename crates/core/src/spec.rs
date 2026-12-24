@@ -120,6 +120,11 @@ pub struct WorkloadSpec {
     /// every spec was before the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub render: bool,
+    /// The name of the outputs whose latest per key the workload's holder
+    /// keeps in cache `views`, so a client reads a key instead of the stream
+    /// ([`crate::views`]). Unset keeps none, as every spec before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     /// Who owns the workload: the requester of the first request admission
     /// accepted for it, which only that principal or an operator may change
     /// (#380). Admission sets it in the spec it accepts; a request may not.
@@ -287,7 +292,8 @@ fn default_snapshot_every() -> u64 {
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 10] = [
+pub const LEVELLED: [(u32, &str); 11] = [
+    (8, "a view"),
     (7, "an owner"),
     (6, "an upgrade from the start"),
     (5, "a provisional upgrade"),
@@ -396,6 +402,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.view.is_some(),
             self.owner.is_some(),
             self.upgrades.iter().any(|u| u.from_start),
             self.upgrades.iter().any(|u| u.provisional),

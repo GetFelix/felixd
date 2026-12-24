@@ -1,0 +1,1 @@
+The driver workloads proposal says what a VM driver gets from felixd: a library crate, per-resource claims fenced by an epoch, a host claim for its action log and events, and how observed state is written (NineLives #264).

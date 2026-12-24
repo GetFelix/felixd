@@ -65,6 +65,8 @@ fn request(credential: Option<&str>, held: bool) -> Emit {
         credential: credential.map(str::to_owned),
         body: b"{}".to_vec(),
         held,
+        target: None,
+        key: None,
     })
 }
 
@@ -161,6 +163,14 @@ fn answers() -> Vec<Answer> {
                 record("audit", Some(b"key"), b""),
                 request(Some("billing"), false),
                 request(None, true),
+                Emit::Request(Request {
+                    target: Some("vm/7f3c".to_owned()),
+                    key: Some("vm-7f3c-start-12".to_owned()),
+                    ..match request(None, false) {
+                        Emit::Request(r) => r,
+                        Emit::Record(_) => unreachable!(),
+                    }
+                }),
             ]),
             step_fuel: 900,
             outstanding: 2,
@@ -512,6 +522,8 @@ fn a_step_is_checked_as_the_runtime_checks_a_guest() {
         credential: None,
         body: Vec::new(),
         held: false,
+        target: None,
+        key: None,
     });
     assert!(check(&stepped(vec![unbound], 1, 1), 0, false).is_err());
     // An unbound credential.
@@ -606,6 +618,8 @@ fn record_bytes_is_what_the_records_take() {
                     credential: r.credential.as_deref(),
                     body: &r.body,
                     held: r.held,
+                    target: None,
+                    key: None,
                 },
             )
             .unwrap(),
@@ -889,6 +903,7 @@ fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
         reads: 0,
         abi: None,
         record: None,
+        view: None,
     }
 }
 
