@@ -78,6 +78,10 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("cache.write", cache(names::LEASES)),
             ("cache.write", cache(names::EPOCHS)),
             ("cache.write", cache(names::NODES)),
+            // A holder folds its workload's outputs into its view. Felix
+            // grants a lease token single keys and names caches whole, so
+            // this is every view's keys (crate::views).
+            ("cache.write", cache(names::VIEWS)),
             // Not `workloads`: a failure stays on the output stream, and only
             // admission writes specs (#238). See [`retired_policies`].
         ]

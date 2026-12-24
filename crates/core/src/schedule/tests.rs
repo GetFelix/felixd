@@ -54,6 +54,7 @@ fn bound_record(
         reads: 0,
         abi: abi.map(str::to_owned),
         record: None,
+        view: None,
     };
     SpecRecord::new(id, spec).encode()
 }

@@ -50,6 +50,7 @@ pub mod snapshot;
 pub mod spec;
 pub mod status;
 pub mod trim;
+pub mod views;
 pub mod whatif;
 pub mod worker;
 pub mod workload;

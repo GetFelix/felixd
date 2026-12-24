@@ -94,3 +94,4 @@ mod snapshots;
 mod specs;
 mod stuck;
 mod upgrade;
+mod views;

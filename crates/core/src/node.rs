@@ -24,9 +24,9 @@ const DRAIN_FORMAT: u32 = 1;
 /// fact; level 2 adds node labels and a spec's `on`; level 3 adds a spec's
 /// `render` and rendering records on snapshot streams; level 4 adds an
 /// upgrade's `abi`, an ABI switch; level 5 adds an upgrade's `provisional`;
-/// level 6 adds an upgrade's `from_start`; level 7 adds a spec's `owner`
-/// (records.md, Record levels).
-pub const READS: u32 = 7;
+/// level 6 adds an upgrade's `from_start`; level 7 adds a spec's `owner`;
+/// level 8 adds a spec's `view` (records.md, Record levels).
+pub const READS: u32 = 8;
 
 /// Which workloads a node claims (#395): every one it has room for; only
 /// the system workloads, [`names::SYSTEM`], as on a machine that runs the

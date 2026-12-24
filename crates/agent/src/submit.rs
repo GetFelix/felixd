@@ -121,6 +121,10 @@ pub struct Named {
     /// not asked for: a run then renders nothing, and an upgrade keeps the
     /// spec's.
     pub render: Option<bool>,
+    /// The outputs whose latest per key the holder keeps in cache `views`
+    /// ([`felixd_core::views`]). `None` was not asked for: a run keeps no
+    /// view, and an upgrade keeps the spec's.
+    pub view: Option<String>,
 }
 
 /// The settings a spec gets from a submission.
@@ -138,6 +142,7 @@ pub struct Resolved {
     pub on: Labels,
     pub labels: Labels,
     pub render: bool,
+    pub view: Option<String>,
 }
 
 impl Named {
@@ -189,6 +194,10 @@ impl Named {
                 .or_else(|| kept.map(|k| k.labels.clone()))
                 .unwrap_or_default(),
             render: self.render.or(kept.map(|k| k.render)).unwrap_or_default(),
+            view: self
+                .view
+                .clone()
+                .or_else(|| kept.and_then(|k| k.view.clone())),
         }
     }
 }
@@ -263,6 +272,10 @@ async fn write_or_plan(
     }
     if let Some(effects) = &named.effects {
         effects.validate()?;
+    }
+    if let Some(view) = &named.view {
+        felixd_core::output::validate_name(view)
+            .map_err(|_| anyhow!("a view names outputs: 1 to 64 bytes of a-z, 0-9 and '-'"))?;
     }
     if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
         bail!("skip an input and upgrade the module in two runs");
@@ -354,6 +367,7 @@ async fn write_or_plan(
         labels: resolved.labels,
         render: resolved.render,
         record: None,
+        view: resolved.view,
     };
     spec.say_reads();
     ready_for(&felix, &submission.id, &spec).await?;
@@ -422,6 +436,7 @@ async fn ensure_streams(
         names::EPOCHS,
         names::NODES,
         names::DRAINS,
+        names::VIEWS,
     ] {
         admin::ensure_cache(settings, cache, kind).await?;
     }

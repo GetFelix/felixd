@@ -923,6 +923,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         labels: Default::default(),
         render: false,
         record: None,
+        view: None,
     }
 }
 

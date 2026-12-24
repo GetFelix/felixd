@@ -52,6 +52,7 @@ use crate::settings::{Settings, TokenSource};
 use crate::snapshots;
 use crate::specs;
 use crate::stuck::{self, Progress};
+use crate::views;
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How often a node that left a failed workload alone looks whether its
@@ -2387,6 +2388,16 @@ async fn run_held(
     let _sampler = workload_metrics.as_ref().map(|(w, shared)| {
         w.set_inputs(&spec.sources(), *shared);
         AbortOnDrop(tokio::spawn(sample_tails(node.clone(), w.clone())))
+    });
+    // Beside the work, with the node's own token: Felix grants a lease token
+    // no cache's keys by prefix ([`views`]).
+    let _view = spec.view.as_ref().map(|view| {
+        AbortOnDrop(tokio::spawn(views::fold(
+            node.felix.clone(),
+            id.to_owned(),
+            view.clone(),
+            spec.output.clone(),
+        )))
     });
     let progress = Progress::default();
     // Beside the work, never before it: placement decides no output. Once
