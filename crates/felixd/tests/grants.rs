@@ -1037,3 +1037,56 @@ async fn next_desired(
         .expect("a desired change in time")
         .unwrap()
 }
+
+/// Another principal cannot have a workload of its own read the submitter's
+/// output, which the node would otherwise read for it with its own grant on
+/// the namespace; the submitter can.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_may_have_a_workload_read_its_workloads_output() {
+    let Some((t, roles)) = roles().await else {
+        return;
+    };
+    let (id, _input, _agent) = submitted(&t, roles, &[]).await;
+    let module = felixd_testkit::workload("counter");
+    let reader = format!("{id}-reader");
+    let reads = admission::running(
+        &reader,
+        &felixd_core::module::hash(&module),
+        vec![names::output_stream(&id)],
+    );
+    let ask = |felix: Felix| {
+        let (reader, module, reads) = (reader.clone(), module.clone(), reads.clone());
+        async move {
+            admission::request(
+                &felix,
+                &reader,
+                module,
+                reads,
+                replication_factor(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let other = Felix::connect(&t.settings).await.unwrap();
+    match ask(other).await {
+        admission::Submitted::Rejected { reason, detail, .. } => {
+            assert_eq!(
+                reason,
+                felixd_core::admission::Reason::NotReader,
+                "{detail}"
+            );
+            assert!(detail.contains(&names::output_stream(&id)), "{detail}");
+        }
+        other => panic!("another principal's workload may read the output: {other}"),
+    }
+    let owner = Felix::connect(&roles.settings(&t, "submitter"))
+        .await
+        .unwrap();
+    let accepted = ask(owner).await;
+    assert!(
+        matches!(accepted, admission::Submitted::Accepted { .. }),
+        "{accepted}"
+    );
+}

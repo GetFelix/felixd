@@ -908,6 +908,7 @@ async fn a_request_waits_for_admission_to_read_its_level() {
         id: "earlier".to_owned(),
         requester: Some("p:someone".to_owned()),
         reads: Some(1),
+        owned_inputs: Vec::new(),
         outcome: Outcome::Rejected {
             reason: Reason::Unreadable,
             detail: String::new(),
@@ -970,22 +971,29 @@ async fn admission_does_not_hand_an_operator_s_workload_to_a_requester() {
     let _a = t.start_agent();
 
     let more = (2 * Limits::default().fuel_per_call).to_string();
-    let status = t.run("legacy", &counter, INPUT, &["--fuel", &more]);
-    assert!(
-        !status.success(),
-        "a requester took over the operator's workload"
-    );
+    // Asked twice: the first skip record must not count as admission's
+    // record of the workload for the second.
+    for _ in 0..2 {
+        let status = t.run("legacy", &counter, INPUT, &["--fuel", &more]);
+        assert!(
+            !status.success(),
+            "a requester took over the operator's workload"
+        );
+    }
     let recorded: Vec<SpecRecord> = records(&t)
         .await
         .into_iter()
         .map(|(_, r)| r)
         .filter(|r| r.id == "legacy")
         .collect();
-    let [direct, skipped] = &recorded[..] else {
-        panic!("not two records of legacy: {recorded:?}");
+    let [direct, skipped @ ..] = &recorded[..] else {
+        panic!("no records of legacy");
     };
+    assert_eq!(skipped.len(), 2, "{recorded:?}");
     assert!(direct.admitted.is_none() && direct.spec.owner.is_none());
-    assert!(skipped.admitted.is_some() && skipped.skipped, "{skipped:?}");
+    for skipped in skipped {
+        assert!(skipped.admitted.is_some() && skipped.skipped, "{skipped:?}");
+    }
     let cached = t.felix.cache_get(names::WORKLOADS, "legacy").await.unwrap();
     let cached = WorkloadSpec::decode(&cached.unwrap()).unwrap();
     assert_eq!(cached.owner, None);
@@ -1002,6 +1010,48 @@ async fn admission_does_not_hand_an_operator_s_workload_to_a_requester() {
     let cached = WorkloadSpec::decode(&cached.unwrap()).unwrap();
     assert!(cached.owner.is_some());
     assert_eq!(cached.reads, 7);
+}
+
+/// Claiming an operator's workload does not open its streams: admission
+/// takes the claimer for its owner and lets a later spec of the claimer's
+/// read the workload's output, but the projector finds the workload is not
+/// recorded as the claimer's and skips that spec for good. A workload the
+/// claimer created itself may be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn claiming_an_operator_s_workload_does_not_let_a_requester_read_it() {
+    let Some(t) = test_felix().await else { return };
+    ensure_stream(&t.settings, INPUT, kind()).await.unwrap();
+    let counter = felixd_testkit::workload("counter");
+    assert!(t.run("legacy", &counter, INPUT, &[]).success());
+    init(&t).await;
+    let _a = t.start_agent();
+
+    let spy = |t: &TestFelix| t.run("spy", &counter, "wl.legacy.out", &[]);
+    assert!(!spy(&t).success(), "nobody's workload was readable");
+    for _ in 0..2 {
+        assert!(!t.run("legacy", &counter, INPUT, &[]).success());
+    }
+    assert!(!spy(&t).success(), "a claimed workload was readable");
+    let spied: Vec<SpecRecord> = records(&t)
+        .await
+        .into_iter()
+        .map(|(_, r)| r)
+        .filter(|r| r.id == "spy")
+        .collect();
+    let [skipped] = &spied[..] else {
+        panic!("not one record of spy: {spied:?}");
+    };
+    assert!(skipped.admitted.is_some() && skipped.skipped, "{skipped:?}");
+    assert!(
+        t.felix
+            .cache_get(names::WORKLOADS, "spy")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert!(t.run("up", &counter, INPUT, &[]).success());
+    assert!(t.run("down", &counter, "wl.up.out", &[]).success());
 }
 
 /// Removes, as the operator, a policy for `principal`, which Felix records as
