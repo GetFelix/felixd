@@ -271,6 +271,7 @@ async fn a_spec_written_around_admission_never_runs() {
         reads: 0,
         abi: None,
         record: None,
+        view: None,
     };
     write_around_admission(&t, SpecRecord::new(ID, spec.clone())).await;
     t.publish_all(INPUT, (0..5).map(count)).await;

@@ -368,7 +368,7 @@ fn a_reader_of_another_stream_passes_over_a_marker_with_an_unknown_code() {
 #[test]
 fn a_reader_of_another_stream_refuses_an_unknown_version_or_kind() {
     let mut kind = encode_claim(1, "node");
-    kind[1] = 13;
+    kind[1] = 15;
     for record in [vec![9, 0], kind] {
         assert!(addressed_to(&record, "out").is_err(), "{record:?}");
         assert!(!passed_over(&record, "out"), "{record:?}");
@@ -382,10 +382,11 @@ fn an_unknown_version_or_kind_is_refused() {
     record[0] = 5;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(5)));
     record[0] = 4;
-    record[1] = 13;
-    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(13)));
-    // A trim, degraded, divergence, request, host trap or held request record is version 4 only.
-    for kind in [7, 8, 9, 10, 11, 12] {
+    record[1] = 15;
+    assert_eq!(decode(&record), Err(DecodeError::UnknownKind(15)));
+    // A trim, degraded, divergence, request, host trap or held or addressed
+    // request record is version 4 only.
+    for kind in [7, 8, 9, 10, 11, 12, 13, 14] {
         record[0] = 3;
         record[1] = kind;
         assert_eq!(decode(&record), Err(DecodeError::UnknownKind(kind)));
@@ -970,6 +971,8 @@ fn fetch(credential: Option<&str>) -> Requested<'_> {
         credential,
         body: b"GET /",
         held: false,
+        target: None,
+        key: None,
     }
 }
 
@@ -1023,6 +1026,80 @@ fn a_held_request_round_trips_as_its_own_kind() {
 }
 
 #[test]
+fn an_addressed_request_round_trips_as_kinds_13_and_14() {
+    let written = Written {
+        header: h(12, 2),
+        epoch: 3,
+    };
+    let addressed = Requested {
+        target: Some("vm/7f3c"),
+        key: Some("vm-7f3c-start-12"),
+        ..fetch(Some("gh-token"))
+    };
+    let record = encode_request(h(12, 2), 3, addressed).unwrap();
+    assert_eq!(record[..2], [4, 13]);
+    // A reader of the stream passes over it, as over any request.
+    assert_eq!(addressed_to(&record, "out"), Ok(None));
+    assert!(passed_over(&record, "out"));
+    assert_eq!(
+        decode(&record).unwrap(),
+        Record::Request(written, addressed)
+    );
+    // Held, and with only one of the two.
+    for requested in [
+        Requested {
+            held: true,
+            ..addressed
+        },
+        Requested {
+            target: None,
+            ..addressed
+        },
+        Requested {
+            key: None,
+            held: true,
+            ..addressed
+        },
+    ] {
+        let record = encode_request(h(12, 2), 3, requested).unwrap();
+        assert_eq!(record[1], if requested.held { 14 } else { 13 });
+        assert_eq!(
+            decode(&record).unwrap(),
+            Record::Request(written, requested)
+        );
+    }
+    // With neither it is kind 10, as before.
+    assert_eq!(encode_request(h(12, 2), 3, fetch(None)).unwrap()[1], 10);
+    // A target or key that is not printable ASCII is refused both ways.
+    for bad in [
+        Requested {
+            target: Some("vm 7f3c"),
+            ..addressed
+        },
+        Requested {
+            key: Some(""),
+            ..addressed
+        },
+        Requested {
+            key: Some("café"),
+            ..addressed
+        },
+    ] {
+        assert!(encode_request(h(12, 2), 3, bad).is_err(), "{bad:?}");
+    }
+    let mut spaced = record.clone();
+    let at = spaced.windows(7).position(|w| w == b"vm/7f3c").unwrap();
+    spaced[at + 2] = b' ';
+    assert_eq!(decode(&spaced), Err(DecodeError::InvalidRequest));
+    // Kind 13 that names neither is refused.
+    let mut neither = encode_request(h(12, 2), 3, fetch(None)).unwrap();
+    neither[1] = 13;
+    let body_at = neither.len() - b"GET /".len();
+    neither.splice(body_at..body_at, [0, 0]);
+    assert_eq!(decode(&neither), Err(DecodeError::InvalidRequest));
+}
+
+#[test]
 fn a_request_has_a_fixed_layout() {
     let record = encode_request(
         h(7, 2),
@@ -1032,6 +1109,8 @@ fn a_request_has_a_fixed_layout() {
             credential: Some("k"),
             body: b"x",
             held: false,
+            target: None,
+            key: None,
         },
     )
     .unwrap();

@@ -28,6 +28,12 @@ fn free_addr() -> String {
 }
 
 async fn workers(addr: &str) -> Option<f64> {
+    metric(addr, "felixd_workers").await
+}
+
+/// The value of the metric line that starts `name ` on the node serving
+/// metrics at `addr`.
+async fn metric(addr: &str, name: &str) -> Option<f64> {
     let url = format!("http://{addr}/metrics");
     let body = tokio::task::spawn_blocking(move || {
         ureq::get(&url)
@@ -40,7 +46,10 @@ async fn workers(addr: &str) -> Option<f64> {
     .await
     .unwrap()?;
     body.lines()
-        .find(|l| l.starts_with("felixd_workers "))
+        .find(|l| {
+            l.strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
         .and_then(|l| l.rsplit(' ').next())
         .and_then(|v| v.parse().ok())
 }
@@ -159,9 +168,19 @@ async fn a_worker_killed_mid_step_is_replaced_and_the_holder_resumes() {
     t.publish_all(INPUT, (0..5).map(count)).await;
     t.publish_all(SECOND_IN, (0..2).map(count)).await;
     let step = t.read_all(INPUT).await[2].0;
-    let _node = worker_node(&t, "crashing", &format!("worker-crash-at={step}"), &[]);
+    let addr = free_addr();
+    let _node = worker_node(
+        &t,
+        "crashing",
+        &format!("worker-crash-at={step}"),
+        &["--metrics-bind", &addr],
+    );
     assert_uninterrupted(&t, &module, 5).await;
     assert_eq!(claims(&t).await, 1);
+    let restarts = "felixd_worker_restarts_total{reason=\"crash\"}";
+    assert_eq!(metric(&addr, restarts).await, Some(1.0));
+    let sent = "felixd_worker_bytes_total{direction=\"sent\"}";
+    assert!(metric(&addr, sent).await.is_some_and(|b| b > 0.0));
     assert_eq!(t.recorded_failure().await, None);
     t.publish_all(SECOND_IN, (2..5).map(count)).await;
     second_reaches(&t, 5).await;
@@ -277,4 +296,51 @@ async fn a_broken_answer_stops_only_its_workload_for_an_operator() {
     );
     t.publish_all(SECOND_IN, (2..5).map(count)).await;
     second_reaches(&t, 5).await;
+}
+
+/// Runs `felixd <args> --workers <mode>` and returns whether it succeeded
+/// and what it printed.
+fn command_in(t: &TestFelix, args: &[&str], mode: &str) -> (bool, String) {
+    let out = t
+        .felixd(args)
+        .args(["--workers", mode])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+/// `felixd check` and `felixd replay` run the modules in a worker with
+/// `--workers on` and say exactly what they say in process: a clean check,
+/// a state, a diff with no divergence, and the divergences of another
+/// module.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_and_replay_say_the_same_from_a_worker() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("counter", &["--snapshot-every", "5"]).await;
+    t.publish_all(INPUT, (0..20).map(count)).await;
+    let _node = t.start_node("in-process", "");
+    assert_uninterrupted(&t, &module, 20).await;
+    let changed = std::env::temp_dir().join(format!("changed-{}.wasm", t.settings.namespace));
+    std::fs::write(
+        &changed,
+        felixd_testkit::workload_with("counter", &["changed"]),
+    )
+    .unwrap();
+    let changed = changed.to_str().unwrap();
+    let to = t.read_all(INPUT).await[12].0.to_string();
+    for args in [
+        vec!["check", "--id", ID, "--complete"],
+        vec!["replay", "--id", ID, "--to", &to],
+        vec!["replay", "--id", ID, "--diff"],
+        vec!["replay", "--id", ID, "--diff", "--all", "--module", changed],
+    ] {
+        let off = command_in(&t, &args, "off");
+        let on = command_in(&t, &args, "on");
+        assert!(!off.1.is_empty(), "{args:?} printed nothing");
+        assert_eq!(off, on, "{args:?}");
+    }
 }

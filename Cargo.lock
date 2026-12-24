@@ -680,9 +680,9 @@ dependencies = [
 
 [[package]]
 name = "felix-client"
-version = "0.8.0-preview.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "894fe2934e1e3c61ed2ed6e53a71122ab918322dad8986172f558adead897892"
+checksum = "455b2d71e3e4928569b3db4e9a6e726404ae68a45d13c8fe224ebb7178d88bd6"
 dependencies = [
  "ahash",
  "anyhow",
@@ -706,9 +706,9 @@ dependencies = [
 
 [[package]]
 name = "felix-transport"
-version = "0.8.0-preview.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "592c669dcbec5a05c43187940b48addca3ef584f41cce2113d21b835a1c1e490"
+checksum = "669067d1530847e1ef6570de414662f20936154af80624b5cc05a691168a089b"
 dependencies = [
  "anyhow",
  "libc",
@@ -722,9 +722,9 @@ dependencies = [
 
 [[package]]
 name = "felix-wire"
-version = "0.8.0-preview.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d8ca714bd5a750920573c3d5fbf16cdc279efdfaecc2f1ae5fd5e3b84fa61cc"
+checksum = "923a17f6e3ae9a86a4ca3b9aa05eba4886c784a1f8e8a321410fa844d6f2feeb"
 dependencies = [
  "base64",
  "bytes",
@@ -745,8 +745,11 @@ dependencies = [
  "felix-client",
  "felixd-agent",
  "felixd-core",
+ "felixd-driver",
  "felixd-runtime",
+ "felixd-service",
  "felixd-testkit",
+ "rustix",
  "serde_json",
  "time",
  "tokio",
@@ -765,6 +768,7 @@ dependencies = [
  "felix-wire",
  "felixd-core",
  "felixd-runtime",
+ "felixd-service",
  "felixd-testkit",
  "libc",
  "quinn",
@@ -799,6 +803,8 @@ dependencies = [
  "felix-client",
  "felixd-agent",
  "felixd-core",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -817,6 +823,16 @@ dependencies = [
  "thiserror",
  "wasmtime",
  "wat",
+]
+
+[[package]]
+name = "felixd-service"
+version = "0.2.0-preview.2"
+dependencies = [
+ "felixd-core",
+ "rustix",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

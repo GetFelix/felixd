@@ -27,6 +27,7 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         reads: 0,
         abi: None,
         record,
+        view: None,
     }
 }
 

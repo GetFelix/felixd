@@ -1,0 +1,1 @@
+`felixd-driver` follows desired state: each resource's entry in the new `desired` cache, which `felixd init --grant-driver` creates and lets a plugin's drivers read under their own keys, handed out once per version, a value from compaction read again for its version, and a delete made while the watch was behind still seen (ninelives#264).

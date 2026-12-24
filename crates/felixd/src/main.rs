@@ -159,23 +159,25 @@ enum Command {
             default_value = "all"
         )]
         claims: Claims,
-        /// Where Wasm runs: `off`, in this process; `on`, in worker
-        /// processes that hold no credentials and sandbox themselves as far
-        /// as the platform allows (#379); `required`, the same, refusing to
-        /// start unless each worker applies no_new_privs, seccomp and
-        /// Landlock.
-        #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
-        workers: WorkersArg,
-        /// With workers on, the bound on nanoseconds per unit of fuel a
-        /// call's deadline assumes: a call that may spend F fuel is given
-        /// 4 × F × this, and at least 5 s, before its worker is killed.
+
+        #[command(flatten)]
+        workers: WorkersArgs,
+        /// An effect kind this node performs through a local executor
+        /// service, as `KIND=SOCKET`: the executor forwards each request of
+        /// that kind to the service listening on the Unix socket. Repeat for
+        /// several. The node then says it performs the kind.
+        #[arg(long = "executor-service", value_name = "KIND=SOCKET", value_parser = parse_service)]
+        executor_services: Vec<(String, PathBuf)>,
+        /// The longest, in milliseconds, an executor service may wait before
+        /// it starts a call: past it, the service does not start the call and
+        /// the request is answered `timeout`.
         #[arg(
             long,
-            env = "FELIXD_WORKER_NS_PER_FUEL",
-            default_value_t = felixd_agent::agent::DEFAULT_WORKER_NS_PER_FUEL,
+            env = "FELIXD_EXECUTOR_SERVICE_LIMIT_MS",
+            default_value_t = 30_000,
             value_parser = clap::value_parser!(u64).range(1..)
         )]
-        worker_ns_per_fuel: u64,
+        executor_service_limit_ms: u64,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -206,6 +208,9 @@ enum Command {
         /// the head of the output stream.
         #[arg(long)]
         from_snapshot: bool,
+        /// Run the modules in worker processes, as an agent does.
+        #[command(flatten)]
+        workers: WorkersArgs,
     },
     /// Rebuild a workload's state as of an input offset or a time and print
     /// what its `inspect` returns, or with `--diff` compare the outputs a
@@ -282,6 +287,9 @@ enum Command {
         /// fails.
         #[arg(long, conflicts_with_all = ["to", "diff", "from_start"])]
         skipped: bool,
+        /// Run the modules in worker processes, as an agent does.
+        #[command(flatten)]
+        workers: WorkersArgs,
     },
     /// Print the determinism ABI this build implements, for `felixd run
     /// --abi`: what decides a workload's outputs besides its module, inputs
@@ -398,6 +406,16 @@ enum Command {
         /// lease key and nodes with `--lease-ttl-ms` of 3000 or more.
         #[arg(long)]
         grant_wide_publish: bool,
+        /// Set up for the drivers of PLUGIN, such as a VM driver
+        /// (docs/driver-workloads.md): create the claim caches and `observed`,
+        /// and grant role `role:felixd.<namespace>.driver-PLUGIN` the plugin's
+        /// keys in the resource claim caches and the lease templates through
+        /// which a claim's token writes the host's action log and events, or
+        /// the resource's observed entry. Each host's driver principal holds
+        /// that role and no other, and its own host key, which whoever makes
+        /// the principal grants. Repeat it for more plugins.
+        #[arg(long = "grant-driver", value_name = "PLUGIN")]
+        grant_drivers: Vec<String>,
         /// The admission workload, a WebAssembly component.
         module: PathBuf,
     },
@@ -445,7 +463,7 @@ enum Command {
         /// Copy every this many snapshots whole to the workload's archive
         /// stream, `wl.<id>.arch`, where they outlive `--keep-snapshots` for
         /// `felixd at` (#76). Best effort: a copy that fails is left out with
-        /// a warning. Needs record level 10 on every node. Unset archives
+        /// a warning. Needs record level 11 on every node. Unset archives
         /// nothing.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         archive_every: Option<u32>,
@@ -547,6 +565,13 @@ enum Command {
         /// first: admission refuses it while a node cannot read it (#76).
         #[arg(long)]
         render: bool,
+        /// Keep the latest output named NAME of each key in cache `views`,
+        /// under `<id>/<NAME>/<key>`, for clients to read by key instead of the
+        /// output stream. An output with an empty payload deletes its key. An
+        /// upgrade that names none keeps the spec's. Upgrade every node
+        /// first: admission refuses it while a node cannot read it.
+        #[arg(long, value_name = "NAME")]
+        view: Option<String>,
         /// Replicas of felixd's caches and the workload's output and snapshot
         /// streams. More than one makes them `Quorum`. Use 1 against a single
         /// broker. Caches that already exist keep their replicas.
@@ -685,6 +710,39 @@ enum WorkersArg {
     Required,
 }
 
+/// Where Wasm runs, for the agent and for the commands that run modules.
+#[derive(Clone, Copy, Debug, clap::Args)]
+struct WorkersArgs {
+    /// Where Wasm runs: `off`, in this process; `on`, in worker processes
+    /// that hold no credentials and sandbox themselves as far as the
+    /// platform allows (#379); `required`, the same, refusing to start
+    /// unless each worker applies no_new_privs, seccomp and Landlock.
+    #[arg(long, env = "FELIXD_WORKERS", value_enum, default_value_t = WorkersArg::Off)]
+    workers: WorkersArg,
+    /// With workers on, the bound on nanoseconds per unit of fuel a call's
+    /// deadline assumes: a call that may spend F fuel is given 4 × F × this,
+    /// and at least 5 s, before its worker is killed.
+    #[arg(
+        long,
+        env = "FELIXD_WORKER_NS_PER_FUEL",
+        default_value_t = felixd_agent::agent::DEFAULT_WORKER_NS_PER_FUEL,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    worker_ns_per_fuel: u64,
+}
+
+impl WorkersArgs {
+    fn workers(self) -> Workers {
+        match self.workers {
+            WorkersArg::Off => Workers::Off,
+            WorkersArg::On | WorkersArg::Required => Workers::On {
+                ns_per_fuel: self.worker_ns_per_fuel,
+                required: self.workers == WorkersArg::Required,
+            },
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Command::Worker = cli.command {
@@ -707,6 +765,9 @@ async fn felixd(cli: Cli) -> Result<()> {
                 .unwrap_or_else(|_| "felixd=info,felixd_agent=info".into()),
         )
         .init();
+    if let Command::Check { workers, .. } | Command::Replay { workers, .. } = &cli.command {
+        felixd_agent::commands_run_wasm(workers.workers());
+    }
     match cli.command {
         Command::Worker => unreachable!("main serves a worker"),
         Command::Agent {
@@ -728,7 +789,8 @@ async fn felixd(cli: Cli) -> Result<()> {
             labels,
             claims,
             workers,
-            worker_ns_per_fuel,
+            executor_services,
+            executor_service_limit_ms,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -773,16 +835,18 @@ async fn felixd(cli: Cli) -> Result<()> {
                 admission_token,
                 labels: labels.into_iter().collect(),
                 claims,
-                workers: match workers {
-                    WorkersArg::Off => Workers::Off,
-                    WorkersArg::On | WorkersArg::Required => Workers::On {
-                        ns_per_fuel: worker_ns_per_fuel,
-                        required: workers == WorkersArg::Required,
-                    },
-                },
+
+                workers: workers.workers(),
             };
             let ran = match connection.settings() {
-                Ok(settings) => felixd_agent::agent::run(&settings, config, shutdown).await,
+                Ok(settings) => {
+                    configure_services(
+                        executor_services,
+                        executor_service_limit_ms,
+                        &settings.tenant,
+                    )?;
+                    felixd_agent::agent::run(&settings, config, shutdown).await
+                }
                 Err(e) => Err(e),
             };
             if let Some(refresher) = refresher {
@@ -799,6 +863,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             upstream,
             from_start,
             from_snapshot,
+            workers: _,
         } => {
             let origin = match (from_start, from_snapshot) {
                 (true, _) => Origin::Start,
@@ -1079,6 +1144,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             on,
             labels,
             render,
+            view,
             replication_factor,
             wait_secs,
             dry_run,
@@ -1164,6 +1230,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 on: (!on.is_empty()).then(|| on.into_iter().collect()),
                 labels: (!labels.is_empty()).then(|| labels.into_iter().collect()),
                 render: render.then_some(true),
+                view,
             };
             if let Some(effects) = &named.effects {
                 effects.validate()?;
@@ -1229,6 +1296,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     spec.on = settings.on;
                     spec.labels = settings.labels;
                     spec.render = settings.render;
+                    spec.view = settings.view;
                     if dry_run {
                         eprintln!(
                             "workload {id}: a dry run; admission decides a new workload, and \
@@ -1409,6 +1477,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             replication_factor,
             grant_trim,
             grant_wide_publish,
+            grant_drivers,
             module,
         } => {
             // Runs once at startup, before any serving task exists.
@@ -1422,8 +1491,34 @@ async fn felixd(cli: Cli) -> Result<()> {
             let extras = Extras {
                 trim: grant_trim,
                 wide_publish: grant_wide_publish,
+                drivers: grant_drivers.clone(),
             };
             felixd_agent::admin::ensure_grants(&settings, extras).await?;
+            // Made here too, so `init` on a namespace admission already runs
+            // in adds it.
+            felixd_agent::admin::ensure_cache(
+                &settings,
+                names::VIEWS,
+                felixd_agent::admin::StreamKind { replication_factor },
+            )
+            .await?;
+            if !grant_drivers.is_empty() {
+                for cache in [
+                    names::DRIVER_LEASES,
+                    names::DRIVER_EPOCHS,
+                    names::DRIVER_HOSTS,
+                    names::DRIVER_HOST_EPOCHS,
+                    names::OBSERVED,
+                    names::DESIRED,
+                ] {
+                    felixd_agent::admin::ensure_cache(
+                        &settings,
+                        cache,
+                        felixd_agent::admin::StreamKind { replication_factor },
+                    )
+                    .await?;
+                }
+            }
             if let Lookup::Value(Some(found)) = felix
                 .cache_lookup(names::WORKLOADS, names::ADMISSION)
                 .await?
@@ -1614,3 +1709,31 @@ fn left_alone(later: &[Vec<String>]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+fn parse_service(arg: &str) -> Result<(String, PathBuf), String> {
+    felixd_agent::executor::services::Services::parse(arg).map_err(|e| format!("{e:#}"))
+}
+
+/// Sets the node's executor services, if it has any, before its agent
+/// starts.
+fn configure_services(
+    services: Vec<(String, PathBuf)>,
+    limit_ms: u64,
+    tenant: &str,
+) -> anyhow::Result<()> {
+    if services.is_empty() {
+        return Ok(());
+    }
+    let mut sockets = std::collections::BTreeMap::new();
+    for (kind, socket) in services {
+        anyhow::ensure!(
+            sockets.insert(kind.clone(), socket).is_none(),
+            "--executor-service names {kind} twice"
+        );
+    }
+    felixd_agent::executor::services::configure(felixd_agent::executor::services::Services::new(
+        sockets,
+        Duration::from_millis(limit_ms),
+        tenant,
+    )?)
+}

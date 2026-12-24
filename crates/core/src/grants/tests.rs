@@ -3,14 +3,17 @@ use super::*;
 const NONE: Extras = Extras {
     trim: false,
     wide_publish: false,
+    drivers: Vec::new(),
 };
 const TRIM: Extras = Extras {
     trim: true,
     wide_publish: false,
+    drivers: Vec::new(),
 };
 const WIDE: Extras = Extras {
     trim: false,
     wide_publish: true,
+    drivers: Vec::new(),
 };
 
 fn holds(role: Role, action: &str, object: &str) -> bool {
@@ -339,6 +342,7 @@ fn the_wide_publish_grant_is_written_only_when_asked_and_kept_when_held() {
     let both = Extras {
         trim: true,
         wide_publish: true,
+        drivers: Vec::new(),
     };
     let mut everything = with_wide.clone();
     everything.extend(trim_policies("t", "prod"));
@@ -349,4 +353,123 @@ fn the_wide_publish_grant_is_written_only_when_asked_and_kept_when_held() {
         ..wide_publish_policies("t", "prod").remove(0)
     });
     assert!(audit("t", "prod", &other, &[], WIDE).is_err());
+}
+
+/// A plugin's driver role is written only with `--grant-driver <plugin>`:
+/// the plugin's own keys in the resource claim caches, and the lease
+/// templates through which a claim's token reaches the host's action log
+/// and events or the resource's observed entry. A host's claim key is its
+/// principal's alone.
+#[test]
+fn a_plugins_drivers_hold_its_keys_and_templates_only_when_asked() {
+    let role = driver_subject("prod", "vm-qemu");
+    assert_eq!(role, "role:felixd.prod.driver-vm-qemu");
+    assert!(all().iter().all(|p| p.subject != role));
+    let driver = driver_policies("t", "prod", "vm-qemu");
+    let has = |action: &str, object: &str| {
+        driver
+            .iter()
+            .any(|p| p.action == action && p.object == object)
+    };
+    for cache in ["driver-leases", "driver-epochs"] {
+        assert!(
+            has("cache.write", &format!("cache:t/prod/{cache}/vm-qemu.*")),
+            "{cache}"
+        );
+        // Not the whole cache, so not another plugin's keys.
+        assert!(
+            !has("cache.write", &format!("cache:t/prod/{cache}")),
+            "{cache}"
+        );
+    }
+    assert!(has(
+        "stream.publish",
+        "stream:t/prod/drv.{driver-hosts}.actions"
+    ));
+    assert!(has(
+        "stream.subscribe",
+        "stream:t/prod/drv.{driver-hosts}.actions"
+    ));
+    assert!(has("stream.publish", "stream:t/prod/obs.{driver-hosts}"));
+    assert!(has("cache.write", "cache:t/prod/observed/{driver-leases}"));
+    // It reads its own plugin's desired entries, and writes none.
+    assert!(has("cache.read", "cache:t/prod/desired/vm-qemu.*"));
+    assert!(
+        driver
+            .iter()
+            .all(|p| !(p.object.contains("/desired") && p.action != "cache.read"))
+    );
+    // The role writes no host key: each host's principal gets its own.
+    assert!(
+        driver
+            .iter()
+            .all(|p| !(p.action == "cache.write" && p.object.contains("driver-host")))
+    );
+    let host = driver_host_policies("t", "prod", "p:h1-qemu", "h1.dc2", "vm-qemu").unwrap();
+    assert!(host.iter().all(|p| p.subject == "p:h1-qemu"));
+    assert!(host.iter().any(
+        |p| p.action == "cache.write" && p.object == "cache:t/prod/driver-hosts/h1.dc2.vm-qemu"
+    ));
+    assert!(host.iter().any(|p| p.action == "cache.write"
+        && p.object == "cache:t/prod/driver-host-epochs/h1.dc2.vm-qemu"));
+    // A host or plugin that would widen the grant is refused.
+    for (host, plugin) in [
+        ("*", "vm-qemu"),
+        ("h1/x", "vm-qemu"),
+        ("", "vm-qemu"),
+        ("h1..x", "vm-qemu"),
+        ("h1", "*"),
+        ("h1", "vm.qemu"),
+    ] {
+        let refused = driver_host_policies("t", "prod", "p:h1-qemu", host, plugin);
+        assert!(refused.is_err(), "{host:?} {plugin:?}");
+    }
+    // No wildcard but the plugin's own key prefixes.
+    assert!(
+        driver
+            .iter()
+            .all(|p| !p.object.contains('*') || p.object.ends_with("/vm-qemu.*")),
+        "{driver:?}"
+    );
+    // An audit wants them only when asked, and holding them is fine either
+    // way; a plugin name with a dot is refused.
+    let missing = audit("t", "prod", &all(), &[], Extras::default()).unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    let asked = Extras {
+        drivers: vec!["vm-qemu".to_owned()],
+        ..Extras::default()
+    };
+    assert_eq!(
+        audit("t", "prod", &all(), &[], asked.clone()).unwrap(),
+        driver
+    );
+    let mut held = all();
+    held.extend(driver.clone());
+    assert!(
+        audit("t", "prod", &held, &[], Extras::default())
+            .unwrap()
+            .is_empty()
+    );
+    let dotted = Extras {
+        drivers: vec!["vm.qemu".to_owned()],
+        ..Extras::default()
+    };
+    assert!(audit("t", "prod", &all(), &[], dotted).is_err());
+    // A driver is a principal of its own.
+    let driver_group = |user: &str| Grouping {
+        user: user.to_owned(),
+        role: role.clone(),
+    };
+    assert!(
+        audit(
+            "t",
+            "prod",
+            &held,
+            &[driver_group("p:h1-qemu")],
+            asked.clone()
+        )
+        .is_ok()
+    );
+    let both = [group("p:host-a", Role::Node), driver_group("p:host-a")];
+    assert!(audit("t", "prod", &held, &both, asked).is_err());
 }

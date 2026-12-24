@@ -4,8 +4,15 @@ use super::*;
 use crate::input::StepInput;
 
 async fn load(engine: &Engine, bytes: Vec<u8>) -> Instance {
+    let key = Key {
+        principal: felixd_core::worker::Principal::Unowned("wl".to_owned()),
+        module: felixd_core::module::hash(&bytes),
+        kinds: Default::default(),
+        credentials: Default::default(),
+        inputs: vec!["in".to_owned()],
+    };
     engine
-        .load(bytes.into(), RunsUnder::default())
+        .load(&key, bytes.into(), RunsUnder::default())
         .await
         .unwrap()
 }
@@ -33,6 +40,7 @@ async fn state_carries_over_at_the_input_an_upgrade_names() {
         engine,
         pending: vec![Pending {
             at: 12,
+            module: felixd_core::module::hash(&changed),
             bytes: changed,
             from_start: false,
         }],
@@ -58,6 +66,7 @@ async fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
         engine,
         pending: vec![Pending {
             at: 12,
+            module: felixd_core::module::hash(&changed),
             bytes: changed,
             from_start: false,
         }],

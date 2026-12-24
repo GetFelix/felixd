@@ -41,6 +41,7 @@ fn spec(id: &str) -> WorkloadSpec {
         reads: 0,
         abi: None,
         record: None,
+        view: None,
     }
 }
 
@@ -641,4 +642,17 @@ fn owners_round_trip_and_decide_the_same_after_a_restore() {
     assert_eq!(restored, owners);
     let refused = in_order(&Policy::default(), &mut restored, &[(BOB, &request("wl"))]);
     assert_eq!(rejected(&refused[0]), Reason::NotOwner);
+}
+
+#[test]
+fn a_view_is_accepted_as_asked_and_must_name_outputs() {
+    let mut asked = request("wl");
+    asked.spec.view = Some("entry".to_owned());
+    asked.spec.say_reads();
+    let decision = decided(&asked);
+    assert_eq!(decision.accepted(), Some(&owned(asked.spec.clone(), ALICE)));
+    let mut bad = request("wl");
+    bad.spec.view = Some("Entry".to_owned());
+    bad.spec.say_reads();
+    assert_eq!(rejected(&decided(&bad)), Reason::InvalidSpec);
 }

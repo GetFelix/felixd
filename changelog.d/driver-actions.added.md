@@ -1,0 +1,1 @@
+`felixd-driver` writes a driver's action log, `drv.<host>.<plugin>.actions`: a claim record when a driver opens it, intents and outcomes, and checkpoints, each appended at the tail the driver last wrote, so a driver another has taken over from is refused (ninelives#264).

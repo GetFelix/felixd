@@ -9,7 +9,7 @@ name: felixd-test
 
 services:
   felix-controlplane:
-    image: ghcr.io/getfelix/felix-controlplane:${FELIX_VERSION:-0.8.0-preview.4}
+    image: ghcr.io/getfelix/felix-controlplane:${FELIX_VERSION:-0.8.0}
     environment:
       FELIX_CONTROLPLANE_STORAGE_BACKEND: memory
       # Dev tokens let the bootstrap token mint a token for any principal. The
@@ -36,7 +36,7 @@ services:
   # caches `config` and `stats`, and writes the broker's and felixctl's tokens
   # to the felix-dev volume.
   felix-dev-auth:
-    image: ghcr.io/getfelix/felix-controlplane:${FELIX_VERSION:-0.8.0-preview.4}
+    image: ghcr.io/getfelix/felix-controlplane:${FELIX_VERSION:-0.8.0}
     network_mode: "service:felix-controlplane"
     depends_on:
       felix-controlplane:
@@ -82,12 +82,17 @@ services:
               {"subject":"role:node","object":"cache:dev/restricted/*","action":"cache.write"},
               {"subject":"p:felixd-node","object":"stream:dev/none/none","action":"stream.subscribe"},
               {"subject":"p:felixd-admission","object":"stream:dev/none/none","action":"stream.subscribe"},
-              {"subject":"p:felixd-submitter","object":"stream:dev/none/none","action":"stream.subscribe"}],
+              {"subject":"p:felixd-submitter","object":"stream:dev/none/none","action":"stream.subscribe"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-hosts/h1.vm-qemu","action":"cache.read"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-hosts/h1.vm-qemu","action":"cache.write"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-host-epochs/h1.vm-qemu","action":"cache.read"},
+              {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-host-epochs/h1.vm-qemu","action":"cache.write"}],
             "groupings":[{"user":"p:broker","role":"role:broker"},{"user":"p:dev","role":"role:dev"},
               {"user":"p:node","role":"role:node"},
               {"user":"p:felixd-node","role":"role:felixd.granted.node"},
               {"user":"p:felixd-admission","role":"role:felixd.granted.admission"},
-              {"user":"p:felixd-submitter","role":"role:felixd.granted.submitter"}]}' \
+              {"user":"p:felixd-submitter","role":"role:felixd.granted.submitter"},
+              {"user":"p:felixd-driver","role":"role:felixd.granted.driver-vm-qemu"}]}' \
             "X-Felix-Bootstrap-Token: $$BT"
           [ -n "$$status" ] && break
           sleep 1
@@ -113,9 +118,14 @@ services:
         mint '{"principal":"p:dev","audience":"felix-broker","requested":["stream.publish","stream.subscribe","stream.manage","cache.read","cache.write"]}'
         field felix_token > "$$OUT/client.jwt"
         # The same grants as client.jwt, as a different token: the leak scan
-        # in tests/secrets.rs looks for it apart from the operator's.
-        mint '{"principal":"p:dev","audience":"felix-broker","requested":["stream.publish","stream.subscribe","stream.manage","cache.read","cache.write"]}'
-        field felix_token > "$$OUT/admission-client.jwt"
+        # in tests/secrets.rs looks for it apart from the operator's. Two
+        # minted within a second can come out the same, so mint until it isn't.
+        while :; do
+          mint '{"principal":"p:dev","audience":"felix-broker","requested":["stream.publish","stream.subscribe","stream.manage","cache.read","cache.write"]}'
+          field felix_token > "$$OUT/admission-client.jwt"
+          [ "$$(cat "$$OUT/admission-client.jwt")" = "$$(cat "$$OUT/client.jwt")" ] || break
+          sleep 1
+        done
         # A felixd node with only the grants docs/design.md gives one, in
         # namespace `restricted`: no publish on the workload's input.
         mint '{"principal":"p:node","audience":"felix-broker","requested":["stream.publish","stream.subscribe","cache.read","cache.write"]}'
@@ -129,6 +139,11 @@ services:
           mint "{\"principal\":\"p:felixd-$$role\",\"audience\":\"felix-controlplane\"}"
           field refresh_token > "$$OUT/felixd-$$role-cp-refresh.jwt"
         done
+        # The vm-qemu driver on host h1 in namespace `granted`: its host key
+        # above, and its plugin's role, whose rules `felixd init
+        # --grant-driver vm-qemu` writes.
+        mint '{"principal":"p:felixd-driver","audience":"felix-broker","requested":["stream.publish","stream.subscribe","cache.read","cache.write"]}'
+        field refresh_token > "$$OUT/felixd-driver-refresh.jwt"
         # A node token's refresh chain with client.jwt's grants, which
         # tests/refresh.rs hands to an agent with no token file yet.
         mint '{"principal":"p:dev","audience":"felix-broker","requested":["stream.publish","stream.subscribe","stream.manage","cache.read","cache.write"]}'
@@ -148,7 +163,7 @@ services:
         echo "felix-dev-auth: tenant dev, namespace default, stream orders, caches config and stats; tokens written"
 
   felix-broker:
-    image: ghcr.io/getfelix/felix-broker:${FELIX_VERSION:-0.8.0-preview.4}
+    image: ghcr.io/getfelix/felix-broker:${FELIX_VERSION:-0.8.0}
     depends_on:
       felix-dev-auth:
         condition: service_completed_successfully

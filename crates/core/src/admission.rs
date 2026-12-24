@@ -501,6 +501,14 @@ fn check<'a>(
     spec.effects
         .validate()
         .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+    if let Some(view) = &spec.view
+        && crate::output::validate_name(view).is_err()
+    {
+        return Err((
+            Reason::InvalidSpec,
+            "a view names outputs: 1 to 64 bytes of a-z, 0-9 and '-'".to_owned(),
+        ));
+    }
     for kind in &spec.effects.kinds {
         if !policy.effect_kinds.contains(&kind.as_str()) {
             return Err((
