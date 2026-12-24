@@ -3234,7 +3234,7 @@ the Unix socket of each; the node then says it performs the kind. The executor r
 with `felixd_core::service` calls, one per connection, a length-prefixed frame each way. To the
 executor a service is a fenced target: the holder raises a service to its epoch before the first
 request of its kinds under each claim, and on a claim that answers a lost request `unknown`, the
-services its start names (kind 3, at record level 8), or every service when a start does not name
+services its start names (kind 3, at record level 9), or every service when a start does not name
 its kind. A service it cannot reach stops the
 executor, which starts again and answers nothing, so a service that is down holds only the requests
 that would reach it, and those after them on `.out`; a workload that binds none of its kinds, or
