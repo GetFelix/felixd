@@ -65,8 +65,8 @@ fn an_unknown_version_is_refused() {
     record[0] = 4;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(4)));
     let mut chunk = encode_chunk(1, &sha256(b""), b"");
-    chunk[1] = 4;
-    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(4)));
+    chunk[1] = 5;
+    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(5)));
 }
 
 fn manifest(epoch: u64, chunks: &[(&[u8], u64)]) -> Manifest {
@@ -422,4 +422,24 @@ fn a_planner_decides_as_plan_does() {
     assert_eq!(planner.add(b"b"), None);
     let manifest = planner.manifest(taken, None, &[]).unwrap();
     assert_eq!(manifest.chunks[0].offset, 10);
+}
+
+#[test]
+fn a_stamp_reads_back_and_is_no_snapshot() {
+    let record = encode_stamp(3, 41, 1_766_000_000_000_000);
+    let decoded = decode(&record).unwrap();
+    assert_eq!(
+        decoded,
+        Record::Stamp {
+            epoch: 3,
+            input_offset: 41,
+            micros: 1_766_000_000_000_000
+        }
+    );
+    assert_eq!(decoded.epoch(), 3);
+    assert_eq!(decoded.taken(), None);
+    let mut long = record.clone();
+    long.push(0);
+    assert!(decode(&long).is_err());
+    assert!(decode(&record[..20]).is_err());
 }
