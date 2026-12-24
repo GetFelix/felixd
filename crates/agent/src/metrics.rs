@@ -106,7 +106,7 @@ fn kind_label(at: usize) -> &'static str {
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
 /// Every operator reason, in the order its series are written.
-const REASONS: [OperatorReason; 12] = [
+const REASONS: [OperatorReason; 13] = [
     OperatorReason::ModuleRefused,
     OperatorReason::ModuleMissing,
     OperatorReason::SpecUnrecorded,
@@ -119,6 +119,7 @@ const REASONS: [OperatorReason; 12] = [
     OperatorReason::SpecUnadmitted,
     OperatorReason::RestartIntensity,
     OperatorReason::SnapshotAbi,
+    OperatorReason::WorkerProtocol,
 ];
 
 fn reason_label(reason: OperatorReason) -> &'static str {
@@ -135,6 +136,7 @@ fn reason_label(reason: OperatorReason) -> &'static str {
         OperatorReason::SpecUnadmitted => "spec_unadmitted",
         OperatorReason::RestartIntensity => "restart_intensity",
         OperatorReason::SnapshotAbi => "snapshot_abi",
+        OperatorReason::WorkerProtocol => "worker_protocol",
     }
 }
 
@@ -412,6 +414,10 @@ pub(crate) struct Metrics {
     node: String,
     max_workloads: usize,
     draining: AtomicBool,
+    workers: AtomicU64,
+    /// Whether this node copies Felix's revocations: 1 or 0 while it holds
+    /// admission's lease, [`UNKNOWN`] otherwise.
+    revocations_followed: AtomicU64,
     /// Whether this node can't reach Felix ([`crate::reach`]), and how many
     /// times it has found it couldn't.
     node_degraded: AtomicBool,
@@ -453,6 +459,8 @@ pub(crate) fn enable(node: &str, max_workloads: usize) -> &'static Metrics {
         node: node.to_owned(),
         max_workloads,
         draining: AtomicBool::new(false),
+        workers: AtomicU64::new(0),
+        revocations_followed: AtomicU64::new(UNKNOWN),
         node_degraded: AtomicBool::new(false),
         node_degraded_times: AtomicU64::new(0),
         leases_held: AtomicI64::new(0),
@@ -527,6 +535,22 @@ pub(crate) fn diverged() {
 pub(crate) fn failed() {
     if let Some(m) = get() {
         m.failures.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The worker processes this node runs now, one per key (#379).
+pub(crate) fn workers(count: usize) {
+    if let Some(m) = get() {
+        m.workers.store(count as u64, Ordering::Relaxed);
+    }
+}
+
+/// Whether this node, holding admission's lease, could last read and copy
+/// Felix's revocations (#394). `None` once it holds the lease no more.
+pub(crate) fn revocations_followed(followed: Option<bool>) {
+    if let Some(m) = get() {
+        let value = followed.map_or(UNKNOWN, u64::from);
+        m.revocations_followed.store(value, Ordering::Relaxed);
     }
 }
 

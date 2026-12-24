@@ -157,7 +157,7 @@ impl Kind {
             Kind::RestoreChunk | Kind::Chunk => MAX_CHUNK_BYTES,
             Kind::Step => MAX_INPUT_BYTES + MAX_TEXT_BYTES + SLACK,
             Kind::Snapshot | Kind::NextChunk | Kind::Inspect | Kind::Drop => 8,
-            Kind::TooMuchOutput => 8,
+            Kind::TooMuchOutput => 24,
             Kind::Instantiated | Kind::ChunksDone | Kind::Done => 0,
             Kind::NotLoaded | Kind::Failed | Kind::Inspected => MAX_TEXT_BYTES + SLACK,
             Kind::Stepped => MAX_WRITE_BYTES + SLACK,
@@ -248,6 +248,18 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    /// The measures not applied, by name, for a log line or a refusal.
+    pub fn missing(self) -> Vec<&'static str> {
+        [
+            ("no_new_privs", self.no_new_privs),
+            ("seccomp", self.seccomp),
+            ("landlock", self.landlock),
+        ]
+        .into_iter()
+        .filter_map(|(name, applied)| (!applied).then_some(name))
+        .collect()
+    }
+
     fn flags(self) -> u8 {
         u8::from(self.no_new_privs) | u8::from(self.seccomp) << 1 | u8::from(self.landlock) << 2
     }
@@ -352,6 +364,23 @@ impl Call {
             Call::Drop { .. } => Kind::Drop,
         }
     }
+
+    /// The instance the call is on, if it is on one. Calls on one instance
+    /// run in the order they were sent.
+    pub fn instance(&self) -> Option<u64> {
+        match self {
+            Call::Instantiate { instance, .. }
+            | Call::RunUnder { instance, .. }
+            | Call::Restore { instance, .. }
+            | Call::SetOutstanding { instance, .. }
+            | Call::Step { instance, .. }
+            | Call::Snapshot { instance }
+            | Call::NextChunk { instance }
+            | Call::Inspect { instance }
+            | Call::Drop { instance } => Some(*instance),
+            Call::Hello { .. } | Call::Compile { .. } | Call::RestoreChunk(_) => None,
+        }
+    }
 }
 
 /// A step's answer.
@@ -379,9 +408,13 @@ pub enum Answer {
     Instantiated,
     NotLoaded(LoadError),
     Stepped(StepAnswer),
-    /// The step's records would take `bytes`, more than one write holds.
+    /// The step's records would take `bytes`, more than one write holds. The
+    /// step ran: its fuel and the outstanding count after it come with it,
+    /// for a caller that drops the outputs, as a rebuild does.
     TooMuchOutput {
         bytes: u64,
+        step_fuel: u64,
+        outstanding: u64,
     },
     Failed(WorkloadError),
     Chunk(Vec<u8>),
@@ -498,7 +531,15 @@ pub fn encode_answer(call: u64, answer: &Answer) -> Result<Vec<u8>, FrameError> 
         Answer::Instantiated | Answer::ChunksDone | Answer::Done => {}
         Answer::NotLoaded(error) => w.load_error(error),
         Answer::Stepped(step) => w.step_answer(step)?,
-        Answer::TooMuchOutput { bytes } => w.u64(*bytes),
+        Answer::TooMuchOutput {
+            bytes,
+            step_fuel,
+            outstanding,
+        } => {
+            w.u64(*bytes);
+            w.u64(*step_fuel);
+            w.u64(*outstanding);
+        }
         Answer::Failed(WorkloadError::Failed(failure)) => {
             w.u8(0);
             w.u8(failure_kind_byte(failure.kind));
@@ -611,7 +652,11 @@ pub fn decode_answer(header: &Header, body: Vec<u8>) -> Result<Answer, FrameErro
                 Kind::Done => Answer::Done,
                 Kind::NotLoaded => Answer::NotLoaded(get_load_error(&mut r)?),
                 Kind::Stepped => Answer::Stepped(get_step_answer(&mut r)?),
-                Kind::TooMuchOutput => Answer::TooMuchOutput { bytes: r.u64()? },
+                Kind::TooMuchOutput => Answer::TooMuchOutput {
+                    bytes: r.u64()?,
+                    step_fuel: r.u64()?,
+                    outstanding: r.u64()?,
+                },
                 Kind::Failed => Answer::Failed(match r.u8()? {
                     0 => {
                         let kind = failure_kind(r.u8()?)?;
@@ -628,6 +673,46 @@ pub fn decode_answer(header: &Header, body: Vec<u8>) -> Result<Answer, FrameErro
         }
     };
     Ok(answer)
+}
+
+/// Whose authority a worker runs under: a spec's owner, or, for a workload
+/// with none, the workload itself. An owner and a workload id spelled alike
+/// are different variants, so no choice of names makes two keys equal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Principal {
+    Owner(String),
+    Unowned(String),
+}
+
+/// Which workloads share a worker process: those whose keys are equal in
+/// every field, compared field by field and never joined into a string. A
+/// module that escapes into its worker then reaches only copies of itself:
+/// the same owner, module, effect kinds, credential names and inputs, so
+/// nothing admission did not grant it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key {
+    pub principal: Principal,
+    /// The module's key, its sha256 in hex.
+    pub module: String,
+    pub kinds: BTreeSet<String>,
+    pub credentials: BTreeSet<String>,
+    pub inputs: Vec<String>,
+}
+
+impl Key {
+    /// The key of workload `id` running `module` under `spec`.
+    pub fn of(id: &str, spec: &crate::spec::WorkloadSpec, module: &str) -> Key {
+        Key {
+            principal: match &spec.owner {
+                Some(owner) => Principal::Owner(owner.clone()),
+                None => Principal::Unowned(id.to_owned()),
+            },
+            module: module.to_owned(),
+            kinds: spec.effects.kinds.clone(),
+            credentials: spec.effects.credentials.clone(),
+            inputs: spec.inputs.clone(),
+        }
+    }
 }
 
 /// The calls the agent has sent a worker and not had answered.
@@ -687,7 +772,7 @@ pub fn check_answer(call: Kind, answer: &Answer) -> Result<(), FrameError> {
         Answer::Failed(WorkloadError::SnapshotOutOfFuel) if call != Kind::Snapshot => Err(invalid(
             format!("a {call:?} call cannot run out of snapshot fuel"),
         )),
-        Answer::TooMuchOutput { bytes } if *bytes <= MAX_WRITE_BYTES as u64 => Err(invalid(
+        Answer::TooMuchOutput { bytes, .. } if *bytes <= MAX_WRITE_BYTES as u64 => Err(invalid(
             format!("a step's {bytes} bytes of records are said not to fit in one write"),
         )),
         _ => Ok(()),
@@ -737,6 +822,11 @@ pub fn check_stepped(answer: &StepAnswer, check: StepCheck<'_>) -> Result<u64, F
         return Err(invalid(format!(
             "the step spent {} fuel, more than the {} a call is given",
             answer.step_fuel, limits.fuel_per_call
+        )));
+    }
+    if record_bytes(&answer.stepped) > MAX_WRITE_BYTES as u64 {
+        return Err(invalid(format!(
+            "the step's records take more than the {MAX_WRITE_BYTES} bytes of one write"
         )));
     }
     let effects = &check.under.effects;
@@ -799,34 +889,44 @@ pub fn check_stepped(answer: &StepAnswer, check: StepCheck<'_>) -> Result<u64, F
     Ok(outstanding)
 }
 
+/// The most names a refused module's error carries: its imports, or its
+/// exports when none is a workload's. Each name costs more decoded than in
+/// a frame, so a list is bounded on its own; the runtime cuts a longer one
+/// here, in process too.
+pub const MAX_NAMES: usize = 1024;
+
 /// The bytes a step's records take on the output stream: what the agent
 /// compares with [`MAX_WRITE_BYTES`] before it writes them. A worker sends
 /// [`Answer::TooMuchOutput`] instead of a step whose records are over it.
 pub fn record_bytes(stepped: &Stepped) -> u64 {
+    // The fixed fields of a rejection: version, kind, epoch, input offset,
+    // index and code.
+    const REJECTION: u64 = 1 + 1 + 8 + 8 + 4 + 4;
+    match stepped {
+        Stepped::Outputs(outputs) => outputs.iter().map(emit_bytes).sum(),
+        Stepped::Rejected { detail, .. } => REJECTION + detail.len() as u64,
+    }
+}
+
+/// The bytes one output or request takes as a record on the output stream.
+fn emit_bytes(emit: &Emit) -> u64 {
     // The fixed fields of a record: version, kind, epoch, input offset and
     // index, and the length bytes each kind adds.
     const OUTPUT: u64 = 1 + 1 + 8 + 8 + 4 + 1 + 1;
     const REQUEST: u64 = 1 + 1 + 8 + 8 + 4 + 1 + 1;
-    const REJECTION: u64 = 1 + 1 + 8 + 8 + 4 + 4;
-    match stepped {
-        Stepped::Outputs(outputs) => outputs
-            .iter()
-            .map(|output| match output {
-                Emit::Record(o) => {
-                    OUTPUT
-                        + o.name.len() as u64
-                        + o.key.as_ref().map_or(0, |k| 4 + k.len() as u64)
-                        + o.payload.len() as u64
-                }
-                Emit::Request(r) => {
-                    REQUEST
-                        + r.kind.len() as u64
-                        + r.credential.as_ref().map_or(0, |c| c.len() as u64)
-                        + r.body.len() as u64
-                }
-            })
-            .sum(),
-        Stepped::Rejected { detail, .. } => REJECTION + detail.len() as u64,
+    match emit {
+        Emit::Record(o) => {
+            OUTPUT
+                + o.name.len() as u64
+                + o.key.as_ref().map_or(0, |k| 4 + k.len() as u64)
+                + o.payload.len() as u64
+        }
+        Emit::Request(r) => {
+            REQUEST
+                + r.kind.len() as u64
+                + r.credential.as_ref().map_or(0, |c| c.len() as u64)
+                + r.body.len() as u64
+        }
     }
 }
 
@@ -1057,10 +1157,22 @@ fn get_step_answer(r: &mut Reader<'_>) -> Result<StepAnswer, FrameError> {
     let stepped = match tag {
         0 => {
             let count = r.u32()?;
-            // Not allocated from the count, which the worker chose.
+            // Not allocated from the count, which the worker chose. A step
+            // whose records would take more than one write is answered with
+            // TooMuchOutput, so a frame that holds one is refused as soon as
+            // its records pass that: an output costs more decoded than in a
+            // frame, and this bounds what a frame can make the agent hold.
             let mut outputs = Vec::new();
+            let mut bytes = 0u64;
             for _ in 0..count {
-                outputs.push(get_emit(r)?);
+                let emit = get_emit(r)?;
+                bytes += emit_bytes(&emit);
+                if bytes > MAX_WRITE_BYTES as u64 {
+                    return Err(invalid(format!(
+                        "the step's records take more than the {MAX_WRITE_BYTES} bytes of one write"
+                    )));
+                }
+                outputs.push(emit);
             }
             Stepped::Outputs(outputs)
         }
@@ -1133,6 +1245,11 @@ fn get_emit(r: &mut Reader<'_>) -> Result<Emit, FrameError> {
 
 fn get_strings(r: &mut Reader<'_>) -> Result<Vec<String>, FrameError> {
     let count = r.u32()?;
+    if count as usize > MAX_NAMES {
+        return Err(invalid(format!(
+            "a list of {count} names, more than {MAX_NAMES}"
+        )));
+    }
     let mut strings = Vec::new();
     for _ in 0..count {
         let len = r.u32()? as usize;
@@ -1344,6 +1461,7 @@ impl Writer {
     }
 
     fn strings(&mut self, strings: &[String]) {
+        let strings = &strings[..strings.len().min(MAX_NAMES)];
         self.u32(strings.len() as u32);
         for s in strings {
             self.u32(s.len() as u32);

@@ -7,6 +7,7 @@
 //! detection").
 
 use std::future::Future;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -26,6 +27,20 @@ pub(crate) struct Progress {
     /// Whether the holder's claim record is on the output stream.
     claimed: AtomicBool,
     claimed_notify: Notify,
+    workers: Mutex<WorkerLosses>,
+}
+
+/// The workers lost under one holder's calls (#379).
+#[derive(Default)]
+struct WorkerLosses {
+    /// The step whose call was last lost alone with its worker, and how many
+    /// times in a row it was.
+    crashed: Option<(u64, u32)>,
+    /// Calls that missed their deadline since the holder last made progress.
+    hangs: u32,
+    /// The furthest step lost with other calls in flight in its worker, to
+    /// be stepped again alone.
+    alone_through: Option<u64>,
 }
 
 impl Progress {
@@ -54,13 +69,89 @@ impl Progress {
         let beyond = new && self.furthest.fetch_max(offset + 1, Ordering::Relaxed) <= offset;
         if beyond || wrote {
             self.made.fetch_add(1, Ordering::Relaxed);
+            self.workers().hangs = 0;
         }
     }
 
     fn count(&self) -> u64 {
         self.made.load(Ordering::Relaxed)
     }
+
+    fn workers(&self) -> std::sync::MutexGuard<'_, WorkerLosses> {
+        self.workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes that the step at `offset` was the only call in flight in a
+    /// worker that was lost. Returns how many times in a row that step has
+    /// been.
+    pub(crate) fn crashed(&self, offset: u64) -> u32 {
+        let mut workers = self.workers();
+        let times = match workers.crashed {
+            Some((at, times)) if at == offset => times + 1,
+            _ => 1,
+        };
+        workers.crashed = Some((offset, times));
+        times
+    }
+
+    /// Notes that the step at `offset` was lost with its worker while other
+    /// calls were in flight there, so the holder steps it again alone.
+    pub(crate) fn lost_with_others(&self, offset: u64) {
+        let mut workers = self.workers();
+        workers.alone_through = workers.alone_through.max(Some(offset));
+    }
+
+    /// The step up to which the holder runs its worker's calls one at a
+    /// time, if any.
+    pub(crate) fn alone_through(&self) -> Option<u64> {
+        self.workers().alone_through
+    }
+
+    /// Notes that the holder stepped `offset` alone, which ends the need
+    /// once it is the step [`Progress::alone_through`] names.
+    pub(crate) fn passed_alone(&self, offset: u64) -> bool {
+        let mut workers = self.workers();
+        let passed = workers
+            .alone_through
+            .is_some_and(|through| offset >= through);
+        if passed {
+            workers.alone_through = None;
+        }
+        passed
+    }
+
+    /// Notes that a call missed its deadline. Returns how many have since
+    /// the holder last made progress.
+    pub(crate) fn hung(&self) -> u32 {
+        let mut workers = self.workers();
+        workers.hangs += 1;
+        workers.hangs
+    }
 }
+
+/// The holder's calls missed their deadline [`HANGS_TO_RELEASE`] times in a
+/// row, so [`retry`] stops at once and the holder lets the workload go to
+/// another node (#379). A hang never fails the workload: whether a call
+/// misses its deadline depends on the machine's load.
+#[derive(Debug)]
+pub(crate) struct Hung(pub(crate) String);
+
+impl std::fmt::Display for Hung {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "its worker's calls missed their deadline {HANGS_TO_RELEASE} times in a row: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Hung {}
+
+/// Hangs in a row after which a holder lets a workload go.
+pub(crate) const HANGS_TO_RELEASE: u32 = 3;
 
 /// Failed attempts with no progress between them. A bound of zero never
 /// calls the workload stuck.
@@ -109,6 +200,9 @@ where
             Err(error) => error,
         };
         failed(&error);
+        if error.downcast_ref::<Hung>().is_some() {
+            return Err(error);
+        }
         let progressed = progress.count() != before;
         if streak.failed(Instant::now(), started.elapsed(), progressed) {
             return Err(error);

@@ -79,6 +79,7 @@ fn fact(node: &str) -> NodeFact {
         held_at: BTreeMap::new(),
         returning: false,
         serves: BTreeSet::new(),
+        claims: Claims::All,
     }
 }
 
@@ -501,6 +502,7 @@ fn a_fact_never_exceeds_its_worst_case() {
         })
         .collect();
     let fact = NodeFact {
+        claims: Claims::System,
         resources: Resources {
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
@@ -545,6 +547,7 @@ fn a_fact_listing_what_it_let_go_for_a_drain_stays_within_its_worst_case() {
         .collect();
     let (held, let_go) = ids.split_at(1);
     let fact = NodeFact {
+        claims: Default::default(),
         resources: Resources {
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
@@ -2272,4 +2275,78 @@ fn a_fact_that_leaves_nothing_reads_as_before() {
     let json = String::from_utf8(leaving.encode()).unwrap();
     assert!(json.contains(r#""leaves":["w"]"#), "{json}");
     assert_eq!(NodeFact::decode(&leaving.encode()).unwrap(), leaving);
+}
+
+/// A fact of `node` saying it claims only system workloads (#395).
+fn system_only(node: &str) -> NodeFact {
+    NodeFact {
+        claims: Claims::System,
+        ..fact(node)
+    }
+}
+
+#[test]
+fn a_node_that_claims_system_workloads_gets_admission_and_no_user_workload() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, system_only("core"));
+    assert_eq!(
+        f.run(1, names::ADMISSION),
+        vec![f.assign(names::ADMISSION, Some("core"))]
+    );
+    // It has room for one more, but not for a user workload, which waits.
+    assert_eq!(f.run(2, "w"), vec![f.progress()]);
+    // A node that claims all joins and gets it.
+    assert_eq!(f.fact(3, fact("n")), vec![f.assign("w", Some("n"))]);
+}
+
+#[test]
+fn a_node_that_starts_claiming_system_workloads_only_loses_its_user_workloads() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, fact("a"));
+    assert_eq!(f.run(1, "w"), vec![f.assign("w", Some("a"))]);
+    f.fact(2, fact("b"));
+    // a restarts with --claims system: w goes to b.
+    assert_eq!(f.fact(3, system_only("a")), vec![f.assign("w", Some("b"))]);
+}
+
+#[test]
+fn a_scheduler_that_heard_no_system_node_snapshots_as_before() {
+    let mut f = Feed::hearing(&[]);
+    f.fact(0, fact("a"));
+    f.run(1, "w");
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(!state.contains(r#""claims""#), "{state}");
+    f.fact(2, system_only("b"));
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(state.contains(r#""claims":"system""#), "{state}");
+}
+
+#[test]
+fn a_node_that_claims_what_is_placed_on_its_labels_gets_only_that_tenant() {
+    let mut f = Feed::hearing(&[]);
+    // a is kept for tenant-a; b claims all.
+    f.fact(
+        0,
+        NodeFact {
+            claims: Claims::Labelled,
+            ..labelled("a", &[("trust", "tenant-a"), ("arch", "x86_64")])
+        },
+    );
+    f.fact(0, labelled("b", &[("arch", "x86_64")]));
+    let tenant_a = [("trust", "tenant-a")];
+    assert_eq!(f.place(1, "a1", &tenant_a), vec![f.assign("a1", Some("a"))]);
+    // a is the less loaded, but neither a workload that lists nothing nor a
+    // system workload goes there.
+    assert_eq!(f.run(2, "w1"), vec![f.assign("w1", Some("b"))]);
+    assert_eq!(
+        f.run(3, names::ADMISSION),
+        vec![f.assign(names::ADMISSION, Some("b"))]
+    );
+    // Another tenant's workload waits: no node has its label.
+    assert_eq!(
+        f.place(4, "b1", &[("trust", "tenant-b")]),
+        vec![f.progress()]
+    );
+    let state = serde_json::to_string(&f.s).unwrap();
+    assert!(state.contains(r#""claims":"labelled""#), "{state}");
 }

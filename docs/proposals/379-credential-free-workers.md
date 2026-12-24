@@ -116,6 +116,11 @@ is not. A socket can also carry a sealed `memfd` with `SCM_RIGHTS` later, for
 large payloads, if the bench says copies matter. The worker never calls `socket` or `connect`, it only reads and writes
 the fd it was given.
 
+As built so far (step 3), the agent passes the socket as the worker's stdin,
+which std does without unsafe code, and the worker loop lives in
+`felixd_runtime::worker`, beside the runtime it serves. Step 5 decides where
+the sandbox's unsafe calls live and whether the channel moves to fd 3.
+
 **Framing.** Each frame is `len (4) | call (8) | kind (1) | body`, big endian,
 the encoding written once in a new `felixd_core::worker` module (no I/O, like
 the record codecs). `call` is chosen by the agent and echoed in the answer,

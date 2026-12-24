@@ -4,7 +4,7 @@ The formats live in `felixd-core`, which does no I/O. Binary records start with 
 reader refuses a version it does not know, so an older felixd fails a workload whose stream holds a
 newer record instead of misreading it. Integers are big endian.
 
-The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`) live in the namespace
+The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`, `sys.revocations`) live in the namespace
 `<namespace>.sys`; every other stream and every cache in the workload namespace.
 
 ## Output stream records
@@ -554,6 +554,18 @@ is left out when there are none, and by a module from before it:
 
 Every request gets exactly one decision. A reader refuses another format.
 
+## Revocations
+
+Felix's revocations of the tenant's principals are on `sys.revocations`, one shard, copied there by
+the node holding admission's lease (#394). Each is JSON: `format` (1), `seq`, its position in
+Felix's feed, `principal`, as a token's `sub` names it, or `*` for every principal, `revoked_at`,
+the cutoff in seconds since the epoch, `grants`, the rules that reached the principal when it was
+copied, each with `subject`, `object` and `action`, and `assignments`, the role assignments they
+reached it by, each with `user` and `role`. When these do not fit 4 MiB they are split over several
+records that repeat the rest, `part` 1 to `parts`; one that fits is `part` 1 of 1. After a set cut
+short, the next holder writes the whole set again from `part` 1, and the part it had counts for
+nothing.
+
 ## Node facts and assignments
 
 Node facts are on `sys.facts`, one shard, and are the scheduler's second input. Each is
@@ -591,7 +603,12 @@ does; a fact without `machine` shares a machine with none, so it needs no record
 spec's group may name a node label key in `spread`, and the scheduler then places members first on
 nodes whose value for that label no other member's node has, then off the machines the others use;
 a node without the label shares no value. `spread` is left out when the group has none, and needs
-no record level: a scheduler that does not read it spreads over machines alone. The
+no record level: a scheduler that does not read it spreads over machines alone. A fact with
+`claims` `"system"` is given only admission and the scheduler, and its room is not counted for any
+other workload (#395), and one with `"labelled"` only a workload whose spec lists every label of
+the node's, `arch` aside (ninelives#348); `claims` is left out when it is `"all"`. It needs no record level: the node
+claims nothing else whatever it is assigned, and a scheduler that does not read it only assigns
+user workloads there that other nodes claim once `--assignment-bound-ms` has passed. The
 scheduler reads neither `assignments`, `held_at` nor `cores`. Reading further into `wl.scheduler.out` alone does not make a node
 append a fact.
 An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
@@ -710,6 +727,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   machine, containers on it included, and new after a reboot. It is left out by a build before it
   and where the kernel says none, and needs no record level: only `felixd ps` and the agent's
   warning read it.
+  `claims` is as in its facts (#395), left out when `"all"`; a node waits on no assignee whose
+  entry says `"system"` for a workload other than admission and the scheduler, nor on one that
+  says `"labelled"` for a workload not placed on all its labels.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
   `felixd undrain` deletes it. While it is there the node gives up its leases and claims nothing.

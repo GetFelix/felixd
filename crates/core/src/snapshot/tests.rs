@@ -358,3 +358,68 @@ fn a_rendering_that_is_not_utf8_or_has_no_input_is_refused() {
         Err(DecodeError::Truncated { .. })
     ));
 }
+
+/// Planned a chunk at a time, a snapshot gets the plan it gets whole, with
+/// chunks the previous manifest holds, repeats within it, and new ones.
+#[test]
+fn a_planner_decides_as_plan_does() {
+    let previous = Manifest {
+        taken: Taken {
+            header: SnapshotHeader {
+                input_offset: 4,
+                output_tail: 0,
+                outstanding: 0,
+            },
+            epoch: 1,
+        },
+        chunks: vec![
+            ChunkRef {
+                sha256: sha256(b"b"),
+                offset: 10,
+            },
+            ChunkRef {
+                sha256: sha256(b"b"),
+                offset: 11,
+            },
+            ChunkRef {
+                sha256: sha256(b"d"),
+                offset: 12,
+            },
+        ],
+        abi: None,
+    };
+    let taken = Taken {
+        header: SnapshotHeader {
+            input_offset: 9,
+            output_tail: 3,
+            outstanding: 1,
+        },
+        epoch: 2,
+    };
+    let chunks: [&[u8]; 7] = [b"a", b"b", b"c", b"a", b"d", b"e", b"c"];
+    for previous in [None, Some(&previous)] {
+        let whole = plan(previous, &chunks);
+        let mut planner = Planner::new(previous);
+        let mut write = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            if let Some(hash) = planner.add(chunk) {
+                assert_eq!(hash, sha256(chunk));
+                write.push(i);
+            }
+        }
+        assert_eq!(write, whole.write);
+        assert_eq!(planner.chunks(), chunks.len());
+        assert_eq!(planner.writes(), whole.write.len());
+        let at: Vec<u64> = (100..100 + write.len() as u64).collect();
+        assert_eq!(
+            planner.manifest(taken, Some("abi"), &at),
+            whole.manifest(taken, Some("abi"), &at)
+        );
+        assert_eq!(planner.manifest(taken, None, &at[1..]), None);
+    }
+    // A chunk the previous manifest names twice is referenced at its first.
+    let mut planner = Planner::new(Some(&previous));
+    assert_eq!(planner.add(b"b"), None);
+    let manifest = planner.manifest(taken, None, &[]).unwrap();
+    assert_eq!(manifest.chunks[0].offset, 10);
+}

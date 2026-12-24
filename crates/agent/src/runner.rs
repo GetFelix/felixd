@@ -16,12 +16,13 @@ use felixd_core::resume::{self, Found, LastOutput, Resume};
 use felixd_core::snapshot::{self, Manifest, SnapshotHeader, Taken};
 use felixd_core::spec::{Upgrade, WorkloadSpec};
 use felixd_core::trim::{self, Deleted, Owned, Trim};
+use felixd_core::worker::Key;
 use felixd_core::{MAX_WRITE_BYTES, names};
-use felixd_runtime::{Compiled, Failure, FailureKind, LoadError, WorkloadError};
+use felixd_runtime::{Failure, FailureKind, LoadError, WorkloadError};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 
-use crate::engine::{Engine, Instance};
+use crate::engine::{CallLost, Chunks, Compiled, Engine, Instance, Lost, TooMuchOutput};
 use crate::executor;
 use crate::faults;
 use crate::felix::{Felix, Trimmed};
@@ -35,7 +36,7 @@ use crate::output::OutputLog;
 use crate::retention::{self, Deletion, Kind};
 use crate::snapshots::{self, ReadError, Snapshot};
 use crate::specs;
-use crate::stuck::Progress;
+use crate::stuck::{self, Progress};
 
 /// A node's engine and the modules it has compiled, by hash.
 pub(crate) struct Modules {
@@ -51,33 +52,45 @@ impl Modules {
         }
     }
 
-    /// The module `hash`, compiled once per node however many workloads ask
-    /// for it at once. A module built against the 0.1 contract is a
-    /// [`NeedsOperator`] error.
-    pub(crate) async fn compiled(&self, felix: &Felix, hash: &str) -> Result<Compiled> {
-        self.compiled
-            .get(hash, || async {
-                let bytes = match module_store::fetch(felix, hash).await? {
-                    Fetched::Found(bytes) => bytes,
-                    Fetched::Missing(what) => return Err(ModuleMissing(what).into()),
-                    Fetched::Corrupt(corrupt) => return Err(poison(corrupt)),
-                };
-                self.engine
-                    .compile(bytes)
-                    .await?
-                    .map_err(|error| match error {
-                        // A newer felixd may run it: upgrading this node is the fix.
-                        LoadError::Contract01 | LoadError::UnknownContract(_) => {
-                            NeedsOperator::new(
-                                OperatorReason::ModuleRefused,
-                                format!("module {hash}: {error}"),
-                            )
-                            .into()
-                        }
-                        error => poison(error),
-                    })
+    /// The module `hash`, compiled for workloads of key `key`. In process it
+    /// is compiled once per node however many workloads ask for it at once;
+    /// with workers, once in each key's worker. A module built against the
+    /// 0.1 contract is a [`NeedsOperator`] error.
+    pub(crate) async fn compiled(&self, felix: &Felix, hash: &str, key: &Key) -> Result<Compiled> {
+        let load = |bytes: Bytes| async move {
+            let compiled = if self.engine.per_key() {
+                self.engine.compile_for(key, bytes).await?
+            } else {
+                self.engine.compile(bytes).await?
+            };
+            compiled.map_err(|error| match error {
+                // A newer felixd may run it: upgrading this node is the fix.
+                LoadError::Contract01 | LoadError::UnknownContract(_) => NeedsOperator::new(
+                    OperatorReason::ModuleRefused,
+                    format!("module {hash}: {error}"),
+                )
+                .into(),
+                error => poison(error),
             })
+        };
+        if self.engine.per_key() {
+            // Each key's worker keeps its compiled module, and lives while a
+            // compiled module or an instance in it is held, so nothing is
+            // kept here: a key no workload uses has no process.
+            return load(fetch(felix, hash).await?).await;
+        }
+        self.compiled
+            .get(hash, || async { load(fetch(felix, hash).await?).await })
             .await
+    }
+}
+
+/// The module `hash` from the store, checked against its hash.
+async fn fetch(felix: &Felix, hash: &str) -> Result<Bytes> {
+    match module_store::fetch(felix, hash).await? {
+        Fetched::Found(bytes) => Ok(bytes),
+        Fetched::Missing(what) => Err(ModuleMissing(what).into()),
+        Fetched::Corrupt(corrupt) => Err(poison(corrupt)),
     }
 }
 
@@ -422,6 +435,54 @@ fn other_abi_at(spec: &WorkloadSpec, step: u64, own: &str) -> Option<OtherAbi> {
     })
 }
 
+/// A step whose records take `bytes`, more than one write holds: poison,
+/// since every node produces as much.
+fn too_much_output(offset: u64, bytes: u64) -> anyhow::Error {
+    poison(format!(
+        "input {offset} produced {bytes} bytes of output, more than the {MAX_WRITE_BYTES} one write may hold"
+    ))
+}
+
+/// Steps whose worker was lost with them alone, at the same step, before the
+/// step is handled as a host trap (#379).
+const CRASHES_TO_TRAP: u32 = 2;
+
+/// What `error`, from a step at `offset` that did not run to its end, means
+/// for the workload (#379). An answer that broke the protocol stops the
+/// workload for an operator. A worker lost twice in a row on this step alone
+/// is a host trap: the holder lets another node try it once. A worker lost
+/// with other calls in flight is not this step's for certain, so the next
+/// attempt steps it alone. Anything else is tried again.
+pub(crate) fn lost_step(progress: &Progress, offset: u64, error: anyhow::Error) -> anyhow::Error {
+    let Some(lost) = error.downcast_ref::<CallLost>() else {
+        return error;
+    };
+    match lost.why {
+        Lost::Broke => NeedsOperator::new(
+            OperatorReason::WorkerProtocol,
+            format!("the worker's answer to the step at input {offset} broke the protocol: {lost}"),
+        )
+        .into(),
+        Lost::Ended if lost.alone => {
+            let times = progress.crashed(offset);
+            if times >= CRASHES_TO_TRAP {
+                HostTrap {
+                    step: offset,
+                    message: format!("the step's worker was lost {times} times: {lost}"),
+                }
+                .into()
+            } else {
+                error
+            }
+        }
+        Lost::Ended => {
+            progress.lost_with_others(offset);
+            error
+        }
+        Lost::Hung => error,
+    }
+}
+
 /// How the step at `step` failed: a stack overflow is a [`HostTrap`], and
 /// anything else as [`failed`] has it.
 fn step_failed(step: u64, error: WorkloadError) -> anyhow::Error {
@@ -522,7 +583,29 @@ pub(crate) async fn run_workload(
             Err(error) => break error,
         }
     };
-    outcome(error)
+    outcome(worker_lost(progress, error))
+}
+
+/// What `error` means when it is a call lost with its worker, other than a
+/// step's ([`lost_step`] has those), for the workload (#379). An answer that
+/// broke the protocol stops the workload for an operator. A call past its
+/// deadline is tried again, and the third in a row without progress makes
+/// the holder let the workload go ([`stuck::Hung`]).
+fn worker_lost(progress: &Progress, error: anyhow::Error) -> anyhow::Error {
+    let Some(lost) = error.downcast_ref::<CallLost>() else {
+        return error;
+    };
+    match lost.why {
+        Lost::Broke => NeedsOperator::new(
+            OperatorReason::WorkerProtocol,
+            format!("the worker's answer broke the protocol: {lost}"),
+        )
+        .into(),
+        Lost::Hung if progress.hung() >= stuck::HANGS_TO_RELEASE => {
+            stuck::Hung(lost.to_string()).into()
+        }
+        Lost::Hung | Lost::Ended => error,
+    }
 }
 
 /// What the error that ended a run means for the workload. `Err` is a
@@ -659,7 +742,9 @@ async fn run(
     // Every module the workload will run, so a missing one stops it now
     // and not at the input it takes over.
     for module in spec.modules() {
-        runtime.compiled(felix, module).await?;
+        runtime
+            .compiled(felix, module, &Key::of(id, spec, module))
+            .await?;
     }
 
     let snap_stream = names::snapshot_stream(id);
@@ -711,14 +796,18 @@ async fn run(
         .as_ref()
         .filter(|_| resume.restore)
         .map(|s| s.taken().header.input_offset);
+    let module = spec.module_at(taken.unwrap_or(0));
     let compiled = runtime
-        .compiled(felix, spec.module_at(taken.unwrap_or(0)))
+        .compiled(felix, module, &Key::of(id, spec, module))
         .await?;
     let mut workload = runtime
         .engine
         .instantiate(&compiled, spec.runs_under())
         .await?
         .map_err(poison)?;
+    // A step lost with others in its worker is stepped again with the
+    // worker to itself, so a second loss is that step's (#379).
+    workload.set_alone(progress.alone_through().is_some());
     let mut upgrades = spec.upgrades_after(taken).to_vec();
     upgrades.reverse();
     match &merge {
@@ -1316,12 +1405,21 @@ impl Steps<'_> {
             }
             .into());
         }
+        if let Some(fault) = faults::worker_fault_at(offset) {
+            self.workload.inject(fault);
+        }
         let started = self.metrics.is_some().then(Instant::now);
-        let stepped = self
-            .workload
-            .step(input)
-            .await?
-            .map_err(|error| step_failed(offset, error))?;
+        let stepped = match self.workload.step(input).await {
+            Err(error) if error.is::<TooMuchOutput>() => {
+                let bytes = error.downcast_ref::<TooMuchOutput>().map_or(0, |t| t.bytes);
+                return Err(too_much_output(offset, bytes));
+            }
+            Err(error) => return Err(lost_step(self.progress, offset, error)),
+            Ok(stepped) => stepped.map_err(|error| step_failed(offset, error))?,
+        };
+        if self.progress.passed_alone(offset) {
+            self.workload.set_alone(false);
+        }
         if let (Some(m), Some(started)) = (&self.metrics, started) {
             m.step(started.elapsed());
         }
@@ -1343,9 +1441,7 @@ impl Steps<'_> {
         }
         let bytes: usize = batch.iter().map(Vec::len).sum();
         if bytes > MAX_WRITE_BYTES {
-            return Err(poison(format!(
-                "input {offset} produced {bytes} bytes of output, more than the {MAX_WRITE_BYTES} one write may hold"
-            )));
+            return Err(too_much_output(offset, bytes as u64));
         }
         let wrote = !batch.is_empty();
         self.log.append(batch).await?;
@@ -1447,7 +1543,11 @@ impl Steps<'_> {
             let Some(upgrade) = self.upgrades.pop() else {
                 break;
             };
-            let compiled = self.modules.compiled(self.felix, &upgrade.module).await?;
+            let key = Key::of(self.id, self.spec, &upgrade.module);
+            let compiled = self
+                .modules
+                .compiled(self.felix, &upgrade.module, &key)
+                .await?;
             let mut next = self
                 .modules
                 .engine
@@ -1458,7 +1558,7 @@ impl Steps<'_> {
                 self.rebuild(&mut next, upgrade.at).await?;
             } else {
                 let chunks = self.workload.snapshot().await?.map_err(failed)?;
-                next.restore(chunks, self.workload.outstanding())
+                next.restore(chunks.all().await?, self.workload.outstanding())
                     .await?
                     .map_err(failed)?;
             }
@@ -1521,7 +1621,7 @@ impl Steps<'_> {
             return Err(LostLease.into());
         }
         let started = Instant::now();
-        let chunks = match self.workload.snapshot().await? {
+        let mut chunks = match self.workload.snapshot().await? {
             Ok(chunks) => chunks,
             Err(WorkloadError::SnapshotOutOfFuel) => {
                 // Nothing has been written, so the previous snapshot is still
@@ -1549,16 +1649,21 @@ impl Steps<'_> {
             epoch: self.fence.epoch(),
         };
         let rendering = if self.spec.render {
-            self.render(input_offset, &chunks).await?
+            // Rendering restores the whole state in a fresh instance, so a
+            // spec that renders holds its snapshot whole.
+            let all = chunks.all().await?;
+            let rendering = self.render(input_offset, &all).await?;
+            chunks = Chunks::from(all);
+            rendering
         } else {
             None
         };
         faults::before_snapshot_write();
-        let manifest = match self
-            .write_snapshot(taken, &chunks, rendering.as_deref())
+        let (manifest, bytes) = match self
+            .write_snapshot(taken, &mut chunks, rendering.as_deref())
             .await
         {
-            Ok(manifest) => manifest,
+            Ok(written) => written,
             Err(error) if error.is::<HeldForUpgrade>() => {
                 tracing::info!(
                     workload = self.snap_stream,
@@ -1572,7 +1677,7 @@ impl Steps<'_> {
         };
         metrics::snapshot(Some(started.elapsed()));
         if let Some(m) = &self.metrics {
-            m.snapshot_size(chunks.iter().map(|c| c.len() as u64).sum());
+            m.snapshot_size(bytes);
         }
         self.previous = Some(manifest);
         faults::after_snapshot();
@@ -1755,14 +1860,6 @@ impl Steps<'_> {
         }
     }
 
-    /// Writes the chunks the previous manifest does not hold, then the
-    /// manifest, which is what makes them a snapshot. Each write is a
-    /// `publish_if` at the snapshot stream's tail, so a stale owner cannot
-    /// write after a later owner's records. Records found at the tail from
-    /// epochs up to this owner's are a stale owner's that landed first, which
-    /// determinism makes correct, so it writes after them. One from a later
-    /// epoch means this owner is superseded. Chunks that land without their
-    /// manifest are inert.
     /// What the workload's `inspect` returns for the state `chunks` hold,
     /// for a spec that renders its snapshots (#76). It
     /// runs in a fresh instance restored from them, so the instance that
@@ -1773,7 +1870,11 @@ impl Steps<'_> {
     async fn render(&self, input_offset: u64, chunks: &[Bytes]) -> Result<Option<String>> {
         let compiled = self
             .modules
-            .compiled(self.felix, self.spec.module_at(input_offset))
+            .compiled(
+                self.felix,
+                self.spec.module_at(input_offset),
+                &Key::of(self.id, self.spec, self.spec.module_at(input_offset)),
+            )
             .await?;
         let mut fresh = match self
             .modules
@@ -1808,110 +1909,147 @@ impl Steps<'_> {
         Ok(rendering)
     }
 
-    /// Writes the snapshot `chunks` hold, then its manifest, and `rendering`
-    /// right after the manifest in the same write when it fits there.
+    /// Writes the chunks the previous manifest does not hold, then the
+    /// manifest, which is what makes them a snapshot, with `rendering` right
+    /// after it in the same write when it fits there. Chunks are taken from
+    /// `chunks` one at a time and written in batches as they fill, so this
+    /// holds about two writes' worth of the snapshot and a chunk at most,
+    /// however many chunks it has: each attempt at a write takes a copy of
+    /// its batch. Returns the manifest and the bytes the chunks held.
+    ///
+    /// Each write is a `publish_if` at the snapshot stream's tail, so a
+    /// stale owner cannot write after a later owner's records. Records found
+    /// at the tail from epochs up to this owner's are a stale owner's that
+    /// landed first, which determinism makes correct, so it writes after
+    /// them. One from a later epoch means this owner is superseded. Chunks
+    /// that land without their manifest are inert.
     async fn write_snapshot(
         &mut self,
         taken: Taken,
-        chunks: &[Bytes],
+        chunks: &mut Chunks,
         rendering: Option<&str>,
-    ) -> Result<Manifest> {
-        let refs: Vec<&[u8]> = chunks.iter().map(|c| c.as_ref()).collect();
-        let plan = snapshot::plan(self.previous.as_ref(), &refs);
-        let records: Vec<Vec<u8>> = plan
-            .write
-            .iter()
-            .map(|&i| snapshot::encode_chunk(taken.epoch, &plan.hashes[i], &chunks[i]))
-            .collect();
-        let mut written_at = Vec::with_capacity(records.len());
+    ) -> Result<(Manifest, u64)> {
+        let mut planner = snapshot::Planner::new(self.previous.as_ref());
+        let mut written_at = Vec::new();
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut bytes = 0;
+        let mut total = 0;
+        while let Some(chunk) = chunks.next().await? {
+            total += chunk.len() as u64;
+            let Some(hash) = planner.add(&chunk) else {
+                continue;
+            };
+            let record = snapshot::encode_chunk(taken.epoch, &hash, &chunk);
+            drop(chunk);
+            if !batch.is_empty() && bytes + record.len() > MAX_WRITE_BYTES {
+                let at = self.write_chunks(&batch).await?;
+                written_at.extend(at..at + batch.len() as u64);
+                batch.clear();
+                bytes = 0;
+                faults::after_snapshot_batch();
+            }
+            bytes += record.len();
+            batch.push(record);
+        }
+        let abi = self.spec.abi_at(taken.header.input_offset);
         loop {
-            let next = written_at.len();
-            let mut end = next;
-            let mut bytes = 0;
-            while end < records.len()
-                && (end == next || bytes + records[end].len() <= MAX_WRITE_BYTES)
-            {
-                bytes += records[end].len();
-                end += 1;
+            // The manifest goes in the same write as the last chunks when it
+            // fits, at the offsets they land at if the write succeeds.
+            let at: Vec<u64> = written_at
+                .iter()
+                .copied()
+                .chain((0..batch.len() as u64).map(|i| self.snap_tail + i))
+                .collect();
+            let manifest = planner
+                .manifest(taken, abi, &at)
+                .expect("one offset per chunk written");
+            let record = snapshot::encode_manifest(&manifest);
+            if !batch.is_empty() && bytes + record.len() > MAX_WRITE_BYTES {
+                let at = self.write_chunks(&batch).await?;
+                written_at.extend(at..at + batch.len() as u64);
+                batch.clear();
+                bytes = 0;
+                faults::after_snapshot_batch();
+                continue;
             }
-            let mut batch = records[next..end].to_vec();
             let chunks_written = batch.len() as u64;
-            let mut manifest = None;
-            if end == records.len() {
-                // The manifest goes in the same write as the last chunks when
-                // it fits, at the offsets they land at if the write succeeds.
-                let at: Vec<u64> = written_at
-                    .iter()
-                    .copied()
-                    .chain((0..batch.len() as u64).map(|i| self.snap_tail + i))
-                    .collect();
-                let m = plan
-                    .manifest(taken, self.spec.abi_at(taken.header.input_offset), &at)
-                    .expect("one offset per chunk written");
-                let record = snapshot::encode_manifest(&m);
-                if batch.is_empty() || bytes + record.len() <= MAX_WRITE_BYTES {
-                    let bytes = bytes + record.len();
-                    batch.push(record);
-                    manifest = Some(m);
-                    if let Some(text) = rendering {
-                        let record = snapshot::encode_rendering(
-                            taken.epoch,
-                            taken.header.input_offset,
-                            text,
-                        );
-                        if bytes + record.len() <= MAX_WRITE_BYTES {
-                            batch.push(record);
-                        } else {
-                            tracing::warn!(
-                                workload = self.snap_stream,
-                                input = taken.header.input_offset,
-                                "a snapshot's rendering did not fit in its manifest's write and was left out"
-                            );
-                        }
-                    }
+            let mut last = batch.clone();
+            let with_manifest = bytes + record.len();
+            last.push(record);
+            if let Some(text) = rendering {
+                let record =
+                    snapshot::encode_rendering(taken.epoch, taken.header.input_offset, text);
+                if with_manifest + record.len() <= MAX_WRITE_BYTES {
+                    last.push(record);
+                } else {
+                    tracing::warn!(
+                        workload = self.snap_stream,
+                        input = taken.header.input_offset,
+                        "a snapshot's rendering did not fit in its manifest's write and was left out"
+                    );
                 }
             }
-            if !self.fence.held().await {
-                return Err(LostLease.into());
+            // A write refused at a moved tail is made again with the manifest
+            // built for the new offsets.
+            if let Some(offset) = self.try_write(last).await? {
+                written_at.extend(offset..offset + chunks_written);
+                return Ok((manifest, total));
             }
-            let count = batch.len() as u64;
-            match self
-                .felix
-                .publish_if(self.snap_stream, batch, self.snap_tail)
-                .await?
-            {
-                ConditionalWrite::Written { offset } => {
-                    if offset != self.snap_tail {
-                        return Err(poison(format!(
-                            "{} wrote at {offset}, expected {}",
-                            self.snap_stream, self.snap_tail
-                        )));
+        }
+    }
+
+    /// Writes chunk records at the tail, again after each refusal that
+    /// leaves this owner free to write, and returns where they landed.
+    async fn write_chunks(&mut self, batch: &[Vec<u8>]) -> Result<u64> {
+        loop {
+            if let Some(offset) = self.try_write(batch.to_vec()).await? {
+                return Ok(offset);
+            }
+        }
+    }
+
+    /// One `publish_if` of `batch` at the snapshot stream's tail: where it
+    /// landed, or `None` when a record of an earlier or the same epoch moved
+    /// the tail first, after which the caller writes again.
+    async fn try_write(&mut self, batch: Vec<Vec<u8>>) -> Result<Option<u64>> {
+        if !self.fence.held().await {
+            return Err(LostLease.into());
+        }
+        let count = batch.len() as u64;
+        match self
+            .felix
+            .publish_if(self.snap_stream, batch, self.snap_tail)
+            .await?
+        {
+            ConditionalWrite::Written { offset } => {
+                if offset != self.snap_tail {
+                    return Err(poison(format!(
+                        "{} wrote at {offset}, expected {}",
+                        self.snap_stream, self.snap_tail
+                    )));
+                }
+                self.snap_tail = offset + count;
+                Ok(Some(offset))
+            }
+            ConditionalWrite::Refused { tail } => {
+                let found = self
+                    .felix
+                    .read_range(self.snap_stream, self.snap_tail, tail)
+                    .await?;
+                for found in &found {
+                    let decoded = snapshot::decode(&found.payload);
+                    if let Ok(snapshot::Record::Upgrade(pending)) = decoded
+                        && pending.binds(self.spec.record)
+                    {
+                        return Err(HeldForUpgrade.into());
                     }
-                    written_at.extend(offset..offset + chunks_written);
-                    self.snap_tail = offset + count;
-                    if let Some(manifest) = manifest {
-                        return Ok(manifest);
+                    let epoch = decoded.map_or(0, |r| r.epoch());
+                    if epoch > self.fence.epoch() {
+                        return Err(Superseded(epoch).into());
                     }
                 }
-                ConditionalWrite::Refused { tail } => {
-                    let found = self
-                        .felix
-                        .read_range(self.snap_stream, self.snap_tail, tail)
-                        .await?;
-                    for found in &found {
-                        let decoded = snapshot::decode(&found.payload);
-                        if let Ok(snapshot::Record::Upgrade(pending)) = decoded
-                            && pending.binds(self.spec.record)
-                        {
-                            return Err(HeldForUpgrade.into());
-                        }
-                        let epoch = decoded.map_or(0, |r| r.epoch());
-                        if epoch > self.fence.epoch() {
-                            return Err(Superseded(epoch).into());
-                        }
-                    }
-                    self.snap_tail = tail.max(self.snap_tail);
-                }
+                self.snap_tail = tail.max(self.snap_tail);
+                Ok(None)
             }
         }
     }

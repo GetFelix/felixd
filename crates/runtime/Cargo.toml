@@ -9,9 +9,16 @@ publish.workspace = true
 readme = "README.md"
 
 [dependencies]
+anyhow = { workspace = true }
 felixd-core = { workspace = true }
 thiserror = { workspace = true }
 wasmtime = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { workspace = true }
+libc = { workspace = true }
+rustix = { workspace = true }
+seccompiler = { workspace = true }
 
 [dev-dependencies]
 felixd-testkit = { workspace = true }

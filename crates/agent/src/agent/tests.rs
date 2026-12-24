@@ -48,6 +48,7 @@ async fn shutdown_ends_a_wait_that_never_finishes() {
 fn config(ttl: Duration, stuck_after: Duration) -> AgentConfig {
     AgentConfig {
         labels: Default::default(),
+        claims: Default::default(),
         node_id: "node".into(),
         lease: LeaseTiming { ttl },
         placement: FirstClaimWins {
@@ -61,6 +62,7 @@ fn config(ttl: Duration, stuck_after: Duration) -> AgentConfig {
         stuck_after,
         degraded_backoff: DEFAULT_DEGRADED_BACKOFF,
         admission_token: None,
+        workers: Workers::Off,
     }
 }
 
@@ -78,6 +80,26 @@ fn a_stuck_bound_below_the_lease_ttl_is_refused() {
             .contains("--stuck-after-ms (9999 ms) must be 0 or at least the lease TTL (10000 ms)"),
         "{error}"
     );
+}
+
+#[test]
+fn a_node_that_claims_what_is_placed_on_its_labels_needs_a_label() {
+    let ttl = Duration::from_secs(10);
+    let mut labelled = AgentConfig {
+        claims: Claims::Labelled,
+        ..config(ttl, ttl)
+    };
+    let error = check(&labelled).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("--claims labelled needs at least one --label"),
+        "{error}"
+    );
+    labelled
+        .labels
+        .insert("trust".to_owned(), "tenant-a".to_owned());
+    assert!(check(&labelled).is_ok());
 }
 
 #[tokio::test]

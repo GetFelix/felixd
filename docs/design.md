@@ -1273,6 +1273,9 @@ otherwise the first 16 bytes in hex with the length, and its sha256 in
 and every changed input, for scripts, `fx` and mission control. The exit
 status is 0 whatever changed, as for `--placements`: a changed decision is
 the answer, not a failure. Use `--diff` to gate on "nothing changes".
+A range with no recorded decision to compare is an error, since a report over
+no inputs would read as a pass, and a `--to` past the last recorded decision
+is said in the report and in `asked_end`.
 Without `--module` the workload's own modules run, upgrades included, and
 every decision matches, which checks the replay itself.
 
@@ -1428,7 +1431,7 @@ reaches none of them.
 | Principal | May |
 |---|---|
 | Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
-| Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`. A node holds it with `--admission-token-file` and its control plane token |
+| Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`; read and publish `sys.revocations`, and `rbac.view` over the tenant, to copy Felix's revocations with the rules that reached each principal (#394). A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request, or of a first request refused only for what it reads, owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all. A spec reads another workload's streams only if both have one owner or the policy lists the stream as shared, and other streams only if the policy allows them; otherwise `not_reader` |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
 | Operator (`felixd run` without admission, a system workload) | Read and write `workloads`, `sys.specs` and `modules`, and create streams and caches. Not written by `init` |
@@ -3743,7 +3746,12 @@ keeps a rendering as long as its snapshot. A spec with `render` needs record
 level 3. Built (#76, second part): `--to` also takes a time, as `replay` does.
 The state as of a time is after every input appended before it, so `at` asks
 Felix for the first input at or after the time, on the one input or the merge
-log, and prints the latest snapshot of an input before that. A snapshot can
+log, and prints the latest snapshot of an input before that. When Felix has
+deleted the input before that one, nothing left shows when the deleted inputs
+were appended, so `at` and `replay` refuse the time rather than take the
+oldest input held as the answer; past the last committed input, they read the
+append times back from the tail rather than count records that commit while
+they run (#397). A snapshot can
 be older than the inputs it is read for, so `at` says which input the state is
 after; `replay --to` the same time runs the inputs in between. Not built: the
 two tiers and runtimes kept per ABI.

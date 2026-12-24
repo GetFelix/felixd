@@ -75,11 +75,16 @@ fn run_scheduler(t: &TestFelix, more: &[&str]) {
 
 /// Submits the counter as `id`, reading [`INPUT`].
 async fn run_counter(t: &TestFelix, id: &str) -> ExitStatus {
+    run_counter_with(t, id, &[]).await
+}
+
+/// As [`run_counter`], submitted with `more` arguments.
+async fn run_counter_with(t: &TestFelix, id: &str, more: &[&str]) -> ExitStatus {
     let kind = StreamKind {
         replication_factor: replication_factor(),
     };
     ensure_stream(&t.settings, INPUT, kind).await.unwrap();
-    t.run(id, &felixd_testkit::workload("counter"), INPUT, &[])
+    t.run(id, &felixd_testkit::workload("counter"), INPUT, more)
 }
 
 /// The node holding `id`'s lease once it has its epoch.
@@ -136,7 +141,43 @@ async fn scheduler_with(t: &TestFelix, nodes: &[&str], more: &[&str]) -> String 
     })
     .await;
     facts_from(t, nodes).await;
+    // Claimed is not running: a scheduler that starts slowly, as in a
+    // worker, catches up on its inputs side by side, and a test that
+    // submits now could have its spec read before the nodes' facts.
+    eventually(
+        "the scheduler to take in every node's fact",
+        SOON,
+        || async {
+            let heard = merged_facts(t).await;
+            nodes
+                .iter()
+                .all(|n| heard.iter().any(|f| f == n))
+                .then_some(())
+        },
+    )
+    .await;
     holder
+}
+
+/// The node of every fact the scheduler has taken into its merge log.
+async fn merged_facts(t: &TestFelix) -> Vec<String> {
+    let offsets: BTreeSet<u64> = t
+        .read_readable(&names::merge_stream(names::SCHEDULER))
+        .await
+        .iter()
+        .filter_map(|(_, r)| match felixd_core::merge::decode(r) {
+            Ok(felixd_core::merge::Record::Entry { entry, .. }) if entry.input == FACTS_INPUT => {
+                Some(entry.offset)
+            }
+            _ => None,
+        })
+        .collect();
+    t.read_readable(names::FACTS)
+        .await
+        .into_iter()
+        .filter(|(offset, _)| offsets.contains(offset))
+        .filter_map(|(_, r)| NodeFact::decode(&r).ok().map(|f| f.node))
+        .collect()
 }
 
 /// Waits for `id` to be held and checks it is held by its assignee.
@@ -156,6 +197,7 @@ async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
 /// a test, and its id sorts before every test node's, so it is picked first.
 async fn fake_fact(t: &TestFelix, node: &str) {
     let fact = NodeFact {
+        claims: Default::default(),
         resources: Default::default(),
         leaves: BTreeSet::new(),
         drained: Default::default(),
@@ -180,6 +222,28 @@ async fn fake_fact(t: &TestFelix, node: &str) {
     facts_from(t, &[node]).await;
 }
 
+/// As [`fake_fact`], and waits until the running scheduler has taken the
+/// fact in.
+async fn fake_fact_heard(t: &TestFelix, node: &str) {
+    fake_fact(t, node).await;
+    // The scheduler reads its two inputs side by side, so a spec appended
+    // after this fact can still reach it first, as when it is catching up
+    // after a slow start. Tests that submit next mean the fact to come
+    // first, so wait until the scheduler has taken it into its merge log.
+    eventually("the scheduler to take the fact in", SOON, || async {
+        merged_facts(t)
+            .await
+            .iter()
+            .any(|f| f == node)
+            .then_some(())
+    })
+    .await;
+}
+
+/// `sys.facts`'s place among the scheduler's inputs, as [`run_scheduler`]
+/// lists them.
+const FACTS_INPUT: u16 = 1;
+
 /// A `nodes` entry for a node that is not running, rewritten every renewal
 /// interval as a live node's is, until dropped.
 struct FakeEntry(tokio::task::JoinHandle<()>);
@@ -192,6 +256,7 @@ impl Drop for FakeEntry {
 
 async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
     let info = NodeInfo {
+        claims: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -442,7 +507,7 @@ async fn a_workload_assigned_to_a_dead_node_is_claimed_at_once() {
     let _agents: Vec<Agent> = nodes.iter().map(|n| start(&t, n, bound)).collect();
     scheduler_on(&t, &nodes).await;
     // It said it was there, but it has no `nodes` entry.
-    fake_fact(&t, "a-ghost").await;
+    fake_fact_heard(&t, "a-ghost").await;
     assigned_to(&t, "dead", "a-ghost").await;
     let took = claimed_by(&t, "dead", &nodes, bound).await;
     assert!(took < bound / 2, "claimed {took:?} after the assignment");
@@ -459,7 +524,7 @@ async fn a_workload_assigned_to_a_full_node_is_claimed_at_once() {
     scheduler_on(&t, &nodes).await;
     // Its fact is out of date: its `nodes` entry says it is full.
     let _entry = fake_entry(&t, "a-full", 64).await;
-    fake_fact(&t, "a-full").await;
+    fake_fact_heard(&t, "a-full").await;
     assigned_to(&t, "full", "a-full").await;
     let took = claimed_by(&t, "full", &nodes, bound).await;
     assert!(took < bound / 2, "claimed {took:?} after the assignment");
@@ -540,7 +605,7 @@ async fn an_assignee_that_never_claims_is_passed_over_after_the_bound() {
     scheduler_on(&t, &nodes).await;
     // This one looks able in `nodes` too, but never claims anything.
     let _entry = fake_entry(&t, "a-stuck", 0).await;
-    fake_fact(&t, "a-stuck").await;
+    fake_fact_heard(&t, "a-stuck").await;
     // The bound runs from when a node first saw the workload free, which is
     // after it was submitted.
     let submitted = Instant::now();
@@ -1286,6 +1351,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     .await;
     // Past the forget window, with the stale node's facts landing all along.
     let stale = NodeFact {
+        claims: Default::default(),
         resources: Default::default(),
         leaves: BTreeSet::new(),
         drained: Default::default(),
@@ -1321,6 +1387,7 @@ async fn a_stale_node_s_facts_during_a_scheduler_stop_do_not_forget_a_group_s_ho
     // output. A relist answer to a fact appended after the stop's facts
     // says it has stepped all of them.
     let marker = NodeFact {
+        claims: Default::default(),
         relist: 1,
         ..stale.clone()
     };
@@ -1430,4 +1497,198 @@ async fn a_node_drained_to_come_back_gets_its_workloads_back() {
     assert!(ok, "felixd check found problems:\n{report}");
     let (ok, diffed) = t.replay(&["--id", names::SCHEDULER, "--diff"]);
     assert!(ok, "felixd replay --diff: {diffed}");
+}
+
+/// Installs admission with `felixd init`, as an operator does first.
+fn init_admission(t: &TestFelix) {
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("admission.wasm");
+    std::fs::write(&path, felixd_testkit::workload("admission")).unwrap();
+    let replicas = replication_factor().to_string();
+    let status = t
+        .felixd(&["init", "--replication-factor", &replicas])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "felixd init failed");
+}
+
+/// What `felixd ps` prints.
+fn ps_printed(t: &TestFelix) -> String {
+    let out = t
+        .felixd(&["ps"])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Every workload `node`'s facts on `sys.facts` say it held.
+async fn ever_held_by(t: &TestFelix, node: &str) -> BTreeSet<String> {
+    t.read_readable(names::FACTS)
+        .await
+        .iter()
+        .filter_map(|(_, r)| NodeFact::decode(r).ok())
+        .filter(|f| f.node == node)
+        .flat_map(|f| f.holding)
+        .collect()
+}
+
+/// A node started with `--claims system` holds admission and the scheduler,
+/// and never a user workload: not while the scheduler runs, not once it is
+/// stopped, and not when every other node is gone. A user workload with no
+/// other node stays unplaced, and `ps` says why (#395).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_claims_system_workloads_holds_them_and_never_a_user_workload() {
+    let Some(t) = test_felix().await else { return };
+    let bound = Duration::from_secs(5);
+    let _core = start_with(&t, "core", bound, "", &["--claims", "system"]);
+    init_admission(&t);
+    scheduler_on(&t, &["core"]).await;
+    for id in names::SYSTEM {
+        let held = eventually(&format!("{id} to be held"), SOON, || holder(&t, id)).await;
+        assert_eq!(held, "core", "{id}");
+    }
+
+    // With no other node, a user workload is assigned nowhere and waits.
+    assert!(run_counter(&t, "u-1").await.success());
+    tokio::time::sleep(LEASE_TTL * 3).await;
+    assert_eq!(holder(&t, "u-1").await, None);
+    assert!(!assigned(&t).await.contains_key("u-1"));
+    let printed = ps_printed(&t);
+    assert!(printed.contains("\ncore (system) "), "{printed}");
+    assert!(
+        printed.contains(
+            "u-1: a user workload, and every node that is up claims system workloads only\n"
+        ),
+        "{printed}"
+    );
+
+    // A node that claims all comes up and is given it.
+    let mut other = start(&t, "other", bound);
+    assert_eq!(held_by_assignee(&t, "u-1").await, "other");
+    let (ok, diffed) = t.replay(&["--id", names::SCHEDULER, "--diff"]);
+    assert!(ok, "felixd replay --diff: {diffed}");
+
+    // With the scheduler stopped, first claim wins, and core still passes.
+    // A system workload's spec is the operator's to write, around
+    // admission: the record, then the cache value naming it.
+    let mut stopped = t.spec_of(names::SCHEDULER).await;
+    stopped.state = WorkloadState::Stopped;
+    stopped.record = None;
+    let payload = SpecRecord::new(names::SCHEDULER, stopped.clone()).encode();
+    let offset = loop {
+        let tail = t.felix.tail(names::SPECS).await.unwrap();
+        let sent = t
+            .felix
+            .publish_if(names::SPECS, vec![payload.clone()], tail)
+            .await
+            .unwrap();
+        if let felix_client::ConditionalWrite::Written { offset } = sent {
+            break offset;
+        }
+    };
+    stopped.record = Some(offset);
+    t.felix
+        .cache_put(
+            names::WORKLOADS,
+            names::SCHEDULER,
+            Bytes::from(stopped.encode()),
+        )
+        .await
+        .unwrap();
+    eventually("the scheduler to stop", SOON, || async {
+        holder(&t, names::SCHEDULER).await.is_none().then_some(())
+    })
+    .await;
+    assert!(run_counter(&t, "u-2").await.success());
+    let owner = eventually("u-2 to be claimed", SOON, || holder(&t, "u-2")).await;
+    assert_eq!(owner, "other");
+
+    // The other node goes: what it held waits, and core claims none of it.
+    other.kill();
+    tokio::time::sleep(LEASE_TTL * 4).await;
+    for id in ["u-1", "u-2"] {
+        assert_eq!(holder(&t, id).await, None, "{id}");
+    }
+    assert_eq!(holder(&t, names::ADMISSION).await.as_deref(), Some("core"));
+    let held = ever_held_by(&t, "core").await;
+    assert!(
+        held.iter().all(|id| names::is_system(id)),
+        "core held {held:?}"
+    );
+}
+
+/// Two trust classes (ninelives#348): a node kept for tenant-a with
+/// `--claims labelled` holds that tenant's workloads, placed on its label,
+/// and nothing else, system workloads included; a node that claims all
+/// holds the rest. Moving the label moves the tenant: kept restarts for
+/// tenant-b, and tenant-a's workload goes to the node that now has its
+/// label.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_kept_for_one_tenant_holds_that_tenant_s_workloads_and_nothing_else() {
+    let Some(t) = test_felix().await else { return };
+    let bound = Duration::from_secs(5);
+    let kept_for = |tenant: &'static str| {
+        move |t: &TestFelix, node: &str| {
+            let label = format!("trust={tenant}");
+            start_with(
+                t,
+                node,
+                bound,
+                "",
+                &["--claims", "labelled", "--label", &label],
+            )
+        }
+    };
+    let mut kept = kept_for("tenant-a")(&t, "kept");
+    let _plain = start(&t, "plain", bound);
+    scheduler_on(&t, &["kept", "plain"]).await;
+    let held = eventually("the scheduler to be held", SOON, || {
+        holder(&t, names::SCHEDULER)
+    })
+    .await;
+    assert_eq!(held, "plain");
+
+    assert!(
+        run_counter_with(&t, "a-1", &["--on", "trust=tenant-a"])
+            .await
+            .success()
+    );
+    assert_eq!(held_by_assignee(&t, "a-1").await, "kept");
+    // kept holds one and plain the scheduler: a workload that lists no
+    // labels would go to the emptier node, but not to kept.
+    for id in ["u-1", "u-2"] {
+        assert!(run_counter(&t, id).await.success());
+        assert_eq!(held_by_assignee(&t, id).await, "plain", "{id}");
+    }
+    let printed = ps_printed(&t);
+    assert!(printed.contains("\nkept (labelled) "), "{printed}");
+
+    // kept restarts for tenant-b: a-1 waits for a node with tenant-a's
+    // label, and kept takes tenant-b's workload and none of the rest.
+    kept.kill();
+    let _kept = kept_for("tenant-b")(&t, "kept");
+    let _new = kept_for("tenant-a")(&t, "new");
+    eventually("a-1 to move to new", SOON, || async {
+        (holder(&t, "a-1").await.as_deref() == Some("new")).then_some(())
+    })
+    .await;
+    assert!(
+        run_counter_with(&t, "b-1", &["--on", "trust=tenant-b"])
+            .await
+            .success()
+    );
+    assert_eq!(held_by_assignee(&t, "b-1").await, "kept");
+    let (ok, diffed) = t.replay(&["--id", names::SCHEDULER, "--diff"]);
+    assert!(ok, "felixd replay --diff: {diffed}");
+    for (node, only) in [("kept", ["a-1", "b-1"].as_slice()), ("new", &["a-1"])] {
+        let held = ever_held_by(&t, node).await;
+        assert!(
+            held.iter().all(|id| only.contains(&id.as_str())),
+            "{node} held {held:?}"
+        );
+    }
 }

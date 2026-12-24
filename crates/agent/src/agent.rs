@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_client::{CacheChange, CacheWatchItem, ClusterCacheWatch};
 use felixd_core::class::{ErrorClass, Failure, OperatorReason};
 use felixd_core::labels::{self, Labels};
 use felixd_core::lease::{LeaseTiming, MIN_TTL};
-use felixd_core::node::{self, Needs, NodeInfo, Resources};
+use felixd_core::node::{self, Claims, Needs, NodeInfo, Resources};
 use felixd_core::output::Abi;
 use felixd_core::placement::{
     Assigned, AssignedTo, Assignee, Authority, FirstClaimWins, GroupHold, GroupPlaced, Placement,
@@ -44,6 +44,7 @@ use crate::output::{self as output_log, Recorded, record_failure};
 use crate::placement;
 use crate::reach::{self, Reach};
 use crate::resources;
+use crate::revocations;
 use crate::runner::{
     Divergence, LostLease, ModuleMissing, Modules, NeedsOperator, Outcome, run_workload,
 };
@@ -146,7 +147,67 @@ pub struct AgentConfig {
     /// The labels an operator gives this node, such as its failure domain
     /// (#100). The node adds its instruction set as `arch`.
     pub labels: Labels,
+    /// Which workloads it claims (#395): with `system`, only admission and
+    /// the scheduler, whatever an assignment says.
+    pub claims: Claims,
+    /// Where Wasm runs (#379).
+    pub workers: Workers,
 }
+
+/// Where a node runs Wasm (#379).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workers {
+    /// In the agent's process.
+    #[default]
+    Off,
+    /// In a worker process that holds no credentials: the `felixd` binary
+    /// the agent runs, as `felixd worker`. Not sandboxed yet.
+    On {
+        /// The bound on nanoseconds per unit of fuel that a call's deadline
+        /// assumes: a call that may spend `f` fuel is given `4 × f ×
+        /// ns_per_fuel`, and at least 5 s.
+        ns_per_fuel: u64,
+        /// Whether the node refuses to start, and refuses a worker, unless
+        /// the worker applies `no_new_privs`, seccomp and Landlock
+        /// (`--workers required`).
+        required: bool,
+    },
+}
+
+/// The engine of a node that runs Wasm in workers. It starts one worker
+/// first, to say what of the sandbox this machine gives, or with
+/// `required`, to refuse to start without all of it. The agent also makes
+/// itself undumpable, so a worker of the same uid that got past its filter
+/// could not trace it or read its memory through `/proc`.
+async fn workers(ns_per_fuel: u64, required: bool) -> Result<Engine> {
+    let exe = std::env::current_exe().context("finding this binary to run workers")?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(%error, "could not make the agent undumpable");
+    }
+    let engine = Engine::pooled(&exe, ns_per_fuel, required);
+    let sandbox = engine
+        .try_worker()
+        .await
+        .context("starting a worker to check its sandbox")?
+        .unwrap_or_default();
+    let missing = sandbox.missing();
+    if missing.is_empty() {
+        tracing::info!("workloads run in sandboxed worker processes, one per key");
+    } else {
+        tracing::warn!(
+            ?missing,
+            "workloads run in worker processes, one per key, without all of the sandbox; \
+             --workers required refuses to start without it"
+        );
+    }
+    Ok(engine)
+}
+
+/// The bound on nanoseconds per unit of fuel a node assumes when none is set.
+pub const DEFAULT_WORKER_NS_PER_FUEL: u64 = crate::engine::DEFAULT_NS_PER_FUEL;
 
 /// Admission's credential on a node that holds it: what admission's
 /// projector writes `sys.specs` and `workloads` and creates streams with.
@@ -200,6 +261,8 @@ struct Node {
     /// Its labels, its instruction set among them (#100). It runs no
     /// workload whose spec lists a label it lacks.
     labels: Labels,
+    /// Which workloads it claims (#395). It runs no other.
+    claimable: Claims,
     /// The cores and memory it found when it started.
     resources: Resources,
     /// The machine it runs on, from the kernel's boot id (#82).
@@ -444,6 +507,7 @@ impl Standing {
             serves: faults::serves(),
             // Set by the caller, which knows the node's labels and resources.
             labels: Labels::new(),
+            claims: Claims::All,
             resources: Resources::default(),
             machine: None,
         }
@@ -558,6 +622,13 @@ struct Task {
 /// Refuses a configuration the node cannot run with.
 fn check(config: &AgentConfig) -> Result<()> {
     labels::validate_given(&config.labels)?;
+    // With no label of its own to be placed on, the node would claim every
+    // workload, which is not what an operator keeping it for one tenant
+    // means (ninelives#348).
+    anyhow::ensure!(
+        config.claims != Claims::Labelled || !config.labels.is_empty(),
+        "--claims labelled needs at least one --label: the node claims only workloads placed on its labels"
+    );
     felixd_core::schedule::check_fact_fits(
         &config.node_id,
         config.placement.max_workloads,
@@ -610,11 +681,18 @@ pub async fn run(
         None => None,
     };
     let felix = Felix::connect(settings).await?;
+    let engine = match config.workers {
+        Workers::Off => Engine::new()?,
+        Workers::On {
+            ns_per_fuel,
+            required,
+        } => workers(ns_per_fuel, required).await?,
+    };
     let node = Arc::new(Node {
         felix,
         gate: Gate::default(),
         projector,
-        modules: Modules::new(Engine::new()?),
+        modules: Modules::new(engine),
         node_id: config.node_id,
         timing: config.lease,
         max_workloads: config.placement.max_workloads,
@@ -641,6 +719,7 @@ pub async fn run(
         abi: faults::abi(),
         serves: faults::serves(),
         labels: labels::of_node(&config.labels),
+        claimable: config.claims,
         resources: resources::discover(),
         machine: resources::machine(),
     });
@@ -853,6 +932,7 @@ async fn announce(node: Arc<Node>) {
             abi: Some(node.abi.clone()),
             serves: node.serves.clone(),
             labels: node.labels.clone(),
+            claims: node.claimable,
             reads: node::READS,
             resources: node.resources,
         };
@@ -961,6 +1041,7 @@ async fn write_facts(node: Arc<Node>) {
         );
         fact.assignments = node.assignments.read_to();
         fact.labels = node.labels.clone();
+        fact.claims = node.claimable;
         fact.resources = node.resources;
         fact.machine = node.machine.clone();
         fact
@@ -1216,6 +1297,21 @@ fn apply(
         }
         placed
     });
+    // Nor a user workload on a node that claims system workloads only: the
+    // operator keeps this machine for the control plane (#395). Nor, on a
+    // node that claims what is placed on its labels, a workload placed
+    // elsewhere: the operator keeps this machine for one tenant (ninelives#348).
+    let wanted = wanted.filter(|spec| {
+        let takes = node.claimable.takes(&id, Some(&spec.on), &node.labels);
+        if !takes {
+            tracing::debug!(
+                workload = %id,
+                claims = node.claimable.name(),
+                "leaving a workload to other nodes: this node does not claim it"
+            );
+        }
+        takes
+    });
     // Nor one whose spec needs a record level its build does not read: it
     // would ignore what the spec asks for, or refuse records the workload
     // writes (#65).
@@ -1286,7 +1382,7 @@ async fn own(
                 &id,
                 spec.record,
                 spec.group.as_ref(),
-                Needs::of(&spec),
+                Needs::of(&id, &spec),
                 &mut lease,
                 &mut stop,
             )
@@ -1430,7 +1526,12 @@ async fn own(
                         let (stop_projecting, stopped) = watch::channel(false);
                         let task = tokio::spawn(async move {
                             let AdmissionCredential { settings, felix } = &*credential;
-                            admission::project(felix, settings, stopped).await;
+                            // And the copy of Felix's revocations that
+                            // admission reads beside its requests (#394).
+                            tokio::join!(
+                                admission::project(felix, settings, stopped.clone()),
+                                revocations::copy(felix, settings, stopped),
+                            );
                         });
                         (stop_projecting, task)
                     });
@@ -1584,7 +1685,8 @@ async fn before_claim(
         loop {
             let mut missing = None;
             for module in spec.modules() {
-                if let Err(error) = node.modules.compiled(&node.felix, module).await {
+                let key = felixd_core::worker::Key::of(id, spec, module);
+                if let Err(error) = node.modules.compiled(&node.felix, module, &key).await {
                     missing = Some(error);
                     break;
                 }
@@ -2457,7 +2559,7 @@ async fn run_held(
         _ = stop.wait_for(|stop| *stop) => Ended::Stopped,
         _ = draining.wait_for(|draining| *draining) => Ended::Drained,
         _ = fenced.wait_for(|fenced| *fenced), if spec.group.is_some() => Ended::Fenced,
-        offset = node.sent_back(id, Needs::of(spec)), if spec.group.is_none() => Ended::Returned { offset },
+        offset = node.sent_back(id, Needs::of(id, spec)), if spec.group.is_none() => Ended::Returned { offset },
     };
     let _ = end_renewals.send(());
     if let Ok((renewed, _)) = (&mut renewals.0).await {
@@ -2795,9 +2897,10 @@ async fn record_divergence(
     let detail = reason.lines().next().unwrap_or_default();
     // Compiled already, since the workload ran. An empty name is a module the
     // node can no longer read, which the record still describes.
-    let contract = match node.modules.compiled(&node.felix, &spec.module).await {
-        Ok(compiled) => compiled.contract(),
-        Err(_) => "",
+    let key = felixd_core::worker::Key::of(id, spec, &spec.module);
+    let contract = match node.modules.compiled(&node.felix, &spec.module, &key).await {
+        Ok(compiled) => compiled.contract().to_owned(),
+        Err(_) => String::new(),
     };
     let abi = Abi {
         contract: contract.as_bytes(),

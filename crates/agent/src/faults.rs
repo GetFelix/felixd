@@ -3,6 +3,11 @@
 //!
 //! - `crash-before-snapshot=N`: abort the process just before its Nth snapshot.
 //! - `crash-after-snapshot=N`: abort it just after its Nth snapshot is written.
+//! - `crash-after-snapshot-batch=N`: abort once the Nth write of a snapshot's
+//!   chunks that carries no manifest has landed, counted over the process.
+//!   The snapshot it belongs to is then left without its manifest.
+//! - `freeze-after-snapshot-batch=N`: stop the process with `SIGSTOP` there
+//!   instead. It carries on at `SIGCONT`.
 //! - `crash-after-trim-sent=N`: abort once the Nth trim record has been
 //!   sent, before its answer is acted on. The record may have landed.
 //! - `freeze-before-trim=N`: stop the process with `SIGSTOP` just before its
@@ -110,6 +115,18 @@
 //! - `host-trap-at=K`: the first time this process steps input offset `K`,
 //!   the step traps as a stack overflow would, a trap that can depend on the
 //!   host, before the module runs it.
+//! - `worker-crash-at=K`: with workers on, the first time this process
+//!   steps input offset `K`, the worker is killed with the step in flight,
+//!   as a crash in wasmtime would end it (#379).
+//! - `worker-hang-at=K`: the same, but the worker is stopped with `SIGSTOP`,
+//!   so the step misses its deadline and the agent kills it.
+//! - `worker-garbage-at=K`: the same, but the step's answer is taken as one
+//!   that breaks the protocol.
+//! - `worker-fault-times=N`: each `worker-*-at` fault does what it does the
+//!   first N times instead of once.
+//! - `sandbox-probe=N`: `felixd worker` puts itself in the worker's sandbox
+//!   and then tries what case N of [`crate::probe`] names, instead of
+//!   serving the agent, for a test that checks the sandbox stops it.
 //! - `fail-transient=1`: every attempt to run a workload on this node fails
 //!   with an error that is retried, as when Felix cannot be reached, so the
 //!   workload is stuck here and only here.
@@ -151,6 +168,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_BATCHES: AtomicU64 = AtomicU64::new(0);
 static APPENDS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
@@ -222,6 +240,17 @@ pub(crate) fn before_snapshot() {
 
 pub(crate) fn before_snapshot_write() {
     if fault("freeze-before-snapshot-write") == Some(SNAPSHOTS.load(Ordering::Relaxed)) {
+        freeze();
+    }
+}
+
+/// After a write of a snapshot's chunks without its manifest has landed.
+pub(crate) fn after_snapshot_batch() {
+    let n = SNAPSHOT_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if fault("crash-after-snapshot-batch") == Some(n) {
+        crash("crash-after-snapshot-batch");
+    }
+    if fault("freeze-after-snapshot-batch") == Some(n) {
         freeze();
     }
 }
@@ -545,6 +574,27 @@ pub(crate) fn fail_after_first_step(offset: u64) -> bool {
     static FAILED_THROUGH: AtomicU64 = AtomicU64::new(0);
     fault("fail-after-first-step") == Some(1)
         && FAILED_THROUGH.fetch_max(offset + 1, Ordering::Relaxed) <= offset
+}
+
+/// The sandbox probe case `felixd worker` runs instead of serving the agent.
+pub(crate) fn sandbox_probe() -> Option<u64> {
+    fault("sandbox-probe")
+}
+
+/// The fault to inject into the worker of the step at `offset`, the first
+/// `worker-fault-times` times this process steps it (#379).
+pub(crate) fn worker_fault_at(offset: u64) -> Option<crate::engine::Injected> {
+    use crate::engine::Injected;
+    static INJECTED: AtomicU64 = AtomicU64::new(0);
+    let injected = [
+        ("worker-crash-at", Injected::Crash),
+        ("worker-hang-at", Injected::Hang),
+        ("worker-garbage-at", Injected::Garbage),
+    ]
+    .into_iter()
+    .find_map(|(name, injected)| (fault(name) == Some(offset)).then_some(injected))?;
+    let times = fault("worker-fault-times").unwrap_or(1);
+    (INJECTED.fetch_add(1, Ordering::Relaxed) < times).then_some(injected)
 }
 
 /// Whether the step at `offset` traps as if its stack overflowed on this

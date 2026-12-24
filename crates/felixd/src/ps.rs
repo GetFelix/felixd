@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use felixd_agent::ps::{AssignmentLag, HeldAt, Node, PlacedBy, Reading, Report};
+use felixd_core::node::{Claims, NodeInfo};
 use felixd_core::placement::Authority;
 use felixd_core::spec::LEVELLED;
 use felixd_core::status::State;
@@ -24,7 +25,10 @@ use felixd_core::{labels, node};
 /// that is up implements it, and one that binds an effect kind no node that
 /// is up performs names the kind. One whose memory cap is more than every
 /// node that is up may use says so, and one the operator labelled names its
-/// labels. Nodes up on one machine are named below the nodes table.
+/// labels. A workload says so when no node that is up claims it, as when
+/// every one claims system workloads only, and a node that does not claim
+/// all has `(system)` or `(labelled)` after its id. Nodes up on
+/// one machine are named below the nodes table.
 pub(crate) fn render(report: &Report) -> String {
     let mut out = String::new();
     let mut header = row(&[
@@ -212,6 +216,30 @@ pub(crate) fn render(report: &Report) -> String {
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));
         }
+        // A node up that claims system workloads only never claims a user
+        // workload (#395), nor one that claims what is placed on its labels
+        // a workload placed elsewhere (ninelives#348).
+        let up: Vec<&NodeInfo> = report
+            .nodes
+            .iter()
+            .filter(|n| n.up)
+            .filter_map(|n| n.info.as_ref())
+            .collect();
+        let refused = !up.is_empty()
+            && up
+                .iter()
+                .all(|info| !info.claims.takes(&w.id, Some(&w.on), &info.labels));
+        if refused && up.iter().all(|info| info.claims == Claims::System) {
+            details.push(format!(
+                "{}: a user workload, and every node that is up claims system workloads only",
+                w.id
+            ));
+        } else if refused {
+            details.push(format!(
+                "{}: every node that is up claims system workloads only or only workloads placed on all its labels",
+                w.id
+            ));
+        }
     }
     table(&mut out, &rows);
     for line in details {
@@ -272,8 +300,14 @@ pub(crate) fn render(report: &Report) -> String {
             .as_ref()
             .map(|info| info.resources)
             .unwrap_or_default();
+        // A node that claims system workloads only, or what is placed on its
+        // labels, says so by its id (#395, ninelives#348).
+        let id = match &n.info {
+            Some(info) if !info.claims.is_all() => format!("{} ({})", n.id, info.claims.name()),
+            _ => n.id.clone(),
+        };
         let mut cells = vec![
-            n.id.clone(),
+            id,
             up.to_owned(),
             n.leases.to_string(),
             max,

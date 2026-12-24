@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use felixd_agent::ps::{HeldAt, Landed, Node, PlacedBy, Position, Report, Reported, Workload};
 use felixd_core::class::{ErrorClass, Failure};
 use felixd_core::lease::Lease;
-use felixd_core::node::{Drain, NodeInfo, Resources};
+use felixd_core::node::{Claims, Drain, NodeInfo, Resources};
 use felixd_core::placement::{Authority, Reason};
 use felixd_core::status::{Degraded, Diverged, Parked, State};
 
@@ -57,6 +57,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
             draining: draining.then_some(1),
             blocked: false,
             assignments: None,
+            claims: Default::default(),
         }),
         draining,
         mark: draining.then_some(Drain {
@@ -280,6 +281,7 @@ fn a_workload_names_an_effect_kind_no_node_up_performs() {
     // A node that is down counts for nothing, whatever it performed.
     let mut down = node("down", false, false, 0);
     down.info = Some(NodeInfo {
+        claims: Default::default(),
         machine: None,
         serves: ["felixd:http/fetch@0.1.0".to_owned()].into(),
         reads: felixd_core::node::READS,
@@ -879,6 +881,7 @@ fn nodes_up_on_one_machine_are_named_as_one_failure_domain() {
         let mut n = node(id, up, false, 0);
         n.up = up;
         n.info = Some(NodeInfo {
+            claims: Default::default(),
             machine: machine.map(str::to_owned),
             ..node(id, true, false, 0).info.unwrap()
         });
@@ -907,4 +910,65 @@ fn nodes_up_on_one_machine_are_named_as_one_failure_domain() {
         1,
         "{printed}"
     );
+}
+
+#[test]
+fn a_node_that_claims_system_workloads_only_says_so_and_a_user_workload_with_no_other_does_too() {
+    let core = || {
+        let mut core = node("core", true, false, 1);
+        core.info.as_mut().unwrap().claims = Claims::System;
+        core
+    };
+    let report = Report {
+        workloads: vec![
+            workload("admission", State::Running, Some(Lease::held("core", 1))),
+            workload("w", State::Waiting, None),
+        ],
+        nodes: vec![core()],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(printed.contains("\ncore (system) "), "{printed}");
+    assert!(
+        printed.contains(
+            "w: a user workload, and every node that is up claims system workloads only\n"
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains("admission: a user workload"), "{printed}");
+    // A node that claims all, up beside it, takes it.
+    let report = Report {
+        nodes: vec![core(), node("n", true, false, 0)],
+        ..report
+    };
+    let printed = render(&report);
+    assert!(!printed.contains("w: a user workload"), "{printed}");
+    assert!(printed.contains("\nn "), "{printed}");
+}
+
+#[test]
+fn a_node_that_claims_what_is_placed_on_its_labels_says_so_and_a_workload_it_leaves_does_too() {
+    let mut kept = node("kept", true, false, 1);
+    let info = kept.info.as_mut().unwrap();
+    info.claims = Claims::Labelled;
+    info.labels
+        .insert("trust".to_owned(), "tenant-a".to_owned());
+    let mut placed = workload("a1", State::Running, Some(Lease::held("kept", 1)));
+    placed.on.insert("trust".to_owned(), "tenant-a".to_owned());
+    let report = Report {
+        workloads: vec![placed, workload("w", State::Waiting, None)],
+        nodes: vec![kept],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(printed.contains("\nkept (labelled) "), "{printed}");
+    assert!(
+        printed.contains(
+            "w: every node that is up claims system workloads only or only workloads placed on all its labels\n"
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains("a1: every node"), "{printed}");
 }

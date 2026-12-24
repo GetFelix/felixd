@@ -28,6 +28,8 @@
 //! output_tail (8) | epoch (8) | state`, and reads as one chunk. Version 1
 //! has no epoch and reads as epoch 0.
 
+use std::collections::BTreeMap;
+
 use sha2::{Digest, Sha256};
 
 use crate::codec::{DecodeError, Reader};
@@ -380,26 +382,123 @@ enum Source {
 /// Plans a snapshot of `chunks`. A chunk whose hash `previous` names is
 /// referenced at the offset `previous` gives it.
 pub fn plan(previous: Option<&Manifest>, chunks: &[&[u8]]) -> Plan {
-    let hashes: Vec<Hash> = chunks.iter().map(|c| sha256(c)).collect();
-    let mut write = Vec::new();
-    let mut sources = Vec::with_capacity(chunks.len());
-    for (i, hash) in hashes.iter().enumerate() {
-        let held = previous.and_then(|m| m.chunks.iter().find(|c| c.sha256 == *hash));
-        let source = if let Some(held) = held {
-            Source::At(held.offset)
-        } else if let Some(n) = write.iter().position(|&w| hashes[w] == *hash) {
-            Source::Written(n)
-        } else {
-            write.push(i);
-            Source::Written(write.len() - 1)
-        };
-        sources.push(source);
-    }
+    let mut planner = Planner::new(previous);
+    let write = chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, chunk)| planner.add(chunk).map(|_| i))
+        .collect();
     Plan {
-        hashes,
+        hashes: planner.hashes,
         write,
-        sources,
+        sources: planner.sources,
     }
+}
+
+/// Plans a snapshot a chunk at a time, as the chunks arrive, so a writer
+/// holds only the chunks it has yet to write and never the whole snapshot.
+/// It decides as [`plan`] does.
+#[derive(Clone, Debug)]
+pub struct Planner {
+    /// The offset of the first chunk of each hash the previous manifest
+    /// names.
+    previous: BTreeMap<Hash, u64>,
+    /// Which chunk record of this snapshot holds each hash written so far.
+    written: BTreeMap<Hash, usize>,
+    hashes: Vec<Hash>,
+    sources: Vec<Source>,
+}
+
+impl Planner {
+    pub fn new(previous: Option<&Manifest>) -> Planner {
+        let mut held = BTreeMap::new();
+        for chunk in previous.map_or(&[][..], |m| &m.chunks[..]) {
+            held.entry(chunk.sha256).or_insert(chunk.offset);
+        }
+        Planner {
+            previous: held,
+            written: BTreeMap::new(),
+            hashes: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    /// Takes the next chunk. Returns its hash if it is to be written as the
+    /// next chunk record, and `None` if a record already holds it.
+    pub fn add(&mut self, chunk: &[u8]) -> Option<Hash> {
+        let hash = sha256(chunk);
+        self.hashes.push(hash);
+        let (source, write) = if let Some(&offset) = self.previous.get(&hash) {
+            (Source::At(offset), false)
+        } else if let Some(&n) = self.written.get(&hash) {
+            (Source::Written(n), false)
+        } else {
+            let n = self.written.len();
+            self.written.insert(hash, n);
+            (Source::Written(n), true)
+        };
+        self.sources.push(source);
+        write.then_some(hash)
+    }
+
+    /// The chunks taken so far.
+    pub fn chunks(&self) -> usize {
+        self.hashes.len()
+    }
+
+    /// The chunk records to write so far.
+    pub fn writes(&self) -> usize {
+        self.written.len()
+    }
+
+    /// The manifest of the chunks taken so far, once the records
+    /// [`Planner::add`] asked for are on the stream at `written_at`, in the
+    /// same order. `None` if `written_at` does not have one offset per
+    /// record.
+    pub fn manifest(
+        &self,
+        taken: Taken,
+        abi: Option<&str>,
+        written_at: &[u64],
+    ) -> Option<Manifest> {
+        manifest(
+            &self.hashes,
+            &self.sources,
+            self.writes(),
+            taken,
+            abi,
+            written_at,
+        )
+    }
+}
+
+fn manifest(
+    hashes: &[Hash],
+    sources: &[Source],
+    writes: usize,
+    taken: Taken,
+    abi: Option<&str>,
+    written_at: &[u64],
+) -> Option<Manifest> {
+    if written_at.len() != writes {
+        return None;
+    }
+    let chunks = hashes
+        .iter()
+        .zip(sources)
+        .map(|(&sha256, source)| ChunkRef {
+            sha256,
+            offset: match *source {
+                Source::At(offset) => offset,
+                Source::Written(n) => written_at[n],
+            },
+        })
+        .collect();
+    Some(Manifest {
+        taken,
+        chunks,
+        abi: abi.map(str::to_owned),
+    })
 }
 
 impl Plan {
@@ -412,26 +511,14 @@ impl Plan {
         abi: Option<&str>,
         written_at: &[u64],
     ) -> Option<Manifest> {
-        if written_at.len() != self.write.len() {
-            return None;
-        }
-        let chunks = self
-            .hashes
-            .iter()
-            .zip(&self.sources)
-            .map(|(&sha256, source)| ChunkRef {
-                sha256,
-                offset: match *source {
-                    Source::At(offset) => offset,
-                    Source::Written(n) => written_at[n],
-                },
-            })
-            .collect();
-        Some(Manifest {
+        manifest(
+            &self.hashes,
+            &self.sources,
+            self.write.len(),
             taken,
-            chunks,
-            abi: abi.map(str::to_owned),
-        })
+            abi,
+            written_at,
+        )
     }
 }
 

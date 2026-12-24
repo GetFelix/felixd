@@ -180,6 +180,8 @@ fn answers() -> Vec<Answer> {
         }),
         Answer::TooMuchOutput {
             bytes: MAX_WRITE_BYTES as u64 + 1,
+            step_fuel: 5,
+            outstanding: 1,
         },
         Answer::Failed(WorkloadError::Failed(Failure {
             kind: FailureKind::StackOverflow,
@@ -419,7 +421,11 @@ fn only_a_snapshot_runs_out_of_snapshot_fuel() {
 
 #[test]
 fn too_much_output_must_be_too_much() {
-    let at = |bytes| Answer::TooMuchOutput { bytes };
+    let at = |bytes| Answer::TooMuchOutput {
+        bytes,
+        step_fuel: 0,
+        outstanding: 0,
+    };
     assert!(check_answer(Kind::Step, &at(MAX_WRITE_BYTES as u64)).is_err());
     assert_eq!(
         check_answer(Kind::Step, &at(MAX_WRITE_BYTES as u64 + 1)),
@@ -689,7 +695,7 @@ fn bodies_are_decoded_strictly() {
     };
     // Bytes after the last field.
     assert!(refuse(Kind::Snapshot, &[0; 9]).is_err());
-    assert!(refuse(Kind::TooMuchOutput, &[0xff; 9]).is_err());
+    assert!(refuse(Kind::TooMuchOutput, &[0xff; 25]).is_err());
     // A field past the end.
     assert!(refuse(Kind::SetOutstanding, &[0; 15]).is_err());
     // A flag that is not 0 or 1, unknown sandbox bits, an unknown tag.
@@ -855,5 +861,175 @@ fn every_frame_this_build_writes_is_read_back_exactly() {
     for (n, answer) in answers().iter().enumerate() {
         let frame = encode_answer(n as u64, answer).unwrap();
         assert_eq!(read(&frame), Some(frame));
+    }
+}
+
+fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
+    use crate::spec::{WorkloadSpec, WorkloadState};
+    WorkloadSpec {
+        owner: owner.map(str::to_owned),
+        on: Default::default(),
+        labels: Default::default(),
+        render: false,
+        module: MODULE.to_owned(),
+        inputs: inputs.iter().map(|i| (*i).to_owned()).collect(),
+        output: "wl.a.out".to_owned(),
+        snapshot_every: 10,
+        snapshot_every_ms: None,
+        snapshot_every_fuel: None,
+        keep_snapshots: None,
+        restart_intensity: None,
+        upgrades: Vec::new(),
+        state: WorkloadState::Running,
+        group: None,
+        limits: Limits::default(),
+        failure: None,
+        effects: Default::default(),
+        skips: Default::default(),
+        reads: 0,
+        abi: None,
+        record: None,
+    }
+}
+
+#[test]
+fn a_key_separates_whatever_admission_grants_apart() {
+    let base = Key::of("a", &spec(Some("billing"), &["orders"]), MODULE);
+    // Another workload of the same owner, module, effects and inputs shares.
+    assert_eq!(
+        Key::of("b", &spec(Some("billing"), &["orders"]), MODULE),
+        base
+    );
+    // Any difference separates.
+    assert_ne!(
+        Key::of("a", &spec(Some("other"), &["orders"]), MODULE),
+        base
+    );
+    assert_ne!(
+        Key::of("a", &spec(Some("billing"), &["payments"]), MODULE),
+        base
+    );
+    assert_ne!(
+        Key::of("a", &spec(Some("billing"), &["orders"]), &"1".repeat(64)),
+        base
+    );
+    let mut bound = spec(Some("billing"), &["orders"]);
+    bound.effects.kinds.insert(KIND.to_owned());
+    assert_ne!(Key::of("a", &bound, MODULE), base);
+    let mut credential = spec(Some("billing"), &["orders"]);
+    credential.effects.credentials.insert("billing".to_owned());
+    assert_ne!(Key::of("a", &credential, MODULE), base);
+    // A workload with no owner shares with nothing else, and never with an
+    // owner of the same name.
+    let unowned = Key::of("billing", &spec(None, &["orders"]), MODULE);
+    assert_eq!(unowned.principal, Principal::Unowned("billing".to_owned()));
+    assert_ne!(unowned, base);
+    assert_ne!(Key::of("b", &spec(None, &["orders"]), MODULE), unowned);
+}
+
+/// A sandbox names the measures it lacks, in a fixed order.
+#[test]
+fn a_sandbox_names_what_it_lacks() {
+    assert_eq!(
+        Sandbox::default().missing(),
+        ["no_new_privs", "seccomp", "landlock"]
+    );
+    let whole = Sandbox {
+        no_new_privs: true,
+        seccomp: true,
+        landlock: true,
+    };
+    assert!(whole.missing().is_empty());
+    let no_landlock = Sandbox {
+        landlock: false,
+        ..whole
+    };
+    assert_eq!(no_landlock.missing(), ["landlock"]);
+}
+
+/// A step's answer of empty outputs, `count` of them, as a worker would
+/// frame it: a few bytes each, which decode to far more.
+fn empty_outputs(count: u32) -> Vec<u8> {
+    let mut body = vec![0];
+    body.extend(0u64.to_be_bytes());
+    body.extend(0u64.to_be_bytes());
+    body.extend(count.to_be_bytes());
+    for _ in 0..count {
+        // An output named "o", with no key and an empty payload.
+        body.extend([0, 1, b'o', 0]);
+        body.extend(0u32.to_be_bytes());
+    }
+    let mut frame = Vec::new();
+    // The length counts the call id and the kind with the body.
+    frame.extend((body.len() as u32 + 9).to_be_bytes());
+    frame.extend(7u64.to_be_bytes());
+    frame.push(Kind::Stepped as u8);
+    frame.extend(body);
+    frame
+}
+
+/// A frame of empty outputs is refused once their records would take more
+/// than one write, which bounds what it decodes to; one under that is read.
+#[test]
+fn a_step_answer_is_refused_past_one_writes_worth_of_records() {
+    // Each empty output named "o" is a 25-byte record.
+    let fits = (MAX_WRITE_BYTES / 25) as u32;
+    for (count, ok) in [(fits, true), (fits + 1, false), (1_000_000, false)] {
+        let frame = empty_outputs(count);
+        let header = header(&frame);
+        let decoded = decode_answer(&header, frame[HEADER_BYTES..].to_vec());
+        assert_eq!(decoded.is_ok(), ok, "{count} outputs: {decoded:?}");
+    }
+}
+
+/// A decoded step whose records take more than one write breaks the
+/// protocol, rather than reaching the runner as poison.
+#[test]
+fn a_step_over_one_write_does_not_pass_the_check() {
+    let over = stepped(vec![record("out", None, &vec![0; MAX_WRITE_BYTES])], 0, 0);
+    let error = check(&over, 0, false).unwrap_err();
+    assert!(error.to_string().contains("one write"), "{error}");
+}
+
+/// A refused module's names are cut to [`MAX_NAMES`] when encoded, and a
+/// frame with more is refused.
+#[test]
+fn a_list_of_names_is_bounded() {
+    let names: Vec<String> = (0..MAX_NAMES + 5).map(|n| format!("import-{n}")).collect();
+    let frame = encode_answer(3, &Answer::NotLoaded(LoadError::Imports(names.clone()))).unwrap();
+    let decoded = decode_answer(&header(&frame), frame[HEADER_BYTES..].to_vec()).unwrap();
+    assert_eq!(
+        decoded,
+        Answer::NotLoaded(LoadError::Imports(names[..MAX_NAMES].to_vec()))
+    );
+    // The same frame with its count raised past the bound.
+    let mut over = frame.clone();
+    let count = HEADER_BYTES + 1;
+    over[count..count + 4].copy_from_slice(&(MAX_NAMES as u32 + 1).to_be_bytes());
+    let error = decode_answer(&header(&over), over[HEADER_BYTES..].to_vec()).unwrap_err();
+    assert!(error.to_string().contains("names"), "{error}");
+}
+
+/// Writes a frame of every call and answer the tests know, and a step of
+/// many empty outputs, to the directory `FELIXD_FUZZ_SEEDS` names: the
+/// fuzz target's seeds, in `fuzz/seeds/worker_frames`. Run it by hand
+/// after the frames change.
+#[test]
+#[ignore = "writes the fuzz target's seeds"]
+fn write_fuzz_seeds() {
+    let dir = std::path::PathBuf::from(std::env::var("FELIXD_FUZZ_SEEDS").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut frames: Vec<Vec<u8>> = calls()
+        .iter()
+        .map(|call| encode_call(1, call).unwrap())
+        .collect();
+    frames.extend(
+        answers()
+            .iter()
+            .map(|answer| encode_answer(1, answer).unwrap()),
+    );
+    frames.push(empty_outputs(1_000));
+    for (n, frame) in frames.iter().enumerate() {
+        std::fs::write(dir.join(format!("{n:03}-{:?}", header(frame).kind)), frame).unwrap();
     }
 }
