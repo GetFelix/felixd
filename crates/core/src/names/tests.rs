@@ -77,6 +77,7 @@ fn a_holder_writes_the_streams_named_for_its_workload() {
             placed_stream("w7"),
             snapshot_stream("w7"),
             response_stream("w7"),
+            archive_stream("w7"),
         ]
     );
 }

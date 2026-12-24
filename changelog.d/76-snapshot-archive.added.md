@@ -1,0 +1,1 @@
+`felixd run --archive-every N` copies every Nth snapshot whole to the workload's archive stream, `wl.<id>.arch`, where it outlives `--keep-snapshots` for reading past states; `--keep-archive K` keeps the newest K archived snapshots. Best effort: a copy that fails is a warning. Needs record level 10 on every node, and `felixd init` again so lease tokens cover the archive (#76).

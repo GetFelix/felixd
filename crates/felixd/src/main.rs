@@ -442,6 +442,18 @@ enum Command {
         /// --grant-trim`. Unset keeps everything.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         keep_snapshots: Option<u32>,
+        /// Copy every this many snapshots whole to the workload's archive
+        /// stream, `wl.<id>.arch`, where they outlive `--keep-snapshots` for
+        /// `felixd at` (#76). Best effort: a copy that fails is left out with
+        /// a warning. Needs record level 10 on every node. Unset archives
+        /// nothing.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        archive_every: Option<u32>,
+        /// Keep this many archived snapshots and delete the archive before
+        /// the oldest of them. Needs `felixd init --grant-trim`. Unset keeps
+        /// every archived snapshot.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..), requires = "archive_every")]
+        keep_archive: Option<u32>,
         /// Leave the workload to an operator once it has been taken over more
         /// than this many times in a row with no output in between, within
         /// `--takeover-window-ms`. Counted from the claim records, so every
@@ -1045,6 +1057,8 @@ async fn felixd(cli: Cli) -> Result<()> {
             snapshot_every_ms,
             snapshot_every_fuel,
             keep_snapshots,
+            archive_every,
+            keep_archive,
             max_takeovers,
             takeover_window_ms,
             fuel,
@@ -1122,6 +1136,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                 snapshot_every_ms,
                 snapshot_every_fuel,
                 keep_snapshots,
+                archive_every,
+                keep_archive,
                 restart_intensity,
                 fuel_per_call: fuel,
                 max_memory_bytes: max_memory,
@@ -1197,6 +1213,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                     spec.snapshot_every_ms = settings.snapshot_every_ms;
                     spec.snapshot_every_fuel = settings.snapshot_every_fuel;
                     spec.keep_snapshots = settings.keep_snapshots;
+                    spec.archive_every = settings.archive_every;
+                    spec.keep_archive = settings.keep_archive;
                     spec.restart_intensity = settings.restart_intensity;
                     spec.limits = settings.limits;
                     spec.group = settings.group;

@@ -573,6 +573,9 @@ impl Projector {
             if spec.merged() {
                 admin::ensure_stream(settings, &names::merge_stream(&id), kind).await?;
             }
+            if spec.archive_every.is_some() {
+                admin::ensure_stream(settings, &names::archive_stream(&id), kind).await?;
+            }
             if !spec.effects.is_empty() {
                 admin::ensure_stream(settings, &names::response_stream(&id), kind).await?;
             }
@@ -909,6 +912,8 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
         keep_snapshots: None,
+        archive_every: None,
+        keep_archive: None,
         restart_intensity: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,

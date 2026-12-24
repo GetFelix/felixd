@@ -358,6 +358,7 @@ stops no claim. `--replication-factor 1` is for a single development broker.
 | `modules` | cache | sha256 of the module; `<sha256>/<n>` for the chunks of a module over 8 MiB | the module bytes, or for a larger module a manifest and then its chunks ([Modules](#modules)) | submitters (`felixd run`) |
 | `wl.<id>.out` | stream, 1 shard, `Quorum` | | output records | the lease holder, with `publish_if` |
 | `wl.<id>.snap` | stream, 1 shard, `Quorum` | | snapshots | the lease holder |
+| `wl.<id>.arch` | stream, 1 shard, `Quorum`, only with `archive_every` | | every Nth snapshot, whole ([History without recomputation](#history-without-recomputation)) | the lease holder |
 | `wl.<id>.placed` | stream, 1 shard, `Quorum` ([Placement rules](#one-placement-authority-per-workload)) | | placement records, at least one per claim ([records.md](records.md#placement-records)) | the lease holder |
 
 A workload's input is any stream: one written by an outside producer, or
@@ -3758,7 +3759,7 @@ two tiers and runtimes kept per ABI.
 
 Proposed (#76, the two tiers), one pull request each:
 
-1. **An archive stream.** `wl.<id>.arch` beside `wl.<id>.snap`. `felixd run --archive-every N`
+1. **An archive stream.** Built. `wl.<id>.arch` beside `wl.<id>.snap`. `felixd run --archive-every N`
    has the holder copy every Nth snapshot it writes to it whole: every chunk, not only the ones
    that changed, then the manifest and the rendering if the spec has `render`. A whole snapshot
    stands alone, so the archive is trimmed at its head like any stream and never needs a chunk an
@@ -3766,7 +3767,11 @@ Proposed (#76, the two tiers), one pull request each:
    same holder under its lease token, and a copy that fails is left out with a warning, as a
    rendering is: resume never reads the archive. `--keep-archive N` keeps the newest N archived
    snapshots, through the same retention pass as `keep_snapshots`, which then trims only `.snap`.
-   Both fields need a new record level, as an older node would ignore them.
+   Both fields need a new record level, 10, as an older node would ignore them. The archive is a
+   stream the holder writes, so its lease token covers it: a namespace from before needs `felixd
+   init` again, and until then each copy fails with a warning. A holder's first snapshot after a
+   claim is archived when the archive is empty or its newest snapshot is N snapshot intervals
+   behind, so a holder that takes over neither archives on every claim nor waits a whole round.
 2. **`at` and `replay` read both.** `felixd at --to` takes the latest snapshot at or below the
    input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
    has been trimmed past it. `replay --from` may start from an archived snapshot when the inputs

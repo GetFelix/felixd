@@ -66,6 +66,7 @@ pub fn worker_main() -> anyhow::Result<()> {
     worker::serve_stdin()
 }
 
+mod archive;
 mod as_of;
 mod engine;
 mod faults;

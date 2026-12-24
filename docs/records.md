@@ -357,7 +357,10 @@ input offset (8), index (4), epoch (8), payload. Both still read.
 
 ## Snapshot records
 
-On `wl.<id>.snap`. A version 3 snapshot is chunk records followed by one manifest record, each
+On `wl.<id>.snap`, and on `wl.<id>.arch`, the archive (#76), which holds the same records: each
+archived snapshot is version 3, with a chunk record for every chunk its manifest names, then the
+manifest and, for a spec with `render`, its rendering. It never names a chunk an earlier archived
+snapshot holds, so the archive is trimmed at its head with nothing else to check. A version 3 snapshot is chunk records followed by one manifest record, each
 `version (1) | kind (1) | epoch (8) | body`.
 
 | Kind | Body |
@@ -755,6 +758,7 @@ without one is level 0.
 | 5 | An upgrade's `provisional` in a spec |
 | 6 | An upgrade's `from_start` in a spec |
 | 7 | A spec's `owner` |
+| 10 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
 nodes, so a node never meets such a spec until it is upgraded. A spec needs level 7 when it has

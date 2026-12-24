@@ -163,13 +163,20 @@ pub fn snapshot_stream(id: &str) -> String {
     format!("wl.{id}.snap")
 }
 
+/// The archive stream of workload `id` (#76): every Nth snapshot, copied
+/// whole, kept under its own retention for reading past states.
+pub fn archive_stream(id: &str) -> String {
+    format!("wl.{id}.arch")
+}
+
 /// What follows `wl.{id}.` in the name of each stream a workload's holder
-/// writes: its outputs, merge log, placement records, snapshots and effect
-/// responses. A lease token grants publish on exactly these (#74).
-pub const HELD_STREAM_KINDS: [&str; 5] = ["out", "merge", "placed", "snap", "resp"];
+/// writes: its outputs, merge log, placement records, snapshots, effect
+/// responses and archived snapshots. A lease token grants publish on exactly
+/// these (#74).
+pub const HELD_STREAM_KINDS: [&str; 6] = ["out", "merge", "placed", "snap", "resp", "arch"];
 
 /// The streams `id`'s holder writes ([`HELD_STREAM_KINDS`]).
-pub fn held_streams(id: &str) -> [String; 5] {
+pub fn held_streams(id: &str) -> [String; 6] {
     HELD_STREAM_KINDS.map(|kind| format!("wl.{id}.{kind}"))
 }
 

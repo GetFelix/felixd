@@ -303,6 +303,7 @@ fn a_node_publishes_to_workload_streams_only_with_a_lease_token_unless_asked() {
             "stream:t/prod/wl.{leases}.placed",
             "stream:t/prod/wl.{leases}.snap",
             "stream:t/prod/wl.{leases}.resp",
+            "stream:t/prod/wl.{leases}.arch",
         ]
     );
     let wide = wide_publish_policies("t", "prod");

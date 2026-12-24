@@ -68,7 +68,7 @@ pub struct Felix {
 struct Holder {
     /// The held workload's streams ([`names::held_streams`]), in the workload
     /// namespace.
-    streams: [String; 5],
+    streams: [String; 6],
     /// The newest token the holder's renewals were given.
     tokens: Arc<Minted>,
     /// The client its writes go through, and when the token it opened its
