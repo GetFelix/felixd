@@ -522,3 +522,53 @@ async fn an_outcome_that_could_not_be_written_is_settled_by_the_next_round() {
     );
     assert_eq!(setup.plugin.acted.lock().unwrap().len(), 2);
 }
+
+/// An intent of a resource the host no longer runs, such as a VM that moved
+/// away, is settled by the host, so a checkpoint can pass it; one of a
+/// resource it runs is left to that resource's loop.
+#[tokio::test]
+async fn the_host_settles_the_intents_of_resources_it_does_not_run() {
+    let setup = Setup::new();
+    let host = held_for_tests("h1.vm-qemu", 1, true);
+    let (mut log, _) = ActionLog::open(setup.stream.clone(), &host, "h1")
+        .await
+        .unwrap();
+    let gone = "vm-qemu.vm.gone";
+    let moved = log
+        .intent(Intent {
+            resource: gone.to_owned(),
+            epoch: 4,
+            desired_version: 2,
+            step: "stop".to_owned(),
+        })
+        .await
+        .unwrap();
+    let ours = log
+        .intent(Intent {
+            resource: VM.to_owned(),
+            epoch: 6,
+            desired_version: 3,
+            step: "start".to_owned(),
+        })
+        .await
+        .unwrap();
+    *setup.plugin.happened.lock().unwrap() = true;
+    let log = Mutex::new(log);
+    let settled = settle_others(setup.plugin.as_ref(), &log, |resource| resource == VM)
+        .await
+        .unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(
+        *setup.plugin.probed.lock().unwrap(),
+        [format!("{gone}/2/stop/{moved}")]
+    );
+    let mut log = log.into_inner();
+    let open: Vec<u64> = log.open_intents().map(|(at, _)| at).collect();
+    assert_eq!(open, [ours]);
+    // A checkpoint now stops only at the intent still open.
+    log.checkpoint().await.unwrap();
+    assert!(setup.records().iter().any(|r| matches!(
+        r,
+        crate::actions::Record::Checkpoint { next, .. } if *next == ours
+    )));
+}

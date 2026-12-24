@@ -137,6 +137,48 @@ pub enum Round {
     Finished,
 }
 
+/// Settles the open intents on the host's action log of resources this host
+/// runs no [`Resource`] for, such as a VM that moved away or is no longer
+/// listed: `runs` says which it does. A resource's own loop settles its
+/// intents on its first held round, so these would otherwise stay open, and
+/// [`ActionLog::checkpoint`] could never pass them. The plugin probes each by
+/// its key, as for its own; a probe that fails records `unknown`. Call it
+/// after opening the log and after each change to the index, with `runs`
+/// covering every resource a loop holds or is about to claim. Returns how
+/// many it settled.
+pub async fn settle_others<P: Plugin, L: Log>(
+    plugin: &P,
+    log: &Mutex<ActionLog<L>>,
+    runs: impl Fn(&str) -> bool,
+) -> Result<usize> {
+    let open: Vec<(u64, Intent)> = log
+        .lock()
+        .await
+        .open_intents()
+        .filter(|(_, intent)| !runs(&intent.resource))
+        .map(|(at, intent)| (at, intent.clone()))
+        .collect();
+    for (at, intent) in &open {
+        let key = intent.key(*at);
+        let verdict = match plugin.probe(intent, &key).await {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                tracing::warn!(resource = %intent.resource, %key, error = %format!("{error:#}"), "could not find whether a step happened");
+                Verdict::Unknown
+            }
+        };
+        log.lock()
+            .await
+            .outcome(
+                *at,
+                verdict,
+                "found on settling, for a resource this host does not run",
+            )
+            .await?;
+    }
+    Ok(open.len())
+}
+
 /// What a new index asks of a host's loops: the resources to claim, and
 /// those to mark as no longer placed, each in order.
 pub fn changes(
