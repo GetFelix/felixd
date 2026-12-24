@@ -14,7 +14,7 @@ readme = "README.md"
 [dependencies]
 anyhow = "1.0.104"
 bytes = "1.12.1"
-felix-client = "0.8.0-preview.4"
+felix-client = "0.8.0"
 felixd-core = { workspace = true }
 tokio = { version = "1.54.1", features = ["sync", "time"] }
 tracing = "0.1.44"
