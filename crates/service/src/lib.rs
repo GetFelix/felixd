@@ -35,19 +35,37 @@ pub trait Target: Send + Sync + 'static {
     /// Performs `call`, which is not past its deadline. The target compares
     /// `call.epoch` with the highest it has seen for `call.domain` of
     /// `call.tenant`, and raises it, in one step with the action, and answers
-    /// [`Reply::Fenced`] for a lower one. It deduplicates on `call.key`, and
-    /// checks that what the body acts on belongs to `call.tenant`.
+    /// [`Reply::Fenced`] for a lower one. It deduplicates on `call.key`: one
+    /// it has finished is answered with the outcome it had. It checks that
+    /// what the call acts on, `call.target` or what the body names, belongs
+    /// to `call.tenant`.
     fn perform(&self, call: &Perform) -> Reply;
 
     /// What came of the call with `key` under `domain` of `tenant`, asked
-    /// once its deadline has passed by a holder that lost track of it. The
+    /// once its `deadline` has passed by a holder that lost track of it. The
     /// target keeps the keys it started, with their outcomes, for at least
-    /// the agent's limit; it deduplicates on them already.
+    /// the agent's limit; it deduplicates on them already. A key the workload
+    /// named (contract 0.4) can come again much later than that, so a kind
+    /// says how long it keeps those.
+    ///
     /// [`Settled::NeverStarted`] lets the holder answer the request
-    /// `timeout`, so say it only for a key never started. By default a target
-    /// cannot tell.
-    fn settle(&self, tenant: &str, domain: &str, key: &str) -> io::Result<Settled> {
-        let _ = (tenant, domain, key);
+    /// `timeout`, which says that nothing happened, so it takes two things:
+    ///
+    /// - No node's service started the key. The holder that was lost may have
+    ///   run on another node and called the service there. Say it only if the
+    ///   keys are kept where the epochs are, with what is acted on or in a
+    ///   store every node's service shares, never from this process's own
+    ///   memory.
+    /// - The target refuses from then on, with [`Reply::NotStarted`], any
+    ///   call with the key whose own deadline is `deadline` or earlier, in one
+    ///   step with saying so: a perform that passed its deadline check may
+    ///   still be waiting for a thread. It does not refuse one with a later
+    ///   deadline: that is the workload asking again, with a key it named,
+    ///   after hearing that nothing happened.
+    ///
+    /// By default a target cannot tell.
+    fn settle(&self, tenant: &str, domain: &str, key: &str, deadline: u64) -> io::Result<Settled> {
+        let _ = (tenant, domain, key, deadline);
         Ok(Settled::Unknown)
     }
 }
@@ -55,7 +73,8 @@ pub trait Target: Send + Sync + 'static {
 /// What a target knows of a call it was asked to settle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
-    /// It never started the call. Past the deadline it never will.
+    /// No node's service started the call, and none will: see
+    /// [`Target::settle`].
     NeverStarted,
     /// It started the call, and this is what came of it: [`Reply::Ok`] or
     /// [`Reply::Error`].
@@ -119,8 +138,8 @@ pub async fn answer<T: Target>(
             tenant,
             domain,
             key,
-            ..
-        } => match blocking(move || target.settle(&tenant, &domain, &key)).await?? {
+            deadline,
+        } => match blocking(move || target.settle(&tenant, &domain, &key, deadline)).await?? {
             Settled::NeverStarted => Reply::NotStarted,
             Settled::Finished(reply @ (Reply::Ok(_) | Reply::Error { .. })) => reply,
             Settled::Finished(_) | Settled::Unknown => Reply::Unknown,

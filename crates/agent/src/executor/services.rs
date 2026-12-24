@@ -199,7 +199,9 @@ impl Services {
     /// lost holder started under `token`'s domain with the key the request
     /// `named`, if any, which could start no later than `deadline`. It waits for the deadline to pass first, so a call the
     /// service never started never will be. An error when the service cannot
-    /// be reached or does not answer: the request is then not answered.
+    /// be reached or does not answer, or when the deadline is further off
+    /// than a call sent now would have: the starting node's clock was ahead,
+    /// and the claim does not wait for it.
     pub async fn settle(
         &self,
         kind: &str,
@@ -209,6 +211,11 @@ impl Services {
         deadline: u64,
     ) -> io::Result<Outcome> {
         let now = now_micros();
+        if deadline > self.deadline(now) {
+            return Err(io::Error::other(
+                "the call's deadline is further off than the limit",
+            ));
+        }
         if now <= deadline {
             tokio::time::sleep(Duration::from_micros(deadline - now + 1_000)).await;
         }

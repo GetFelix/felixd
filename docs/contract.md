@@ -476,13 +476,17 @@ key its target deduplicates on, rebuild it against 0.4:
 2. Set `target` and `key` on an `effect-request` where they help, `None`
    elsewhere. Derive the key from the resource and what the request is for,
    such as `vm-7f3c-start-gen12`, never from the input offset, so a request the
-   step asks for again after `unknown` names the same key. Both are 1 to 255
+   step asks for again after `unknown` or `timeout` names the same key. A
+   target answers a key it has finished with the outcome it had, so a request
+   that failed with `error` and is worth another try needs a new key, such as
+   one with a count of tries in it. Both are 1 to 255
    bytes of printable ASCII with no spaces; anything else fails the step as a
    contract failure. A guest that builds an `effect-request` itself adds the
    fields.
 
 An executor service gets the target, and the key in place of the effect id,
-scoped to the workload as `namespace/workload/key:<key>`. A request with a
+scoped to the workload as `namespace/workload/key:<key>`. The kinds felixd
+performs itself use neither. A request with a
 target or key is written as kind 13 (or 14, held) on the output stream, which
 needs record level 9 ([records.md](records.md#record-levels)): `felixd run`
 refuses a 0.4 module that binds effects while a node that is up reads below

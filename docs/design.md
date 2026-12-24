@@ -3273,11 +3273,17 @@ Proposed (#382, the rest, one pull request each, in this order):
    starts the call, so it can say for certain that it never did, and the request is answered
    `timeout`, which 0013 allows only on that word from the target; or it gives the outcome it
    recorded, written as the response; or it cannot tell, and the request is answered `unknown` as
-   now. A service keeps the keys it started, with their outcomes, for at least the limit; it
-   deduplicates on them already. A `Target` that does not keep them settles nothing and every lost
-   call to it stays `unknown`. A service that cannot be reached, or does not answer, leaves the
-   request `unknown` too, which is true of any lost call; the claim has just fenced that service, so
-   this is rare, and holding the claim for it would hold every request of the workload.
+   now. The service says that it never did only once its own clock is past the deadline, and its target
+   refuses the key from then on for any call due by that deadline, so a perform still on its way, or a
+   clock set back, starts nothing after the answer. A later request that names the same key (piece 3)
+   is due later, and is a call that may start: `timeout` said that nothing happened. A target keeps the keys it started, with their outcomes, for at least the limit;
+   it deduplicates on them already. The holder that was lost may have run on another node and called
+   that node's service, so the keys are kept where the epochs are: with what is acted on, or in a
+   store every node's service shares. A `Target` that keeps them in its own memory, or restarted
+   without them, cannot tell, and one that does not keep them at all settles nothing. A service that
+   cannot be reached, or does not answer, leaves the request `unknown` too, which is true of any lost
+   call; the claim has just fenced that service, so this is rare, and holding the claim for it would
+   hold every request of the workload.
 3. **The resource and the workload's key on the request.** Built. Workload contract 0.4 adds two optional
    fields to `effect-request`: `target`, the stable id of what the call acts on (`vm/7f3c…`,
    `bmc/rack3-u12`), and `key`, the bytes the target deduplicates on, which a workload derives from
@@ -3288,7 +3294,10 @@ Proposed (#382, the rest, one pull request each, in this order):
    255 bytes of printable ASCII, so a log shows them as they are. The service call carries both,
    the key as `namespace/workload/key:<key>`, scoped to the workload; with no key, the key is the
    effect id, as now, which starts with a digit and never reads as a named one. A start at a service
-   carries the key too, so a later holder settles the call with it. A target checks that `target`
+   carries the key too, so a later holder settles the call with it. A target answers a key it has
+   finished with the outcome it had, so a key names one attempt at one intent: a request that is
+   answered `unknown` or `timeout` is asked for again with its key, and one answered `error` is tried
+   again with a new one. A target checks that `target`
    belongs to the tenant before it acts. A spec admitted through admission is not checked for the
    level yet, as admission does not compile the module.
 4. **Signed replies.** A service signs the request's key and its outcome with its machine's

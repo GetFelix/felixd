@@ -103,7 +103,7 @@ impl Target for Service {
         }
     }
 
-    fn settle(&self, _: &str, _: &str, key: &str) -> std::io::Result<Settled> {
+    fn settle(&self, _: &str, _: &str, key: &str, _: u64) -> std::io::Result<Settled> {
         let mut seen = self.seen.lock().unwrap();
         let performed = seen
             .iter()

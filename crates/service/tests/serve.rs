@@ -2,6 +2,7 @@
 //! its deadline.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use felixd_core::service::{self, Call, Perform, Reply};
@@ -14,6 +15,8 @@ use tokio::net::{UnixListener, UnixStream};
 struct Fake {
     epochs: Mutex<HashMap<String, u64>>,
     acted: Mutex<Vec<String>>,
+    /// Keys it said it never started, and the deadlines it said it for.
+    settled: Mutex<Vec<(String, u64)>>,
 }
 
 impl Target for Fake {
@@ -31,17 +34,30 @@ impl Target for Fake {
         if let Ok(Err(at)) = self.fence(&call.tenant, &call.domain, call.epoch) {
             return Reply::Fenced { at };
         }
+        let settled = self.settled.lock().unwrap();
+        if settled
+            .iter()
+            .any(|(key, deadline)| *key == call.key && call.deadline <= *deadline)
+        {
+            return Reply::NotStarted;
+        }
         self.acted.lock().unwrap().push(call.key.clone());
         Reply::Ok(call.body.clone())
     }
 
-    fn settle(&self, _: &str, _: &str, key: &str) -> std::io::Result<Settled> {
+    fn settle(&self, _: &str, _: &str, key: &str, deadline: u64) -> std::io::Result<Settled> {
         Ok(match key {
             "lost" => Settled::Unknown,
             _ if self.acted.lock().unwrap().iter().any(|k| k == key) => {
                 Settled::Finished(Reply::Ok(b"x".to_vec()))
             }
-            _ => Settled::NeverStarted,
+            _ => {
+                self.settled
+                    .lock()
+                    .unwrap()
+                    .push((key.to_owned(), deadline));
+                Settled::NeverStarted
+            }
         })
     }
 }
@@ -51,10 +67,13 @@ fn uid() -> u32 {
 }
 
 async fn start(agent_uid: u32) -> (std::path::PathBuf, Arc<Fake>) {
+    // The tests run at once, so the time alone can name two the same.
+    static STARTED: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "felixd-service-{}-{}",
+        "felixd-service-{}-{}-{}",
         std::process::id(),
-        now_micros()
+        now_micros(),
+        STARTED.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.sock");
@@ -158,6 +177,12 @@ async fn a_call_is_settled_only_past_its_deadline() {
     assert_eq!(
         call(&path, &settle("never", past)).await.unwrap(),
         Reply::NotStarted
+    );
+    // Asked for again with the same key, it is due later and starts: the
+    // service only said that nothing had happened.
+    assert_eq!(
+        call(&path, &perform(1, "never", later)).await.unwrap(),
+        Reply::Ok(b"x".to_vec())
     );
     assert_eq!(
         call(&path, &settle("done", past)).await.unwrap(),

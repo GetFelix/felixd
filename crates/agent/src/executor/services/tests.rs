@@ -246,3 +246,16 @@ fn a_named_key_replaces_the_effect_id_and_never_reads_as_one() {
     // An effect id's part starts with a digit, a named key's with `key:`.
     assert!(key("ns/wl", &id(), None)["ns/wl/".len()..].starts_with(|c: char| c.is_ascii_digit()));
 }
+
+#[tokio::test]
+async fn a_deadline_further_off_than_the_limit_is_not_waited_for() {
+    let services = services(Path::new("/nowhere"), Duration::from_secs(1));
+    let far = services.deadline(now_micros()) + 3_600_000_000;
+    let settled = tokio::time::timeout(
+        Duration::from_millis(500),
+        services.settle(KIND, &token(2), &id(), None, far),
+    )
+    .await
+    .expect("answered at once");
+    assert!(settled.unwrap_err().to_string().contains("the limit"));
+}
