@@ -133,7 +133,8 @@ fn at(t: &TestFelix, args: &[&str]) -> (bool, String, String) {
 }
 
 /// `felixd at` reads a past state from the archive once `.snap` no longer
-/// holds a snapshot of it, and from `.snap` while that is newer.
+/// holds a snapshot of it, and from `.snap` while that is newer. A replay
+/// restores the archived snapshot.
 #[tokio::test(flavor = "multi_thread")]
 async fn at_reads_a_past_state_from_the_archive_after_the_snapshot_stream_drops_it() {
     let Some(t) = test_felix().await else { return };
@@ -182,6 +183,17 @@ async fn at_reads_a_past_state_from_the_archive_after_the_snapshot_stream_drops_
         )),
         "{said}"
     );
+    // A replay to that input restores the archived snapshot and finds the
+    // same state. With the inputs up to it gone, as `keep_snapshots` may
+    // leave them, it could not start from the initial state.
+    let tail = t.felix.tail(INPUT).await.unwrap();
+    t.felix
+        .trim_before(INPUT, offsets[1], tail)
+        .await
+        .expect("trim the first inputs");
+    let (ok, replayed) = t.replay(&["--id", ID, "--to", &offsets[0].to_string()]);
+    assert!(ok, "{replayed}");
+    assert_eq!(replayed, past);
     let (ok, latest, said) = at(&t, &[]);
     assert!(ok, "{said}");
     // The fourth is on both: `.snap` is read.

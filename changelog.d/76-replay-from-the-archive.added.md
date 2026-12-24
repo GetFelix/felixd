@@ -1,0 +1,1 @@
+`felixd replay` restores the nearest snapshot on the snapshot stream or the archive, so a replay to a past input can start from an archived snapshot after `--keep-snapshots` has trimmed the snapshot stream (#76).

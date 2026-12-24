@@ -3914,13 +3914,14 @@ Proposed (#76, the two tiers), one pull request each:
      lease template: run `felixd init` again before setting the field. Without it each copy is
      refused, with the warning. Both fields need a new record level, 11, as an older node would
      ignore them.
-2. **`at` and `replay` read both.** Built for `at`; `replay` is not yet. `felixd at --to` takes the latest snapshot at or below the
+2. **`at` and `replay` read both.** Built. `felixd at --to` takes the latest snapshot at or below the
    input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
    has been trimmed past it. A time whose inputs are deleted is answered from the archived
    snapshots' own times: the latest one before it, and `at` says which input and time the state is
-   of, since later inputs before the time asked for may be missing from it. `replay --from` may
+   of, since later inputs before the time asked for may be missing from it. `replay` restores the
+   nearest snapshot on either, the snapshot stream's where both hold the same input, so it can
    start from an archived snapshot when the inputs after it are still held; when they are not, it
-   says which input it would need. Inputs are not kept for the archive: it is for reading past
+   says so as for any trimmed input. Inputs are not kept for the archive: it is for reading past
    states, and a replay of old history needs a `keep_snapshots` high enough to hold its inputs.
    Without `render` an archived state can be read only by replaying from it.
 3. **Runtimes kept per ABI.** Waits on the content-addressed store (#77): an archived snapshot
