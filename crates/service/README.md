@@ -1,0 +1,25 @@
+# felixd-service
+
+The server side of an executor service: a process that performs one effect
+kind, or a few, for the felixd agent on its node, under its own user and
+with only that kind's credentials (GetFelix/felixd#382, NineLives decisions
+0013 and 0015).
+
+The agent reaches the service over a Unix socket. The service answers only
+connections from the agent's user, refuses a call past its deadline without
+starting it, and hands the rest to a [`Target`] that keeps the highest epoch
+per fence domain and checks it in one step with the action.
+
+Keep those epochs with what is acted on, not in the service. Every node runs
+its own service, and a new holder fences the one on its own node, so a
+holder that was frozen elsewhere is refused only if both services share the
+epochs.
+
+```rust,ignore
+use felixd_service::{serve, Target};
+
+let listener = tokio::net::UnixListener::bind("/run/felixd/bmc.sock")?;
+serve(listener, agent_uid, std::sync::Arc::new(MyBmc::open()?)).await?;
+```
+
+The calls and replies are `felixd_core::service`.

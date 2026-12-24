@@ -1,0 +1,235 @@
+//! Executor services (#382): a node performs a kind through a local service
+//! on a Unix socket, fences it on every claim, and hands it the token, the
+//! request's idempotency key and a deadline. A frozen holder that wakes
+//! after the next holder fenced the service is refused there.
+//!
+//! Needs a Felix broker; see `common`.
+
+mod common;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{ID, INPUT, LEASE_TTL, OUTPUT, TestFelix, eventually, test_felix};
+use felixd_core::output::{self, Record};
+use felixd_core::service::{Perform, Reply};
+use felixd_core::{names, response};
+use felixd_service::Target;
+
+const KIND: &str = "test:svc/act@0.1.0";
+const SOON: Duration = Duration::from_secs(60);
+
+/// What the service saw: each fence and each call, refused or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Seen {
+    Fenced(u64),
+    Performed {
+        epoch: u64,
+        key: String,
+        tenant: String,
+    },
+    Refused {
+        epoch: u64,
+        at: u64,
+    },
+}
+
+#[derive(Default)]
+struct Service {
+    epochs: Mutex<HashMap<String, u64>>,
+    seen: Mutex<Vec<Seen>>,
+}
+
+impl Service {
+    fn raise(&self, tenant: &str, domain: &str, epoch: u64) -> Result<bool, u64> {
+        let mut epochs = self.epochs.lock().unwrap();
+        let at = epochs.entry(format!("{tenant}/{domain}")).or_default();
+        if epoch < *at {
+            return Err(*at);
+        }
+        let raised = epoch > *at;
+        *at = epoch;
+        Ok(raised)
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Target for Service {
+    fn fence(&self, tenant: &str, domain: &str, epoch: u64) -> std::io::Result<Result<(), u64>> {
+        Ok(self.raise(tenant, domain, epoch).map(|raised| {
+            if raised {
+                self.seen.lock().unwrap().push(Seen::Fenced(epoch));
+            }
+        }))
+    }
+
+    fn perform(&self, call: &Perform) -> Reply {
+        // The compare-and-raise and the action are one step: the lock is
+        // held across both.
+        let mut seen = self.seen.lock().unwrap();
+        match self.raise(&call.tenant, &call.domain, call.epoch) {
+            Err(at) => {
+                seen.push(Seen::Refused {
+                    epoch: call.epoch,
+                    at,
+                });
+                Reply::Fenced { at }
+            }
+            Ok(_) => {
+                seen.push(Seen::Performed {
+                    epoch: call.epoch,
+                    key: call.key.clone(),
+                    tenant: call.tenant.clone(),
+                });
+                Reply::Ok(call.body.clone())
+            }
+        }
+    }
+}
+
+/// A service on a socket of its own, answering this process's user, who
+/// also runs the test's agents.
+fn start_service() -> (PathBuf, Arc<Service>) {
+    let dir = std::env::temp_dir().join(format!(
+        "felixd-svc-{}-{}",
+        std::process::id(),
+        felixd_service::now_micros()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("svc.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let service = Arc::new(Service::default());
+    let uid = rustix::process::getuid().as_raw();
+    tokio::spawn(felixd_service::serve(listener, uid, service.clone()));
+    (socket, service)
+}
+
+fn agent(t: &TestFelix, node: &str, faults: &str, socket: &std::path::Path) -> common::Agent {
+    let arg = format!("{KIND}={}", socket.display());
+    t.start_node_with_args(node, faults, LEASE_TTL, &["--executor-service", &arg])
+}
+
+async fn payloads(t: &TestFelix) -> Vec<String> {
+    t.outputs(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Output(_, addressed)) => {
+                Some(String::from_utf8_lossy(addressed.payload).into_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn responses(t: &TestFelix) -> Vec<response::Response> {
+    t.read_readable(&names::response_stream(ID))
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match response::decode(&r) {
+            Ok(response::Record::Response { response, .. }) => Some(response),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A workload binds a kind that only the node's service performs: the node
+/// says it performs it, fences the service on its claim, and the service
+/// gets the call with the holder's epoch, the tenant and the request's
+/// effect id as its key, and its answer is merged into the input.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_performs_a_kind_for_the_node() {
+    let Some(t) = test_felix().await else { return };
+    let (socket, service) = start_service();
+    t.submit("faulty", &["--snapshot-every", "1000", "--effect", KIND])
+        .await;
+    let _node = agent(&t, "svc-node", "", &socket);
+    t.publish_all(INPUT, vec![format!("request:{KIND}::hello").into_bytes()])
+        .await;
+    let answer = eventually("the service's answer", SOON, || async {
+        payloads(&t)
+            .await
+            .into_iter()
+            .find(|p| p.starts_with("response:"))
+    })
+    .await;
+    assert!(answer.ends_with(":ok:68656c6c6f"), "{answer}");
+    let (lease, _) = t.lease(ID).await.expect("the holder's lease");
+    let [response] = &responses(&t).await[..] else {
+        panic!("one response")
+    };
+    let id = response.request;
+    let key = format!(
+        "{}/{ID}/{}:{}:{}",
+        t.settings.namespace, id.header.input_offset, id.header.index, id.epoch
+    );
+    assert_eq!(
+        service.seen(),
+        [
+            Seen::Fenced(lease.epoch),
+            Seen::Performed {
+                epoch: lease.epoch,
+                key,
+                tenant: t.settings.tenant.clone(),
+            }
+        ]
+    );
+}
+
+/// The holder freezes after its start for a request landed and before it
+/// called the service. The next holder fences the service and answers the
+/// request `unknown`; when the frozen holder wakes and sends its call, the
+/// service refuses its lower epoch, and nothing is performed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_holder_is_refused_by_a_service_the_next_holder_fenced() {
+    let Some(t) = test_felix().await else { return };
+    let (socket, service) = start_service();
+    t.submit("faulty", &["--snapshot-every", "1000", "--effect", KIND])
+        .await;
+    let frozen = agent(&t, "svc-frozen", "freeze-after-effect-started=1", &socket);
+    t.publish_all(INPUT, vec![format!("request:{KIND}::x").into_bytes()])
+        .await;
+    eventually("the freeze", SOON, || async {
+        frozen.stopped().then_some(())
+    })
+    .await;
+    let (stale, _) = t.lease(ID).await.expect("the frozen node's lease");
+    assert_eq!(service.seen(), [Seen::Fenced(stale.epoch)]);
+
+    let _next = agent(&t, "svc-next", "", &socket);
+    eventually("the next holder's answer", SOON, || async {
+        responses(&t)
+            .await
+            .into_iter()
+            .find(|r| r.outcome == response::Outcome::Unknown)
+    })
+    .await;
+    let (owner, _) = t.lease(ID).await.expect("the next owner's lease");
+    assert!(owner.epoch > stale.epoch, "{owner:?} after {stale:?}");
+
+    frozen.resume();
+    eventually("the frozen holder's call", SOON, || async {
+        service
+            .seen()
+            .into_iter()
+            .find(|s| matches!(s, Seen::Refused { .. }))
+    })
+    .await;
+    assert_eq!(
+        service.seen(),
+        [
+            Seen::Fenced(stale.epoch),
+            Seen::Fenced(owner.epoch),
+            Seen::Refused {
+                epoch: stale.epoch,
+                at: owner.epoch
+            }
+        ]
+    );
+    assert_eq!(responses(&t).await.len(), 1, "answered once");
+}

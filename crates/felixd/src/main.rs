@@ -162,6 +162,22 @@ enum Command {
 
         #[command(flatten)]
         workers: WorkersArgs,
+        /// An effect kind this node performs through a local executor
+        /// service, as `KIND=SOCKET`: the executor forwards each request of
+        /// that kind to the service listening on the Unix socket. Repeat for
+        /// several. The node then says it performs the kind.
+        #[arg(long = "executor-service", value_name = "KIND=SOCKET", value_parser = parse_service)]
+        executor_services: Vec<(String, PathBuf)>,
+        /// The longest, in milliseconds, an executor service may wait before
+        /// it starts a call: past it, the service does not start the call and
+        /// the request is answered `timeout`.
+        #[arg(
+            long,
+            env = "FELIXD_EXECUTOR_SERVICE_LIMIT_MS",
+            default_value_t = 30_000,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        executor_service_limit_ms: u64,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -761,6 +777,8 @@ async fn felixd(cli: Cli) -> Result<()> {
             labels,
             claims,
             workers,
+            executor_services,
+            executor_service_limit_ms,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -809,7 +827,14 @@ async fn felixd(cli: Cli) -> Result<()> {
                 workers: workers.workers(),
             };
             let ran = match connection.settings() {
-                Ok(settings) => felixd_agent::agent::run(&settings, config, shutdown).await,
+                Ok(settings) => {
+                    configure_services(
+                        executor_services,
+                        executor_service_limit_ms,
+                        &settings.tenant,
+                    )?;
+                    felixd_agent::agent::run(&settings, config, shutdown).await
+                }
                 Err(e) => Err(e),
             };
             if let Some(refresher) = refresher {
@@ -1648,3 +1673,31 @@ fn left_alone(later: &[Vec<String>]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+fn parse_service(arg: &str) -> Result<(String, PathBuf), String> {
+    felixd_agent::executor::services::Services::parse(arg).map_err(|e| format!("{e:#}"))
+}
+
+/// Sets the node's executor services, if it has any, before its agent
+/// starts.
+fn configure_services(
+    services: Vec<(String, PathBuf)>,
+    limit_ms: u64,
+    tenant: &str,
+) -> anyhow::Result<()> {
+    if services.is_empty() {
+        return Ok(());
+    }
+    let mut sockets = std::collections::BTreeMap::new();
+    for (kind, socket) in services {
+        anyhow::ensure!(
+            sockets.insert(kind.clone(), socket).is_none(),
+            "--executor-service names {kind} twice"
+        );
+    }
+    felixd_agent::executor::services::configure(felixd_agent::executor::services::Services::new(
+        sockets,
+        Duration::from_millis(limit_ms),
+        tenant,
+    )?)
+}

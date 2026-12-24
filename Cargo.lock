@@ -747,7 +747,9 @@ dependencies = [
  "felixd-core",
  "felixd-driver",
  "felixd-runtime",
+ "felixd-service",
  "felixd-testkit",
+ "rustix",
  "serde_json",
  "time",
  "tokio",
@@ -766,6 +768,7 @@ dependencies = [
  "felix-wire",
  "felixd-core",
  "felixd-runtime",
+ "felixd-service",
  "felixd-testkit",
  "libc",
  "quinn",
@@ -820,6 +823,16 @@ dependencies = [
  "thiserror",
  "wasmtime",
  "wat",
+]
+
+[[package]]
+name = "felixd-service"
+version = "0.2.0-preview.2"
+dependencies = [
+ "felixd-core",
+ "rustix",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

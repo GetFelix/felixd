@@ -3226,8 +3226,32 @@ because an upgrade can bind another. `now` acts on nothing. The only fenced targ
 target, which the `test-target` fault turns on: kind `felixd:test/actuate@0.1.0`, kept in a
 directory the nodes of a namespace share, which records each fence, action and refusal. A real
 target keeps its epoch in its own store and does the compare-and-raise atomically with the action.
-The token is not yet signed, so a target trusts the caller's identity for it; the deadline and the
-idempotency key the contract also names are not on the request record yet.
+The token is not yet signed, so a target trusts the caller's identity for it.
+
+Built (executor services, #382, NineLives decisions 0013 and 0015): a node can perform a kind
+through a local service instead of in the agent, one service per kind or set of kinds, under its
+own user with only those kinds' credentials. `felixd agent --executor-service KIND=SOCKET` names
+the Unix socket of each; the node then says it performs the kind. The executor reaches a service
+with `felixd_core::service` calls, one per connection, a length-prefixed frame each way. To the
+executor a service is a fenced target: on each claim it raises every service to its epoch, after
+the test target and before anything else, and a service it cannot reach stops the executor, which
+starts again and answers nothing. A perform carries the token, the tenant, the credential's name
+(never a secret: the service resolves it), an idempotency key and a deadline. The key is the
+request's effect id, `namespace/id/<input offset>:<index>:<epoch>`, the same for every holder
+that performs it. The deadline is when the call was sent plus `--executor-service-limit-ms`;
+past it the service does not start and says so, which is answered `timeout`. The executor
+connects before it writes the start, so a service it cannot reach never gets the call and the
+request is not answered `unknown` for it; once the call is sent, a lost connection, or no reply by
+the deadline and 30 s more, is `unknown`. A service refusing a lower epoch is answered `error` 3,
+as for the test target. The server side is the `felixd-service` crate: it answers only
+connections from the agent's user (`SO_PEERCRED`), refuses a call past its deadline before the
+target sees it, and hands the rest to the service's `Target`, which compares and raises the epoch
+in one step with the action. Each node has its own service and a new holder fences the one on its
+node, so those epochs are kept with what is acted on, or in a store every node's service shares,
+never in the service alone: else a frozen holder that wakes on another node is not refused. Not yet: the resource a request acts on is in its body, not on the
+record; the deadline is not on the start record, so a later holder cannot tell from the log when
+a started call could no longer start; credentials are resolved by each service, not a credential
+agent (#97); and replies are not signed (#74).
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P
