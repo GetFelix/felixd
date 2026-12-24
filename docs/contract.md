@@ -490,9 +490,10 @@ performs itself use neither. A request with a
 target or key is written as kind 13 (or 14, held) on the output stream, which
 needs record level 10 ([records.md](records.md#record-levels)): `felixd run`
 refuses a 0.4 module that binds effects while a node that is up reads below
-it. Upgrade every node and the `felixd` CLI first. A spec recorded through
-admission is not checked this way yet: upgrade every node before admitting a
-0.4 module.
+it. Upgrade every node and the `felixd` CLI first. Through admission, the CLI
+asks for level 10 in the request and admission keeps it in the spec it records,
+so a node below leaves the workload; admission does not look at the nodes, so
+upgrade them first there too, and admission's module to this build.
 
 ## Upgrading from 0.2
 

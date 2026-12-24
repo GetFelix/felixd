@@ -885,3 +885,18 @@ fn a_stream_named_like_a_workloads_is_read_as_that_workloads() {
     assert_eq!(workload_of_stream("orders"), None);
     assert_eq!(workload_of_stream("wlx.a.out"), None);
 }
+
+/// A request may ask for a higher level than its spec's fields need, for
+/// what admission cannot see, such as a module on contract 0.4 that binds
+/// effects (#382). The accepted spec keeps it; a lower one is raised to what
+/// the owner needs.
+#[test]
+fn a_requested_level_above_what_the_spec_needs_is_kept() {
+    let mut asked = request("wl");
+    asked.spec.reads = 10;
+    let accepted = decided(&asked).accepted().unwrap().clone();
+    assert_eq!(accepted.reads, 10);
+    let plain = decided(&request("wl")).accepted().unwrap().clone();
+    assert_eq!(plain.reads, owned(spec("wl"), ALICE).reads);
+    assert!(plain.reads < 10);
+}

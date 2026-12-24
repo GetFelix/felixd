@@ -794,7 +794,20 @@ pub async fn request(
     // Admission records the owner (#380); a change built from the current
     // spec carries it, and a request may not.
     spec.owner = None;
-    spec.say_reads();
+    // Only a module that binds effects can need more than its spec says, so
+    // only that one is compiled for its contract.
+    let contract = if spec.effects.is_empty() {
+        String::new()
+    } else {
+        felixd_runtime::Runtime::new()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .compile(&module)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .contract()
+            .to_owned()
+    };
+    let needs = crate::submit::needs_for(&spec, &contract);
+    spec.reads = needs.map_or(0, |(level, _)| level);
     let decisions = names::output_stream(names::ADMISSION);
     // Read before the request is published, so its decision and record are
     // after both.
@@ -802,7 +815,7 @@ pub async fn request(
     let specs_from = felix.read_tail(names::SPECS).await?;
     // A module that reads a lower level would accept the spec without what
     // it does not know, and its projector would record that (#65).
-    if let Some((level, field)) = spec.reads_needed()
+    if let Some((level, field)) = needs
         && let Some(reads) = module_reads(felix, &decisions, decisions_from).await?
         && reads < level
     {
@@ -858,7 +871,7 @@ pub async fn request(
             // the spec it accepts (#380); the rest is as asked.
             let mut asked = spec.clone();
             asked.owner = None;
-            asked.say_reads();
+            asked.reads = crate::submit::needs_for(&asked, &contract).map_or(0, |(level, _)| level);
             if asked != request.spec {
                 bail!(
                     "admission accepted the request at {decisions}:{decision_at} as a spec that \

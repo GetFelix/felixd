@@ -3300,8 +3300,9 @@ Proposed (#382, the rest, one pull request each, in this order):
    finished with the outcome it had, so a key names one attempt at one intent: a request that is
    answered `unknown` or `timeout` is asked for again with its key, and one answered `error` is tried
    again with a new one. A target checks that `target`
-   belongs to the tenant before it acts. A spec admitted through admission is not checked for the
-   level yet, as admission does not compile the module.
+   belongs to the tenant before it acts. Admission does not compile the module, so the CLI asks
+   for the level in the request, and admission keeps a requested level above what the spec's
+   fields need.
 4. **Signed replies.** A service signs the request's key and its outcome with its machine's
    identity, and the executor writes the signature beside the outcome, so a holder that was broken
    into cannot record an outcome the service did not give. It waits for machine keys to be issued

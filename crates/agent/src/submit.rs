@@ -386,16 +386,7 @@ async fn write_or_plan(
     spec.say_reads();
     // A step on contract 0.4 can name a request's target and key, which only
     // a build at level 10 reads on the output stream.
-    let mut needs = spec.reads_needed();
-    if contract == "0.4.0"
-        && !spec.effects.is_empty()
-        && needs.is_none_or(|(level, _)| level < output::ADDRESSED_REQUEST_READS)
-    {
-        needs = Some((
-            output::ADDRESSED_REQUEST_READS,
-            "a module on workload contract 0.4 that binds effects",
-        ));
-    }
+    let needs = needs_for(&spec, contract);
     spec.reads = needs.map_or(0, |(level, _)| level);
     ready_for(&felix, &submission.id, needs).await?;
     // A new workload has nothing to conflict with, and its streams, just
@@ -484,6 +475,24 @@ async fn ensure_streams(
         admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
     }
     Ok(())
+}
+
+/// The record level `spec` needs, with what needs it, when its module is on
+/// workload contract `contract` (#65): [`WorkloadSpec::reads_needed`], or
+/// level 10 for a module on 0.4 that binds effects, whose requests may name a
+/// target or key (#382).
+pub(crate) fn needs_for(spec: &WorkloadSpec, contract: &str) -> Option<(u32, &'static str)> {
+    let needs = spec.reads_needed();
+    if contract == "0.4.0"
+        && !spec.effects.is_empty()
+        && needs.is_none_or(|(level, _)| level < output::ADDRESSED_REQUEST_READS)
+    {
+        return Some((
+            output::ADDRESSED_REQUEST_READS,
+            "a module on workload contract 0.4 that binds effects",
+        ));
+    }
+    needs
 }
 
 /// Refuses a spec that `needs` a record level, for what it names, that some

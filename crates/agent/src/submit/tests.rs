@@ -136,3 +136,22 @@ fn operator_labels_named_on_an_upgrade_replace_the_whole_set_and_place_nothing()
     };
     assert!(cleared.over(Some(&kept)).labels.is_empty());
 }
+
+/// A module on contract 0.4 that binds effects needs record level 10, which
+/// no field of its spec says (#382); one on 0.3, or one that binds none,
+/// needs what its fields do.
+#[test]
+fn a_contract_04_module_that_binds_effects_needs_level_10() {
+    let mut spec = admission::running("wl", "abc", vec!["in".to_owned()]);
+    assert_eq!(super::needs_for(&spec, "0.4.0"), None);
+    spec.effects
+        .kinds
+        .insert("felixd:http/fetch@0.1.0".to_owned());
+    let bound = spec.reads_needed();
+    assert!(bound.is_some_and(|(level, _)| level < 10));
+    assert_eq!(super::needs_for(&spec, "0.3.0"), bound);
+    assert_eq!(
+        super::needs_for(&spec, "0.4.0").map(|(level, _)| level),
+        Some(10)
+    );
+}
