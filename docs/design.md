@@ -3792,8 +3792,8 @@ Proposed (#76, the two tiers), one pull request each:
    of, since later inputs before the time asked for may be missing from it. `replay --from` may
    start from an archived snapshot when the inputs after it are still held; when they are not, it
    says which input it would need. Inputs are not kept for the archive: it is for reading past
-   states, and a replay of old history needs the inputs `keep_inputs` holds. Without `render` an
-   archived state can be read only by replaying from it.
+   states, and a replay of old history needs a `keep_snapshots` high enough to hold its inputs.
+   Without `render` an archived state can be read only by replaying from it.
 3. **Runtimes kept per ABI.** Waits on the content-addressed store (#77): an archived snapshot
    names its determinism ABI already, and a runtime is kept while a retained snapshot or input
    needs it. The same goes for the module that wrote it.
