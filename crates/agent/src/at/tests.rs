@@ -33,6 +33,7 @@ fn rendered(input: u64, snapshot: u64, text: &str) -> Option<Found> {
         stream: String::new(),
         snapshot,
         text: text.to_owned(),
+        appended: None,
     }))
 }
 

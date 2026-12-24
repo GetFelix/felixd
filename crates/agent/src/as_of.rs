@@ -5,7 +5,7 @@
 //! last committed record it answers with nothing, where the tail also
 //! counts records not committed yet.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use felix_client::StreamRecord;
 
 use crate::felix::{Felix, Trimmed};
@@ -57,6 +57,26 @@ impl AppendTimes for Felix {
     }
 }
 
+/// Felix has deleted the inputs that would show which were appended before
+/// the time asked for. The archive keeps its own times (#76), so `felixd at`
+/// falls back to it on this, and only this, refusal.
+#[derive(Debug)]
+pub(crate) struct InputsDeleted {
+    message: String,
+}
+
+impl std::fmt::Display for InputsDeleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InputsDeleted {}
+
+fn deleted(message: String) -> anyhow::Error {
+    InputsDeleted { message }.into()
+}
+
 /// One past the last input of `stream` appended before `at_micros`: the
 /// steps a state as of that time includes are those below it.
 ///
@@ -76,10 +96,10 @@ pub(crate) async fn end_before(
     if let Some(first) = felix.first_at_or_after(stream, at_micros).await? {
         let end = first.min(tail);
         if end > 0 && !felix.held(stream, end - 1).await? {
-            bail!(
+            return Err(deleted(format!(
                 "{stream} no longer holds the inputs before offset {end}, the first it holds \
                  appended at or after that time, so it cannot show which were appended before it"
-            );
+            )));
         }
         return Ok(end);
     }
@@ -102,10 +122,10 @@ pub(crate) async fn end_before(
         window = window.saturating_mul(8);
     }
     if !felix.held(stream, 0).await? {
-        bail!(
+        return Err(deleted(format!(
             "{stream} no longer holds its first inputs, and none it holds was appended before \
              that time, so it cannot show which were"
-        );
+        )));
     }
     Ok(0)
 }

@@ -908,6 +908,14 @@ async fn felixd(cli: Cli) -> Result<()> {
                 "workload {id}: the state after input {}, from the snapshot at {}:{}",
                 rendered.input, rendered.stream, rendered.snapshot
             );
+            if let Some(appended) = rendered.appended {
+                eprintln!(
+                    "the inputs before that time are deleted, so this is the archived state whose \
+                     last input was appended at {}: inputs appended after it and before the time \
+                     asked for may be missing from it",
+                    rfc3339(appended)
+                );
+            }
             println!("{}", rendered.text);
             Ok(())
         }
@@ -1479,6 +1487,18 @@ fn parse_group(arg: &str) -> Result<Group, String> {
         .split_once('=')
         .ok_or("a group is name=member,member,...")?;
     Ok(Group::new(name, members.split(',').map(str::to_owned)))
+}
+
+/// A time in microseconds since the Unix epoch, as RFC 3339.
+fn rfc3339(micros: u64) -> String {
+    i128::from(micros)
+        .checked_mul(1000)
+        .and_then(|nanos| time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| format!("{micros} microseconds after the Unix epoch"))
 }
 
 fn parse_target(to: &str) -> Result<Target, String> {

@@ -6,6 +6,7 @@ use felixd_core::names;
 use felixd_core::snapshot::{self, Record};
 use felixd_core::spec::WorkloadSpec;
 
+use crate::archive;
 use crate::as_of;
 use crate::felix::Felix;
 use crate::input::Feed;
@@ -24,6 +25,12 @@ pub struct Rendered {
     pub snapshot: u64,
     /// What `inspect` returned.
     pub text: String,
+    /// When the last input the state includes was appended, when the state
+    /// was found by the time the archive recorded for it (#76): Felix had
+    /// deleted the inputs that would show which were appended before the
+    /// time asked for, so later ones before that time may be missing from
+    /// it.
+    pub appended: Option<u64>,
 }
 
 /// What reading back from the tail found.
@@ -86,6 +93,7 @@ impl Finder {
                     stream: String::new(),
                     snapshot: offset,
                     text,
+                    appended: None,
                 })
             }
             _ => Found::Unrendered {
@@ -126,7 +134,15 @@ pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Res
     names::validate_id(id)?;
     let felix = Felix::connect(settings).await?;
     let at = match to {
-        Some(to) => Some(last_input(&felix, id, to).await?),
+        Some(to) => match last_input(&felix, id, to).await {
+            Ok(at) => Some(at),
+            Err(error) => match to {
+                Target::Time(micros) if error.is::<as_of::InputsDeleted>() => {
+                    return by_archived_time(&felix, id, micros, error).await;
+                }
+                _ => return Err(error),
+            },
+        },
         None => None,
     };
     let snapshots = names::snapshot_stream(id);
@@ -163,6 +179,50 @@ pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Res
             bail!("{snapshots} holds no snapshot of input {at} or below, nor does its archive")
         }
         (None, None, _) => bail!("{snapshots} holds no snapshot, nor does its archive"),
+    }
+}
+
+/// The state of the latest archived snapshot of workload `id` whose last
+/// input was appended before `micros`, by the time the archive recorded
+/// beside it, for when Felix has deleted the inputs that would show which
+/// were appended before it: `refused` says so.
+async fn by_archived_time(
+    felix: &Felix,
+    id: &str,
+    micros: u64,
+    refused: anyhow::Error,
+) -> Result<Rendered> {
+    let stream = names::archive_stream(id);
+    let tail = match felix.tail(&stream).await {
+        Ok(tail) => tail,
+        Err(error) if crate::felix::not_found(&error) => return Err(refused),
+        Err(error) => return Err(error),
+    };
+    let archived = archive::read_newest(felix, &stream, tail, usize::MAX)
+        .await
+        .map_err(archive::read_error)?;
+    let Some(best) = archived
+        .iter()
+        .filter(|a| a.micros.is_some_and(|then| then < micros))
+        .max_by_key(|a| a.kept.step)
+    else {
+        return Err(refused.context(format!(
+            "{stream} holds no archived snapshot of an input appended before that time either"
+        )));
+    };
+    let input = best.kept.step;
+    match search(felix, &stream, Some(input)).await? {
+        Some(Found::Rendered(rendered)) if rendered.input == input => Ok(Rendered {
+            stream,
+            appended: best.micros,
+            ..rendered
+        }),
+        _ => bail!(
+            "the archived snapshot of input {input}, at {stream}:{}, has no rendering: its spec \
+             did not render snapshots then (felixd run --render), or the rendering could not be \
+             had or was too long",
+            best.kept.offset
+        ),
     }
 }
 

@@ -299,7 +299,7 @@ pub(crate) async fn read_newest(
     Ok(found)
 }
 
-fn read_error(error: snapshots::ReadError) -> anyhow::Error {
+pub(crate) fn read_error(error: snapshots::ReadError) -> anyhow::Error {
     match error {
         snapshots::ReadError::Felix(error) => error,
         snapshots::ReadError::Bad(message) | snapshots::ReadError::Newer(message) => {

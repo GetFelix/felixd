@@ -191,7 +191,10 @@ appended before that time. It reads the snapshot stream alone: no module, no
 runtime and no replay, so it reads state from before an upgrade as it was. A
 workload run with `--archive-every N` keeps every Nth snapshot on an archive
 too, and `at` reads the newer of the two, so a past state stays readable after
-`--keep-snapshots` has trimmed it from the snapshot stream.
+`--keep-snapshots` has trimmed it from the snapshot stream. The archive also
+records when each snapshot's last input was appended, so once the inputs
+themselves are deleted, `--to` a time reads the latest archived state from
+before it, and says that inputs appended after that state may be missing.
 
 To check an upgrade before it goes live, run the new version of a module over
 the recorded inputs and compare its outputs with the recorded ones. This builds

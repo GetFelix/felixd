@@ -194,3 +194,72 @@ async fn at_reads_a_past_state_from_the_archive_after_the_snapshot_stream_drops_
     );
     assert_ne!(past, latest);
 }
+
+/// Once Felix has deleted the inputs that show which were appended before a
+/// time, `felixd at --to` that time is answered from the times the archive
+/// recorded beside its snapshots: the latest archived state whose last
+/// input was appended before it, with a note that later inputs may be
+/// missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_a_time_whose_inputs_are_deleted_reads_the_archive_by_its_own_times() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1",
+            "--render",
+            "--keep-snapshots",
+            "1",
+            "--archive-every",
+            "2",
+        ],
+    )
+    .await;
+    // Deletes the inputs below the snapshot kept.
+    let _agent = t.start_agent_with_faults("skip-shared-deletion=0");
+    // The first, third and fifth snapshots are archived; the fourth input
+    // is appended well after the third.
+    t.publish_all(INPUT, inputs(&["chunks:2", "touch:0", "touch:1"]))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    t.publish_all(INPUT, inputs(&["touch:0", "touch:1", "touch:0"]))
+        .await;
+    let archive = names::archive_stream(ID);
+    let stamps = eventually("three archived snapshots", SOON, || async {
+        let stamps: Vec<(u64, u64)> = t
+            .read_readable(&archive)
+            .await
+            .iter()
+            .filter_map(|(_, record)| match snapshot::decode(record).unwrap() {
+                snapshot::Record::Stamp {
+                    input_offset,
+                    micros,
+                    ..
+                } => Some((input_offset, micros)),
+                _ => None,
+            })
+            .collect();
+        (stamps.len() == 3).then_some(stamps)
+    })
+    .await;
+    let (third, appended) = stamps[1];
+    let (fifth, _) = stamps[2];
+    eventually("the inputs deleted", SOON, || async {
+        (t.readable_from(INPUT).await >= fifth).then_some(())
+    })
+    .await;
+    let to = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(appended + 1) * 1000)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (ok, _, said) = at(&t, &["--to", &to]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!(
+            "after input {third}, from the snapshot at {archive}:"
+        )),
+        "{said}"
+    );
+    assert!(said.contains("may be missing"), "{said}");
+}
