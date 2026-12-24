@@ -69,8 +69,12 @@ pub struct Perform {
     pub domain: String,
     pub epoch: u64,
     /// What the service deduplicates on, within the tenant: the same for
-    /// every attempt at one request, by any holder.
+    /// every attempt at one request, by any holder. The key the request
+    /// names (contract 0.4), or else its effect id.
     pub key: String,
+    /// What the call acts on, as the request names it (contract 0.4): the
+    /// service checks it belongs to the tenant before it acts.
+    pub target: Option<String>,
     /// The latest time the service may start the call, in microseconds since
     /// the Unix epoch. Past it, the service does not start and answers
     /// [`Reply::NotStarted`].
@@ -137,6 +141,13 @@ impl Call {
                 string(&mut out, &p.domain);
                 out.extend_from_slice(&p.epoch.to_be_bytes());
                 string(&mut out, &p.key);
+                match &p.target {
+                    Some(target) => {
+                        out.push(1);
+                        string(&mut out, target);
+                    }
+                    None => out.push(0),
+                }
                 out.extend_from_slice(&p.deadline.to_be_bytes());
                 out.extend_from_slice(&p.body);
             }
@@ -181,6 +192,11 @@ impl Call {
                 let domain = read_string(&mut r)?;
                 let epoch = r.u64()?;
                 let key = read_string(&mut r)?;
+                let target = match r.u8()? {
+                    0 => None,
+                    1 => Some(read_string(&mut r)?),
+                    _ => return Err(DecodeError::InvalidRequest),
+                };
                 let deadline = r.u64()?;
                 let body = r.rest().to_vec();
                 Call::Perform(Perform {
@@ -190,6 +206,7 @@ impl Call {
                     domain,
                     epoch,
                     key,
+                    target,
                     deadline,
                     body,
                 })

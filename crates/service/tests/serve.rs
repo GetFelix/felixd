@@ -79,6 +79,7 @@ fn perform(epoch: u64, key: &str, deadline: u64) -> Call {
         domain: "ns/wl".to_owned(),
         epoch,
         key: key.to_owned(),
+        target: None,
         deadline,
         body: b"x".to_vec(),
     })

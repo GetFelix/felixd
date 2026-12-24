@@ -8,6 +8,7 @@ fn perform() -> Perform {
         domain: "ops/power".to_owned(),
         epoch: 7,
         key: "ops/power/12:0:7".to_owned(),
+        target: Some("bmc/rack3-u12".to_owned()),
         deadline: 1_766_000_000_000_000,
         body: b"{\"on\":true}".to_vec(),
     }
@@ -30,6 +31,7 @@ fn calls_read_back_as_written() {
         },
         Call::Perform(Perform {
             credential: None,
+            target: None,
             body: Vec::new(),
             ..perform()
         }),

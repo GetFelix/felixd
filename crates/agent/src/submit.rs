@@ -11,7 +11,7 @@ use felixd_core::spec::{
     DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SpecRecord, Upgrade,
     WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
 };
-use felixd_core::{module, names, node};
+use felixd_core::{module, names, node, output};
 use felixd_runtime::Runtime;
 
 use crate::admin::{self, StreamKind};
@@ -241,10 +241,11 @@ async fn write_or_plan(
     {
         bail!(why);
     }
-    Runtime::new()
+    let contract = Runtime::new()
         .map_err(|e| anyhow!("{e}"))?
         .compile(&submission.module)
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(|e| anyhow!("{e}"))?
+        .contract();
     let named = &submission.named;
     if named.snapshot_every == Some(0) {
         bail!("snapshot_every must be at least 1");
@@ -356,7 +357,20 @@ async fn write_or_plan(
         record: None,
     };
     spec.say_reads();
-    ready_for(&felix, &submission.id, &spec).await?;
+    // A step on contract 0.4 can name a request's target and key, which only
+    // a build at level 9 reads on the output stream.
+    let mut needs = spec.reads_needed();
+    if contract == "0.4.0"
+        && !spec.effects.is_empty()
+        && needs.is_none_or(|(level, _)| level < output::ADDRESSED_REQUEST_READS)
+    {
+        needs = Some((
+            output::ADDRESSED_REQUEST_READS,
+            "a module on workload contract 0.4 that binds effects",
+        ));
+    }
+    spec.reads = needs.map_or(0, |(level, _)| level);
+    ready_for(&felix, &submission.id, needs).await?;
     // A new workload has nothing to conflict with, and its streams, just
     // created, may refuse reads until their leader has committed.
     let written = match previous {
@@ -438,12 +452,12 @@ async fn ensure_streams(
     Ok(())
 }
 
-/// Refuses a spec that needs a record level some node that is up does not
-/// read (#65): that node would ignore or refuse what the spec asks for, so
+/// Refuses a spec that `needs` a record level, for what it names, that some
+/// node that is up does not read (#65): that node would ignore or refuse what the spec asks for, so
 /// the spec waits until it is upgraded. A node that is down is not counted;
 /// it reads the spec when it comes back, so upgrade it before it does.
-async fn ready_for(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
-    let Some((level, field)) = spec.reads_needed() else {
+async fn ready_for(felix: &Felix, id: &str, needs: Option<(u32, &str)>) -> Result<()> {
+    let Some((level, field)) = needs else {
         return Ok(());
     };
     let entries = felix.entries(names::NODES).await?;

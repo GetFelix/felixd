@@ -321,6 +321,7 @@ async fn serve(
                         &request,
                         requested.kind,
                         *deadline,
+                        requested.key,
                     )
                 }
                 _ => response::encode_started(fence.epoch(), &request),
@@ -596,7 +597,13 @@ impl<'a> Writer<'a> {
             let outcome = match (self.started_kinds.get(&request), serving.services) {
                 (Some(start), Some(services)) if services.serves(&start.kind) => {
                     match services
-                        .settle(&start.kind, serving.token, &request, start.deadline)
+                        .settle(
+                            &start.kind,
+                            serving.token,
+                            &request,
+                            start.key.as_deref(),
+                            start.deadline,
+                        )
                         .await
                     {
                         Ok(outcome) => outcome,

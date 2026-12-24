@@ -43,6 +43,8 @@ pub enum Produced {
         credential: Option<String>,
         body: Vec<u8>,
         held: bool,
+        target: Option<String>,
+        key: Option<String>,
     },
 }
 
@@ -94,6 +96,8 @@ impl Produced {
                 credential: found.credential.map(str::to_owned),
                 body: found.body.to_vec(),
                 held: found.held,
+                target: found.target.map(str::to_owned),
+                key: found.key.map(str::to_owned),
             }),
             Record::Claim { .. }
             | Record::Failure { .. }
@@ -130,6 +134,8 @@ impl Produced {
                 credential,
                 body,
                 held,
+                target,
+                key,
             } => Ok(output::encode_request(
                 header,
                 epoch,
@@ -138,6 +144,8 @@ impl Produced {
                     credential: credential.as_deref(),
                     body,
                     held: *held,
+                    target: target.as_deref(),
+                    key: key.as_deref(),
                 },
             )?),
         }
@@ -160,6 +168,8 @@ impl Produced {
                     credential,
                     body,
                     held,
+                    target,
+                    key,
                 },
                 Record::Request(_, found),
             ) => {
@@ -167,6 +177,8 @@ impl Produced {
                     && found.credential == credential.as_deref()
                     && found.body == body.as_slice()
                     && found.held == *held
+                    && found.target == target.as_deref()
+                    && found.key == key.as_deref()
             }
             _ => false,
         }

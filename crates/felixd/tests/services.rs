@@ -34,6 +34,7 @@ enum Seen {
         epoch: u64,
         key: String,
         tenant: String,
+        target: Option<String>,
     },
     Refused {
         epoch: u64,
@@ -95,6 +96,7 @@ impl Target for Service {
                     epoch: call.epoch,
                     key: call.key.clone(),
                     tenant: call.tenant.clone(),
+                    target: call.target.clone(),
                 });
                 Reply::Ok(call.body.clone())
             }
@@ -245,6 +247,68 @@ async fn a_service_performs_a_kind_for_the_node() {
                 epoch: lease.epoch,
                 key,
                 tenant: t.settings.tenant.clone(),
+                target: None,
+            }
+        ]
+    );
+}
+
+/// Contract 0.4: a request that names its target and key is written as an
+/// addressed request, and the service gets the target and the workload's own
+/// key, scoped to the workload, in place of the effect id. The start keeps
+/// the key, for a later holder to settle the call with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_names_its_target_and_key_to_the_service() {
+    let Some(t) = test_felix().await else { return };
+    let (socket, service) = start_service();
+    t.submit("faulty", &["--snapshot-every", "1000", "--effect", KIND])
+        .await;
+    let _node = agent(&t, "svc-addressed", "", &socket);
+    t.publish_all(
+        INPUT,
+        vec![format!("addressed:{KIND}:vm/7f3c:vm-7f3c-start-12:hello").into_bytes()],
+    )
+    .await;
+    eventually("the service's answer", SOON, || async {
+        payloads(&t)
+            .await
+            .into_iter()
+            .find(|p| p.starts_with("response:"))
+    })
+    .await;
+    let requests: Vec<(Option<String>, Option<String>)> = t
+        .read_readable(OUTPUT)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match output::decode(&r) {
+            Ok(Record::Request(_, requested)) => Some((
+                requested.target.map(str::to_owned),
+                requested.key.map(str::to_owned),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [(
+            Some("vm/7f3c".to_owned()),
+            Some("vm-7f3c-start-12".to_owned())
+        )]
+    );
+    let [Some(start)] = &starts(&t).await[..] else {
+        panic!("one start naming its service")
+    };
+    assert_eq!(start.key.as_deref(), Some("vm-7f3c-start-12"));
+    let (lease, _) = t.lease(ID).await.expect("the holder's lease");
+    assert_eq!(
+        service.seen(),
+        [
+            Seen::Fenced(lease.epoch),
+            Seen::Performed {
+                epoch: lease.epoch,
+                key: format!("{}/{ID}/key:vm-7f3c-start-12", t.settings.namespace),
+                tenant: t.settings.tenant.clone(),
+                target: Some("vm/7f3c".to_owned()),
             }
         ]
     );

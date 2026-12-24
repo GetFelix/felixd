@@ -232,7 +232,7 @@ fn a_record_this_build_cannot_read_stays_with_all_after_it() {
 #[test]
 fn a_start_at_a_service_names_its_kind_and_deadline() {
     let kind = "test:svc/act@0.1.0";
-    let started = encode_started_at_service(5, &id(), kind, 1_766_000_000_000_000);
+    let started = encode_started_at_service(5, &id(), kind, 1_766_000_000_000_000, None);
     assert_eq!(&started[..2], [1, 3]);
     assert_eq!(
         decode(&started),
@@ -242,14 +242,32 @@ fn a_start_at_a_service_names_its_kind_and_deadline() {
             service: Some(ServiceStart {
                 kind: kind.to_owned(),
                 deadline: 1_766_000_000_000_000,
+                key: None,
             }),
         })
     );
-    // A kind that breaks the rules, or no kind, is refused.
-    let mut bad = encode_started_at_service(5, &id(), kind, 9);
-    bad.truncate(bad.len() - kind.len());
+    // With the key the request names.
+    let keyed = encode_started_at_service(5, &id(), kind, 9, Some("vm-7f3c-start-12"));
+    assert_eq!(
+        decode(&keyed),
+        Ok(Record::Started {
+            epoch: 5,
+            request: id(),
+            service: Some(ServiceStart {
+                kind: kind.to_owned(),
+                deadline: 9,
+                key: Some("vm-7f3c-start-12".to_owned()),
+            }),
+        })
+    );
+    // A kind that breaks the rules, a key that does, or a kind cut short is
+    // refused.
+    let mut bad = encode_started_at_service(5, &id(), "not a kind", 9, None);
     assert_eq!(decode(&bad), Err(DecodeError::InvalidRequest));
-    bad.extend(b"not a kind");
+    bad = encode_started_at_service(5, &id(), kind, 9, Some("a key"));
     assert_eq!(decode(&bad), Err(DecodeError::InvalidRequest));
+    bad = encode_started_at_service(5, &id(), kind, 9, None);
+    bad.truncate(bad.len() - 1);
+    assert!(decode(&bad).is_err());
     assert!(decode(&started[..30]).is_err());
 }

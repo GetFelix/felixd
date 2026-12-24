@@ -12,6 +12,8 @@ fn request(body: &str) -> Produced {
         credential: None,
         body: body.as_bytes().to_vec(),
         held: false,
+        target: None,
+        key: None,
     }
 }
 

@@ -95,6 +95,8 @@ async fn perform(services: &Services, body: &[u8], epoch: u64) -> Outcome {
         credential: Some("bmc"),
         body,
         held: false,
+        target: None,
+        key: None,
     };
     let stream = services.connect(KIND).await.unwrap();
     services
@@ -195,6 +197,8 @@ fn a_call_is_due_by_the_limit_from_when_it_is_sent() {
         credential: None,
         body: b"",
         held: false,
+        target: None,
+        key: None,
     };
     let Call::Perform(call) = services.call(&requested, &token(2), &id(), services.deadline(1_000))
     else {
@@ -225,4 +229,20 @@ fn only_a_valid_kind_this_build_does_not_perform_goes_to_a_service() {
     );
     assert!(Services::parse("test:svc/act@0.1.0").is_err());
     assert!(Services::parse("=/run/s.sock").is_err());
+}
+
+#[test]
+fn a_named_key_replaces_the_effect_id_and_never_reads_as_one() {
+    assert_eq!(
+        key("ns/wl", &id(), None),
+        format!(
+            "ns/wl/{}:{}:{}",
+            id().header.input_offset,
+            id().header.index,
+            id().epoch
+        )
+    );
+    assert_eq!(key("ns/wl", &id(), Some("7:0:1")), "ns/wl/key:7:0:1");
+    // An effect id's part starts with a digit, a named key's with `key:`.
+    assert!(key("ns/wl", &id(), None)["ns/wl/".len()..].starts_with(|c: char| c.is_ascii_digit()));
 }

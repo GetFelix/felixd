@@ -1,14 +1,18 @@
-# The workload contract, version 0.3
+# The workload contract, version 0.4
 
 This is the interface between felixd and a workload, and what each side
-promises. `wit/0.3/workload.wit` holds the WIT below.
+promises. `wit/0.4/workload.wit` holds the WIT below.
 
-Version 0.3 adds one thing to 0.2: the **publisher** of each input record, the
-identity the broker authenticated the write from. It lets a workload, admission
-first, decide by who asked. Nothing else changed. felixd runs workloads built
-against 0.3 and against 0.2, so no existing workload has to be rebuilt; a 0.2
-workload simply never sees the publisher. [Upgrading from 0.2](#upgrading-from-02)
-says what to change in a workload that wants it.
+Version 0.4 adds two optional fields to an effect request: its **target**, what
+the call acts on, and its **key**, what the target deduplicates on, so a
+request the workload asks for again after `unknown` reaches the target as the
+same call (#382). Nothing else changed. Version 0.3 added the **publisher** of
+each input record, the identity the broker authenticated the write from. felixd
+runs workloads built against 0.4, 0.3 and 0.2, so no existing workload has to
+be rebuilt; a 0.3 workload never names a target or key, and a 0.2 workload
+never sees the publisher. [Upgrading from 0.3](#upgrading-from-03) and
+[Upgrading from 0.2](#upgrading-from-02) say what to change in a workload that
+wants them.
 
 The contract settles the outline in
 [design.md, The workload contract, version 0.2](design.md#the-workload-contract-version-02)
@@ -17,23 +21,24 @@ another breaking change.
 
 ## Naming and versions
 
-The WIT package is `felixd:workload@0.3.0`. A workload exports two
+The WIT package is `felixd:workload@0.4.0`. A workload exports two
 interfaces and imports nothing:
 
 | Export | Holds |
 |---|---|
-| `felixd:workload/step@0.3.0` | the input and output types and `step` |
-| `felixd:workload/state@0.3.0` | `snapshot`, `snapshot-chunk`, `restore`, `restore-chunk`, `inspect` |
+| `felixd:workload/step@0.4.0` | the input and output types and `step` |
+| `felixd:workload/state@0.4.0` | `snapshot`, `snapshot-chunk`, `restore`, `restore-chunk`, `inspect` |
 
-The world is `felixd:workload/workload@0.3.0`. The types live in the `step`
+The world is `felixd:workload/workload@0.4.0`. The types live in the `step`
 interface rather than a types-only interface, because a component that uses
 a types-only interface imports it, and a workload imports nothing.
 
 The host identifies the contract by the exported interface names, which carry
-the version. A component that exports the `@0.3.0` interfaces runs as 0.3; one
-that exports the `@0.2.0` interfaces runs as 0.2, from `wit/0.2/workload.wit`,
-which is unchanged. Anything else is refused ([0.1 workloads](#01-workloads)).
-Both versions run side by side on one node, and a replay of a workload uses the
+the version. A component that exports the `@0.4.0` interfaces runs as 0.4; one
+that exports the `@0.3.0` or `@0.2.0` interfaces runs as that version, from
+`wit/0.3/workload.wit` or `wit/0.2/workload.wit`, which are unchanged. Anything
+else is refused ([0.1 workloads](#01-workloads)). The versions run side by side
+on one node, and a replay of a workload uses the
 version its module was built against.
 
 The core modules inside a workload may use WebAssembly 2.0 and nothing
@@ -54,17 +59,17 @@ loops and ifs. The host counts these before it compiles anything, so every node
 and every replay refuses the same module, and `felixd run` refuses it before
 anything is written. The example workloads hold under 600 KiB of code.
 
-A minor version (0.3.x) may only add what an older guest never sees. Anything
+A minor version (0.4.x) may only add what an older guest never sees. Anything
 that changes a type a guest already uses is a new version, as the component
 model requires anyway: an added variant case or record field does not
-typecheck against the old one. That is why 0.3 is a new version and not 0.2.1:
-`record-in` gained a field. It is also why `output` and `input` below already
+typecheck against the old one. That is why 0.4 is a new version and not 0.3.1:
+`effect-request` gained two fields, as `record-in` did in 0.3. It is also why `output` and `input` below already
 have the cases effects need.
 
 ## The interface
 
 ```wit
-package felixd:workload@0.3.0;
+package felixd:workload@0.4.0;
 
 interface step {
   /// Where an input came from, as recorded in the workload's spec when it
@@ -128,6 +133,15 @@ interface step {
     kind: string,
     /// A credential's name, resolved by the executor. Never a secret.
     credential: option<string>,
+    /// What the call acts on: a stable id such as `vm/7f3c…` or
+    /// `bmc/rack3-u12`, which the target checks belongs to the tenant before
+    /// it acts. 1 to 255 bytes of printable ASCII, no spaces.
+    target: option<string>,
+    /// What the target deduplicates on. Derive it from the resource and the
+    /// intent, so a request reissued after `unknown` names the same key.
+    /// Without it, the request's effect id is the key, which a reissued
+    /// request does not share. 1 to 255 bytes of printable ASCII, no spaces.
+    key: option<string>,
     body: list<u8>,
   }
 
@@ -453,6 +467,29 @@ another. Replay, a resume after takeover and `felixd check` read the merge log
 and step the same records in the same order. An output's input offset is the
 step's offset on the merge log ([records.md](records.md#merge-log-records)).
 
+## Upgrading from 0.3
+
+A 0.3 workload keeps running as it is. To name what a request acts on, or the
+key its target deduplicates on, rebuild it against 0.4:
+
+1. Point the bindings at `wit/0.4` instead of `wit/0.3`.
+2. Set `target` and `key` on an `effect-request` where they help, `None`
+   elsewhere. Derive the key from the resource and what the request is for,
+   such as `vm-7f3c-start-gen12`, never from the input offset, so a request the
+   step asks for again after `unknown` names the same key. Both are 1 to 255
+   bytes of printable ASCII with no spaces; anything else fails the step as a
+   contract failure. A guest that builds an `effect-request` itself adds the
+   fields.
+
+An executor service gets the target, and the key in place of the effect id,
+scoped to the workload as `namespace/workload/key:<key>`. A request with a
+target or key is written as kind 13 (or 14, held) on the output stream, which
+needs record level 9 ([records.md](records.md#record-levels)): `felixd run`
+refuses a 0.4 module that binds effects while a node that is up reads below
+it. Upgrade every node and the `felixd` CLI first. A spec recorded through
+admission is not checked this way yet: upgrade every node before admitting a
+0.4 module.
+
 ## Upgrading from 0.2
 
 A 0.2 workload keeps running as it is. To read the publisher, rebuild it against
@@ -475,16 +512,16 @@ upgrade needs the new module to restore the old one's snapshot layout.
 Upgrade every node and the `felixd` CLI before submitting a 0.3 module or
 running the 0.3 admission. A felixd from this release on that meets a contract
 version it does not know leaves the module to an operator, as for a 0.1 module,
-and does not fail the workload; earlier builds fail it as poison. The examples show both versions: `admission` and the `faulty`
-fixture are built against 0.3, and `counter`, `window` and `scheduler` against
-0.2.
+and does not fail the workload; earlier builds fail it as poison. The examples show every version: the `faulty` fixture is built
+against 0.4, `admission` against 0.3, and `counter`, `window` and `scheduler`
+against 0.2.
 
 ## 0.1 workloads
 
-The host refuses a component that exports neither the 0.3 nor the 0.2
+The host refuses a component that exports none of the 0.4, 0.3 and 0.2
 interfaces. It names what it found: a component with the 0.1 top-level `step`,
 `snapshot`, `restore` and `inspect` functions is reported as "built against
-felixd:workload@0.1.0, rebuild it against 0.3". `felixd run` refuses it
+felixd:workload@0.1.0, rebuild it against 0.4". `felixd run` refuses it
 before storing anything. An agent that finds one in a spec does not run
 the workload and does not mark it failed: it is a needs-operator condition,
 recorded once on the output stream (design.md, System records and errors),

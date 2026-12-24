@@ -27,6 +27,8 @@ fn requested<'a>(kind: &'a str, credential: Option<&'a str>) -> Requested<'a> {
         credential,
         body: b"",
         held: false,
+        target: None,
+        key: None,
     }
 }
 

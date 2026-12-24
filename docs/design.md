@@ -3251,11 +3251,11 @@ connections from the agent's user (`SO_PEERCRED`), refuses a call past its deadl
 target sees it, and hands the rest to the service's `Target`, which compares and raises the epoch
 in one step with the action. Each node has its own service and a new holder fences the one on its
 node, so those epochs are kept with what is acted on, or in a store every node's service shares,
-never in the service alone: else a frozen holder that wakes on another node is not refused. Built too (#382, pieces 1 and 2 below): a start for a
+never in the service alone: else a frozen holder that wakes on another node is not refused. Built too (#382, pieces 1 to 3 below): a start for a
 call to a service names its kind and deadline, once every node that is up reads it, and a claim
 settles such a lost call with its service once the deadline has passed, answering `timeout` when
-the service never started it and what came of it when it did. Not yet: the
-resource a request acts on is in its body, not on the record; credentials are resolved by each service, not a credential
+the service never started it and what came of it when it did; and a workload on contract 0.4 names
+what a request acts on and the key its target deduplicates on. Not yet: credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).
 
 Proposed (#382, the rest, one pull request each, in this order):
@@ -3278,13 +3278,19 @@ Proposed (#382, the rest, one pull request each, in this order):
    call to it stays `unknown`. A service that cannot be reached, or does not answer, leaves the
    request `unknown` too, which is true of any lost call; the claim has just fenced that service, so
    this is rare, and holding the claim for it would hold every request of the workload.
-3. **The resource and the workload's key on the request.** Workload contract 0.4 adds two optional
+3. **The resource and the workload's key on the request.** Built. Workload contract 0.4 adds two optional
    fields to `effect-request`: `target`, the stable id of what the call acts on (`vm/7f3c…`,
    `bmc/rack3-u12`), and `key`, the bytes the target deduplicates on, which a workload derives from
    the resource and its intent so a request reissued after `unknown` names the same key. Request
-   records (kinds 10 and 12) carry them as optional fields after the body's length, at a new record
-   level that a spec on contract 0.4 needs. The service call carries both; with no key, the key is
-   the effect id, as now. A target checks that `target` belongs to the tenant before it acts.
+   records carry them as new kinds, 13 and 14 (held), with the target and key before the body, at
+   record level 9, which a spec whose module is on contract 0.4 and binds effects needs: `felixd
+   run` refuses it while a node that is up reads below, and a node below leaves it. Both are 1 to
+   255 bytes of printable ASCII, so a log shows them as they are. The service call carries both,
+   the key as `namespace/workload/key:<key>`, scoped to the workload; with no key, the key is the
+   effect id, as now, which starts with a digit and never reads as a named one. A start at a service
+   carries the key too, so a later holder settles the call with it. A target checks that `target`
+   belongs to the tenant before it acts. A spec admitted through admission is not checked for the
+   level yet, as admission does not compile the module.
 4. **Signed replies.** A service signs the request's key and its outcome with its machine's
    identity, and the executor writes the signature beside the outcome, so a holder that was broken
    into cannot record an outcome the service did not give. It waits for machine keys to be issued

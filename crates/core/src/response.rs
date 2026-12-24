@@ -116,6 +116,9 @@ pub struct ServiceStart {
     /// The latest time the service may start the call, in microseconds since
     /// the Unix epoch: past it the service never starts it.
     pub deadline: u64,
+    /// The key the request names (contract 0.4), which the call carries in
+    /// place of the effect id. `None` when it names none.
+    pub key: Option<String>,
 }
 
 impl Record {
@@ -188,13 +191,17 @@ pub fn encode_started_at_service(
     request: &EffectId,
     kind: &str,
     deadline: u64,
+    key: Option<&str>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(38 + kind.len());
+    let key = key.unwrap_or("");
+    let mut out = Vec::with_capacity(39 + kind.len() + key.len());
     out.extend([VERSION, STARTED_AT_SERVICE]);
     out.extend(epoch.to_be_bytes());
     put_request(&mut out, request);
     out.extend(deadline.to_be_bytes());
+    out.push(kind.len() as u8);
     out.extend(kind.as_bytes());
+    out.extend(key.as_bytes());
     out
 }
 
@@ -254,14 +261,26 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
         STARTED_AT_SERVICE => {
             let request = get_request(&mut r)?;
             let deadline = r.u64()?;
-            let kind = std::str::from_utf8(r.rest()).map_err(|_| DecodeError::InvalidRequest)?;
+            let kind_len = r.u8()?;
+            let kind = std::str::from_utf8(r.bytes(kind_len.into())?)
+                .map_err(|_| DecodeError::InvalidRequest)?;
             crate::output::validate_effect_kind(kind).map_err(|_| DecodeError::InvalidRequest)?;
+            let key = match r.rest() {
+                [] => None,
+                key => {
+                    let key = std::str::from_utf8(key).map_err(|_| DecodeError::InvalidRequest)?;
+                    crate::output::validate_request_key(key)
+                        .map_err(|_| DecodeError::InvalidRequest)?;
+                    Some(key.to_owned())
+                }
+            };
             return Ok(Record::Started {
                 epoch,
                 request,
                 service: Some(ServiceStart {
                     kind: kind.to_owned(),
                     deadline,
+                    key,
                 }),
             });
         }

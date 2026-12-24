@@ -434,14 +434,20 @@ pub fn show(decision: &Produced) -> String {
             credential,
             body,
             held,
+            target,
+            key,
         } => {
             let held = if *held { "held " } else { "" };
             let credential = match credential {
                 Some(c) => format!("credential {c}"),
                 None => "no credential".to_owned(),
             };
+            let target = target
+                .as_ref()
+                .map_or(String::new(), |t| format!(", target {t}"));
+            let key = key.as_ref().map_or(String::new(), |k| format!(", key {k}"));
             format!(
-                "{held}request {kind}, {credential}, body {}",
+                "{held}request {kind}, {credential}{target}{key}, body {}",
                 show_bytes(body)
             )
         }
@@ -475,11 +481,15 @@ pub fn decision_json(decision: &Produced) -> Value {
             credential,
             body,
             held,
+            target,
+            key,
         } => json!({
             "type": "request",
             "kind": kind,
             "credential": credential,
             "held": held,
+            "target": target,
+            "key": key,
             "body": show_bytes(body),
             "sha256": digest(body),
             "bytes": body.len(),

@@ -270,6 +270,8 @@ pub(crate) enum Emitted {
         kind: String,
         credential: Option<String>,
         body: Vec<u8>,
+        target: Option<String>,
+        key: Option<String>,
     },
 }
 
@@ -307,12 +309,16 @@ pub(crate) fn stepped_from(
                 kind,
                 credential,
                 body,
+                target,
+                key,
             } => {
                 let requested = Requested {
                     kind: &kind,
                     credential: credential.as_deref(),
                     body: &body,
                     held: false,
+                    target: target.as_deref(),
+                    key: key.as_deref(),
                 };
                 if let Err(invalid) = validate_request(&requested) {
                     return Err(broke(format!(
@@ -336,6 +342,8 @@ pub(crate) fn stepped_from(
                     credential,
                     body,
                     held: false,
+                    target,
+                    key,
                 }));
             }
         }

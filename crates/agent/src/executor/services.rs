@@ -196,8 +196,8 @@ impl Services {
     }
 
     /// What came of request `id`, a call to the service for `kind` that a
-    /// lost holder started under `token`'s domain, which could start no later
-    /// than `deadline`. It waits for the deadline to pass first, so a call the
+    /// lost holder started under `token`'s domain with the key the request
+    /// `named`, if any, which could start no later than `deadline`. It waits for the deadline to pass first, so a call the
     /// service never started never will be. An error when the service cannot
     /// be reached or does not answer: the request is then not answered.
     pub async fn settle(
@@ -205,6 +205,7 @@ impl Services {
         kind: &str,
         token: &Token,
         id: &EffectId,
+        named: Option<&str>,
         deadline: u64,
     ) -> io::Result<Outcome> {
         let now = now_micros();
@@ -214,7 +215,7 @@ impl Services {
         let call = Call::Settle {
             tenant: self.tenant.clone(),
             domain: token.domain.clone(),
-            key: key(&token.domain, id),
+            key: key(&token.domain, id, named),
             deadline,
         };
         let mut stream = self.connect(kind).await?;
@@ -249,20 +250,28 @@ impl Services {
             tenant: self.tenant.clone(),
             domain: token.domain.clone(),
             epoch: token.epoch,
-            key: key(&token.domain, id),
+            key: key(&token.domain, id, requested.key),
+            target: requested.target.map(str::to_owned),
             deadline,
             body: requested.body.to_vec(),
         })
     }
 }
 
-/// The idempotency key of request `id` of the workload `domain`: its effect
-/// id, the same for every holder that performs it.
-pub fn key(domain: &str, id: &EffectId) -> String {
-    format!(
-        "{domain}/{}:{}:{}",
-        id.header.input_offset, id.header.index, id.epoch
-    )
+/// The idempotency key of request `id` of the workload `domain`: the key the
+/// request `named` (contract 0.4), as `domain/key:<key>`, so a request the
+/// workload reissues after `unknown` shares it; else its effect id,
+/// `domain/<input offset>:<index>:<epoch>`, the same for every holder that
+/// performs it. One never reads as the other: an effect id starts with a
+/// digit.
+pub fn key(domain: &str, id: &EffectId, named: Option<&str>) -> String {
+    match named {
+        Some(named) => format!("{domain}/key:{named}"),
+        None => format!(
+            "{domain}/{}:{}:{}",
+            id.header.input_offset, id.header.index, id.epoch
+        ),
+    }
 }
 
 /// What a service's reply says of the request.
