@@ -3756,6 +3756,27 @@ be older than the inputs it is read for, so `at` says which input the state is
 after; `replay --to` the same time runs the inputs in between. Not built: the
 two tiers and runtimes kept per ABI.
 
+Proposed (#76, the two tiers), one pull request each:
+
+1. **An archive stream.** `wl.<id>.arch` beside `wl.<id>.snap`. `felixd run --archive-every N`
+   has the holder copy every Nth snapshot it writes to it whole: every chunk, not only the ones
+   that changed, then the manifest and the rendering if the spec has `render`. A whole snapshot
+   stands alone, so the archive is trimmed at its head like any stream and never needs a chunk an
+   earlier archived snapshot held. The copy is written after the snapshot is on `.snap`, by the
+   same holder under its lease token, and a copy that fails is left out with a warning, as a
+   rendering is: resume never reads the archive. `--keep-archive N` keeps the newest N archived
+   snapshots, through the same retention pass as `keep_snapshots`, which then trims only `.snap`.
+   Both fields need a new record level, as an older node would ignore them.
+2. **`at` and `replay` read both.** `felixd at --to` takes the latest snapshot at or below the
+   input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
+   has been trimmed past it. `replay --from` may start from an archived snapshot when the inputs
+   after it are still held; when they are not, it says which input it would need. Inputs are not
+   kept for the archive: it is for reading past states, and a replay of old history needs the
+   inputs `keep_inputs` holds.
+3. **Runtimes kept per ABI.** Waits on the content-addressed store (#77): an archived snapshot
+   names its determinism ABI already, and a runtime is kept while a retained snapshot or input
+   needs it.
+
 Plan 9's dump showed each past day as a directory that `cat` could read years
 later, without the file server that wrote it. Fossil kept frequent local
 snapshots and archived a subset to Venti.
