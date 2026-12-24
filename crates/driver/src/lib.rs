@@ -6,6 +6,7 @@
 //!
 //! [docs/driver-workloads.md]: https://github.com/GetFelix/felixd/blob/main/docs/driver-workloads.md
 
+pub mod actions;
 pub mod claim;
 
 /// The lease cache of resource claims, keyed by the resource.
