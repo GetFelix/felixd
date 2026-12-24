@@ -650,7 +650,7 @@ pub const HOST_TRAP_READS: u32 = 1;
 /// kinds 13 and 14. Only a workload on contract 0.4 asks for one, and a spec
 /// whose module is on 0.4 is refused while a node that is up reads below
 /// this.
-pub const ADDRESSED_REQUEST_READS: u32 = 9;
+pub const ADDRESSED_REQUEST_READS: u32 = 10;
 
 /// Builds the record a holder at `epoch` on `node` appends when it trapped at
 /// step `step` of spec record `spec` in a way that can depend on the host.

@@ -358,7 +358,7 @@ async fn write_or_plan(
     };
     spec.say_reads();
     // A step on contract 0.4 can name a request's target and key, which only
-    // a build at level 9 reads on the output stream.
+    // a build at level 10 reads on the output stream.
     let mut needs = spec.reads_needed();
     if contract == "0.4.0"
         && !spec.effects.is_empty()

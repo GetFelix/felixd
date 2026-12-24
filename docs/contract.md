@@ -488,7 +488,7 @@ An executor service gets the target, and the key in place of the effect id,
 scoped to the workload as `namespace/workload/key:<key>`. The kinds felixd
 performs itself use neither. A request with a
 target or key is written as kind 13 (or 14, held) on the output stream, which
-needs record level 9 ([records.md](records.md#record-levels)): `felixd run`
+needs record level 10 ([records.md](records.md#record-levels)): `felixd run`
 refuses a 0.4 module that binds effects while a node that is up reads below
 it. Upgrade every node and the `felixd` CLI first. A spec recorded through
 admission is not checked this way yet: upgrade every node before admitting a

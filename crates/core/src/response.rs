@@ -44,7 +44,7 @@ const STARTED_AT_SERVICE: u8 = 3;
 /// The record level a build reads a start naming its kind and deadline at
 /// ([`encode_started_at_service`]). A holder writes one only while every
 /// node that is up reads it.
-pub const STARTED_AT_SERVICE_READS: u32 = 8;
+pub const STARTED_AT_SERVICE_READS: u32 = 9;
 
 const OK: u8 = 0;
 const ERROR: u8 = 1;
