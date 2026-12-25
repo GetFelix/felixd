@@ -1,0 +1,346 @@
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use super::*;
+use crate::test::Harness;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Counter {
+    count: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Call {
+    Add(u64),
+    Fail,
+    /// Adds after asking the time, and keeps nothing of it.
+    Timed(u64),
+}
+
+impl Service for Counter {
+    type Call = Call;
+    type Answer = u64;
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: Call) -> Result<u64, Refused> {
+        match call {
+            Call::Add(n) => self.count += n,
+            Call::Fail => {
+                self.count += 1_000;
+                return Err(Refused::new(7, "asked to fail"));
+            }
+            Call::Timed(n) => {
+                self.count += n;
+                ctx.now().await.map_err(|_| Refused::new(8, "no time"))?;
+            }
+        }
+        Ok(self.count)
+    }
+}
+
+fn now_is(micros: u64) -> Outcome {
+    Outcome::Ok(micros.to_be_bytes().to_vec())
+}
+
+#[test]
+fn each_key_has_its_own_thing_and_a_refusal_changes_nothing() {
+    let mut test = Harness::<Counter>::new();
+    assert_eq!(test.call("a", &Call::Add(2)), Ok(2));
+    assert_eq!(test.call("b", &Call::Add(5)), Ok(5));
+    assert_eq!(
+        test.call("a", &Call::Fail),
+        Err(Refused::new(7, "asked to fail"))
+    );
+    assert_eq!(test.call("a", &Call::Add(1)), Ok(3));
+    assert_eq!(
+        test.inspect(),
+        r#"{"a":{"state":{"count":3}},"b":{"state":{"count":5}}}"#
+    );
+}
+
+#[test]
+fn a_record_with_no_thing_or_no_call_is_rejected() {
+    let mut test = Harness::<Counter>::new();
+    let record =
+        |key: Option<&'static [u8]>, payload: &'static [u8]| Input::Record { key, payload };
+    let Stepped::Rejected(refused) = test.send(record(None, br#"{"Add":1}"#)) else {
+        panic!("no thing named")
+    };
+    assert_eq!(refused.code, code::NOT_A_CALL);
+    let Stepped::Rejected(refused) = test.send(record(Some(&[0xff]), br#"{"Add":1}"#)) else {
+        panic!("a key that is not UTF-8")
+    };
+    assert_eq!(refused.code, code::NO_KEY);
+    let Stepped::Rejected(refused) = test.send(record(Some(b"a"), b"{")) else {
+        panic!("no call")
+    };
+    assert_eq!(refused.code, code::NOT_A_CALL);
+    assert_eq!(
+        test.send(record(Some(b"a"), br#"{"Add":1}"#)),
+        Stepped::Outputs(vec![Out::Answer {
+            key: b"a".to_vec(),
+            payload: br#"{"ok":1}"#.to_vec()
+        }])
+    );
+    // A record with no key names its thing in the payload.
+    test.send(record(None, br#"{"to":"a","call":{"Add":4}}"#));
+    assert_eq!(test.take_answer("a"), Some(Ok(1)));
+    assert_eq!(test.take_answer("a"), Some(Ok(5)));
+}
+
+/// A call that waits ends its step with its request, keeps the thing as it
+/// was, and goes on from the answer; calls to the thing meanwhile wait
+/// their turn.
+#[test]
+fn a_call_waits_for_its_answer_and_the_next_waits_its_turn() {
+    let mut test = Harness::<Counter>::new();
+    assert_eq!(test.start("a", &Call::Timed(2)), None);
+    assert_eq!(
+        test.asked(),
+        [Asked {
+            kind: NOW.to_owned(),
+            body: Vec::new()
+        }]
+    );
+    assert_eq!(
+        test.inspect(),
+        r#"{"a":{"queued":0,"state":{"count":0},"waits_for":[0]}}"#
+    );
+    assert_eq!(test.start("a", &Call::Timed(3)), None);
+    assert_eq!(test.asked().len(), 1, "the second waits its turn");
+    test.answer(now_is(10));
+    assert_eq!(test.take_answer("a"), Some(Ok(2)));
+    // The second began at once and asks in turn.
+    assert_eq!(test.asked().len(), 1);
+    test.answer(Outcome::Timeout);
+    assert_eq!(test.take_answer("a"), Some(Err(Refused::new(8, "no time"))));
+    assert_eq!(test.inspect(), r#"{"a":{"state":{"count":2}}}"#);
+}
+
+#[test]
+fn calls_to_other_things_go_on_while_one_waits() {
+    let mut test = Harness::<Counter>::new();
+    test.start("a", &Call::Timed(1));
+    assert_eq!(test.call("b", &Call::Add(4)), Ok(4));
+    test.answer(now_is(1));
+    assert_eq!(test.take_answer("a"), Some(Ok(1)));
+}
+
+#[test]
+fn a_thing_keeps_at_most_its_share_of_calls_waiting() {
+    let mut test = Harness::<Counter>::new();
+    test.start("a", &Call::Timed(1));
+    for _ in 0..MAX_QUEUED {
+        assert_eq!(test.start("a", &Call::Add(1)), None);
+    }
+    let busy = test.start("a", &Call::Add(1)).unwrap();
+    assert_eq!(busy.code, code::BUSY);
+    test.answer(now_is(1));
+    // Every call waiting its turn ran in the same step.
+    for n in 0..=MAX_QUEUED as u64 {
+        assert_eq!(test.take_answer("a"), Some(Ok(1 + n)));
+    }
+}
+
+/// A call that asks for one thing per entry of a `HashMap` asks in another
+/// order when it runs again.
+#[derive(Default, Serialize, Deserialize)]
+struct Fanout;
+
+impl Service for Fanout {
+    type Call = Vec<String>;
+    type Answer = usize;
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, names: Vec<String>) -> Result<usize, Refused> {
+        let names: HashMap<String, ()> = names.into_iter().map(|n| (n, ())).collect();
+        let mut answers = Vec::new();
+        for name in names.keys() {
+            answers.push(ctx.ask("test:echo/name@1", name.as_bytes().to_vec()));
+        }
+        let mut done = 0;
+        for answer in answers {
+            answer.await;
+            done += 1;
+        }
+        Ok(done)
+    }
+}
+
+/// The harness finds it at once: the instance restored beside the live
+/// one asks in another order.
+#[test]
+#[should_panic(expected = "steps otherwise")]
+fn the_harness_finds_a_call_that_asks_in_another_order() {
+    let mut test = Harness::<Fanout>::new();
+    let names: Vec<String> = (0..16).map(|n| format!("n{n}")).collect();
+    test.answer_with(|_| Outcome::Ok(Vec::new()));
+    for _ in 0..4 {
+        test.call("t", &names).unwrap();
+    }
+}
+
+/// Without the harness, the call run again for its first answer asks in
+/// another order, which poisons the workload.
+#[test]
+fn a_call_that_asks_for_something_else_when_run_again_poisons_the_workload() {
+    let mut workload = Workload::<Fanout>::default();
+    let names: Vec<String> = (0..16).map(|n| format!("n{n}")).collect();
+    let payload = serde_json::to_vec(&names).unwrap();
+    workload.step(Input::Record {
+        key: Some(b"t"),
+        payload: &payload,
+    });
+    let Stepped::Poison(reason) = workload.step(Input::Response {
+        index: 0,
+        outcome: Outcome::Ok(Vec::new()),
+    }) else {
+        panic!("the second run asks in another order")
+    };
+    assert!(
+        reason.contains("asked for something else the second time"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_answer_that_names_another_request_poisons_the_workload() {
+    let mut workload = Workload::<Counter>::default();
+    workload.step(Input::Record {
+        key: Some(b"a"),
+        payload: br#"{"Timed":1}"#,
+    });
+    assert!(matches!(
+        workload.step(Input::Response {
+            index: 3,
+            outcome: now_is(1)
+        }),
+        Stepped::Poison(_)
+    ));
+    let mut workload = Workload::<Counter>::default();
+    assert!(matches!(
+        workload.step(Input::Response {
+            index: 0,
+            outcome: now_is(1)
+        }),
+        Stepped::Poison(_)
+    ));
+}
+
+#[test]
+fn a_snapshot_restores_every_thing_and_every_call_in_progress() {
+    let mut live = Workload::<Counter>::default();
+    for n in 0..300 {
+        live.step(Input::Record {
+            key: Some(format!("k{n}").as_bytes()),
+            payload: br#"{"Timed":3}"#,
+        });
+    }
+    let chunks = live.snapshot();
+    let mut restored = Workload::<Counter>::restore(chunks.iter().map(Vec::as_slice)).unwrap();
+    assert_eq!(restored.len(), 300);
+    assert_eq!(restored.inspect(), live.inspect());
+    // The first request out is the first answered, in both.
+    for workload in [&mut live, &mut restored] {
+        let Stepped::Outputs(outs) = workload.step(Input::Response {
+            index: 0,
+            outcome: now_is(5),
+        }) else {
+            panic!("answered")
+        };
+        assert_eq!(
+            outs,
+            [Out::Answer {
+                key: b"k0".to_vec(),
+                payload: br#"{"ok":3}"#.to_vec()
+            }]
+        );
+    }
+}
+
+/// A thing whose state a snapshot keeps in an order that differs between
+/// instances.
+#[derive(Default, Serialize, Deserialize)]
+struct Tally {
+    seen: HashMap<String, u64>,
+}
+
+impl Service for Tally {
+    type Call = String;
+    type Answer = usize;
+
+    async fn call(&mut self, _ctx: &Ctx, _key: &str, word: String) -> Result<usize, Refused> {
+        *self.seen.entry(word).or_default() += 1;
+        Ok(self.seen.len())
+    }
+}
+
+#[test]
+#[should_panic(expected = "is the state deterministic")]
+fn the_harness_finds_a_hash_map_in_the_state() {
+    let mut test = Harness::<Tally>::new();
+    for word in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+        test.call("t", &word.to_owned()).unwrap();
+    }
+}
+
+/// The same thing with a `BTreeMap` passes.
+#[derive(Default, Serialize, Deserialize)]
+struct Ordered {
+    seen: BTreeMap<String, u64>,
+}
+
+impl Service for Ordered {
+    type Call = String;
+    type Answer = usize;
+
+    async fn call(&mut self, _ctx: &Ctx, _key: &str, word: String) -> Result<usize, Refused> {
+        *self.seen.entry(word).or_default() += 1;
+        Ok(self.seen.len())
+    }
+}
+
+#[test]
+fn an_ordered_map_passes_the_harness() {
+    let mut test = Harness::<Ordered>::new();
+    for word in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+        test.call("t", &word.to_owned()).unwrap();
+    }
+    assert_eq!(test.call("t", &"a".to_owned()), Ok(12));
+}
+
+/// A state postcard can write and not read back poisons the next call.
+#[derive(Default, Serialize, Deserialize)]
+struct Loose {
+    value: Option<serde_json::Value>,
+}
+
+impl Service for Loose {
+    type Call = serde_json::Value;
+    type Answer = ();
+
+    async fn call(
+        &mut self,
+        _ctx: &Ctx,
+        _key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), Refused> {
+        self.value = Some(value);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_state_that_does_not_read_back_poisons_the_next_call() {
+    let mut workload = Workload::<Loose>::default();
+    let record = |payload: &'static [u8]| Input::Record {
+        key: Some(b"x"),
+        payload,
+    };
+    assert!(matches!(workload.step(record(b"1")), Stepped::Outputs(_)));
+    assert!(matches!(workload.step(record(b"2")), Stepped::Poison(_)));
+    let chunks = workload.snapshot();
+    assert!(matches!(
+        Workload::<Loose>::restore(chunks.iter().map(Vec::as_slice)),
+        Err(RestoreError::Thing(_))
+    ));
+}
