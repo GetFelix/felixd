@@ -4,6 +4,7 @@
 //! get bytes past the agent that the agent did not read.
 #![no_main]
 
+use felixd_core::guest_names::GuestNames;
 use felixd_core::spec::{Effects, Limits, RunsUnder};
 use felixd_core::worker::{
     self, Answer, HEADER_BYTES, Header, InFlight, Kind, SnapshotPull, StepCheck,
@@ -61,12 +62,14 @@ fuzz_target!(|data: &[u8]| {
                 max_outstanding: Some(2),
             },
         };
+        let names = GuestNames::default();
         for outstanding in [0, 1, 2, u64::MAX] {
             for answers_outstanding in [false, true] {
                 let _ = worker::check_stepped(
                     step,
                     StepCheck {
                         under: &under,
+                        names: &names,
                         outstanding,
                         answers_outstanding,
                     },

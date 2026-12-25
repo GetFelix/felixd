@@ -390,7 +390,7 @@ pub fn validate_name(name: &str) -> Result<(), InvalidName> {
 }
 
 /// An effect request whose kind or credential does not follow the rules.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidRequest {
     #[error(
         "an effect kind is a versioned interface, `namespace:package/interface@version`, of at most 255 bytes: each name a-z, 0-9 and '-' starting with a letter, the version a-z, A-Z, 0-9, '.', '-' and '+'"

@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use crate::codec::Reader;
+use crate::guest_names::{Ask, Binding, Bound, Given, GuestNames, MAX_NAMES_BYTES};
 use crate::guest_settings::{GuestSettings, MAX_SETTINGS, MAX_SETTINGS_BYTES};
 use crate::module::{CodeError, MAX_MODULE_BYTES};
 use crate::names::validate_id;
@@ -56,7 +57,7 @@ use crate::{DecodeError, MAX_WRITE_BYTES};
 
 /// The version of this encoding. `hello` and `ready` carry it, and an agent
 /// refuses a worker of another.
-pub const PROTOCOL: u16 = 3;
+pub const PROTOCOL: u16 = 4;
 
 /// `len (4) | call (8) | kind (1)`.
 pub const HEADER_BYTES: usize = 13;
@@ -152,7 +153,9 @@ impl Kind {
         match self {
             Kind::Hello | Kind::Ready | Kind::Compiled => 2 * MAX_LABEL_BYTES + 8,
             Kind::Compile => 1 + 64 + MAX_MODULE_BYTES as usize,
-            Kind::Instantiate => 8 + 1 + 64 + MAX_RUNS_UNDER_BYTES + MAX_SETTINGS_BYTES + SLACK,
+            Kind::Instantiate => {
+                8 + 1 + 64 + MAX_RUNS_UNDER_BYTES + MAX_SETTINGS_BYTES + MAX_NAMES_BYTES + SLACK
+            }
             Kind::RunUnder => 8 + MAX_RUNS_UNDER_BYTES,
             Kind::Restore | Kind::SetOutstanding => 16,
             Kind::RestoreChunk | Kind::Chunk => MAX_CHUNK_BYTES,
@@ -308,14 +311,14 @@ pub enum Call {
         module: String,
         bytes: Vec<u8>,
     },
-    /// An instance of a compiled module, given its settings, in its initial
-    /// state. The settings last as long as the instance: a change of them
-    /// makes another.
+    /// An instance of a compiled module, given its settings and names, in its
+    /// initial state. They last as long as the instance: a change of them
+    /// makes another. A binding's `from`, which is for people, is left out.
     Instantiate {
         instance: u64,
         module: String,
         under: RunsUnder,
-        settings: GuestSettings,
+        given: Given,
     },
     RunUnder {
         instance: u64,
@@ -487,12 +490,13 @@ pub fn encode_call(call: u64, frame_of: &Call) -> Result<Vec<u8>, FrameError> {
             instance,
             module,
             under,
-            settings,
+            given,
         } => {
             w.u64(*instance);
             w.module(module)?;
             w.runs_under(under)?;
-            w.settings(settings)?;
+            w.settings(&given.settings)?;
+            w.guest_names(&given.names)?;
         }
         Call::RunUnder { instance, under } => {
             w.u64(*instance);
@@ -592,7 +596,10 @@ pub fn decode_call(header: &Header, body: Vec<u8>) -> Result<Call, FrameError> {
                     instance: r.u64()?,
                     module: get_module(&mut r)?,
                     under: get_runs_under(&mut r)?,
-                    settings: get_settings(&mut r)?,
+                    given: Given {
+                        settings: get_settings(&mut r)?,
+                        names: get_guest_names(&mut r)?,
+                    },
                 },
                 Kind::RunUnder => Call::RunUnder {
                     instance: r.u64()?,
@@ -703,6 +710,9 @@ pub struct Key {
     pub module: String,
     pub kinds: BTreeSet<String>,
     pub credentials: BTreeSet<String>,
+    /// What it may ask for by name (#454), each whole: a credential goes
+    /// with its target.
+    pub asks: BTreeSet<Ask>,
     pub inputs: Vec<String>,
 }
 
@@ -717,6 +727,7 @@ impl Key {
             module: module.to_owned(),
             kinds: spec.effects.kinds.clone(),
             credentials: spec.effects.credentials.clone(),
+            asks: spec.bound_asks(),
             inputs: spec.inputs.clone(),
         }
     }
@@ -811,6 +822,8 @@ pub fn check_ready(answer: &Answer, abi: &str, build: &str) -> Result<Sandbox, F
 pub struct StepCheck<'a> {
     /// The limits and effects the step runs under.
     pub under: &'a RunsUnder,
+    /// The names the step runs with (#454).
+    pub names: &'a GuestNames,
     /// The workload's outstanding requests before the step, as the agent
     /// counts them.
     pub outstanding: u64,
@@ -859,14 +872,22 @@ pub fn check_stepped(answer: &StepAnswer, check: StepCheck<'_>) -> Result<u64, F
                         target: request.target.as_deref(),
                         key: request.key.as_deref(),
                     };
+                    let named = !check.names.is_empty();
                     if validate_request(&requested).is_err()
-                        || !effects.kinds.contains(&request.kind)
+                        || !named && !effects.kinds.contains(&request.kind)
                     {
                         return Err(invalid(format!(
                             "output {index} requests an effect kind the spec does not bind"
                         )));
                     }
-                    if let Some(credential) = &request.credential
+                    let (target, credential) = (requested.target, requested.credential);
+                    if named && !check.names.allow(&request.kind, target, credential) {
+                        return Err(invalid(format!(
+                            "output {index} requests an effect no name of the spec is bound to"
+                        )));
+                    }
+                    if !named
+                        && let Some(credential) = &request.credential
                         && !effects.credentials.contains(credential)
                     {
                         return Err(invalid(format!(
@@ -1139,6 +1160,43 @@ fn get_settings(r: &mut Reader<'_>) -> Result<GuestSettings, FrameError> {
         .map_err(|e: crate::guest_settings::InvalidSettings| invalid(e.to_string()))
 }
 
+fn get_guest_names(r: &mut Reader<'_>) -> Result<GuestNames, FrameError> {
+    fn sized(r: &mut Reader<'_>) -> Result<String, FrameError> {
+        let len = usize::from(r.u16()?);
+        get_text(r, len)
+    }
+    fn maybe(r: &mut Reader<'_>) -> Result<Option<String>, FrameError> {
+        Ok(if flag(r)? { Some(sized(r)?) } else { None })
+    }
+    let count = usize::from(r.u8()?);
+    if count > crate::guest_names::MAX_NAMES {
+        return Err(invalid(format!("{count} names")));
+    }
+    let mut names = BTreeMap::new();
+    let mut last: Option<String> = None;
+    for _ in 0..count {
+        let len = usize::from(r.u8()?);
+        let name = get_text(r, len)?;
+        let to = if flag(r)? {
+            Bound::Ask(Ask {
+                kind: sized(r)?,
+                target: maybe(r)?,
+                credential: maybe(r)?,
+            })
+        } else {
+            Bound::Read(sized(r)?)
+        };
+        if last.as_ref().is_some_and(|last| *last >= name) {
+            return Err(invalid("names are not in ascending order"));
+        }
+        last = Some(name.clone());
+        names.insert(name, Binding { to, from: None });
+    }
+    names
+        .try_into()
+        .map_err(|e: crate::guest_names::InvalidNames| invalid(e.to_string()))
+}
+
 fn get_input(r: &mut Reader<'_>) -> Result<Input, FrameError> {
     let len = r.u16()? as usize;
     let stream = get_text(r, len)?;
@@ -1325,6 +1383,8 @@ fn get_load_error(r: &mut Reader<'_>) -> Result<LoadError, FrameError> {
         6 => LoadError::Instantiate(rest(r)?),
         7 => LoadError::Settings(rest(r)?),
         8 => LoadError::TakesNoSettings(rest(r)?),
+        9 => LoadError::TakesNoNames(rest(r)?),
+        10 => LoadError::NeedsNames(rest(r)?),
         other => return Err(invalid(format!("unknown load error tag {other}"))),
     })
 }
@@ -1432,6 +1492,30 @@ impl Writer {
         for (name, value) in settings.iter() {
             self.sized::<1>(name.as_bytes())?;
             self.sized::<2>(value.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn guest_names(&mut self, names: &GuestNames) -> Result<(), FrameError> {
+        fn maybe(w: &mut Writer, text: Option<&String>) -> Result<(), FrameError> {
+            w.flag(text.is_some());
+            text.map_or(Ok(()), |text| w.sized::<2>(text.as_bytes()))
+        }
+        self.u8(u8::try_from(names.len()).map_err(|_| invalid("too many names"))?);
+        for (name, binding) in names.iter() {
+            self.sized::<1>(name.as_bytes())?;
+            match &binding.to {
+                Bound::Read(stream) => {
+                    self.flag(false);
+                    self.sized::<2>(stream.as_bytes())?;
+                }
+                Bound::Ask(ask) => {
+                    self.flag(true);
+                    self.sized::<2>(ask.kind.as_bytes())?;
+                    maybe(self, ask.target.as_ref())?;
+                    maybe(self, ask.credential.as_ref())?;
+                }
+            }
         }
         Ok(())
     }
@@ -1586,6 +1670,14 @@ impl Writer {
             }
             LoadError::TakesNoSettings(contract) => {
                 self.u8(8);
+                self.raw(contract.as_bytes());
+            }
+            LoadError::TakesNoNames(contract) => {
+                self.u8(9);
+                self.raw(contract.as_bytes());
+            }
+            LoadError::NeedsNames(contract) => {
+                self.u8(10);
                 self.raw(contract.as_bytes());
             }
         }

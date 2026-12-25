@@ -5,7 +5,7 @@
 # of HEAD in a throwaway directory, so the bytes do not depend on the checkout path.
 set -euo pipefail
 
-modules=(threshold summary latest route)
+modules=(threshold summary latest route dedupe changes mask validate join)
 out=$(mkdir -p "${1:?output dir}" && cd "$1" && pwd)
 repo=$(git rev-parse --show-toplevel)
 

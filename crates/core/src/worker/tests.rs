@@ -95,13 +95,16 @@ fn calls() -> Vec<Call> {
             bytes: b"\0asm\x0d\0\x01\0".to_vec(),
         },
         Call::Instantiate {
-            settings: given(&[("limit", "30"), ("value", "/temp °C"), ("zero", "")]),
+            given: Given {
+                settings: given(&[("limit", "30"), ("value", "/temp °C"), ("zero", "")]),
+                names: named(),
+            },
             instance: 1,
             module: MODULE.to_owned(),
             under: under(),
         },
         Call::Instantiate {
-            settings: Default::default(),
+            given: Default::default(),
             instance: 2,
             module: MODULE.to_owned(),
             under: RunsUnder {
@@ -417,11 +420,11 @@ fn only_a_call_in_flight_is_answered_and_only_once() {
 /// what it hands a guest is what every other holder does.
 #[test]
 fn settings_out_of_order_or_out_of_bounds_are_refused() {
-    let call = |settings| Call::Instantiate {
+    let call = |settings: GuestSettings| Call::Instantiate {
         instance: 1,
         module: MODULE.to_owned(),
         under: RunsUnder::default(),
-        settings,
+        given: settings.into(),
     };
     let body = |settings| encode_call(1, &call(settings)).unwrap()[HEADER_BYTES..].to_vec();
     let decode = |body: &[u8]| {
@@ -540,6 +543,7 @@ fn check(
     check_stepped(
         answer,
         StepCheck {
+            names: &GuestNames::default(),
             under: &under(),
             outstanding,
             answers_outstanding,
@@ -624,6 +628,7 @@ fn the_check_agrees_with_hold() {
                 let checked = check_stepped(
                     &answer,
                     StepCheck {
+                        names: &GuestNames::default(),
                         under: &under,
                         outstanding: before,
                         answers_outstanding: false,
@@ -768,7 +773,7 @@ fn bodies_are_decoded_strictly() {
     assert!(refuse(Kind::Ready, &ready).is_err());
     assert!(refuse(Kind::Failed, &[2]).is_err());
     assert!(refuse(Kind::Failed, &[0, 6]).is_err());
-    assert!(refuse(Kind::NotLoaded, &[9]).is_err());
+    assert!(refuse(Kind::NotLoaded, &[11]).is_err());
     assert!(refuse(Kind::Stepped, &[2; 17]).is_err());
     // Text that is not UTF-8.
     assert!(refuse(Kind::Inspected, &[0xff]).is_err());
@@ -931,6 +936,7 @@ fn every_frame_this_build_writes_is_read_back_exactly() {
 fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
     use crate::spec::{WorkloadSpec, WorkloadState};
     WorkloadSpec {
+        names: Default::default(),
         settings: Default::default(),
         owner: owner.map(str::to_owned),
         on: Default::default(),
@@ -1100,4 +1106,80 @@ fn write_fuzz_seeds() {
     for (n, frame) in frames.iter().enumerate() {
         std::fs::write(dir.join(format!("{n:03}-{:?}", header(frame).kind)), frame).unwrap();
     }
+}
+
+fn named() -> GuestNames {
+    serde_json::from_str(
+        r#"{
+            "in": {"read": "orders"},
+            "model": {"ask": {"kind": "felixd:http/fetch@0.1.0",
+                              "target": "https://models.example/v1/",
+                              "credential": "billing"}},
+            "status": {"ask": {"kind": "felixd:http/fetch@0.1.0"}}
+        }"#,
+    )
+    .unwrap()
+}
+
+/// What a step of a workload with names asked for is held to them, not to the
+/// lists a spec without names has: a worker whose guest broke out cannot send
+/// one name's credential to another's target.
+#[test]
+fn a_named_step_asks_only_for_what_a_name_is_bound_to() {
+    let names = named();
+    let asked = |target: Option<&str>, credential: Option<&str>| {
+        let answer = StepAnswer {
+            stepped: Stepped::Outputs(vec![Emit::Request(Request {
+                kind: KIND.to_owned(),
+                credential: credential.map(str::to_owned),
+                body: Vec::new(),
+                held: false,
+                target: target.map(str::to_owned),
+                key: None,
+            })]),
+            step_fuel: 0,
+            outstanding: 1,
+        };
+        let under = RunsUnder::default();
+        check_stepped(
+            &answer,
+            StepCheck {
+                under: &under,
+                names: &names,
+                outstanding: 0,
+                answers_outstanding: false,
+            },
+        )
+    };
+    let chat = Some("https://models.example/v1/chat");
+    assert_eq!(asked(chat, Some("billing")), Ok(1));
+    assert_eq!(asked(None, None), Ok(1));
+    for (target, credential) in [
+        (chat, None),
+        (None, Some("billing")),
+        (Some("https://models.example/v1/../v2"), Some("billing")),
+        (Some("https://other.example/v1/chat"), Some("billing")),
+    ] {
+        assert!(asked(target, credential).is_err(), "{target:?}");
+    }
+}
+
+/// Workloads that may ask for the same things in another pairing share no
+/// worker.
+#[test]
+fn a_key_tells_which_credential_goes_where() {
+    let spec = |one: &str, two: &str| -> crate::spec::WorkloadSpec {
+        serde_json::from_str(&format!(
+            r#"{{"module": "{MODULE}", "input": "in", "output": "wl.a.out", "state": "running",
+                "names": {{
+                  "in": {{"read": "in"}},
+                  "x": {{"ask": {{"kind": "{KIND}", "target": "https://x.example/", "credential": "{one}"}}}},
+                  "y": {{"ask": {{"kind": "{KIND}", "target": "https://y.example/", "credential": "{two}"}}}}
+                }}}}"#
+        ))
+        .unwrap()
+    };
+    let key = |spec| Key::of("a", &spec, MODULE);
+    assert_eq!(key(spec("p", "q")), key(spec("p", "q")));
+    assert_ne!(key(spec("p", "q")), key(spec("q", "p")));
 }

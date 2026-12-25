@@ -6,7 +6,7 @@ mod ps;
 mod stages;
 mod whatif;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -27,6 +27,7 @@ use felixd_agent::submit::{
     rolled_back, running_module, submit,
 };
 use felixd_core::grants::Extras;
+use felixd_core::guest_names::GuestNames;
 use felixd_core::guest_settings::{Change, GuestSettings};
 use felixd_core::lease::LeaseTiming;
 use felixd_core::node::Claims;
@@ -292,6 +293,11 @@ enum Command {
         /// As `--set`, without this setting. Repeatable.
         #[arg(long, value_name = "NAME", conflicts_with = "placements")]
         unset: Vec<String>,
+        /// Run the recorded inputs as if the workload had the names in this
+        /// JSON file, from the first of them on. With `--what-if`, this says
+        /// which requests would have gone somewhere else.
+        #[arg(long, value_name = "FILE", conflicts_with = "placements")]
+        names: Option<PathBuf>,
         /// Start from the initial state even where a snapshot could be
         /// restored, to run the whole history.
         #[arg(long)]
@@ -472,8 +478,9 @@ enum Command {
         id: String,
         /// The stream the workload reads. It must be a durable stream. Repeat
         /// for several: their records are merged in the order the lease
-        /// holder records on the workload's merge log.
-        #[arg(long = "input", required = true)]
+        /// holder records on the workload's merge log. A workload with
+        /// `--names` reads what they say instead.
+        #[arg(long = "input", required_unless_present = "names")]
         inputs: Vec<String>,
         /// Write a snapshot after this many inputs. Default 1000. Like every
         /// setting below, an upgrade (`--upgrade-at`) keeps the spec's value
@@ -564,7 +571,7 @@ enum Command {
         /// The most effect requests the workload may have outstanding, asked
         /// for and not yet answered. A request asked for at the bound is
         /// answered `backpressure` and never performed, the same on every
-        /// replay. Needs `--effect`. Upgrade every node before setting it:
+        /// replay. Needs `--effect` or `--names`. Upgrade every node before setting it:
         /// an older build drops the bound (#71).
         #[arg(long, value_name = "N")]
         max_outstanding: Option<u32>,
@@ -611,7 +618,7 @@ enum Command {
         view: Option<String>,
         /// A setting the module is given, as `name=value`; repeatable. The
         /// name is 1 to 64 characters of a-z, 0-9 and '-', the value any text
-        /// up to 4 KiB. The module must be on workload contract 0.5, and one
+        /// up to 4 KiB. The module must be on workload contract 0.5 or later, and one
         /// that refuses its settings is refused before anything is written.
         /// Settings are fixed for the inputs already run, so on a workload
         /// that has run any they change with `--upgrade-at`, where the ones
@@ -625,6 +632,24 @@ enum Command {
             conflicts_with_all = ["rollback_at", "confirm_upgrade", "withdraw_upgrade"]
         )]
         set: Vec<(String, String)>,
+        /// All the module may touch, by the names it uses, as a JSON file
+        /// (#454): `{"in": {"read": "orders"}, "model": {"ask": {"kind":
+        /// "felixd:http/fetch@0.1.0", "target": "https://models.example/v1/",
+        /// "credential": "model-key"}}}`. A target that ends in '/' covers
+        /// what lies below it. The module must be on workload contract 0.6,
+        /// which needs them. Like settings they are fixed for the inputs
+        /// already run: on a workload that has run any, they change with
+        /// `--upgrade-at`, and the streams it reads never do. A run without
+        /// the flag keeps them. Upgrade every node and admission first.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with_all = [
+                "inputs", "effects", "credentials",
+                "rollback_at", "confirm_upgrade", "withdraw_upgrade"
+            ]
+        )]
+        names: Option<PathBuf>,
         /// With `--upgrade-at`, drop this setting, so the module's own default
         /// holds from that input on. Repeatable.
         #[arg(long, value_name = "NAME", requires = "upgrade_at")]
@@ -744,9 +769,9 @@ enum Command {
         /// 8 MiB is stored in the `modules` cache as 4 MiB chunks and a
         /// manifest, and nodes join and check it when they run it. Not given
         /// with `--rollback-at`, `--confirm-upgrade` or `--withdraw-upgrade`,
-        /// nor for an `--upgrade-at` that only changes settings.
+        /// nor for an `--upgrade-at` that only changes settings or names.
         #[arg(required_unless_present_any = [
-            "rollback_at", "confirm_upgrade", "withdraw_upgrade", "set", "unset"
+            "rollback_at", "confirm_upgrade", "withdraw_upgrade", "set", "unset", "names"
         ])]
         module: Option<PathBuf>,
     },
@@ -1108,15 +1133,18 @@ async fn felixd(cli: Cli) -> Result<()> {
             module,
             set,
             unset,
+            names,
             what_if: true,
             json,
             ..
         } => {
             let settings = connection.settings()?;
             let asked = trial_settings(&settings, &id, set, unset).await?;
+            let names = names.as_deref().map(read_names).transpose()?;
             let trial = Trial {
                 module: module.as_deref(),
                 settings: asked.as_ref(),
+                names: names.as_ref(),
             };
             let (report, start) =
                 felixd_agent::replay::what_if(&settings, &id, from, to, trial).await?;
@@ -1134,14 +1162,17 @@ async fn felixd(cli: Cli) -> Result<()> {
             module,
             set,
             unset,
+            names,
             skipped: true,
             ..
         } => {
             let settings = connection.settings()?;
             let asked = trial_settings(&settings, &id, set, unset).await?;
+            let names = names.as_deref().map(read_names).transpose()?;
             let trial = Trial {
                 module: module.as_deref(),
                 settings: asked.as_ref(),
+                names: names.as_ref(),
             };
             let reruns = skipped(&settings, &id, trial).await?;
             if reruns.is_empty() {
@@ -1177,15 +1208,18 @@ async fn felixd(cli: Cli) -> Result<()> {
             module,
             set,
             unset,
+            names,
             from_start,
             ..
         } => {
             let to = to.context("--to is required without --diff")?;
             let settings = connection.settings()?;
             let asked = trial_settings(&settings, &id, set, unset).await?;
+            let names = names.as_deref().map(read_names).transpose()?;
             let trial = Trial {
                 module: module.as_deref(),
                 settings: asked.as_ref(),
+                names: names.as_ref(),
             };
             let replayed = replay(&settings, &id, to, trial, from_start).await?;
             eprintln!("started from {}", replayed.start);
@@ -1207,15 +1241,18 @@ async fn felixd(cli: Cli) -> Result<()> {
             module,
             set,
             unset,
+            names,
             all,
             from_start,
             ..
         } => {
             let settings = connection.settings()?;
             let asked = trial_settings(&settings, &id, set, unset).await?;
+            let names = names.as_deref().map(read_names).transpose()?;
             let trial = Trial {
                 module: module.as_deref(),
                 settings: asked.as_ref(),
+                names: names.as_ref(),
             };
             let diffed = diff(&settings, &id, from, to, trial, all, from_start).await?;
             eprintln!("started from {}", diffed.start);
@@ -1261,6 +1298,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             render,
             view,
             set,
+            names,
             unset,
             replication_factor,
             wait_secs,
@@ -1285,6 +1323,12 @@ async fn felixd(cli: Cli) -> Result<()> {
                 _ => None,
             };
             let mut wanted = Wanted::Changed(change(set, unset)?);
+            let mut names = names.as_deref().map(read_names).transpose()?;
+            // A name says which stream it reads, so nothing else has to.
+            let inputs = match &names {
+                Some(names) => names.reads().map(str::to_owned).collect(),
+                None => inputs,
+            };
             // The module's bytes, and what a shadow run loads it by: the file,
             // or its hash in the `modules` cache where no file is given.
             let (bytes, candidate, upgrade_at) = match (rollback_at, module) {
@@ -1295,7 +1339,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                 (Some(at), _) => {
                     let (hash, bytes, before) = rolled_back(&settings, &id).await?;
                     eprintln!("workload {id}: rolling back to module {hash}");
-                    wanted = Wanted::Exactly(before);
+                    wanted = Wanted::Exactly(before.settings);
+                    names = Some(before.names);
                     (bytes, hash, Some(at))
                 }
                 (None, None) if upgrade_at.is_some() => {
@@ -1311,7 +1356,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                     upgrade_at,
                 ),
                 (None, None) => anyhow::bail!(
-                    "give the module; only --upgrade-at changes the settings of the one running"
+                    "give the module; only --upgrade-at changes the settings or names of the one \
+                     running"
                 ),
             };
             let restart_intensity =
@@ -1422,7 +1468,11 @@ async fn felixd(cli: Cli) -> Result<()> {
                         unreachable!("a rollback does not go through admission");
                     };
                     spec.settings = change.set.clone();
-                    configured(&bytes, spec.limits, &spec.settings)?;
+                    spec.names = names.unwrap_or_default();
+                    if let Some(why) = spec.bindings_problem() {
+                        anyhow::bail!("workload {id}: {why}");
+                    }
+                    configured(&bytes, spec.limits, &spec.given_at(0))?;
                     if dry_run {
                         eprintln!(
                             "workload {id}: a dry run; admission decides a new workload, and \
@@ -1455,6 +1505,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             let trial = Trial {
                 module: Some(&candidate),
                 settings: shadow_settings.as_ref(),
+                names: names.as_ref(),
             };
             if let Some(window) = shadow {
                 let shadowed = shadow_replay(&settings, &id, trial, window)
@@ -1504,7 +1555,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 );
             }
             let settle_with = (bytes.clone(), inputs.clone());
-            let mut submission = Submission::new(&id, bytes, &inputs[0]);
+            let mut submission = Submission::new(&id, bytes, "");
             submission.inputs = inputs;
             submission.named = named;
             submission.replication_factor = replication_factor;
@@ -1514,6 +1565,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             submission.from_start = from_start;
             submission.settle = settle;
             submission.settings = wanted;
+            submission.names.clone_from(&names);
             if dry_run {
                 let spec = plan(&settings, submission).await?;
                 eprintln!("workload {id}: a dry run; every check passed and nothing was written");
@@ -1543,7 +1595,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 let shadowed =
                     shadow_live_replay(&settings, &id, trial, from, window, within).await;
                 let (bytes, inputs) = settle_with;
-                let mut settling = Submission::new(&id, bytes, &inputs[0]);
+                let mut settling = Submission::new(&id, bytes, "");
                 settling.inputs = inputs;
                 settling.replication_factor = replication_factor;
                 settling.expected_record = Some(written);
@@ -1770,6 +1822,12 @@ fn change(set: Vec<(String, String)>, unset: Vec<String>) -> Result<Change> {
     }
     let set = GuestSettings::try_from(named)?;
     Ok(Change { set, unset })
+}
+
+/// The names a `--names` file holds.
+fn read_names(file: &Path) -> Result<GuestNames> {
+    let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("the names in {}", file.display()))
 }
 
 /// The settings a replay runs in place of the recorded ones, if `--set` or
