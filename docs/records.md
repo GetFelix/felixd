@@ -547,7 +547,7 @@ which is logged and counted but not written to the output stream. So is a record
 older than one an earlier record of the same workload names, and one whose decision Felix no
 longer holds. A record older than one a later record of the workload names is not run either, and
 is retried, since `workloads` may lag a record just appended. Records of the system workloads,
-`admission` and `scheduler`, need no decision. Only records whose own decision verifies count. A
+`admission`, `scheduler` and `names` (#465), need no decision. Only records whose own decision verifies count. A
 record naming a decision past the tail is read again on the next check, since the decision may yet
 be written.
 
@@ -643,7 +643,7 @@ spec's group may name a node label key in `spread`, and the scheduler then place
 nodes whose value for that label no other member's node has, then off the machines the others use;
 a node without the label shares no value. `spread` is left out when the group has none, and needs
 no record level: a scheduler that does not read it spreads over machines alone. A fact with
-`claims` `"system"` is given only admission and the scheduler, and its room is not counted for any
+`claims` `"system"` is given only the system workloads, and its room is not counted for any
 other workload (#395), and one with `"labelled"` only a workload whose spec lists every label of
 the node's, `arch` aside (ninelives#348); `claims` is left out when it is `"all"`. It needs no record level: the node
 claims nothing else whatever it is assigned, and a scheduler that does not read it only assigns
@@ -778,7 +778,7 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   and where the kernel says none, and needs no record level: only `felixd ps` and the agent's
   warning read it.
   `claims` is as in its facts (#395), left out when `"all"`; a node waits on no assignee whose
-  entry says `"system"` for a workload other than admission and the scheduler, nor on one that
+  entry says `"system"` for a workload other than a system one, nor on one that
   says `"labelled"` for a workload not placed on all its labels.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and

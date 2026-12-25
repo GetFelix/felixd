@@ -1,1 +1,0 @@
-`felixd at` reads the newer of the latest snapshot on the snapshot stream and the latest on the archive, so a past state stays readable after `--keep-snapshots` has trimmed it, and says which stream it read (#76).

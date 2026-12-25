@@ -693,7 +693,7 @@ running the 0.3 admission. A felixd from this release on that meets a contract
 version it does not know leaves the module to an operator, as for a 0.1 module,
 and does not fail the workload; earlier builds fail it as poison. The examples show every version: the `faulty` fixture is built
 against 0.4, `admission` against 0.3, `counter`, `window` and `scheduler`
-against 0.2, and `threshold`, `summary`, `latest` and `route` against 0.5.
+against 0.2, and `threshold` and the others that take settings against 0.5.
 
 ## 0.1 workloads
 

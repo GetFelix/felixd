@@ -12,6 +12,8 @@ name it is given is a stream it reads, such as the alerts of `threshold`.
 - A 2xx answer is written under `sent` with the status, any other answer or
   failure under `failed` with what happened, and `unknown`, which says the
   webhook may have taken it, under `unknown`.
+- A post that failed is not tried again: the alert is then on this workload's
+  output only.
 - The setting `field` names the JSON field the text goes in, `text` unless
   set (Slack and Mattermost read `text`).
 

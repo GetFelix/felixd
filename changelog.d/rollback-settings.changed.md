@@ -1,1 +1,0 @@
-- `felixd run --upgrade-at` with the module already running now says it runs it "with these settings"; `felixd_agent::submit::rollback_module` is `rolled_back` and returns the settings too.

@@ -1,0 +1,14 @@
+[package]
+name = "validate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+stream-kit = { path = "../stream-kit" }
+wit-bindgen = { workspace = true }

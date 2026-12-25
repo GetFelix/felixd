@@ -49,8 +49,13 @@ pub fn workload_with(name: &str, features: &[&str]) -> Vec<u8> {
         // Cargo names the artifact after the crate, `-` turned to `_`.
         .join(format!("{}.wasm", name.replace('-', "_")));
     let core = std::fs::read(&module).unwrap_or_else(|e| panic!("read {}: {e}", module.display()));
+    component(&core)
+}
+
+/// Wraps a workload's core module as the component felixd runs.
+pub fn component(core: &[u8]) -> Vec<u8> {
     ComponentEncoder::default()
-        .module(&core)
+        .module(core)
         .expect("a workload module")
         .validate(true)
         .encode()

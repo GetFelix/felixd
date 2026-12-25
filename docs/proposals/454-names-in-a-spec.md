@@ -1,8 +1,9 @@
 # Proposal: a workload's names, in its spec (#454)
 
-Status: proposed. Nothing here is built. It builds on settings (contract 0.5)
-and takes the next contract and record level after them. The web calls of
-#455 and the requests with answers of #457 are written against it.
+Status: accepted, 2026-12-25. Nothing here is built yet. It builds on settings
+(contract 0.5) and takes the next contract and record level after them. The
+web calls of #455 and the requests with answers of #457 are written against
+it.
 
 ## The problem
 

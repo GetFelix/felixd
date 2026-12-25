@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use stream_kit::{Given, Rejected, Value, key_of, parse};
+use stream_kit::{Given, Rejected, Value, output_key, parse};
 
 wit_bindgen::generate!({
     path: "../../wit/0.5",
@@ -105,13 +105,9 @@ fn take(routes: &Routes, payload: Vec<u8>) -> Result<Vec<Output>, Rejected> {
     let Some(name) = routes.output(&record) else {
         return Ok(Vec::new());
     };
-    let key = match routes.key.as_str() {
-        "" => None,
-        field => Some(key_of(&record, field)?.into_bytes()),
-    };
     Ok(vec![Output::Record(Addressed {
         name: name.clone(),
-        key,
+        key: output_key(&record, &routes.key)?,
         payload,
     })])
 }
