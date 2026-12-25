@@ -140,7 +140,8 @@ interface step {
     /// Which of the things below the name's target, when it is bound to all
     /// that lies below one (`https://models.example/v1/`, `vm/`), and `none`
     /// when it is bound to one thing. Printable ASCII without spaces, no
-    /// empty, `.` or `..` segment, and at most 255 bytes with the target.
+    /// empty, `.` or `..` segment, no `?`, `#` or `\`, and at most 255 bytes
+    /// with the target.
     path: option<string>,
     /// What the target deduplicates on. Derive it from the resource and the
     /// intent, so a request reissued after `unknown` names the same key.
@@ -342,10 +343,11 @@ are in the spec, and each is bound to one thing:
   `path` says which: `chat` under the name above is
   `https://models.example/v1/chat`. A path is printable ASCII without spaces,
   does not begin with `/`, and has no part that is empty, `.` or `..`, written
-  plainly or percent-encoded, once or more, nor behind a `\` or an encoded
-  slash, nor before a `;`. With its target it is at most 255 bytes. Any other
-  target is exact, and a request for it gives no path. A spec cannot bind `/`, or a scheme alone such as
-  `https://`, which would be everything.
+  plainly or percent-encoded, or before a `;`. It holds no `?`, `#` or `\` and
+  no percent-encoded `/`, `\` or `%`, which a server that decodes once more
+  would read as other parts. With its target it is at most 255 bytes. Any other
+  target is exact, and a request for it gives no path. A spec cannot bind `/`,
+  or a scheme alone such as `https://`, which would be everything.
 - **Anything else breaks the contract.** A name the spec does not have, one
   bound to a stream, a path that is not below its target, or a missing one fails the
   workload as poison, with the name in the reason, at the same input on every
