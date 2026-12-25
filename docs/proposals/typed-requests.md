@@ -25,11 +25,11 @@ grants its owner still has.
    second record format:
 
    ```json
-   {"format": 2, "type": "ninelives:vm/create@1", "key": "vm/7f3c", "body": {...}}
+   {"format": 2, "type": "ninelives:vm/create@1", "key": "7f3c", "body": {...}}
    ```
 
-   `type` is `publisher:resource/action@major`. `key` is the resource the
-   request is about, unique within the type's resource. `body` is the type's
+   `type` is `publisher:resource/action@major`. `key` names the resource the
+   request is about, unique among that publisher's resources of its kind. `body` is the type's
    own schema, which felixd does not read. An admission module that does not
    know format 2 rejects it as unreadable, as it does any request it cannot
    decode, so the refusal is recorded.
@@ -44,14 +44,29 @@ grants its owner still has.
 
 3. **Grants read from the log.** The node that copies revocations (#394
    slice 2) also polls the tenant's policies and role assignments every 2 s
-   and, when they change, appends them to a new stream, `sys.grants`, with the
-   tenant and namespace, split over records as a large revocation is.
-   Admission reads `sys.intake`, `sys.revocations` and `sys.grants`, and keeps
-   the latest grants in its state. A typed request is accepted only if its
-   requester, or a role it reaches, holds the type's grant on
-   `{resource}:{tenant}/{namespace}/{key}`, matched as Felix matches
-   (Casbin's `keyMatch2`). A grant held through a group counts as held, since
-   admission cannot tell who is in it.
+   and, when they change, appends them to `sys.grants`, with the tenant and
+   namespace, split over records as a large revocation is. That stream is
+   the copier's ledger: where it carries on after a change of holder.
+
+   Admission cannot read a second stream. A spec's inputs cannot change once
+   it has output (`conflicts_with_history`), and admission has output on
+   every cluster. So the copier appends each copy, and each revocation, to
+   `sys.intake` as well, first there and then to its ledger, so a holder that
+   dies between the two copies it again, which admission takes as a copy it
+   already has. Admission keeps the latest whole copy in its state.
+
+   Anyone who may ask admission may publish to `sys.intake`, so admission
+   takes such a record only from a publisher it is told to trust: the
+   principals that hold admission's role, which `felixd init` names in
+   admission's spec settings (`copiers`), with the settings in a spec that
+   the workload library needs anyway. Until a copy from such a publisher
+   arrives, every typed request is refused as `no_grant`, and a revocation
+   stops nothing.
+
+   A typed request is accepted only if its requester, or a role it reaches,
+   holds the type's grant on `{resource}:{tenant}/{namespace}/{key}`,
+   matched as Felix matches (Casbin's `keyMatch2`). A grant held through a
+   group counts as held, since admission cannot tell who is in it.
 
 4. **The decision.** An accepted typed request is a decision like a
    workload's, with the type, the key and the body. A system program for the
@@ -59,6 +74,10 @@ grants its owner still has.
    `wl.admission.out` and writes desired state; admission writes nothing
    else. A rejection names its reason: `unknown_type`, `no_grant` or the
    rule's own reason with detail for people.
+
+   The projector of an older felixd stops at a decision it cannot read, so,
+   as for every change to `decide`, nodes are upgraded before admission's
+   module.
 
 5. **#394 slice 3 on the same grants.** With grants in admission's state, a
    revocation is checked against them: each running workload of the
@@ -82,6 +101,10 @@ tenant's rules are hundreds of rows, not millions.
 
 ## Alternatives
 
+- **Admission reading `sys.grants` as a second input.** Simplest, and what
+  #394's proposal assumed, but a running admission's inputs cannot change,
+  so every cluster would need a new admission with a new output stream, and
+  the gate checks past spec records against the old one.
 - **A stream per request type, guarded by Felix's `stream.publish`.** Felix
   enforces the grant itself, with no copy. But one grant per action means a
   stream per action, admission's inputs grow with every plugin, and a request
@@ -93,9 +116,12 @@ tenant's rules are hundreds of rows, not millions.
 ## Slices
 
 1. felixd: `sys.grants` and the copier's poll, beside the revocation copier.
-2. felixd-core: the typed request, the rule table, grant matching, and
-   admission reading three streams; `unknown_type` and `no_grant`.
-3. felixd-core and agent: the `stopped` outcome and its projection (#394
+   Built.
+2. felixd: the copier also appends to `sys.intake`, and `init` names the
+   copiers in admission's settings, once spec settings exist.
+3. felixd-core: the typed request, the rule table, grant matching, and
+   admission taking copies from its copiers; `unknown_type` and `no_grant`.
+4. felixd-core and agent: the `stopped` outcome and its projection (#394
    slice 3).
-4. ninelives: the admission module with rule sets for VMs, machines, library
+5. ninelives: the admission module with rule sets for VMs, machines, library
    entries and apps, agreed with the threads building each.
