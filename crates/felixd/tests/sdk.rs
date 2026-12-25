@@ -40,10 +40,26 @@ async fn produced(t: &TestFelix, n: usize) {
     .await;
 }
 
+/// The answers of `key`, in order.
+fn of(answers: &[(String, String)], key: &str) -> Vec<String> {
+    answers
+        .iter()
+        .filter(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+/// Every deposit and withdrawal waits for the executor's time, so the
+/// calls to one account wait their turn, and the holder is killed while
+/// some of them wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn accounts_keep_their_balances_through_a_takeover() {
     let Some(t) = test_felix().await else { return };
-    t.submit("accounts", &["--snapshot-every", "2"]).await;
+    t.submit(
+        "accounts",
+        &["--snapshot-every", "2", "--effect", "felixd:time/now@0.1.0"],
+    )
+    .await;
     let mut first = t.start_agent();
     t.publish_all(
         INPUT,
@@ -56,7 +72,7 @@ async fn accounts_keep_their_balances_through_a_takeover() {
         ],
     )
     .await;
-    produced(&t, 5).await;
+    produced(&t, 4).await;
     first.kill();
     let _second = t.start_agent();
     t.publish_all(
@@ -67,25 +83,16 @@ async fn accounts_keep_their_balances_through_a_takeover() {
         ],
     )
     .await;
-    produced(&t, 7).await;
+    // Four requests for the time, six answers and one rejection.
+    produced(&t, 11).await;
     let (answers, rejected) = written(&t).await;
-    let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
-    };
+    let refused = r#"{"refused":{"code":1,"detail":"not enough in the account"}}"#;
     assert_eq!(
-        answers,
-        owned(&[
-            ("alice", "5"),
-            ("bob", "7"),
-            ("alice", "3"),
-            ("bob", "7"),
-            ("alice", "4")
-        ])
+        of(&answers, "alice"),
+        [r#"{"ok":5}"#, refused, r#"{"ok":3}"#, r#"{"ok":4}"#]
     );
-    assert_eq!(rejected, [1, felixd_sdk::code::NOT_A_CALL]);
+    assert_eq!(of(&answers, "bob"), [r#"{"ok":7}"#, r#"{"ok":7}"#]);
+    assert_eq!(rejected, [felixd_sdk::code::NOT_A_CALL]);
     let (ok, report) = t.replay(&["--id", ID, "--diff"]);
     assert!(ok, "{report}");
     assert!(report.contains("outputs match"), "{report}");

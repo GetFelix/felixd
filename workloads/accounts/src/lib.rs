@@ -1,16 +1,19 @@
-//! Accounts kept by key, written with `felixd-sdk` (#458): the example of
-//! its first slice. A record keyed by an account's name whose payload is a
-//! call, `{"Deposit":5}`, `{"Withdraw":2}` or `"Balance"`, or a record with no
-//! key such as `{"to":"alice","call":{"Deposit":5}}`, is answered under `out`
-//! with the account's name as the key and the balance after it. A withdrawal of more
-//! than the balance is rejected with code 1 and changes nothing.
+//! Accounts kept by key, written with `felixd-sdk` (#458). A record keyed by
+//! an account's name whose payload is a call, `{"Deposit":5}`,
+//! `{"Withdraw":2}` or `"Balance"`, or a record with no key such as
+//! `{"to":"alice","call":{"Deposit":5}}`, is answered under `out` with the
+//! account's name as the key: `{"ok":<balance>}`, or `{"refused":...}` with
+//! code 1 for a withdrawal of more than the balance, which changes nothing.
+//! A deposit or withdrawal asks the executor for the time
+//! (`felixd:time/now@0.1.0`, which the spec binds) and waits for it, and the
+//! account keeps it as the time of its last change.
 //!
 //! What follows the account's type is the glue every service has until the
 //! SDK exports it itself.
 
 use std::cell::RefCell;
 
-use felixd_sdk::{Refused, Service, Stepped, Workload};
+use felixd_sdk::{Ctx, Out, Outcome, Refused, Service, Stepped, Workload};
 use serde::{Deserialize, Serialize};
 
 wit_bindgen::generate!({
@@ -21,7 +24,7 @@ wit_bindgen::generate!({
 use exports::felixd::workload::settings::{self, Setting};
 use exports::felixd::workload::state;
 use exports::felixd::workload::step::{
-    self, Addressed, ErrorCode, Input, InputBody, Output, StepError,
+    self, Addressed, EffectRequest, ErrorCode, Input, InputBody, Output, StepError,
 };
 
 #[used]
@@ -32,7 +35,8 @@ static SNAPSHOT_LAYOUT: [u8; 25] = *br#"{"format":"felixd-sdk.1"}"#;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Account {
     balance: u64,
-    calls: u64,
+    /// When the balance last changed, in microseconds since the Unix epoch.
+    changed: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,7 +50,7 @@ impl Service for Account {
     type Call = Call;
     type Answer = u64;
 
-    fn call(&mut self, _key: &str, call: Call) -> Result<u64, Refused> {
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: Call) -> Result<u64, Refused> {
         match call {
             Call::Deposit(amount) => {
                 self.balance = self
@@ -58,9 +62,12 @@ impl Service for Account {
                 return Err(Refused::new(1, "not enough in the account"));
             }
             Call::Withdraw(amount) => self.balance -= amount,
-            Call::Balance => {}
+            Call::Balance => return Ok(self.balance),
         }
-        self.calls += 1;
+        self.changed = ctx
+            .now()
+            .await
+            .map_err(|_| Refused::new(3, "the time could not be had"))?;
         Ok(self.balance)
     }
 }
@@ -83,18 +90,50 @@ impl settings::Guest for Accounts {
     }
 }
 
+fn outcome(outcome: &step::Outcome) -> Outcome {
+    match outcome {
+        step::Outcome::Ok(bytes) => Outcome::Ok(bytes.clone()),
+        step::Outcome::Error(error) => Outcome::Error {
+            code: error.code,
+            detail: error.detail.clone(),
+        },
+        step::Outcome::Timeout => Outcome::Timeout,
+        step::Outcome::Unknown => Outcome::Unknown,
+        step::Outcome::Backpressure => Outcome::Backpressure,
+    }
+}
+
+fn output(out: Out) -> Output {
+    match out {
+        Out::Answer { key, payload } => Output::Record(Addressed {
+            name: "out".to_owned(),
+            key: Some(key),
+            payload,
+        }),
+        Out::Request(asked) => Output::Request(EffectRequest {
+            kind: asked.kind,
+            credential: None,
+            target: None,
+            key: None,
+            body: asked.body,
+        }),
+    }
+}
+
 impl step::Guest for Accounts {
     fn step(input: Input) -> Result<Vec<Output>, StepError> {
-        let InputBody::Record(record) = input.body else {
-            return Err(StepError::Poison("accounts asks for no effects".to_owned()));
-        };
-        let stepped = WORKLOAD.with_borrow_mut(|w| w.step(record.key.as_deref(), &record.payload));
+        let stepped = WORKLOAD.with_borrow_mut(|w| match &input.body {
+            InputBody::Record(record) => w.step(felixd_sdk::Input::Record {
+                key: record.key.as_deref(),
+                payload: &record.payload,
+            }),
+            InputBody::Response(response) => w.step(felixd_sdk::Input::Response {
+                index: response.request.index,
+                outcome: outcome(&response.outcome),
+            }),
+        });
         match stepped {
-            Stepped::Answer { key, payload } => Ok(vec![Output::Record(Addressed {
-                name: "out".to_owned(),
-                key: Some(key),
-                payload,
-            })]),
+            Stepped::Outputs(outs) => Ok(outs.into_iter().map(output).collect()),
             Stepped::Rejected(Refused { code, detail }) => {
                 Err(StepError::Reject(ErrorCode { code, detail }))
             }
