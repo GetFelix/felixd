@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail};
 use felix_client::ConditionalWrite;
+use felixd_core::guest_names::{Given, GuestNames};
 use felixd_core::guest_settings::{Change, GuestSettings};
 use felixd_core::labels::Labels;
 use felixd_core::module::ModuleInfo;
@@ -60,6 +61,10 @@ pub struct Submission {
     pub from_start: bool,
     /// What the run asks of the settings the module is given.
     pub settings: Wanted,
+    /// The names the module goes by, all of them (#454): what `inputs` and
+    /// the effects it may ask for are to it. `None` keeps the ones in force,
+    /// or none for a new workload. They change as settings do.
+    pub names: Option<GuestNames>,
 }
 
 /// The settings a run asks for. Like the module they are fixed for the inputs
@@ -112,6 +117,7 @@ impl Submission {
             expected_record: None,
             from_start: false,
             settings: Wanted::default(),
+            names: None,
         }
     }
 }
@@ -212,11 +218,15 @@ impl Named {
                 .group
                 .clone()
                 .or_else(|| kept.and_then(|k| k.group.clone())),
-            effects: self
-                .effects
-                .clone()
-                .or_else(|| kept.map(|k| k.effects.clone()))
-                .unwrap_or_default(),
+            effects: match (&self.effects, kept) {
+                // The bound alone changes nothing else.
+                (Some(bound), Some(kept)) if bound.is_empty() => Effects {
+                    max_outstanding: bound.max_outstanding,
+                    ..kept.effects.clone()
+                },
+                (Some(named), _) => named.clone(),
+                (None, kept) => kept.map(|k| k.effects.clone()).unwrap_or_default(),
+            },
             abi: self
                 .abi
                 .clone()
@@ -266,7 +276,7 @@ enum Write {
 
 async fn write_or_plan(
     settings: &Settings,
-    submission: Submission,
+    mut submission: Submission,
     write: Write,
 ) -> Result<(String, WorkloadSpec)> {
     names::validate_id(&submission.id)?;
@@ -340,11 +350,26 @@ async fn write_or_plan(
     };
     let running = previous
         .as_ref()
-        .map(|p| p.settings_at(u64::MAX).clone())
+        .map(|p| p.given_at(u64::MAX))
         .unwrap_or_default();
-    let wanted = submission.settings.from(&running)?;
-    // Before anything is written, so a module that cannot use its settings
-    // is never on record with them.
+    let wanted = Given {
+        settings: submission.settings.from(&running.settings)?,
+        names: match &submission.names {
+            Some(names) => names.clone(),
+            None => running.names.clone(),
+        },
+    };
+    // The order inputs are merged in was fixed by the first spec, and names
+    // say nothing of it.
+    if let (Some(previous), Some(_)) = (&previous, &submission.names) {
+        let set = |inputs: &[String]| inputs.iter().cloned().collect::<BTreeSet<_>>();
+        if set(&previous.inputs) == set(&submission.inputs) {
+            submission.inputs.clone_from(&previous.inputs);
+        }
+    }
+    let named = &submission.named;
+    // Before anything is written, so a module that cannot use what it is
+    // given is never on record with it.
     let limits = named
         .over(
             previous
@@ -374,14 +399,15 @@ async fn write_or_plan(
     }
     let (module, upgrades, checked) =
         modules_for(&felix, &submission, &hash, previous.as_ref(), &wanted).await?;
-    let settings_from_start = match &previous {
-        // An upgrade's settings are in `upgrades`, from its input on.
-        Some(previous) if submission.upgrade_at.is_some() || wanted == running => {
-            previous.settings.clone()
-        }
+    let from_start = match &previous {
+        // An upgrade's settings and names are in `upgrades`, from its input on.
+        Some(previous) if submission.upgrade_at.is_some() || wanted == running => Given {
+            settings: previous.settings.clone(),
+            names: previous.names.clone(),
+        },
         Some(_) if !upgrades.is_empty() => bail!(
-            "workload {} has run inputs under other settings; give the input the new ones start \
-             at with --upgrade-at",
+            "workload {} has run inputs under other settings or names; give the input the new \
+             ones start at with --upgrade-at",
             submission.id
         ),
         _ => wanted,
@@ -395,7 +421,9 @@ async fn write_or_plan(
         .as_ref()
         .filter(|_| changes_history || !submission.skips.is_empty());
     let resolved = submission.named.over(kept);
-    if write == Write::Yes && !resolved.effects.is_empty() {
+    if write == Write::Yes
+        && (!resolved.effects.is_empty() || from_start.names.asks().next().is_some())
+    {
         // Its responses are merged into the input (#71).
         admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
         admin::ensure_stream(settings, &names::response_stream(&submission.id), kind).await?;
@@ -406,7 +434,8 @@ async fn write_or_plan(
         module,
         inputs: submission.inputs,
         output,
-        settings: settings_from_start,
+        settings: from_start.settings,
+        names: from_start.names,
         snapshot_every: resolved.snapshot_every,
         snapshot_every_ms: resolved.snapshot_every_ms,
         snapshot_every_fuel: resolved.snapshot_every_fuel,
@@ -434,6 +463,9 @@ async fn write_or_plan(
         record: None,
         view: resolved.view,
     };
+    if let Some(why) = spec.bindings_problem() {
+        bail!("workload {}: {why}", submission.id);
+    }
     spec.say_reads();
     // A step on contract 0.4 can name a request's target and key, which only
     // a build at level 10 reads on the output stream.
@@ -544,17 +576,21 @@ async fn ensure_streams(
     Ok(())
 }
 
-/// Compiles `module`, gives it `settings` under `limits`, as every node will,
-/// and returns the workload contract version it implements. An error says why
-/// a node would refuse the module or the module its settings.
-pub fn configured(module: &[u8], limits: Limits, settings: &GuestSettings) -> Result<String> {
+/// Compiles `module`, gives it its settings and names under `limits`, as
+/// every node will, and returns the workload contract version it implements.
+/// An error says why a node would refuse the module, or the module what it is
+/// given.
+pub fn configured(module: &[u8], limits: Limits, given: &Given) -> Result<String> {
     let runtime = Runtime::new().map_err(|e| anyhow!("{e}"))?;
     let compiled = runtime.compile(module).map_err(|e| anyhow!("{e}"))?;
     let workload = runtime
-        .instantiate(&compiled, limits, settings)
+        .instantiate(&compiled, limits, given)
         .map_err(|e| anyhow!("{e}"))?;
     if let Some(failure) = workload.failure() {
-        bail!("the workload fails on its settings: {}", failure.message);
+        bail!(
+            "the workload fails on the settings and names it is given: {}",
+            failure.message
+        );
     }
     Ok(compiled.contract().to_owned())
 }
@@ -636,7 +672,7 @@ async fn modules_for(
     submission: &Submission,
     hash: &str,
     previous: Option<&WorkloadSpec>,
-    wanted: &GuestSettings,
+    wanted: &Given,
 ) -> Result<(String, Vec<Upgrade>, Option<Checked>)> {
     let id = &submission.id;
     if let Some(settle) = submission.settle {
@@ -674,9 +710,10 @@ async fn modules_for(
         .abi
         .clone()
         .filter(|abi| previous.abi_at(u64::MAX) != Some(abi.as_str()));
-    let changed = Some(wanted).filter(|w| *w != previous.settings_at(u64::MAX));
-    if running == hash && abi.is_none() && changed.is_none() {
-        bail!("workload {id} already runs module {hash} with these settings");
+    let settings = Some(&wanted.settings).filter(|s| *s != previous.settings_at(u64::MAX));
+    let names = Some(&wanted.names).filter(|n| *n != previous.names_at(u64::MAX));
+    if running == hash && abi.is_none() && settings.is_none() && names.is_none() {
+        bail!("workload {id} already runs module {hash} with these settings and names");
     }
     let snapshots = names::snapshot_stream(id);
     let snap_tail = felix.tail(&snapshots).await?;
@@ -688,7 +725,8 @@ async fn modules_for(
         abi,
         provisional: submission.provisional,
         from_start: submission.from_start,
-        settings: changed.cloned(),
+        settings: settings.cloned(),
+        names: names.cloned(),
     });
     let next = WorkloadSpec {
         upgrades,
@@ -696,7 +734,8 @@ async fn modules_for(
     };
     if at == 0 {
         bail!(
-            "a module or settings cannot take over at input 0; submit the workload under a new id"
+            "a module, settings or names cannot take over at input 0; submit the workload under a \
+             new id"
         );
     }
     if let Some(last) = previous.upgrades.last()
@@ -738,7 +777,7 @@ async fn modules_for(
 /// may delete the inputs below the ones they keep before every holder has
 /// rebuilt.
 async fn from_start_allowed(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
-    if !spec.effects.is_empty() {
+    if spec.asks() {
         bail!(
             "workload {id} binds effects, so an upgrade from the start would replay responses \
              to requests the new module never made"
@@ -882,29 +921,27 @@ pub async fn provisional_module(settings: &Settings, id: &str) -> Result<(String
 }
 
 /// What a rollback of workload `id`'s latest upgrade returns to (#102): the
-/// module and settings before the ones its spec ends on
+/// module, and what it was given, before the ones its spec ends on
 /// ([`WorkloadSpec::rolled_back`]), the module as its hash and bytes from the
 /// `modules` cache.
-pub async fn rolled_back(
-    settings: &Settings,
-    id: &str,
-) -> Result<(String, Vec<u8>, GuestSettings)> {
+pub async fn rolled_back(settings: &Settings, id: &str) -> Result<(String, Vec<u8>, Given)> {
     let felix = Felix::connect(settings).await?;
     let spec = previous_spec(&felix, id)
         .await?
         .ok_or_else(|| anyhow!("no workload {id} to roll back"))?;
-    let (hash, settings) = spec.rolled_back().ok_or_else(|| {
+    let (hash, given) = spec.rolled_back().ok_or_else(|| {
         anyhow!(
-            "workload {id} has run one module with one set of settings only, so there is nothing \
+            "workload {id} has run one module with one set of settings and names only, so there is nothing \
              to roll back to"
         )
     })?;
     let bytes = crate::check::module_bytes(&felix, hash).await?;
-    Ok((hash.to_owned(), bytes, settings.clone()))
+    Ok((hash.to_owned(), bytes, given))
 }
 
 /// The module workload `id`'s spec ends on, as its hash and bytes from the
-/// `modules` cache, for an upgrade that changes only its settings.
+/// `modules` cache, for an upgrade that changes only its settings
+/// or names.
 pub async fn running_module(settings: &Settings, id: &str) -> Result<(String, Vec<u8>)> {
     let felix = Felix::connect(settings).await?;
     let spec = previous_spec(&felix, id)
