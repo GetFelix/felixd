@@ -110,6 +110,14 @@ impl Keyed {
         self.groups.iter().all(|g| g.things.is_empty())
     }
 
+    /// The keys of group `group`, in order.
+    pub fn keys_in(&self, group: u16) -> Vec<String> {
+        self.groups
+            .get(usize::from(group))
+            .map(|g| g.things.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Every thing, by group and then by key.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.groups.iter().flat_map(|g| {

@@ -105,8 +105,8 @@ fn outcome(outcome: &step::Outcome) -> Outcome {
 
 fn output(out: Out) -> Output {
     match out {
-        Out::Answer { key, payload } => Output::Record(Addressed {
-            name: "out".to_owned(),
+        Out::Answer { name, key, payload } => Output::Record(Addressed {
+            name,
             key: Some(key),
             payload,
         }),
@@ -126,6 +126,8 @@ impl step::Guest for Accounts {
             InputBody::Record(record) => w.step(felixd_sdk::Input::Record {
                 key: record.key.as_deref(),
                 payload: &record.payload,
+                publisher: record.publisher.as_deref(),
+                appended: input.timestamp_micros,
             }),
             InputBody::Response(response) => w.step(felixd_sdk::Input::Response {
                 index: response.request.index,

@@ -16,6 +16,9 @@ enum Call {
     Fail,
     /// Adds after asking the time, and keeps nothing of it.
     Timed(u64),
+    /// Adds after asking the time, and says it can't tell what happened
+    /// when the time can't be had.
+    Unsure(u64),
 }
 
 impl Service for Counter {
@@ -32,6 +35,12 @@ impl Service for Counter {
             Call::Timed(n) => {
                 self.count += n;
                 ctx.now().await.map_err(|_| Refused::new(8, "no time"))?;
+            }
+            Call::Unsure(n) => {
+                self.count += n;
+                ctx.now()
+                    .await
+                    .map_err(|_| Refused::unknown("the clock's answer was lost"))?;
             }
         }
         Ok(self.count)
@@ -61,8 +70,12 @@ fn each_key_has_its_own_thing_and_a_refusal_changes_nothing() {
 #[test]
 fn a_record_with_no_thing_or_no_call_is_rejected() {
     let mut test = Harness::<Counter>::new();
-    let record =
-        |key: Option<&'static [u8]>, payload: &'static [u8]| Input::Record { key, payload };
+    let record = |key: Option<&'static [u8]>, payload: &'static [u8]| Input::Record {
+        key,
+        payload,
+        publisher: None,
+        appended: 0,
+    };
     let Stepped::Rejected(refused) = test.send(record(None, br#"{"Add":1}"#)) else {
         panic!("no thing named")
     };
@@ -78,6 +91,7 @@ fn a_record_with_no_thing_or_no_call_is_rejected() {
     assert_eq!(
         test.send(record(Some(b"a"), br#"{"Add":1}"#)),
         Stepped::Outputs(vec![Out::Answer {
+            name: "out".to_owned(),
             key: b"a".to_vec(),
             payload: br#"{"ok":1}"#.to_vec()
         }])
@@ -189,6 +203,8 @@ fn a_call_that_asks_for_something_else_when_run_again_poisons_the_workload() {
     workload.step(Input::Record {
         key: Some(b"t"),
         payload: &payload,
+        publisher: None,
+        appended: 0,
     });
     let Stepped::Poison(reason) = workload.step(Input::Response {
         index: 0,
@@ -208,6 +224,8 @@ fn an_answer_that_names_another_request_poisons_the_workload() {
     workload.step(Input::Record {
         key: Some(b"a"),
         payload: br#"{"Timed":1}"#,
+        publisher: None,
+        appended: 0,
     });
     assert!(matches!(
         workload.step(Input::Response {
@@ -233,6 +251,8 @@ fn a_snapshot_restores_every_thing_and_every_call_in_progress() {
         live.step(Input::Record {
             key: Some(format!("k{n}").as_bytes()),
             payload: br#"{"Timed":3}"#,
+            publisher: None,
+            appended: 0,
         });
     }
     let chunks = live.snapshot();
@@ -250,6 +270,7 @@ fn a_snapshot_restores_every_thing_and_every_call_in_progress() {
         assert_eq!(
             outs,
             [Out::Answer {
+                name: "out".to_owned(),
                 key: b"k0".to_vec(),
                 payload: br#"{"ok":3}"#.to_vec()
             }]
@@ -335,6 +356,8 @@ fn a_state_that_does_not_read_back_poisons_the_next_call() {
     let record = |payload: &'static [u8]| Input::Record {
         key: Some(b"x"),
         payload,
+        publisher: None,
+        appended: 0,
     };
     assert!(matches!(workload.step(record(b"1")), Stepped::Outputs(_)));
     assert!(matches!(workload.step(record(b"2")), Stepped::Poison(_)));
@@ -343,4 +366,209 @@ fn a_state_that_does_not_read_back_poisons_the_next_call() {
         Workload::<Loose>::restore(chunks.iter().map(Vec::as_slice)),
         Err(RestoreError::Thing(_))
     ));
+}
+
+const ANA: &str = "p:ana";
+
+#[test]
+fn a_call_with_a_head_is_answered_under_its_callers_key() {
+    let mut test = Harness::<Counter>::new();
+    test.ask(ANA, "c1", "a", &Call::Add(2));
+    assert_eq!(
+        test.answer_to(ANA, "c1"),
+        Some((calls::Answer::Answered, Some(2)))
+    );
+    // Another caller's call with the same id is its own.
+    test.ask("p:bo", "c1", "a", &Call::Add(3));
+    assert_eq!(
+        test.answer_to("p:bo", "c1"),
+        Some((calls::Answer::Answered, Some(5)))
+    );
+    assert_eq!(test.answer_to(ANA, "c1"), None);
+    test.ask(ANA, "c2", "a", &Call::Fail);
+    assert_eq!(
+        test.answer_to(ANA, "c2"),
+        Some((
+            calls::Answer::Refused {
+                code: 7,
+                detail: "asked to fail".into()
+            },
+            None
+        ))
+    );
+    assert_eq!(test.inspect(), r#"{"a":{"state":{"count":5}}}"#);
+}
+
+#[test]
+fn the_same_call_again_starts_nothing_and_the_same_id_otherwise_is_refused() {
+    let mut test = Harness::<Counter>::new();
+    let head = calls::Call {
+        call: calls::VERSION,
+        id: "once".into(),
+        what: "test:sdk/call@1".into(),
+        key: Some("a".into()),
+        by: test.now() + 60_000_000,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let body = serde_json::to_vec(&Call::Add(4)).unwrap();
+    test.ask_with(ANA, &head, &body);
+    assert_eq!(
+        test.answer_to(ANA, "once"),
+        Some((calls::Answer::Answered, Some(4)))
+    );
+    assert_eq!(
+        test.ask_with(ANA, &head, &body),
+        Stepped::Outputs(Vec::new())
+    );
+    assert_eq!(test.answer_to(ANA, "once"), None);
+    let other = serde_json::to_vec(&Call::Add(9)).unwrap();
+    test.ask_with(ANA, &head, &other);
+    let Some((calls::Answer::Refused { code, .. }, None)) = test.answer_to(ANA, "once") else {
+        panic!("the same id with other contents was taken up")
+    };
+    assert_eq!(code, calls::refused::ID_REUSED);
+    assert_eq!(test.inspect(), r#"{"a":{"state":{"count":4}}}"#);
+}
+
+#[test]
+fn a_call_after_its_by_is_expired_and_one_too_far_off_refused() {
+    let mut test = Harness::<Counter>::new();
+    let mut head = calls::Call {
+        call: calls::VERSION,
+        id: "late".into(),
+        what: "test:sdk/call@1".into(),
+        key: Some("a".into()),
+        by: test.now() - 1,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let body = serde_json::to_vec(&Call::Add(1)).unwrap();
+    test.ask_with(ANA, &head, &body);
+    assert_eq!(
+        test.answer_to(ANA, "late"),
+        Some((calls::Answer::Expired, None))
+    );
+    head.id = "far".into();
+    head.by = test.now() + u64::from(Counter::KEEP_S) * 1_000_000 + 10_000_000;
+    test.ask_with(ANA, &head, &body);
+    let Some((calls::Answer::Refused { code, .. }, None)) = test.answer_to(ANA, "far") else {
+        panic!("a call further off than the answers are kept was taken up")
+    };
+    assert_eq!(code, calls::refused::BY_TOO_FAR);
+    assert_eq!(test.inspect(), "{}");
+}
+
+#[test]
+fn a_call_whose_own_request_was_lost_is_answered_unknown() {
+    let mut test = Harness::<Counter>::new();
+    test.ask(ANA, "u", "a", &Call::Unsure(5));
+    assert_eq!(test.answer_to(ANA, "u"), None);
+    test.answer(Outcome::Unknown);
+    assert_eq!(
+        test.answer_to(ANA, "u"),
+        Some((
+            calls::Answer::Unknown {
+                detail: "the clock's answer was lost".into()
+            },
+            None
+        ))
+    );
+    // Nothing of it was kept.
+    assert_eq!(test.inspect(), r#"{"a":{"state":{"count":0}}}"#);
+}
+
+#[test]
+fn a_call_with_no_publisher_or_thing_or_call_is_refused() {
+    let mut test = Harness::<Counter>::new();
+    let head = calls::Call {
+        call: calls::VERSION,
+        id: "x".into(),
+        what: "test:sdk/call@1".into(),
+        key: None,
+        by: test.now() + 1_000_000,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let record = head.encode(b"{}");
+    let Stepped::Rejected(refused) = test.send(Input::Record {
+        key: None,
+        payload: &record,
+        publisher: None,
+        appended: test.now(),
+    }) else {
+        panic!("a call with no caller was taken up")
+    };
+    assert_eq!(refused.code, code::NO_CALLER);
+    test.ask_with(ANA, &head, b"{}");
+    assert!(matches!(
+        test.answer_to(ANA, "x"),
+        Some((
+            calls::Answer::Refused {
+                code: code::NO_KEY,
+                ..
+            },
+            None
+        ))
+    ));
+    let mut head = head;
+    head.id = "y".into();
+    head.key = Some("a".into());
+    test.ask_with(ANA, &head, b"not json");
+    assert!(matches!(
+        test.answer_to(ANA, "y"),
+        Some((
+            calls::Answer::Refused {
+                code: code::NOT_A_CALL,
+                ..
+            },
+            None
+        ))
+    ));
+    head.id = "z".into();
+    // A key that isn't printable never reads as a call's head, and no thing
+    // gets a key the SDK keeps for itself.
+    head.key = Some("\0id/x".into());
+    let stepped = test.ask_with(ANA, &head, &serde_json::to_vec(&Call::Add(1)).unwrap());
+    assert!(matches!(stepped, Stepped::Rejected(_)), "{stepped:?}");
+    assert_eq!(test.answer_to(ANA, "z"), None);
+}
+
+#[test]
+fn ids_are_forgotten_once_their_by_has_passed() {
+    let mut workload = Workload::<Counter>::default();
+    let head = calls::Call {
+        call: calls::VERSION,
+        id: "gone".into(),
+        what: "test:sdk/call@1".into(),
+        key: Some("a".into()),
+        by: 2_000_000,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let body = serde_json::to_vec(&Call::Add(1)).unwrap();
+    let record = head.encode(&body);
+    let input = |appended| Input::Record {
+        key: None,
+        payload: &record,
+        publisher: Some(ANA),
+        appended,
+    };
+    workload.step(input(1_000_000));
+    assert_eq!(workload.ids_kept(), 1);
+    // A sweep visits every group once in GROUPS records.
+    for n in 0..u64::from(GROUPS) {
+        workload.step(Input::Record {
+            key: Some(b"b"),
+            payload: br#"{"Add":1}"#,
+            publisher: None,
+            appended: 3_000_000 + n,
+        });
+    }
+    assert_eq!(workload.ids_kept(), 0);
+    assert_eq!(workload.len(), 2);
 }

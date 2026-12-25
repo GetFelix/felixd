@@ -852,6 +852,7 @@ dependencies = [
 name = "felixd-sdk"
 version = "0.2.0-preview.3"
 dependencies = [
+ "felixd-core",
  "postcard",
  "serde",
  "serde_json",

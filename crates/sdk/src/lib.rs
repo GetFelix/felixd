@@ -2,11 +2,19 @@
 //! state, that take calls one at a time and may wait for effects (#458,
 //! docs/proposals/458-sdk.md).
 //!
-//! A call is an input record whose key names the thing and whose payload is
-//! the call as JSON. A record published with no key, as a client publishes,
-//! names the thing in its payload: `{"to": "<key>", "call": <call>}`. The
-//! answer is an output under `out` with the thing's key: `{"ok": <answer>}`,
-//! or `{"refused": {"code": .., "detail": ..}}` when the call refused.
+//! A call is a record with a call's head (#457, [`felixd_core::calls`]): its
+//! `key` names the thing and its body is the call as JSON. The answer is an
+//! output under `answer`, keyed by the caller the broker recorded and the
+//! call's id, which the workload's holder keeps for its caller to read. The
+//! SDK keeps each id it took up until the call's `by`, so the same call sent
+//! again starts nothing and the same id with other contents is refused as
+//! `id_reused`; a call that comes after its `by` is answered `expired`.
+//!
+//! A record without a head is a call too, as before #457: its key names the
+//! thing and its payload is the call as JSON, or, with no key, it names the
+//! thing itself, `{"to": "<key>", "call": <call>}`. Its answer is an output
+//! under `out` with the thing's key: `{"ok": <answer>}`, or `{"refused":
+//! {"code": .., "detail": ..}}` when the call refused.
 //!
 //! ```
 //! use felixd_sdk::{Ctx, Refused, Service};
@@ -73,8 +81,10 @@ use std::marker::PhantomData;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use felixd_core::calls;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 
 mod ctx;
 pub mod keyed;
@@ -94,6 +104,12 @@ pub mod code {
     pub const BUSY: u32 = 1002;
     /// The call waited for more answers than one call may.
     pub const TOO_MANY_ANSWERS: u32 = 1003;
+    /// A call with a head and no publisher has no caller to answer.
+    pub const NO_CALLER: u32 = 1004;
+    /// What a call asked may or may not have happened: a request of its own
+    /// came back `unknown`. A call that refuses with this code is answered
+    /// `unknown` (#457), not `refused`. See [`crate::Refused::unknown`].
+    pub const UNKNOWN: u32 = 1005;
 }
 
 /// The most calls a thing keeps waiting for their turn.
@@ -104,7 +120,53 @@ pub const MAX_QUEUED: usize = 64;
 pub const MAX_ANSWERS: usize = 1_000;
 
 const STATE_VERSION: u8 = 1;
-const META_VERSION: u8 = 2;
+const META_VERSION: u8 = 3;
+
+/// Where the SDK keeps a call id it took up, beside the things: a key no
+/// thing can have, since a thing's key never starts with NUL.
+const ID_PREFIX: &str = "\0id/";
+
+fn id_key(answer_key: &str) -> String {
+    format!("{ID_PREFIX}{answer_key}")
+}
+
+/// Whether `key` is one the SDK keeps for itself, which no thing may have.
+fn reserved(key: &str) -> bool {
+    key.starts_with('\0')
+}
+
+/// The output that carries `payload` as the answer to a call that goes to
+/// `reply`, for the thing `name`.
+fn answer_out(reply: &Reply, name: &str, payload: Vec<u8>) -> Out {
+    match reply {
+        Reply::Out => Out::Answer {
+            name: "out".to_owned(),
+            key: name.as_bytes().to_vec(),
+            payload,
+        },
+        Reply::Answer { caller, id } => Out::Answer {
+            name: calls::ANSWER.to_owned(),
+            key: calls::answer_key(caller, id).into_bytes(),
+            payload,
+        },
+    }
+}
+
+/// A call's refusal as an answer with a head: `unknown` for
+/// [`code::UNKNOWN`], `refused` for the rest.
+fn refusal(refused: Refused) -> Vec<u8> {
+    let answer = if refused.code == code::UNKNOWN {
+        calls::Answer::Unknown {
+            detail: refused.detail,
+        }
+    } else {
+        calls::Answer::Refused {
+            code: refused.code,
+            detail: refused.detail,
+        }
+    };
+    answer.encode(b"")
+}
 
 /// Why a call changed nothing: a code a program compares and detail for
 /// people.
@@ -121,11 +183,22 @@ impl Refused {
             detail: detail.into(),
         }
     }
+
+    /// The call was taken up and may or may not have happened: a request of
+    /// its own came back `unknown`, and there is nobody left to ask. It is
+    /// answered `unknown`, and the thing's state stays as it was.
+    pub fn unknown(detail: impl Into<String>) -> Refused {
+        Refused::new(code::UNKNOWN, detail)
+    }
 }
 
 /// One thing's state and the calls it takes. There is one per key, made
 /// with [`Default`] on its first call.
 pub trait Service: Default + Serialize + DeserializeOwned {
+    /// How long the spec keeps answers (`--answers-keep-s`), which is also
+    /// how far off a call's `by` may be: the SDK keeps a call's id that long.
+    const KEEP_S: u32 = 600;
+
     /// What a call asks, read from the input record's payload as JSON.
     type Call: DeserializeOwned;
     /// What a call answers, written to the output record as JSON.
@@ -148,6 +221,10 @@ pub enum Input<'a> {
     Record {
         key: Option<&'a [u8]>,
         payload: &'a [u8],
+        /// The principal the broker recorded as its publisher.
+        publisher: Option<&'a str>,
+        /// The broker's append time, in microseconds since the Unix epoch.
+        appended: u64,
     },
     /// The answer to the request written as output `index` of its step.
     Response { index: u32, outcome: Outcome },
@@ -156,8 +233,13 @@ pub enum Input<'a> {
 /// One of a step's outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
-    /// A call's answer, as JSON, for an output under the thing's key.
-    Answer { key: Vec<u8>, payload: Vec<u8> },
+    /// A call's answer: an output under `name` (`answer`, or `out` for a
+    /// call without a head) with `key`.
+    Answer {
+        name: String,
+        key: Vec<u8>,
+        payload: Vec<u8>,
+    },
     /// A request for an effect.
     Request(Asked),
 }
@@ -180,10 +262,27 @@ struct Entry {
     /// ended yet, which is `Default`.
     state: Vec<u8>,
     call: Option<Progress>,
-    /// The calls waiting their turn, as JSON.
-    queue: VecDeque<Vec<u8>>,
+    /// The calls waiting their turn.
+    queue: VecDeque<Queued>,
     /// How many calls this thing has begun, which names the one in progress.
     begun: u64,
+}
+
+/// A call waiting its turn.
+#[derive(Serialize, Deserialize)]
+struct Queued {
+    /// The call, as JSON.
+    payload: Vec<u8>,
+    reply: Reply,
+}
+
+/// Where a call's answer goes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Reply {
+    /// Under `out`, keyed by the thing: a call without a head.
+    Out,
+    /// Under `answer`, keyed by the caller and the call's id (#457).
+    Answer { caller: String, id: String },
 }
 
 /// A call in progress.
@@ -191,6 +290,7 @@ struct Entry {
 struct Progress {
     /// The call, as JSON.
     payload: Vec<u8>,
+    reply: Reply,
     /// The answers so far, by the number of the request they answer.
     answers: BTreeMap<u32, Outcome>,
     /// How many requests have gone out, and a digest of them.
@@ -215,6 +315,8 @@ struct Waiter {
 pub struct Workload<S: Service> {
     things: Keyed,
     waiting: VecDeque<Waiter>,
+    /// The group whose expired call ids the next record clears.
+    sweep: u16,
     service: PhantomData<fn() -> S>,
 }
 
@@ -223,6 +325,7 @@ impl<S: Service> Default for Workload<S> {
         Workload {
             things: Keyed::default(),
             waiting: VecDeque::new(),
+            sweep: 0,
             service: PhantomData,
         }
     }
@@ -236,10 +339,21 @@ impl<S: Service> Workload<S> {
     pub fn step(&mut self, input: Input<'_>) -> Stepped {
         let mut outs = Vec::new();
         let result = match input {
-            Input::Record { key, payload } => match read_call::<S>(key, payload) {
-                Ok((name, call)) => self.take(&name, call, &mut outs),
-                Err(refused) => return Stepped::Rejected(refused),
-            },
+            Input::Record {
+                key,
+                payload,
+                publisher,
+                appended,
+            } => {
+                self.sweep_ids(appended);
+                if let Ok((head, body)) = calls::Call::decode(payload) {
+                    return self.called(&head, body, payload, publisher, appended);
+                }
+                match read_call::<S>(key, payload) {
+                    Ok((name, call)) => self.take(&name, call, Reply::Out, &mut outs),
+                    Err(refused) => return Stepped::Rejected(refused),
+                }
+            }
             Input::Response { index, outcome } => self.answered(index, outcome, &mut outs),
         };
         match result {
@@ -249,11 +363,104 @@ impl<S: Service> Workload<S> {
         }
     }
 
+    /// A call with a head (#457), from `publisher`, appended at `appended`.
+    fn called(
+        &mut self,
+        head: &calls::Call,
+        body: &[u8],
+        record: &[u8],
+        publisher: Option<&str>,
+        appended: u64,
+    ) -> Stepped {
+        let Some(publisher) = publisher.filter(|p| !p.is_empty()) else {
+            return Stepped::Rejected(Refused::new(
+                code::NO_CALLER,
+                "a call with no publisher has no caller to answer",
+            ));
+        };
+        let caller = calls::publisher_caller(publisher);
+        let reply = Reply::Answer {
+            caller: caller.clone(),
+            id: head.id.clone(),
+        };
+        let answer = |answer: calls::Answer| {
+            Stepped::Outputs(vec![answer_out(&reply, "", answer.encode(b""))])
+        };
+        if let Err(late) = head.take_up(appended, S::KEEP_S) {
+            return answer(late);
+        }
+        // The id is kept until `by`: the same call again starts nothing, and
+        // the same id with other contents is another call.
+        let digest: [u8; 32] = sha2::Sha256::digest(record).into();
+        let id_key = id_key(&calls::answer_key(&caller, &head.id));
+        if let Some((seen, by)) = self
+            .things
+            .get(&id_key)
+            .and_then(|bytes| postcard::from_bytes::<([u8; 32], u64)>(bytes).ok())
+            && by >= appended
+        {
+            if seen == digest {
+                return Stepped::Outputs(Vec::new());
+            }
+            return answer(calls::Answer::Refused {
+                code: calls::refused::ID_REUSED,
+                detail: format!("call {} came before with other contents", head.id),
+            });
+        }
+        self.things.put(
+            &id_key,
+            postcard::to_stdvec(&(digest, head.by)).expect("an id encodes"),
+        );
+        let Some(name) = head.key.as_deref().filter(|name| !reserved(name)) else {
+            return answer(calls::Answer::Refused {
+                code: code::NO_KEY,
+                detail: "a call's key names its thing".to_owned(),
+            });
+        };
+        if let Err(e) = serde_json::from_slice::<S::Call>(body) {
+            return answer(calls::Answer::Refused {
+                code: code::NOT_A_CALL,
+                detail: format!("the body is not a call: {e}"),
+            });
+        }
+        let mut outs = Vec::new();
+        match self.take(name, body.to_vec(), reply.clone(), &mut outs) {
+            Ok(Ok(())) => Stepped::Outputs(outs),
+            Ok(Err(refused)) => {
+                outs.push(answer_out(&reply, name, refusal(refused)));
+                Stepped::Outputs(outs)
+            }
+            Err(Poisoned(reason)) => Stepped::Poison(reason),
+        }
+    }
+
+    /// Forgets the call ids of one group whose `by` is before `appended`,
+    /// a group per record in turn, so each is looked at once every
+    /// [`GROUPS`] records.
+    fn sweep_ids(&mut self, appended: u64) {
+        let group = self.sweep;
+        self.sweep = (self.sweep + 1) % GROUPS;
+        for key in self.things.keys_in(group) {
+            if !key.starts_with(ID_PREFIX) {
+                continue;
+            }
+            let expired = self
+                .things
+                .get(&key)
+                .and_then(|bytes| postcard::from_bytes::<([u8; 32], u64)>(bytes).ok())
+                .is_none_or(|(_, by)| by < appended);
+            if expired {
+                self.things.remove(&key);
+            }
+        }
+    }
+
     /// A call for `name`: begun now, or kept for its turn.
     fn take(
         &mut self,
         name: &str,
         call: Vec<u8>,
+        reply: Reply,
         outs: &mut Vec<Out>,
     ) -> Result<Result<(), Refused>, Poisoned> {
         let mut entry = self.entry(name)?;
@@ -264,9 +471,12 @@ impl<S: Service> Workload<S> {
                     format!("{name} has {MAX_QUEUED} calls waiting their turn"),
                 )));
             }
-            entry.queue.push_back(call);
+            entry.queue.push_back(Queued {
+                payload: call,
+                reply,
+            });
         } else {
-            begin(&mut entry, call);
+            begin(&mut entry, call, reply);
             self.drive(name, &mut entry, outs)?;
         }
         self.keep(name, &entry);
@@ -390,7 +600,9 @@ impl<S: Service> Workload<S> {
     /// then the things' ([`keyed`]).
     pub fn snapshot(&mut self) -> Vec<Vec<u8>> {
         let mut meta = vec![META_VERSION];
-        meta.extend(postcard::to_stdvec(&self.waiting).expect("the requests waiting encode"));
+        meta.extend(
+            postcard::to_stdvec(&(&self.waiting, self.sweep)).expect("the requests waiting encode"),
+        );
         let mut chunks = vec![meta];
         chunks.extend(self.things.snapshot());
         chunks
@@ -403,10 +615,13 @@ impl<S: Service> Workload<S> {
         chunks: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Workload<S>, RestoreError> {
         let mut chunks = chunks.into_iter();
-        let waiting = match chunks.next() {
-            None => VecDeque::new(),
+        let (waiting, sweep) = match chunks.next() {
+            None => (VecDeque::new(), 0),
             Some([META_VERSION, rest @ ..]) => {
-                postcard::from_bytes(rest).map_err(|_| RestoreError::Head(0))?
+                postcard::from_bytes::<(VecDeque<Waiter>, u16)>(rest)
+                    .ok()
+                    .filter(|(_, sweep)| *sweep < GROUPS)
+                    .ok_or(RestoreError::Head(0))?
             }
             Some(_) => return Err(RestoreError::Head(0)),
         };
@@ -414,9 +629,10 @@ impl<S: Service> Workload<S> {
         let workload = Workload {
             things,
             waiting,
+            sweep,
             service: PhantomData,
         };
-        for (key, _) in workload.things.iter() {
+        for (key, _) in workload.things.iter().filter(|(key, _)| !reserved(key)) {
             let readable = workload
                 .entry(key)
                 .ok()
@@ -433,7 +649,7 @@ impl<S: Service> Workload<S> {
     /// their turn.
     pub fn inspect(&self) -> String {
         let mut all: Vec<(String, serde_json::Value)> = Vec::new();
-        for (key, _) in self.things.iter() {
+        for (key, _) in self.things.iter().filter(|(key, _)| !reserved(key)) {
             let Ok(entry) = self.entry(key) else {
                 all.push((key.to_owned(), serde_json::Value::Null));
                 continue;
@@ -461,18 +677,24 @@ impl<S: Service> Workload<S> {
 
     /// How many things there are.
     pub fn len(&self) -> usize {
-        self.things.len()
+        self.things.iter().filter(|(key, _)| !reserved(key)).count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.things.is_empty()
+        self.len() == 0
+    }
+
+    /// How many call ids are kept until their `by`.
+    pub fn ids_kept(&self) -> usize {
+        self.things.iter().filter(|(key, _)| reserved(key)).count()
     }
 }
 
-fn begin(entry: &mut Entry, call: Vec<u8>) {
+fn begin(entry: &mut Entry, call: Vec<u8>, reply: Reply) {
     entry.begun += 1;
     entry.call = Some(Progress {
         payload: call,
+        reply,
         answers: BTreeMap::new(),
         sent: 0,
         digest: ctx::digest(&[]),
@@ -482,8 +704,8 @@ fn begin(entry: &mut Entry, call: Vec<u8>) {
 /// Begins the next call waiting its turn, if there is one.
 fn start_next(entry: &mut Entry) -> bool {
     match entry.queue.pop_front() {
-        Some(call) => {
-            begin(entry, call);
+        Some(Queued { payload, reply }) => {
+            begin(entry, payload, reply);
             true
         }
         None => false,
@@ -498,18 +720,28 @@ fn finish<S: Service>(
     result: Result<(S, S::Answer), Refused>,
     outs: &mut Vec<Out>,
 ) {
-    let payload = match result {
-        Ok((thing, answer)) => {
+    let reply = entry
+        .call
+        .take()
+        .map_or(Reply::Out, |progress| progress.reply);
+    let payload = match (&reply, result) {
+        (Reply::Out, Ok((thing, answer))) => {
             entry.state = encode(&thing);
             serde_json::to_vec(&serde_json::json!({ "ok": answer }))
+                .expect("an answer encodes as JSON")
         }
-        Err(refused) => serde_json::to_vec(&serde_json::json!({ "refused": refused })),
+        (Reply::Out, Err(refused)) => {
+            serde_json::to_vec(&serde_json::json!({ "refused": refused }))
+                .expect("a refusal encodes as JSON")
+        }
+        (Reply::Answer { .. }, Ok((thing, answer))) => {
+            entry.state = encode(&thing);
+            let body = serde_json::to_vec(&answer).expect("an answer encodes as JSON");
+            calls::Answer::Answered.encode(&body)
+        }
+        (Reply::Answer { .. }, Err(refused)) => refusal(refused),
     };
-    entry.call = None;
-    outs.push(Out::Answer {
-        key: name.as_bytes().to_vec(),
-        payload: payload.expect("an answer encodes as JSON"),
-    });
+    outs.push(answer_out(&reply, name, payload));
 }
 
 /// The thing a call is for and the call as JSON, checked to be one.
@@ -519,14 +751,20 @@ fn read_call<S: Service>(key: Option<&[u8]>, payload: &[u8]) -> Result<(String, 
     };
     let (name, call) = match key {
         Some(key) => {
-            let name = std::str::from_utf8(key).map_err(|_| {
-                Refused::new(code::NO_KEY, "a call's key is UTF-8 and names its thing")
-            })?;
+            let name = std::str::from_utf8(key)
+                .ok()
+                .filter(|name| !reserved(name))
+                .ok_or_else(|| {
+                    Refused::new(code::NO_KEY, "a call's key is UTF-8 and names its thing")
+                })?;
             (name.to_owned(), payload.to_vec())
         }
         None => {
             let To { to, call } =
                 serde_json::from_slice::<To<serde_json::Value>>(payload).map_err(not_a_call)?;
+            if reserved(&to) {
+                return Err(Refused::new(code::NO_KEY, "a call's `to` names its thing"));
+            }
             (to, serde_json::to_vec(&call).expect("JSON encodes"))
         }
     };

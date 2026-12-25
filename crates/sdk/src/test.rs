@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 
+use felixd_core::calls;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -28,10 +29,16 @@ pub struct Harness<S: Service> {
     /// The requests that went out and have no answer yet, with their place
     /// among their step's outputs, oldest first.
     asked: VecDeque<(u32, Asked)>,
-    /// The answers that went out and no test has taken yet.
-    answers: Vec<(String, Vec<u8>)>,
+    /// The answers that went out and no test has taken yet: their output
+    /// name, key and payload.
+    answers: Vec<(String, String, Vec<u8>)>,
     answering: Option<Answering>,
+    /// The broker's time for the next record, in microseconds.
+    now: u64,
 }
+
+/// When a harness's time starts, in microseconds since the Unix epoch.
+pub const START: u64 = 1_798_000_000_000_000;
 
 impl<S: Service> Default for Harness<S> {
     fn default() -> Harness<S> {
@@ -42,6 +49,7 @@ impl<S: Service> Default for Harness<S> {
             asked: VecDeque::new(),
             answers: Vec::new(),
             answering: None,
+            now: START,
         }
     }
 }
@@ -91,9 +99,12 @@ where
     /// refusal if the record was rejected.
     pub fn start(&mut self, key: &str, call: &S::Call) -> Option<Refused> {
         let payload = serde_json::to_vec(call).expect("a call encodes as JSON");
+        let appended = self.now;
         match self.send(Input::Record {
             key: Some(key.as_bytes()),
             payload: &payload,
+            publisher: None,
+            appended,
         }) {
             Stepped::Rejected(refused) => Some(refused),
             _ => None,
@@ -117,8 +128,11 @@ where
     /// The answer the thing with `key` gave since it was last taken, if it
     /// has given one.
     pub fn take_answer(&mut self, key: &str) -> Option<Result<S::Answer, Refused>> {
-        let at = self.answers.iter().position(|(k, _)| k == key)?;
-        let (_, payload) = self.answers.remove(at);
+        let at = self
+            .answers
+            .iter()
+            .position(|(name, k, _)| name == "out" && k == key)?;
+        let (_, _, payload) = self.answers.remove(at);
         let value: serde_json::Value =
             serde_json::from_slice(&payload).expect("an answer reads as JSON");
         Some(match (value.get("ok"), value.get("refused")) {
@@ -130,10 +144,71 @@ where
         })
     }
 
+    /// Sends a call with a head (#457) from `publisher`, with `id`, to the
+    /// thing `key`, to be taken up within the service's `KEEP_S`, and
+    /// returns how its record was stepped.
+    pub fn ask(&mut self, publisher: &str, id: &str, key: &str, call: &S::Call) -> Stepped {
+        let head = calls::Call {
+            call: calls::VERSION,
+            id: id.to_owned(),
+            what: "test:sdk/call@1".to_owned(),
+            key: Some(key.to_owned()),
+            by: self.now + u64::from(S::KEEP_S) * 1_000_000 / 2,
+            on_behalf: None,
+            as_groups: None,
+            web: None,
+        };
+        let body = serde_json::to_vec(call).expect("a call encodes as JSON");
+        self.ask_with(publisher, &head, &body)
+    }
+
+    /// Sends the call `head` with `body`, as `publisher` published it.
+    pub fn ask_with(&mut self, publisher: &str, head: &calls::Call, body: &[u8]) -> Stepped {
+        let record = head.encode(body);
+        let appended = self.now;
+        self.send(Input::Record {
+            key: None,
+            payload: &record,
+            publisher: Some(publisher),
+            appended,
+        })
+    }
+
+    /// The answer to `publisher`'s call `id` since it was last taken, if it
+    /// has one: its outcome, and what it answered when it was answered.
+    pub fn answer_to(
+        &mut self,
+        publisher: &str,
+        id: &str,
+    ) -> Option<(calls::Answer, Option<S::Answer>)> {
+        let key = calls::answer_key(&calls::publisher_caller(publisher), id);
+        let at = self
+            .answers
+            .iter()
+            .position(|(name, k, _)| name == calls::ANSWER && *k == key)?;
+        let (_, _, payload) = self.answers.remove(at);
+        let (answer, body) = calls::Answer::decode(&payload).expect("an answer reads");
+        let value = (answer == calls::Answer::Answered)
+            .then(|| serde_json::from_slice(body).expect("an answer's body reads"));
+        Some((answer, value))
+    }
+
+    /// Moves the broker's time on by `micros` before the next record.
+    pub fn advance(&mut self, micros: u64) {
+        self.now += micros;
+    }
+
+    /// The broker's time the next record gets.
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
     /// Steps `input` on the live instance and on the one restored after the
     /// last step, and compares.
     pub fn send(&mut self, input: Input<'_>) -> Stepped {
         self.steps += 1;
+        // Each record a millisecond after the last.
+        self.now += 1_000;
         let live = self.live.step(input.clone());
         let twin = self.twin.step(input);
         assert_eq!(
@@ -164,9 +239,11 @@ where
             for (index, out) in outs.iter().enumerate() {
                 match out {
                     Out::Request(asked) => self.asked.push_back((index as u32, asked.clone())),
-                    Out::Answer { key, payload } => self
-                        .answers
-                        .push((String::from_utf8_lossy(key).into_owned(), payload.clone())),
+                    Out::Answer { name, key, payload } => self.answers.push((
+                        name.clone(),
+                        String::from_utf8_lossy(key).into_owned(),
+                        payload.clone(),
+                    )),
                 }
             }
         }

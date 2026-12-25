@@ -97,3 +97,44 @@ async fn accounts_keep_their_balances_through_a_takeover() {
     assert!(ok, "{report}");
     assert!(report.contains("outputs match"), "{report}");
 }
+
+/// `felixd call` on an SDK workload (#457, #458): each call is answered
+/// under the caller's key once its effect is in, and the same call asked for
+/// again reads that answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn felixd_call_reaches_an_sdk_workload_and_reads_its_answer() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "accounts",
+        &[
+            "--effect",
+            "felixd:time/now@0.1.0",
+            "--answers-keep-s",
+            "600",
+        ],
+    )
+    .await;
+    let _a = t.start_agent();
+    let call = |args: &[&str]| {
+        let out = t
+            .felixd(&["call", ID, "accounts:account/call@1", "--key", "alice"])
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, out, err) = call(&["--body", r#"{"Deposit":5}"#, "--id", "d1"]);
+    assert_eq!((code, out.as_str()), (0, "5"), "{err}");
+    let (code, out, err) = call(&["--body", r#"{"Withdraw":9}"#]);
+    assert_eq!(code, 2, "{out} {err}");
+    let (code, out, _) = call(&["--body", r#"{"Deposit":5}"#, "--id", "d1"]);
+    assert_eq!((code, out.as_str()), (0, "5"), "asked again, read again");
+    let (code, out, err) = call(&["--body", r#"{"Withdraw":2}"#]);
+    assert_eq!((code, out.as_str()), (0, "3"), "{err}");
+}

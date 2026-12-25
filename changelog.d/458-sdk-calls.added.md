@@ -1,0 +1,1 @@
+`felixd-sdk` takes calls with a head (#457): each is answered under its caller's key with `answered`, `refused` or `unknown` (`Refused::unknown`), the ids it took up are kept until their `by` so the same call again starts nothing and the same id with other contents is refused as `id_reused`, and a late call is answered `expired` (#458).
