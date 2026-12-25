@@ -375,7 +375,10 @@ input offset (8), index (4), epoch (8), payload. Both still read.
 
 ## Snapshot records
 
-On `wl.<id>.snap`. A version 3 snapshot is chunk records followed by one manifest record, each
+On `wl.<id>.snap`, and on `wl.<id>.arch`, the archive (#76), which holds the same records: each
+archived snapshot is version 3, with a chunk record for every chunk its manifest names, then the
+manifest and, for a spec with `render`, its rendering, then a stamp. It never names a chunk an earlier archived
+snapshot holds, so the archive is trimmed at its head with nothing else to check. A version 3 snapshot is chunk records followed by one manifest record, each
 `version (1) | kind (1) | epoch (8) | body`.
 
 | Kind | Body |
@@ -383,6 +386,7 @@ On `wl.<id>.snap`. A version 3 snapshot is chunk records followed by one manifes
 | 0, chunk | sha256 of the bytes (32), the bytes |
 | 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it, then the effect requests outstanding (8) when there are any or an ABI follows, then for a pinned workload the determinism ABI's length (1) and bytes |
 | 3, rendering | input offset (8), then what the workload's `inspect` returned for that state, as UTF-8 |
+| 4, stamp | input offset (8), then when that input was appended (8), in microseconds since the Unix epoch |
 
 The input offset is the last input the state includes, and the output tail is the output stream's
 next offset when the snapshot was taken. The count of effect requests outstanding (#71), asked for,
@@ -406,6 +410,13 @@ it renders, in the same write, with the same epoch and input offset: `felixd at`
 after a manifest as its rendering only when all three match. A snapshot that could not be rendered,
 or whose rendering was longer than 4 MiB, has none. A rendering is not a snapshot and is passed over
 like a chunk. It needs record level 3: a build below it refuses the kind.
+
+A stamp (#76) is written only on the archive, after the manifest of an archived snapshot and its
+rendering, in the same write, with the same epoch and input offset. It records when the last input
+the state includes was appended, so `felixd at --to` a time can be answered from the archive after
+Felix has deleted the inputs that showed it. A snapshot whose holder had no time for its last input
+has none. A stamp is not a snapshot and is passed over like a chunk. It needs record level 11, as
+the archive does.
 
 A version 2 record is a whole snapshot and reads as one chunk:
 
@@ -804,6 +815,7 @@ without one is level 0.
 | 8 | A spec's `view` |
 | 9 | Starts at a service (kind 3) on `wl.<id>.resp` |
 | 10 | Addressed requests (kinds 13 and 14) on output streams, from a module on workload contract 0.4 |
+| 11 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` with its stamp records (kind 4) |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
 nodes, so a node never meets such a spec until it is upgraded. A spec needs level 8 when it has a

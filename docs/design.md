@@ -358,6 +358,7 @@ stops no claim. `--replication-factor 1` is for a single development broker.
 | `modules` | cache | sha256 of the module; `<sha256>/<n>` for the chunks of a module over 8 MiB | the module bytes, or for a larger module a manifest and then its chunks ([Modules](#modules)) | submitters (`felixd run`) |
 | `wl.<id>.out` | stream, 1 shard, `Quorum` | | output records | the lease holder, with `publish_if` |
 | `wl.<id>.snap` | stream, 1 shard, `Quorum` | | snapshots | the lease holder |
+| `wl.<id>.arch` | stream, 1 shard, `Quorum`, only with `archive_every` | | every Nth snapshot, whole ([History without recomputation](#history-without-recomputation)) | the lease holder |
 | `wl.<id>.placed` | stream, 1 shard, `Quorum` ([Placement rules](#one-placement-authority-per-workload)) | | placement records, at least one per claim ([records.md](records.md#placement-records)) | the lease holder |
 
 A workload's input is any stream: one written by an outside producer, or
@@ -3882,34 +3883,38 @@ two tiers and runtimes kept per ABI.
 
 Proposed (#76, the two tiers), one pull request each:
 
-1. **An archive stream.** `wl.<id>.arch` beside `wl.<id>.snap`. `felixd run --archive-every N`
+1. **An archive stream.** Built. `wl.<id>.arch` beside `wl.<id>.snap`. `felixd run --archive-every N`
    has the holder copy every Nth snapshot it writes to it whole: every chunk, not only the ones
    that changed, then the manifest and the rendering if the spec has `render`. A whole snapshot
    stands alone, so the archive is trimmed at its head like any stream and never needs a chunk an
-   earlier archived snapshot held. `--keep-archive N` keeps the newest N archived snapshots.
+   earlier archived snapshot held. `--keep-archive N` keeps the archived snapshots of the newest N
+   inputs covered.
    - *The time goes with it.* The copy also records the append time of the input the snapshot
-     covers. `at --to` a time works from the inputs' append times today and refuses a time whose
-     inputs Felix has deleted, which is every time an archive is for.
-   - *A copy never holds up a step.* It is made beside the steps, once the snapshot is on `.snap`,
-     by reading the chunks back from there one at a time, so it takes one chunk of memory whatever
-     the size of the state. While it runs, a trim's `.snap` floor stays at or below that snapshot.
-     A snapshot that is due while one is being copied is not archived, and the next one is.
+     covers, as a record of its own after the manifest and rendering. `at --to` a time works from
+     the inputs' append times today and refuses a time whose inputs Felix has deleted, which is
+     every time an archive is for.
+   - *The copy is made inline.* It is written after the snapshot is on `.snap`, from the state
+     already in memory, as a rendering is, so the holder holds the whole state for as long as it
+     takes to write, and steps wait for it. `keep_snapshots` alone never does that, so archive
+     only as often as a whole state's write can be afforded.
    - *A copy that fails is left out* with a warning, as a rendering is: resume never reads the
-     archive. The holder writes under its lease token with `publish_if` at the tail. A copy a
-     superseded holder still lands is a true one, so readers and `keep_archive` count the inputs
-     covered, not the manifests.
-   - *The count survives a change of holder.* Each manifest on `.snap` says how many snapshots ago
-     the last one was archived, and the next holder counts on from it. Counting from zero would
-     leave a workload that moves more often than every N snapshots with no archive. A copy that
-     fails doesn't reset it, so the next snapshot is tried.
-   - *Its own retention.* The holder trims `.arch` below the lowest offset a kept archived snapshot
-     reads, with or without `keep_snapshots`. No record on `.out` names that floor, since resume
-     reads nothing there, and `keep_snapshots` goes on trimming what it does now.
+     archive, and the count starts again, so the next copy is a full round later. The holder
+     writes under its lease token with `publish_if` at the tail. A copy a superseded holder still
+     lands is a true one, so readers and `keep_archive` count the inputs covered, not the
+     manifests.
+   - *The first snapshot after a claim.* A new holder does not know how far the last one counted.
+     Its first snapshot is archived when the archive is empty, or its newest snapshot is N
+     snapshot intervals of inputs behind, or, with `snapshot_every_ms`, N intervals of time old
+     by the inputs' append times. So a holder that takes over neither archives on every claim nor
+     leaves a workload that moves often without an archive.
+   - *Its own retention.* The holder trims `.arch` below the lowest offset any kept archived
+     snapshot reads, with or without `keep_snapshots`. No record on `.out` names that floor, since
+     resume reads nothing there, and `keep_snapshots` goes on trimming what it does now.
    - *Rights and upgrades.* `.arch` is one more stream the holder writes, so the node role needs its
      lease template: run `felixd init` again before setting the field. Without it each copy is
-     refused, with the warning. Both fields need a new record level, as an older node would ignore
-     them, and so does the manifest's count.
-2. **`at` and `replay` read both.** `felixd at --to` takes the latest snapshot at or below the
+     refused, with the warning. Both fields need a new record level, 11, as an older node would
+     ignore them.
+2. **`at` and `replay` read both.** Built for `at`; `replay` is not yet. `felixd at --to` takes the latest snapshot at or below the
    input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
    has been trimmed past it. A time whose inputs are deleted is answered from the archived
    snapshots' own times: the latest one before it, and `at` says which input and time the state is

@@ -42,6 +42,7 @@ const CHUNK: u8 = 0;
 const MANIFEST: u8 = 1;
 const UPGRADE: u8 = 2;
 const RENDERING: u8 = 3;
+const STAMP: u8 = 4;
 
 /// The most chunks a snapshot may have.
 pub const MAX_CHUNKS: u32 = 65_536;
@@ -117,6 +118,15 @@ pub enum Record<'a> {
         input_offset: u64,
         text: &'a str,
     },
+    /// When the input the manifest before it covers was appended, in
+    /// microseconds since the Unix epoch. Written only on the archive (#76),
+    /// so a time can be read from it after the inputs are deleted. Not a
+    /// snapshot.
+    Stamp {
+        epoch: u64,
+        input_offset: u64,
+        micros: u64,
+    },
 }
 
 /// An upgrade at input `at` that `felixd run` checked against the snapshot
@@ -146,7 +156,9 @@ impl Record<'_> {
     pub fn epoch(&self) -> u64 {
         match self {
             Record::Whole(taken, _) => taken.epoch,
-            Record::Chunk { epoch, .. } | Record::Rendering { epoch, .. } => *epoch,
+            Record::Chunk { epoch, .. }
+            | Record::Rendering { epoch, .. }
+            | Record::Stamp { epoch, .. } => *epoch,
             Record::Manifest(manifest) => manifest.taken.epoch,
             Record::Upgrade(_) => 0,
         }
@@ -156,7 +168,10 @@ impl Record<'_> {
     pub fn taken(&self) -> Option<Taken> {
         match self {
             Record::Whole(taken, _) => Some(*taken),
-            Record::Chunk { .. } | Record::Upgrade(_) | Record::Rendering { .. } => None,
+            Record::Chunk { .. }
+            | Record::Upgrade(_)
+            | Record::Rendering { .. }
+            | Record::Stamp { .. } => None,
             Record::Manifest(manifest) => Some(manifest.taken),
         }
     }
@@ -234,6 +249,17 @@ pub fn encode_rendering(epoch: u64, input_offset: u64, text: &str) -> Vec<u8> {
     out
 }
 
+/// The record of when the input at `input_offset` was appended, written
+/// after an archived snapshot of it (#76).
+pub fn encode_stamp(epoch: u64, input_offset: u64, micros: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(26);
+    out.extend([VERSION, STAMP]);
+    out.extend(epoch.to_be_bytes());
+    out.extend(input_offset.to_be_bytes());
+    out.extend(micros.to_be_bytes());
+    out
+}
+
 /// Reads a snapshot stream record.
 pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
     let mut r = Reader::new(record);
@@ -249,7 +275,7 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
         }
         VERSION => {
             let kind = r.u8()?;
-            if ![CHUNK, MANIFEST, UPGRADE, RENDERING].contains(&kind) {
+            if ![CHUNK, MANIFEST, UPGRADE, RENDERING, STAMP].contains(&kind) {
                 return Err(DecodeError::UnknownKind(kind));
             }
             let epoch = r.u64()?;
@@ -260,6 +286,18 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                     epoch,
                     input_offset,
                     text,
+                });
+            }
+            if kind == STAMP {
+                let input_offset = r.u64()?;
+                let micros = r.u64()?;
+                if r.remaining() > 0 {
+                    return Err(DecodeError::TrailingBytes(r.remaining()));
+                }
+                return Ok(Record::Stamp {
+                    epoch,
+                    input_offset,
+                    micros,
                 });
             }
             if kind == UPGRADE {

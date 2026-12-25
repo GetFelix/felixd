@@ -560,6 +560,8 @@ fn check<'a>(
         || spec.snapshot_every_ms == Some(0)
         || spec.snapshot_every_fuel == Some(0)
         || spec.keep_snapshots == Some(0)
+        || spec.archive_every == Some(0)
+        || spec.keep_archive == Some(0)
     {
         return invalid("snapshot intervals and counts are at least 1");
     }

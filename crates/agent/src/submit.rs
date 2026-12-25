@@ -98,6 +98,10 @@ pub struct Named {
     pub snapshot_every_ms: Option<u64>,
     pub snapshot_every_fuel: Option<u64>,
     pub keep_snapshots: Option<u32>,
+    /// Archive every this many snapshots (#76).
+    pub archive_every: Option<u32>,
+    /// Keep this many archived snapshots.
+    pub keep_archive: Option<u32>,
     /// How many takeovers in a row without progress the spec allows.
     pub restart_intensity: Option<RestartIntensity>,
     pub fuel_per_call: Option<u64>,
@@ -134,6 +138,8 @@ pub struct Resolved {
     pub snapshot_every_ms: Option<u64>,
     pub snapshot_every_fuel: Option<u64>,
     pub keep_snapshots: Option<u32>,
+    pub archive_every: Option<u32>,
+    pub keep_archive: Option<u32>,
     pub restart_intensity: Option<RestartIntensity>,
     pub limits: Limits,
     pub group: Option<Group>,
@@ -162,6 +168,8 @@ impl Named {
                 .snapshot_every_fuel
                 .or(kept.and_then(|k| k.snapshot_every_fuel)),
             keep_snapshots: self.keep_snapshots.or(kept.and_then(|k| k.keep_snapshots)),
+            archive_every: self.archive_every.or(kept.and_then(|k| k.archive_every)),
+            keep_archive: self.keep_archive.or(kept.and_then(|k| k.keep_archive)),
             restart_intensity: self
                 .restart_intensity
                 .or(kept.and_then(|k| k.restart_intensity)),
@@ -262,6 +270,9 @@ async fn write_or_plan(
     if named.keep_snapshots == Some(0) {
         bail!("keep_snapshots must be at least 1");
     }
+    if named.archive_every == Some(0) || named.keep_archive == Some(0) {
+        bail!("archive_every and keep_archive must be at least 1");
+    }
     if named.snapshot_every_ms == Some(0) {
         bail!("snapshot_every_ms must be at least 1");
     }
@@ -349,6 +360,8 @@ async fn write_or_plan(
         snapshot_every_ms: resolved.snapshot_every_ms,
         snapshot_every_fuel: resolved.snapshot_every_fuel,
         keep_snapshots: resolved.keep_snapshots,
+        archive_every: resolved.archive_every,
+        keep_archive: resolved.keep_archive,
         restart_intensity: resolved.restart_intensity,
         upgrades,
         state: WorkloadState::Running,
@@ -462,6 +475,10 @@ async fn ensure_streams(
     admin::ensure_stream(settings, names::REVOCATIONS, kind).await?;
     admin::ensure_stream(settings, &names::output_stream(&submission.id), kind).await?;
     admin::ensure_stream(settings, &names::snapshot_stream(&submission.id), kind).await?;
+    // An archive kept from the spec before was made when that one was.
+    if submission.named.archive_every.is_some() {
+        admin::ensure_stream(settings, &names::archive_stream(&submission.id), kind).await?;
+    }
     admin::ensure_stream(settings, &names::placed_stream(&submission.id), kind).await?;
     if submission.inputs.len() > 1 {
         admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;

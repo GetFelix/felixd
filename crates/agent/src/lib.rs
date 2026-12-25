@@ -73,6 +73,7 @@ pub fn commands_run_wasm(workers: agent::Workers) {
     engine::commands_run_wasm(workers);
 }
 
+mod archive;
 mod as_of;
 mod engine;
 mod faults;

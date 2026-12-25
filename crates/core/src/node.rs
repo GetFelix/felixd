@@ -27,8 +27,10 @@ const DRAIN_FORMAT: u32 = 1;
 /// level 6 adds an upgrade's `from_start`; level 7 adds a spec's `owner`;
 /// level 8 adds a spec's `view`; level 9 adds a start on `.resp` that names
 /// its service (kind 3); level 10 adds requests on `.out` with a target or a
-/// key (kinds 13 and 14) (records.md, Record levels).
-pub const READS: u32 = 10;
+/// key (kinds 13 and 14); level 11 adds a spec's `archive_every` and
+/// `keep_archive`, and the archive stream with its stamp records
+/// (records.md, Record levels).
+pub const READS: u32 = 11;
 
 /// Which workloads a node claims (#395): every one it has room for; only
 /// the system workloads, [`names::SYSTEM`], as on a machine that runs the

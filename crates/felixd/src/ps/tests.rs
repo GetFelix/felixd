@@ -675,20 +675,21 @@ fn a_node_up_on_an_older_record_level_is_named() {
     // One level behind, only what the newest level added is named.
     let mut last = node("last", true, false, 0);
     last.info.as_mut().unwrap().reads = 2;
-    // At a level whose later ones add no spec field.
-    let mut eight = node("eight", true, false, 0);
-    eight.info.as_mut().unwrap().reads = 8;
+    // Levels 9 and 10 add no spec field, so a node at 10 misses only what
+    // 11 adds.
+    let mut ten = node("ten", true, false, 0);
+    ten.info.as_mut().unwrap().reads = 10;
     let report = Report {
         workloads: Vec::new(),
-        nodes: vec![old, gone, last, eight, node("new", true, false, 0)],
+        nodes: vec![old, gone, last, ten, node("new", true, false, 0)],
         scheduled: false,
         groups: Vec::new(),
     };
     let printed = render(&report);
     assert!(
         printed.contains(&format!(
-            "old: reads records up to level 0, below this build's {}: a spec with a \
-             view, an owner, an upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
+            "old: reads records up to level 0, below this build's {}: a spec with an \
+             archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
              refused until it is upgraded\n",
             felixd_core::node::READS
         )),
@@ -696,9 +697,9 @@ fn a_node_up_on_an_older_record_level_is_named() {
     );
     assert!(
         printed.contains(&format!(
-            "last: reads records up to level 2, below this build's {}: a spec with a \
-             view, an owner, an upgrade from the start, a provisional upgrade, an ABI switch or \
-             rendered snapshots is refused until it is upgraded\n",
+            "last: reads records up to level 2, below this build's {}: a spec with an \
+             archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI \
+             switch or rendered snapshots is refused until it is upgraded\n",
             felixd_core::node::READS
         )),
         "{printed}"
@@ -706,8 +707,8 @@ fn a_node_up_on_an_older_record_level_is_named() {
     assert!(!printed.contains("gone: reads"), "{printed}");
     assert!(
         printed.contains(&format!(
-            "eight: reads records up to level 8, below this build's {}: no spec is refused, \
-             but records of the newer levels are not written while it is up\n",
+            "ten: reads records up to level 10, below this build's {}: a spec with an \
+             archive tier is refused until it is upgraded\n",
             felixd_core::node::READS
         )),
         "{printed}"

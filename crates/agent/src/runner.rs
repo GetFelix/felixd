@@ -22,6 +22,7 @@ use felixd_runtime::{Failure, FailureKind, LoadError, WorkloadError};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 
+use crate::archive::{Archive, Interval};
 use crate::engine::{CallLost, Chunks, Compiled, Engine, Instance, Lost, TooMuchOutput};
 use crate::executor;
 use crate::faults;
@@ -849,7 +850,10 @@ async fn run(
     let skip_claims = names::is_output_stream(input);
     // Chunks the next snapshot need not write again.
     let previous = snapshot.as_ref().and_then(Snapshot::manifest).cloned();
-    let previous_stamp = match (spec.snapshot_every_ms, &merge) {
+    // The archive records when each archived snapshot's last input was
+    // appended, so it needs the stamp as snapshots by time do.
+    let stamped = spec.snapshot_every_ms.or(spec.archive_every.map(|_| 0));
+    let previous_stamp = match (stamped, &merge) {
         (None, _) => None,
         (Some(_), None) => last_input_stamp(felix, input, resume.next_input, skip_claims).await?,
         (Some(_), Some(_)) => {
@@ -870,6 +874,7 @@ async fn run(
         spec,
         snap_stream: &snap_stream,
         snap_tail,
+        archive: Archive::new(id),
         held_for_upgrade,
         fence,
         workload,
@@ -1305,6 +1310,8 @@ struct Steps<'a> {
     snap_stream: &'a str,
     /// The snapshot stream's next offset, as far as this owner knows.
     snap_tail: u64,
+    /// The archive tier, written when the spec sets `archive_every` (#76).
+    archive: Archive,
     /// An upgrade record this owner's spec predates is on the snapshot
     /// stream, so it writes no more snapshots: it may be past the upgrade's
     /// input on the old module. The spec naming the upgrade restarts it.
@@ -1648,15 +1655,20 @@ impl Steps<'_> {
             },
             epoch: self.fence.epoch(),
         };
-        let rendering = if self.spec.render {
-            // Rendering restores the whole state in a fresh instance, so a
-            // spec that renders holds its snapshot whole.
+        let archiving = self.archive_due(input_offset).await;
+        // Rendering restores the whole state in a fresh instance, and an
+        // archived copy holds every chunk, so either holds the snapshot
+        // whole.
+        let whole = if self.spec.render || archiving {
             let all = chunks.all().await?;
-            let rendering = self.render(input_offset, &all).await?;
-            chunks = Chunks::from(all);
-            rendering
+            chunks = Chunks::from(all.clone());
+            Some(all)
         } else {
             None
+        };
+        let rendering = match &whole {
+            Some(all) if self.spec.render => self.render(input_offset, all).await?,
+            _ => None,
         };
         faults::before_snapshot_write();
         let (manifest, bytes) = match self
@@ -1680,9 +1692,92 @@ impl Steps<'_> {
             m.snapshot_size(bytes);
         }
         self.previous = Some(manifest);
+        if let Some(all) = whole.filter(|_| archiving) {
+            self.archive(taken, &all, rendering.as_deref()).await?;
+        }
         faults::after_snapshot();
         self.trim().await?;
         self.delete_trimmed().await;
+        Ok(())
+    }
+
+    /// Whether the snapshot of `input_offset` goes to the archive too. A
+    /// failure to read the archive archives nothing this time.
+    async fn archive_due(&mut self, input_offset: u64) -> bool {
+        let Some(every) = self.spec.archive_every else {
+            return false;
+        };
+        match self
+            .archive
+            .due(
+                self.felix,
+                every,
+                Interval {
+                    inputs: self.spec.snapshot_every,
+                    ms: self.spec.snapshot_every_ms,
+                },
+                input_offset,
+                self.previous_stamp,
+            )
+            .await
+        {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(
+                    workload = self.snap_stream,
+                    input = input_offset,
+                    error = %format!("{error:#}"),
+                    "could not read the archive, so this snapshot is not archived"
+                );
+                false
+            }
+        }
+    }
+
+    /// Copies the snapshot just written to the archive whole, then trims the
+    /// archive to `keep_archive`. Resume never reads the archive, so a
+    /// failure is a warning, unless the lease is lost.
+    async fn archive(
+        &mut self,
+        taken: Taken,
+        all: &[Bytes],
+        rendering: Option<&str>,
+    ) -> Result<()> {
+        let input = taken.header.input_offset;
+        let abi = self.spec.abi_at(input);
+        let copied = self
+            .archive
+            .copy(
+                self.felix,
+                self.fence,
+                taken,
+                abi,
+                all,
+                rendering,
+                self.previous_stamp,
+            )
+            .await;
+        if let Err(error) = copied {
+            if error.is::<LostLease>() {
+                return Err(error);
+            }
+            tracing::warn!(
+                workload = self.archive.stream(),
+                input,
+                error = %format!("{error:#}"),
+                "a snapshot was not archived"
+            );
+            return Ok(());
+        }
+        if let Some(keep) = self.spec.keep_archive
+            && let Err(error) = self.archive.trim(self.felix, keep).await
+        {
+            tracing::warn!(
+                workload = self.archive.stream(),
+                error = %format!("{error:#}"),
+                "the archive was not trimmed"
+            );
+        }
         Ok(())
     }
 

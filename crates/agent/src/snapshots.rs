@@ -31,7 +31,10 @@ impl Snapshot {
     pub(crate) fn decode(record: &Bytes) -> Result<Option<Snapshot>, felixd_core::DecodeError> {
         Ok(match snapshot::decode(record)? {
             Record::Whole(taken, state) => Some(Snapshot::Whole(taken, record.slice_ref(state))),
-            Record::Chunk { .. } | Record::Upgrade(_) | Record::Rendering { .. } => None,
+            Record::Chunk { .. }
+            | Record::Upgrade(_)
+            | Record::Rendering { .. }
+            | Record::Stamp { .. } => None,
             Record::Manifest(manifest) => Some(Snapshot::Chunked(manifest)),
         })
     }
@@ -235,7 +238,7 @@ pub(crate) enum ReadError {
 }
 
 /// The record at `stream`:`offset` does not decode as `error` says.
-fn unreadable(stream: &str, offset: u64, error: &DecodeError) -> ReadError {
+pub(crate) fn unreadable(stream: &str, offset: u64, error: &DecodeError) -> ReadError {
     let message = format!("snapshot at {stream}:{offset}: {error}");
     match crate::runner::from_newer(error) {
         true => ReadError::Newer(message),

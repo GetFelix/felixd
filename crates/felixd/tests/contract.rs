@@ -713,6 +713,7 @@ async fn snapshot_layout(t: &TestFelix) -> String {
             snapshot::Record::Whole(..) => 'W',
             snapshot::Record::Upgrade(_) => 'U',
             snapshot::Record::Rendering { .. } => 'R',
+            snapshot::Record::Stamp { .. } => 'S',
         })
         .collect()
 }
@@ -1173,6 +1174,8 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
         keep_snapshots: None,
+        archive_every: None,
+        keep_archive: None,
         restart_intensity: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
@@ -1237,6 +1240,8 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
         keep_snapshots: None,
+        archive_every: None,
+        keep_archive: None,
         restart_intensity: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,

@@ -258,6 +258,8 @@ async fn a_spec_written_around_admission_never_runs() {
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
         keep_snapshots: None,
+        archive_every: None,
+        keep_archive: None,
         restart_intensity: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,

@@ -350,6 +350,16 @@ deleted from its output. An executor from before this reads `.resp` from offset 
 head, retrying every second, so upgrade every node before such a workload keeps a limited number of
 snapshots.
 
+`--archive-every N` copies every Nth snapshot the holder writes, whole, to `wl.<id>.arch`, where it
+outlives `--keep-snapshots` for reading past states (#76). A holder's first snapshot after a claim
+is archived when the archive is empty or its newest snapshot is N snapshot intervals behind. Each
+archived snapshot holds every chunk, so it costs a full snapshot's size in Felix, and the holder
+holds the whole state in memory while it copies, as for `--render`. A copy that fails, as one does
+in a namespace whose lease tokens do not cover `.arch` yet, is left out with a warning: run
+`felixd init` again to add it. `--keep-archive K` keeps the newest K archived snapshots and deletes
+the archive before them, with the same `--grant-trim` and `head_trim` needs as `--keep-snapshots`.
+Both need record level 11 on every node that is up.
+
 **Lowering limits.** A `felixd run` whose `--fuel` or `--max-memory` is lower than the
 workload's spec first replays its last 500 inputs under the new limits, from the snapshot before
 them restored under them, and is refused if one fails, naming the input and why; `--dry-run` makes

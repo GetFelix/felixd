@@ -460,6 +460,18 @@ enum Command {
         /// --grant-trim`. Unset keeps everything.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         keep_snapshots: Option<u32>,
+        /// Copy every this many snapshots whole to the workload's archive
+        /// stream, `wl.<id>.arch`, where they outlive `--keep-snapshots` for
+        /// `felixd at` (#76). Best effort: a copy that fails is left out with
+        /// a warning. Needs record level 11 on every node. Unset archives
+        /// nothing.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        archive_every: Option<u32>,
+        /// Keep this many archived snapshots and delete the archive before
+        /// the oldest of them. Needs `felixd init --grant-trim`. Unset keeps
+        /// every archived snapshot.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..), requires = "archive_every")]
+        keep_archive: Option<u32>,
         /// Leave the workload to an operator once it has been taken over more
         /// than this many times in a row with no output in between, within
         /// `--takeover-window-ms`. Counted from the claim records, so every
@@ -959,10 +971,16 @@ async fn felixd(cli: Cli) -> Result<()> {
             let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, to).await?;
             eprintln!(
                 "workload {id}: the state after input {}, from the snapshot at {}:{}",
-                rendered.input,
-                names::snapshot_stream(&id),
-                rendered.snapshot
+                rendered.input, rendered.stream, rendered.snapshot
             );
+            if let Some(appended) = rendered.appended {
+                eprintln!(
+                    "the inputs before that time are deleted, so this is the archived state whose \
+                     last input was appended at {}: inputs appended after it and before the time \
+                     asked for may be missing from it",
+                    rfc3339(appended)
+                );
+            }
             println!("{}", rendered.text);
             Ok(())
         }
@@ -1110,6 +1128,8 @@ async fn felixd(cli: Cli) -> Result<()> {
             snapshot_every_ms,
             snapshot_every_fuel,
             keep_snapshots,
+            archive_every,
+            keep_archive,
             max_takeovers,
             takeover_window_ms,
             fuel,
@@ -1188,6 +1208,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                 snapshot_every_ms,
                 snapshot_every_fuel,
                 keep_snapshots,
+                archive_every,
+                keep_archive,
                 restart_intensity,
                 fuel_per_call: fuel,
                 max_memory_bytes: max_memory,
@@ -1264,6 +1286,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                     spec.snapshot_every_ms = settings.snapshot_every_ms;
                     spec.snapshot_every_fuel = settings.snapshot_every_fuel;
                     spec.keep_snapshots = settings.keep_snapshots;
+                    spec.archive_every = settings.archive_every;
+                    spec.keep_archive = settings.keep_archive;
                     spec.restart_intensity = settings.restart_intensity;
                     spec.limits = settings.limits;
                     spec.group = settings.group;
@@ -1558,6 +1582,18 @@ fn parse_group(arg: &str) -> Result<Group, String> {
         .split_once('=')
         .ok_or("a group is name=member,member,...")?;
     Ok(Group::new(name, members.split(',').map(str::to_owned)))
+}
+
+/// A time in microseconds since the Unix epoch, as RFC 3339.
+fn rfc3339(micros: u64) -> String {
+    i128::from(micros)
+        .checked_mul(1000)
+        .and_then(|nanos| time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| format!("{micros} microseconds after the Unix epoch"))
 }
 
 fn parse_target(to: &str) -> Result<Target, String> {
