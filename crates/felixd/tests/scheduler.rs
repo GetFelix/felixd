@@ -1547,7 +1547,8 @@ async fn a_node_that_claims_system_workloads_holds_them_and_never_a_user_workloa
     let _core = start_with(&t, "core", bound, "", &["--claims", "system"]);
     init_admission(&t);
     scheduler_on(&t, &["core"]).await;
-    for id in names::SYSTEM {
+    // The name service is a system workload too, and this test runs none.
+    for id in [names::ADMISSION, names::SCHEDULER] {
         let held = eventually(&format!("{id} to be held"), SOON, || holder(&t, id)).await;
         assert_eq!(held, "core", "{id}");
     }

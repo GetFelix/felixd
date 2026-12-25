@@ -694,7 +694,7 @@ build; upgrade admission too, or it drops the labels and `felixd run` exits with
 the accepted spec differs.
 
 `felixd agent --claims system` keeps a node for the control plane (#395): it claims only
-admission and the scheduler, whatever an assignment says and with or without a scheduler, and the
+the system workloads, admission, the scheduler and a NineLives name service (`names`, #465), whatever an assignment says and with or without a scheduler, and the
 scheduler gives it no other workload and does not count its room for them. `felixd ps` shows
 `(system)` after its id, and says so of a user workload when every node that is up claims system
 workloads only; such a workload waits until a node that claims all comes up. The default is

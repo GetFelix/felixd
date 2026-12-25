@@ -316,6 +316,37 @@ fn only_a_system_workload_reads_a_system_stream() {
     assert_eq!(validate_inputs("orders", &["wl.a.out".to_owned()]), Ok(()));
 }
 
+/// The name service reads its own requests and no other system stream; no
+/// other workload reads them (#465).
+#[test]
+fn a_system_program_reads_only_its_own_requests() {
+    let requests = names::system_input(names::NAME_SERVICE);
+    assert_eq!(requests, "sys.names.in");
+    assert_eq!(
+        validate_inputs(names::NAME_SERVICE, std::slice::from_ref(&requests)),
+        Ok(())
+    );
+    for other in [names::INTAKE, names::SPECS, names::FACTS, "sys.other.in"] {
+        assert_eq!(
+            validate_inputs(names::NAME_SERVICE, &[other.to_owned()]),
+            Err(InvalidInputs::System(other.to_owned())),
+            "{other}"
+        );
+    }
+    for id in ["orders", "names-2"] {
+        assert_eq!(
+            validate_inputs(id, std::slice::from_ref(&requests)),
+            Err(InvalidInputs::System(requests.clone())),
+            "{id}"
+        );
+        assert_eq!(
+            validate_inputs(id, &[names::system_input(id)]),
+            Err(InvalidInputs::System(names::system_input(id))),
+            "{id} has no requests stream of its own"
+        );
+    }
+}
+
 #[test]
 fn reordering_the_inputs_conflicts_with_written_history() {
     let mut next = joined();
