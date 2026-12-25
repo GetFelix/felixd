@@ -1,1 +1,0 @@
-The executor fences an executor service before the first request of its kinds, not on every claim, so a service that is down holds only the requests that would reach it. A claim that answers a lost request still fences every service first (#382).

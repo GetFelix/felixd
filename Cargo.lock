@@ -680,9 +680,9 @@ dependencies = [
 
 [[package]]
 name = "felix-client"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "455b2d71e3e4928569b3db4e9a6e726404ae68a45d13c8fe224ebb7178d88bd6"
+checksum = "107778f1699ce1a85e6bb2c0b6cbf96a560080aec2ffb6052d397f3949673ea3"
 dependencies = [
  "ahash",
  "anyhow",
@@ -706,9 +706,9 @@ dependencies = [
 
 [[package]]
 name = "felix-transport"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "669067d1530847e1ef6570de414662f20936154af80624b5cc05a691168a089b"
+checksum = "3b69942b2b90cdab8aadd8194e4fc93d095656ae2c262e81a8217ca8b16d1f26"
 dependencies = [
  "anyhow",
  "libc",
@@ -722,9 +722,9 @@ dependencies = [
 
 [[package]]
 name = "felix-wire"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923a17f6e3ae9a86a4ca3b9aa05eba4886c784a1f8e8a321410fa844d6f2feeb"
+checksum = "a016f5b0da926c8816ad5b4ab0a2c9b92c4539292408aa7b93b758aa4f1d1fdb"
 dependencies = [
  "base64",
  "bytes",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "felixd"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-agent"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-core"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-driver"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-runtime"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "anyhow",
  "felixd-core",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-service"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "felixd-core",
  "rustix",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-testkit"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "wat",
  "wit-component 0.262.0",
