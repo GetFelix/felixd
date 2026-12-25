@@ -747,6 +747,17 @@ impl WorkloadSpec {
         }
     }
 
+    /// Whether an upgrade at input `at` names settings, and whether one names
+    /// names. Of several at one input, the last need not repeat what the ones
+    /// before it changed, and [`WorkloadSpec::given_at`] has it all.
+    pub fn gives_at(&self, at: u64) -> (bool, bool) {
+        let here = || self.upgrades.iter().filter(|u| u.at == at);
+        (
+            here().any(|u| u.settings.is_some()),
+            here().any(|u| u.names.is_some()),
+        )
+    }
+
     /// What a rollback of the latest upgrade returns to (#102): the module,
     /// and what it was given, of the last stretch of inputs that ran under
     /// others than the spec ends on. An upgrade that only moves the ABI
