@@ -1,9 +1,9 @@
 # Proposal: one alarm per workload (#456)
 
-Status: built, steps 1 and 2 of the order of work; step 3 (facts, `ps`,
-the metric of lateness, the example) is next. It needs no change of the
-workload contract. Where the build differs from the text below, "As built"
-at the end says how.
+Status: built, steps 1 and 2 of the order of work and the metric of step 3;
+the alarm in facts and `ps`, and the example, are next. It needs no change of
+the workload contract. Where the build differs from the text below, "As
+built" at the end says how.
 
 ## The problem
 
