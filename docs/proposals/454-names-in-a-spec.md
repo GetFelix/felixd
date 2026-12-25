@@ -77,7 +77,8 @@ by whoever wrote it.
    service. A bound target that ends in `/` covers what is below it, and the
    request's `path` says which. The target recorded is the two joined. A path
    is printable ASCII without spaces, does not begin with `/`, and has no
-   empty, `.` or `..` segment, in plain or percent-encoded form. It holds no
+   empty, `.` or `..` segment, in plain or percent-encoded form, nor one that
+   is `..` up to a `;`, where some servers cut a segment. It holds no
    `?`, `#` or `\`, and no percent-encoded `/`, `\` or `%`: a server that
    decodes before it splits would read `a%2f..%2f..` as a way out of the
    prefix. The joined target keeps today's limit of 255 bytes.
