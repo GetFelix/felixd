@@ -3,9 +3,9 @@
 //! failed part way, or a module admission refused, or one only a workload
 //! since deleted ran.
 //!
-//! What is live is found by marking, not counted: every spec in `workloads`
-//! names its module and the module of each upgrade, and a chunk is live when
-//! its module is. A Felix cache cannot update a count in the same step as a
+//! What is live is found by marking, not counted: every spec in `workloads`,
+//! and in each request still waiting in `sys.intake`, names its module and
+//! the module of each upgrade, and a chunk is live when its module is. A Felix cache cannot update a count in the same step as a
 //! write to another key, and a mark is wrong only by keeping too much.
 //!
 //! A key is deleted only once it has been found unnamed, at the same
@@ -21,8 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use felix_client::{CacheCondition, CacheConditionResult};
-use felixd_core::names;
-use felixd_core::spec::WorkloadSpec;
+use felixd_core::admission::{Decision, Request};
+use felixd_core::spec::{SpecRecord, WorkloadSpec};
+use felixd_core::{names, output};
 use serde::{Deserialize, Serialize};
 
 use crate::felix::Felix;
@@ -131,13 +132,19 @@ pub fn plan(
 /// unchanged, and records the rest. With `dry_run` it reads only.
 pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Report> {
     let mut specs = Vec::new();
+    let mut admission = false;
     for (id, value) in felix.entries(names::WORKLOADS).await? {
+        admission |= id == names::ADMISSION;
         // A spec that cannot be read might name anything, so nothing is
         // deleted.
         let spec = WorkloadSpec::decode(&value).with_context(|| {
             format!("the spec of workload {id} does not read, so nothing is collected")
         })?;
         specs.push(spec);
+    }
+    // Requests wait in `sys.intake` only where admission runs.
+    if admission {
+        specs.extend(waiting(felix).await?);
     }
     let named = named(&specs);
     let mut report = Report::default();
@@ -203,6 +210,82 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
         }
     }
     Ok(report)
+}
+
+/// How far back each read of `sys.specs` looks for the projector's latest
+/// record.
+const SPECS_WINDOW: u64 = 64;
+
+/// The specs of the requests in `sys.intake` that may still become a
+/// workload: every request after the one whose accepted spec admission's
+/// projector recorded last. That covers the requests admission has not
+/// decided, and those it accepted that the projector has not recorded yet.
+/// It also keeps the modules of requests refused since, until the projector
+/// records a later one: a mark is wrong only by keeping too much. A request
+/// that does not decode can never be admitted, so it names nothing.
+async fn waiting(felix: &Felix) -> Result<Vec<WorkloadSpec>> {
+    let from = match projected(felix).await? {
+        Some(decision) => decided_request(felix, decision).await?.map_or(0, |r| r + 1),
+        None => 0,
+    };
+    let tail = felix.tail(names::INTAKE).await?;
+    if from >= tail {
+        return Ok(Vec::new());
+    }
+    let (records, _) = felix.read_back(names::INTAKE, from, tail).await?;
+    Ok(records
+        .iter()
+        .filter_map(|r| Request::decode(&r.payload).ok())
+        .map(|r| r.spec)
+        .collect())
+}
+
+/// The `wl.admission.out` offset of the decision named by the newest record
+/// admission's projector wrote on `sys.specs`, `None` when it wrote none that
+/// Felix still holds.
+async fn projected(felix: &Felix) -> Result<Option<u64>> {
+    let mut end = felix.tail(names::SPECS).await?;
+    while end > 0 {
+        let from = end.saturating_sub(SPECS_WINDOW);
+        let (records, ended) = felix.read_back(names::SPECS, from, end).await?;
+        let newest = records
+            .iter()
+            .rev()
+            .find_map(|r| SpecRecord::decode(&r.payload).ok()?.admitted);
+        if newest.is_some() {
+            return Ok(newest);
+        }
+        // Nothing older is held.
+        if ended {
+            break;
+        }
+        end = from;
+    }
+    Ok(None)
+}
+
+/// The `sys.intake` offset of the request decision `at` answers, `None` when
+/// Felix no longer holds the decision, so every request held is marked.
+async fn decided_request(felix: &Felix, at: u64) -> Result<Option<u64>> {
+    let stream = names::output_stream(names::ADMISSION);
+    let (found, _) = felix.read_back(&stream, at, at + 1).await?;
+    let Some(record) = found.iter().find(|r| r.offset == at) else {
+        return Ok(None);
+    };
+    let decision = match output::decode(&record.payload) {
+        Ok(output::Record::Output(_, addressed)) => Decision::decode(addressed.payload).ok(),
+        _ => None,
+    };
+    match decision {
+        Some(decision) => Ok(Some(decision.request)),
+        // Without it, which requests wait cannot be told, so none is
+        // collected rather than one waiting.
+        None => bail!(
+            "the decision at {stream}:{at}, which {} names, does not read, so nothing is \
+             collected",
+            names::SPECS
+        ),
+    }
 }
 
 fn now_ms() -> u64 {

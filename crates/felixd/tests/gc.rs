@@ -10,6 +10,8 @@ use std::process::Stdio;
 use bytes::Bytes;
 use common::{TestFelix, test_felix};
 use felixd_agent::module_store::{self, Fetched};
+use felixd_core::admission::Request;
+use felixd_core::spec::WorkloadSpec;
 use felixd_core::{module, names};
 
 fn gc(t: &TestFelix, args: &[&str]) -> String {
@@ -81,4 +83,42 @@ async fn gc_deletes_what_no_spec_names_on_a_later_run() {
     ));
     let said = gc(&t, &[]);
     assert!(said.contains("0 deleted, 0 waiting"), "{said}");
+}
+
+/// A request still waiting in `sys.intake` names its module, which a submit
+/// put before asking, so the module is kept until admission decides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_keeps_the_module_of_a_request_admission_has_not_decided() {
+    let Some(t) = test_felix().await else { return };
+    // Admission set up and recorded, with no agent to run it, so a request
+    // waits.
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("admission.wasm");
+    std::fs::write(&path, felixd_testkit::workload("admission")).unwrap();
+    let replicas = common::replication_factor().to_string();
+    let status = t
+        .felixd(&["init", "--replication-factor", &replicas])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "felixd init failed");
+
+    let bytes = felixd_testkit::workload("faulty");
+    let asked = module_store::put(&t.felix, &bytes).await.unwrap();
+    let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
+        "module": asked,
+        "input": "in",
+        "output": names::output_stream("waits"),
+        "state": "running",
+    }))
+    .unwrap();
+    let request = Request::new("waits", spec, bytes.len() as u64, 1);
+    t.publish_all(names::INTAKE, [request.encode()]).await;
+
+    let said = gc(&t, &[]);
+    assert!(!said.contains(&format!("waiting {asked}")), "{said}");
+    let said = gc(&t, &[]);
+    assert!(!said.contains(&format!("deleted {asked}")), "{said}");
+    assert!(held(&t, &asked).await);
 }
