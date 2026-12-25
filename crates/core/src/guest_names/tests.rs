@@ -86,7 +86,9 @@ fn what_the_names_do_not_cover_is_a_breach() {
 #[test]
 fn a_path_stays_below_its_target() {
     let names = desk();
-    for good in ["chat", "a/b", "a?b=c", "a..b", "...", "%2ea", "a%20b"] {
+    for good in [
+        "chat", "a/b", "a?b=c", "a..b", "...", "%2ea", "a%20b", "a%25b", "a;b",
+    ] {
         assert!(names.resolve("model", Some(good)).is_ok(), "{good:?}");
     }
     let long = "x".repeat(255);
@@ -108,6 +110,12 @@ fn a_path_stays_below_its_target() {
         "a%2f..%2fb",
         "a\\..\\b",
         "..%5cadmin",
+        "%252e%252e/admin",
+        "%25252e./admin",
+        "a%252f../b",
+        "..;/admin",
+        "a/..;x=1/b",
+        "..%3b/admin",
         "a b",
         "a\nb",
         "é",
@@ -161,6 +169,7 @@ fn a_binding_is_one_thing_and_says_what_it_covers() {
     for bad in [
         "/",
         "https://",
+        "https:/",
         "https:///",
         "//",
         "a//",

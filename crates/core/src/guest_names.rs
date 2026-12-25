@@ -25,6 +25,8 @@ pub const MAX_NAMES: usize = 64;
 pub const MAX_NAMES_BYTES: usize = 32 << 10;
 /// The longest path a binding says it was resolved from, in bytes.
 pub const MAX_FROM_BYTES: usize = 255;
+/// The longest path a request can give, since it and its target take no more.
+const MAX_PATH_BYTES: usize = 255;
 
 /// What an instance is given before anything else, and keeps for life.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -231,23 +233,31 @@ impl GuestNames {
 
 /// Whether `path` names something below a target: printable ASCII without
 /// spaces, not from the root, and no segment that is empty, `.` or `..`,
-/// written plainly or percent-encoded. A `\`, and an encoded `/` or `\`, part
-/// segments too, since a server may take them for one.
+/// written plainly or percent-encoded, however many times. A `\`, and an
+/// encoded `/` or `\`, part segments too, since a server may take them for
+/// one, and `..;x` is `..`, since some servers cut a segment at its `;`.
 fn is_below(path: &str) -> bool {
-    if !path.bytes().all(|b| b.is_ascii_graphic()) {
+    // A guest's path can be megabytes, and each pass below reads all of it.
+    if path.len() > MAX_PATH_BYTES || !path.bytes().all(|b| b.is_ascii_graphic()) {
         return false;
     }
-    let plain = path
+    let mut once = path.to_owned();
+    while once.contains("%25") {
+        once = once.replace("%25", "%");
+    }
+    let plain = once
         .replace("%2e", ".")
         .replace("%2E", ".")
         .replace("%2f", "/")
         .replace("%2F", "/")
         .replace("%5c", "/")
         .replace("%5C", "/")
+        .replace("%3b", ";")
+        .replace("%3B", ";")
         .replace('\\', "/");
     plain
         .split('/')
-        .all(|segment| !matches!(segment, "" | "." | ".."))
+        .all(|segment| !matches!(segment.split(';').next(), None | Some("" | "." | "..")))
 }
 
 /// Whether a binding to `target` stays within `allowed`: it is the same
@@ -271,10 +281,12 @@ fn shortened(text: &str) -> String {
 }
 
 /// Whether `target`, which ends in `/`, says what it covers: a scheme alone
-/// or nothing at all would cover everything of its kind.
+/// or nothing at all would cover everything of its kind. So would `https:/`,
+/// since a URL parser reads `https:/a.example` as `https://a.example`.
 fn covers_something(target: &str) -> bool {
     let rest = target.split_once("://").map_or(target, |(_, rest)| rest);
-    rest.strip_suffix('/').is_some_and(is_below)
+    rest.strip_suffix('/')
+        .is_some_and(|rest| is_below(rest) && !rest.ends_with(':'))
 }
 
 impl TryFrom<BTreeMap<String, Binding>> for GuestNames {
