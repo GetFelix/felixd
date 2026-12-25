@@ -368,8 +368,8 @@ what `felixd check` and `felixd replay` do afterwards.
 A workload is a Wasm component of [workload contract 0.5](docs/contract.md)
 (`wit/0.5/workload.wit`); components of 0.4, 0.3 and 0.2 run too. From 0.5 a
 module takes settings, given with `--set name=value`, so one module serves many
-workloads that differ in a limit or a field name; see `threshold`, `summary`,
-`latest` and `route` in [workloads](workloads/README.md).
+workloads that differ in a limit or a field name; the eight in
+[workloads](workloads/README.md) are used as they are.
 Each step gets the input's stream, offset, append time, key, payload and, from
 0.3, the publisher: the identity the broker authenticated the write from, which
 is `none` unless the broker records publishers (see below). A step returns outputs, each with a name and an optional key, or
