@@ -1774,6 +1774,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             }
             let mut submission = Submission::new(names::ADMISSION, bytes, names::INTAKE);
             submission.replication_factor = replication_factor;
+            submission.named.fuel_per_call = Some(felixd_core::admission::FUEL_PER_CALL);
             submission.settings = felixd_agent::submit::Wanted::Exactly(wanted);
             submit(&settings, submission).await?;
             println!("admission running module {hash}; felixd run now submits through it");

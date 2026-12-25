@@ -25,9 +25,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::revocations::{ALL, Revocation};
-use crate::rules::{Assembler, Rules};
 use crate::guest_names::{Ask, Bound, within};
+use crate::revocations::{ALL, Revocation};
+use crate::rules::{Assembler, Index, Rules};
 use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
 use crate::{DecodeError, module, names, node};
 
@@ -143,15 +143,53 @@ impl TypedRequest {
     ///
     /// Felix knows only its own actions, so a type's grant is written as one
     /// of them: `stream.publish` on a name in the system namespace that no
-    /// stream has, `ask.<grant>.<key>`. A rule on `ask.vm.create.*` lets its
-    /// holder create any VM, and one on `ask.vm.create.web-1` that one VM.
+    /// stream has, `ask.<grant>=<key>`. A rule on `ask.vm.create=.*` lets its
+    /// holder create any VM, and one on `ask.vm.create=web-1` that one VM.
+    /// The `=` is in neither a grant's name nor a key, and is itself in a
+    /// `keyMatch2` pattern, so `ask.vm.create=.*` reaches no grant whose name
+    /// only starts with `vm.create`. In a pattern `.` is any one character
+    /// and `*` repeats what is before it: `web-.*` is every key starting
+    /// `web-`, and `web-*` is not.
     pub fn grant_rule(&self, grant: &str, tenant: &str, namespace: &str) -> (&'static str, String) {
         let system = names::system_namespace(namespace);
         (
             "stream.publish",
-            format!("stream:{tenant}/{system}/ask.{grant}.{}", self.key),
+            format!(
+                "stream:{tenant}/{system}/{}",
+                grant_object(grant, &self.key)
+            ),
         )
     }
+}
+
+/// The name the Felix rule for `grant` on `key` is written on, in the
+/// system namespace ([`TypedRequest::grant_rule`]).
+pub fn grant_object(grant: &str, key: &str) -> String {
+    format!("ask.{grant}={key}")
+}
+
+/// Why a policy's types can't be told apart by their grants: two grants of
+/// which one's rule, as a `keyMatch2` pattern, would also reach the other's.
+/// `.` in a pattern is any one character, so `vm.create` reaches
+/// `vm-create`. An admission module checks its table with this once.
+pub fn overlapping_grants(types: &[TypeRule]) -> Result<(), String> {
+    for (i, a) in types.iter().enumerate() {
+        for b in &types[i + 1..] {
+            if a.grant == b.grant {
+                continue;
+            }
+            let reaches = |x: &str, y: &str| {
+                crate::rules::object_matches(&grant_object(y, "k"), &grant_object(x, ".*"))
+            };
+            if reaches(a.grant, b.grant) || reaches(b.grant, a.grant) {
+                return Err(format!(
+                    "grants {:?} and {:?} can't be told apart in a rule",
+                    a.grant, b.grant
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What admission has accepted of each kind of typed resource: the resource
@@ -669,8 +707,17 @@ pub fn step(
     if let Some(publisher) = publisher
         && copiers.iter().any(|copier| copier == publisher)
     {
-        if let Ok(part) = Rules::decode(payload) {
-            if let Some(whole) = owners.assembling.push(part) {
+        // Read as what it says it is, so a large record is read once.
+        let revocation_first = payload.starts_with(br#"{"format":1,"value":{"seq":"#);
+        let rules = if revocation_first {
+            None
+        } else {
+            Rules::decode(payload).ok()
+        };
+        if let Some(part) = rules {
+            if let Some(whole) = owners.assembling.push(part)
+                && newer(&whole, owners.rules.as_ref())
+            {
                 owners.rules = Some(whole);
             }
             return Vec::new();
@@ -722,6 +769,28 @@ pub fn step(
     vec![decision]
 }
 
+/// The fuel `felixd init` gives admission a step: four times a workload's
+/// default. Admission's steps grow with the tenant, not with one request: a
+/// revocation of everybody re-checks every running workload against every
+/// rule that reaches its owner. At 1,000 workloads and 5,000 rules that takes
+/// under a quarter of this (`tests/admission_fuel.rs`), and a step that ran
+/// out would stop admission for everybody at that input.
+pub const FUEL_PER_CALL: u64 = 4 * crate::spec::DEFAULT_FUEL_PER_CALL;
+
+/// The Felix action that lets a principal read a stream.
+const SUBSCRIBE: &str = "stream.subscribe";
+
+/// Whether `copy` may take the place of `had`: it is from later in the
+/// copier's ledger. A copy that names no place is one from before copies did,
+/// and is taken only over none or another such.
+fn newer(copy: &Rules, had: Option<&Rules>) -> bool {
+    match (copy.at, had.and_then(|had| had.at)) {
+        (_, None) => copy.at.is_some() || had.is_none_or(|had| had.at.is_none()),
+        (Some(at), Some(had)) => at > had,
+        (None, Some(_)) => false,
+    }
+}
+
 /// Takes the next part of a revocation: the whole revocation when it is the
 /// last. A part out of order, or of another row, starts over, as a copier
 /// that stopped part way writes the row again whole.
@@ -752,7 +821,10 @@ fn assemble_revocation(owners: &mut Owners, part: Revocation) -> Option<Revocati
 }
 
 /// The stop decisions revocation `revocation`, whole at `sys.intake` offset
-/// `offset`, causes.
+/// `offset`, causes. Each is checked against the grants the revocation
+/// carries, which the copier read after the feed row: admission's copy of
+/// the tenant's rules can be older than the revocation, and a grant taken
+/// away between the two would otherwise be read as still held.
 fn recheck(
     policy: &Policy,
     owners: &mut Owners,
@@ -760,21 +832,48 @@ fn recheck(
     publisher: &str,
     revocation: &Revocation,
 ) -> Vec<Decision> {
-    let stopped: Vec<(String, String)> = owners
+    let Some(rules) = &owners.rules else {
+        return Vec::new();
+    };
+    // A revocation of one principal carries what reaches it by name and by
+    // role. What reaches anyone through a group may still reach it, so the
+    // copy's group rules count too; one of everybody carries them all.
+    let owners_of: Vec<&str> = owners
         .inputs
-        .iter()
-        .filter_map(|(id, inputs)| {
-            let owner = owners.workloads.get(id)?;
-            if revocation.principal != ALL && *owner != revocation.principal {
-                return None;
-            }
-            if policy.operators.contains(&owner.as_str()) {
-                return None;
-            }
-            let input = unreadable_input(policy, owners, owner, inputs)?;
-            Some((id.clone(), format!("{owner} may no longer read {input}")))
-        })
+        .keys()
+        .filter_map(|id| owners.workloads.get(id))
+        .filter(|owner| revocation.principal == ALL || **owner == revocation.principal)
+        .map(String::as_str)
         .collect();
+    let mut index = Index::for_principals(
+        &revocation.grants,
+        &revocation.assignments,
+        SUBSCRIBE,
+        owners_of.iter().copied(),
+    );
+    if revocation.principal != ALL {
+        index = index.with_groups(&rules.grants);
+    }
+    let place = (rules.tenant.as_str(), rules.namespace.as_str());
+    let mut readable: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut stopped = Vec::new();
+    for (id, inputs) in &owners.inputs {
+        let Some(owner) = owners.workloads.get(id) else {
+            continue;
+        };
+        if revocation.principal != ALL && *owner != revocation.principal {
+            continue;
+        }
+        if policy.operators.contains(&owner.as_str()) {
+            continue;
+        }
+        let patterns = readable
+            .entry(owner.as_str())
+            .or_insert_with(|| index.objects(owner, SUBSCRIBE, true));
+        if let Some(input) = unreadable(policy, place, patterns, inputs) {
+            stopped.push((id.clone(), format!("{owner} may no longer read {input}")));
+        }
+    }
     stopped
         .into_iter()
         .map(|(id, detail)| {
@@ -798,9 +897,10 @@ fn recheck(
 
 /// The first of `inputs` that `owner` may not read by admission's copy of
 /// the tenant's rules: one that is no workload's stream, that the policy
-/// does not share, and on which `owner` holds no `stream.subscribe`. A
-/// workload's stream is ruled by its owner, as when the spec was decided.
-/// `None` without a copy, since nothing then shows a grant was taken away.
+/// does not share, and on which `owner` may hold no `stream.subscribe`, a
+/// group's counted as held. A workload's stream is ruled by its owner, as
+/// when the spec was decided. `None` without a copy, since nothing then
+/// shows a grant was taken away.
 fn unreadable_input<'a>(
     policy: &Policy,
     owners: &Owners,
@@ -808,14 +908,29 @@ fn unreadable_input<'a>(
     inputs: &'a [String],
 ) -> Option<&'a str> {
     let rules = owners.rules.as_ref()?;
+    let index = Index::for_action(&rules.grants, &rules.assignments, SUBSCRIBE);
+    let patterns = index.objects(owner, SUBSCRIBE, true);
+    unreadable(policy, (&rules.tenant, &rules.namespace), &patterns, inputs)
+}
+
+/// The first of `inputs` none of `patterns`, an owner's `stream.subscribe`
+/// rules, reaches, in `place`'s tenant and namespace.
+fn unreadable<'a>(
+    policy: &Policy,
+    (tenant, namespace): (&str, &str),
+    patterns: &[&str],
+    inputs: &'a [String],
+) -> Option<&'a str> {
     inputs
         .iter()
         .filter(|input| workload_of_stream(input).is_none())
         .filter(|input| !policy.shared_inputs.contains(&input.as_str()))
         .find(|input| {
-            let namespace = names::namespace_of(&rules.namespace, input);
-            let object = format!("stream:{}/{namespace}/{input}", rules.tenant);
-            !rules.allows(owner, "stream.subscribe", &object)
+            let namespace = names::namespace_of(namespace, input);
+            let object = format!("stream:{tenant}/{namespace}/{input}");
+            !patterns
+                .iter()
+                .any(|pattern| crate::rules::object_matches(&object, pattern))
         })
         .map(String::as_str)
 }
@@ -935,13 +1050,22 @@ fn typed_check(
         ));
     };
     let (action, object) = request.grant_rule(rule.grant, &rules.tenant, &rules.namespace);
-    if !rules.allows(requester, action, &object) {
+    let index = Index::of(rules);
+    if !index.holds(requester, action, &object, false) {
+        let through_group = index.holds(requester, action, &object, true);
         return Err((
             Reason::NoGrant,
-            format!(
-                "{requester} does not hold {} on {}: {action} on {object}",
-                rule.grant, request.key
-            ),
+            if through_group {
+                format!(
+                    "{requester} holds {} on {} only if an IdP group gives it, and admission can't tell who is in a group: assign the grant to {requester} or to a role it holds",
+                    rule.grant, request.key
+                )
+            } else {
+                format!(
+                    "{requester} does not hold {} on {}: {action} on {object}",
+                    rule.grant, request.key
+                )
+            },
         ));
     }
     (rule.check)(request, &owners.resources).map_err(|detail| (Reason::Refused, detail))

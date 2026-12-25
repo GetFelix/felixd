@@ -1171,7 +1171,7 @@ async fn the_tenants_rules_are_copied_when_they_change() {
         t.settings.tenant, t.settings.namespace
     );
     let holds =
-        |copy: &felixd_core::rules::Rules| copy.allows(&principal, "stream.subscribe", &object);
+        |copy: &felixd_core::rules::Rules| copy.holds(&principal, "stream.subscribe", &object);
     let first = eventually("the rules copied", Duration::from_secs(60), || async {
         rule_copies(&t).await.pop()
     })
@@ -1302,7 +1302,7 @@ async fn a_typed_request_is_decided_by_the_rules_the_copier_hands_admission() {
     let grant = serde_json::json!({
         "subject": me,
         "object": format!(
-            "stream:{}/{}.sys/ask.thing.make.one-.*",
+            "stream:{}/{}.sys/ask.thing.make=one-.*",
             t.settings.tenant, t.settings.namespace
         ),
         "action": "stream.publish",

@@ -240,8 +240,8 @@ async fn the_rules_are_copied_when_they_change() {
     assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
     assert_eq!(fake.rules_appended.len(), 1);
     assert_eq!(fake.rules_appended[0].tenant, "t");
-    // Each record goes to admission first, then to the ledger.
-    assert_eq!(fake.forwarded, [fake.rules_appended[0].encode()]);
+    // The ledger first, then admission, told where the copy landed.
+    assert_eq!(fake.forwarded, [handed(&fake.rules_appended[0], 0)]);
 
     fake.subjects = Some(
         (0..60_000)
@@ -259,14 +259,22 @@ async fn the_rules_are_copied_when_they_change() {
     assert_eq!(rules.tail, fake.rules_appended.len() as u64);
     assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
 
-    // A refused append leaves the copy to be written again whole.
+    // A refused append leaves the copy to be written again whole, and hands
+    // admission nothing: a holder that lost the ledger to another can't put
+    // its copy before the other's.
+    let handed_before = fake.forwarded.len();
     fake.subjects = None;
     fake.refuse = true;
     assert!(rules.sync(&mut fake, "t", "ns").await.is_err());
-    assert_ne!(
-        rules.last.as_deref(),
-        Some(fake.rules_appended[0].hash.as_str())
-    );
+    assert_eq!(rules.last, None);
+    assert_eq!(fake.forwarded.len(), handed_before);
+}
+
+/// The record admission is handed for `record`, which landed at `at`.
+fn handed(record: &Rules, at: u64) -> Vec<u8> {
+    let mut record = record.clone();
+    record.at = Some(at);
+    record.encode()
 }
 
 /// While admission names no copiers nothing is handed to it; once it does,
@@ -285,8 +293,8 @@ async fn the_current_copy_is_handed_to_admission_once_it_takes_copies() {
     assert!(rules.sync(&mut fake, "t", "ns").await.unwrap());
     assert!(fake.forwarded.is_empty());
     fake.not_forwarding = false;
-    assert!(rules.sync(&mut fake, "t", "ns").await.unwrap());
-    assert_eq!(fake.forwarded, [fake.rules_appended[0].encode()]);
+    assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
+    assert_eq!(fake.forwarded, [handed(&fake.rules_appended[0], 0)]);
     assert_eq!(fake.rules_appended.len(), 1, "the ledger has it once");
     assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
     assert_eq!(fake.forwarded.len(), 1);

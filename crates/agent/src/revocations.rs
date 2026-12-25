@@ -16,13 +16,20 @@
 //! copy there ([`RulesCopier`]), so admission can decide what a requester may
 //! do (docs/proposals/typed-requests.md).
 //!
-//! Admission reads only `sys.intake`, so each record goes there first, and
-//! then to its own stream, which is the copier's ledger of what it copied. A
-//! holder that dies between the two copies the record again, which admission
-//! takes as a copy or a revocation it already has. Only while admission's
-//! spec names copiers, though: an admission that takes none would answer
-//! each as a request that does not read. Once it names them, the current
-//! copy goes to `sys.intake` too, though the ledger has it.
+//! Admission reads only `sys.intake`. A revocation goes there first, and
+//! then to its own stream, the copier's ledger of what it copied: a holder
+//! that dies between the two copies it again, which admission takes as a
+//! revocation it already has, and an old one handed over late does no harm,
+//! since cutoffs only rise. A copy of the rules goes the other way round:
+//! first to the ledger, with the conditional append that only the copier
+//! that read the ledger's tail can make, and then to `sys.intake` marked with
+//! where its last part landed. Admission keeps a copy only from later in the
+//! ledger than the one it has, so a holder that read the rules, stalled and
+//! lost its lease can't put older rules back. A holder that dies between the
+//! two leaves the copy on the ledger only, and its successor hands admission
+//! the ledger's last copy when it starts. All of this only while admission's
+//! spec names copiers: an admission that takes none would answer each record
+//! as a request that does not read.
 
 use std::time::Duration;
 
@@ -48,9 +55,10 @@ pub(crate) const POLL: Duration = Duration::from_secs(2);
 /// each new leader since the last revocation.
 const LOOK_BACK: u64 = 64;
 
-/// The most bytes of one record: half of what felixd writes at once, so no
-/// tenant has so many rules that a revocation of everyone cannot be copied.
-const MAX_RECORD_BYTES: usize = felixd_core::MAX_WRITE_BYTES / 2;
+/// The most bytes of one record: small enough that admission reads each
+/// within a step's fuel, so no tenant has so many rules that a copy or a
+/// revocation of everyone cannot be read ([`felixd_core::rules::PART_BYTES`]).
+const MAX_RECORD_BYTES: usize = felixd_core::rules::PART_BYTES;
 
 /// How long to wait after an error, or while no feed can be read.
 const ERROR_WAIT: Duration = Duration::from_secs(30);
@@ -302,11 +310,13 @@ impl Copier {
 
 /// Copies the tenant's rules to [`names::GRANTS`] when they change.
 pub(crate) struct RulesCopier {
-    /// The hash of the last whole copy on the stream, `None` when there is
-    /// none or the last was cut short, so the next is written whole.
-    last: Option<String>,
-    /// The hash of the last copy this copier handed to admission.
-    forwarded: Option<String>,
+    /// The hash of the last whole copy on the stream and where its last part
+    /// landed, `None` when there is none or the last was cut short, so the
+    /// next is written whole.
+    last: Option<(String, u64)>,
+    /// Where the last copy this copier handed to admission landed on the
+    /// stream.
+    forwarded: Option<u64>,
     /// The tail of the stream it expects to append at.
     tail: u64,
 }
@@ -327,46 +337,56 @@ impl RulesCopier {
                 .await?
                 .iter()
                 .rev()
-                .find_map(|record| Rules::decode(&record.payload).ok());
+                .find_map(|record| Some((Rules::decode(&record.payload).ok()?, record.offset)));
             end = from;
         }
         Ok(RulesCopier {
-            last: last.filter(Rules::is_last).map(|r| r.hash),
+            last: last
+                .filter(|(rules, _)| rules.is_last())
+                .map(|(rules, at)| (rules.hash, at)),
             forwarded: None,
             tail,
         })
     }
 
-    /// Reads the rules and appends them when they differ from the last
-    /// copy: whether it wrote.
+    /// Reads the rules, appends them when they differ from the last copy, and
+    /// hands admission the ledger's copy when it doesn't have it yet:
+    /// whether it wrote to the ledger.
     async fn sync(&mut self, ends: &mut impl Ends, tenant: &str, namespace: &str) -> Result<bool> {
         let (grants, assignments) = ends.rules().await?;
-        let copy = Rules::of(tenant, namespace, &grants, &assignments);
+        let mut copy = Rules::of(tenant, namespace, &grants, &assignments);
         let hash = copy.hash.clone();
-        let copied = self.last.as_deref() == Some(hash.as_str());
-        let forward = ends.forwarding() && self.forwarded.as_deref() != Some(hash.as_str());
-        if copied && !forward {
-            return Ok(false);
-        }
-        for record in copy.split(MAX_RECORD_BYTES) {
-            let record = record.encode();
-            if forward {
-                ends.forward(record.clone()).await?;
+        let wrote = match &self.last {
+            Some((last, at)) if *last == hash => {
+                copy.at = Some(*at);
+                false
             }
-            if copied {
-                continue;
+            _ => {
+                let mut at = None;
+                for record in copy.clone().split(MAX_RECORD_BYTES) {
+                    let Some(offset) = ends.append_rules(record.encode(), self.tail).await? else {
+                        // Another copier got there first: start again from
+                        // what landed.
+                        self.last = None;
+                        bail!("{} moved on while copying", names::GRANTS);
+                    };
+                    self.tail = offset + 1;
+                    at = Some(offset);
+                }
+                let at = at.context("a copy has at least one part")?;
+                self.last = Some((hash.clone(), at));
+                copy.at = Some(at);
+                tracing::info!(%hash, at, "copied the tenant's rules");
+                true
             }
-            let Some(offset) = ends.append_rules(record, self.tail).await? else {
-                bail!("{} moved on while copying", names::GRANTS);
-            };
-            self.tail = offset + 1;
+        };
+        if ends.forwarding() && self.forwarded != copy.at {
+            for record in copy.clone().split(MAX_RECORD_BYTES) {
+                ends.forward(record.encode()).await?;
+            }
+            self.forwarded = copy.at;
         }
-        if forward {
-            self.forwarded = Some(hash.clone());
-        }
-        tracing::info!(%hash, "copied the tenant's rules");
-        self.last = Some(hash);
-        Ok(true)
+        Ok(wrote)
     }
 }
 

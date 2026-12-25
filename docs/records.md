@@ -633,8 +633,14 @@ admission's lease whenever they differ from the last whole copy there. Each reco
 `format` (1), `tenant` and `namespace`, which a rule's object names, `hash`, the sha256 of the
 whole copy in hex, the same in each of its records, `grants`, each with `subject`, `object` and
 `action`, and `assignments`, each with `user` and `role`, both sorted and without repeats. A copy
-that does not fit 4 MiB is split as a revocation is, `part` 1 to `parts`, and a reader takes it
-once it has read every part in order; one cut short is written again whole.
+that does not fit 64 KiB is split, `part` 1 to `parts`; one cut short is written again whole.
+
+The copier hands each copy to admission on `sys.intake` after it is on `sys.grants`, with `at`,
+the offset its last part landed at there (left out on `sys.grants` itself, and not part of
+`hash`). Admission puts together the parts of each copy, named by `hash` and `at`, though records
+of up to four copies interleave, and keeps a whole copy only if its `at` is later than the one it
+has. Revocations it is handed are split at 64 KiB too, so admission reads any record within a
+step.
 
 ## Node facts and assignments
 

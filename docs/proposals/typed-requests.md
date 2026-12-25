@@ -51,9 +51,17 @@ grants its owner still has.
    Admission cannot read a second stream. A spec's inputs cannot change once
    it has output (`conflicts_with_history`), and admission has output on
    every cluster. So the copier appends each copy, and each revocation, to
-   `sys.intake` as well, first there and then to its ledger, so a holder that
-   dies between the two copies it again, which admission takes as a copy it
-   already has. Admission keeps the latest whole copy in its state.
+   `sys.intake` as well. A revocation goes there first and then to its
+   ledger, so a holder that dies between the two copies it again, which
+   admission takes as one it already has. A copy of the rules goes the other
+   way: to the ledger first, with the conditional append only the holder that
+   read the ledger's tail can make, then to `sys.intake` marked with where it
+   landed. Admission keeps a copy only from later in the ledger than the one
+   it has, so a holder that read the rules, stalled and lost its lease can't
+   put old rules back, and it puts together each copy by its hash and that
+   place, so two holders' records may interleave. A new holder hands over the
+   ledger's last copy when it starts. Records are at most 64 KiB, which
+   admission reads within a step whatever the tenant's size.
 
    Anyone who may ask admission may publish to `sys.intake`, so admission
    takes such a record only from a publisher it is told to trust: the
@@ -68,12 +76,20 @@ grants its owner still has.
    holds the type's grant on its key, matched as Felix matches (Casbin's
    `keyMatch2`). Felix accepts only its own actions in a rule, so a type's
    grant, such as `vm.create`, is written as `stream.publish` on a name in
-   the system namespace that no stream has: `ask.vm.create.<key>`. A rule on
-   `stream:{tenant}/{namespace}.sys/ask.vm.create.*` lets its holder create
-   any VM; one on `.../ask.vm.create.web-1` that one VM. A plugin's own
-   actions in Felix would read better and can replace this later without a
-   change to requests. A grant held through a group counts as held, since
-   admission cannot tell who is in it.
+   the system namespace that no stream has: `ask.vm.create=<key>`. A rule on
+   `stream:{tenant}/{namespace}.sys/ask.vm.create=.*` lets its holder create
+   any VM; one on `.../ask.vm.create=web-1` that one VM. The `=` is in no
+   grant name or key, so the rule reaches no grant whose name only starts
+   with `vm.create`. In the pattern `.` is any one character and `*` repeats
+   what is before it, so `web-.*` is every key starting `web-` and `web-*` is
+   not a prefix; an admission module refuses a table whose grants a `.` would
+   mix (`overlapping_grants`). A plugin's own actions in Felix would read
+   better and can replace this later without a change to requests.
+
+   A grant held through an IdP group gives a typed request nothing: who is in
+   the group can't be told from here, so the refusal says to assign the
+   person or a role. Taking away is the other way round: a group's grant may
+   still reach anyone, so a re-check counts it as held.
 
 4. **The decision.** An accepted typed request is a decision like a
    workload's, with the type, the key and the body. A system program for the
@@ -86,13 +102,26 @@ grants its owner still has.
    as for every change to `decide`, nodes are upgraded before admission's
    module.
 
-5. **#394 slice 3 on the same grants.** With grants in admission's state, a
-   revocation is checked against them: each running workload of the
-   revoked principal (every owner for `*`) whose inputs it may no longer read
-   gets a `stopped` decision, which the projector records as the spec with
+5. **#394 slice 3 on the same grants.** A revocation is checked against the
+   grants it carries, which the copier reads after the feed row, and the
+   copy's group grants: admission's copy can be older than the revocation.
+   Each running workload of the revoked principal (every owner for `*`)
+   whose inputs it may no longer read gets a `stopped` decision, which the projector records as the spec with
    state `Stopped`. A request stamped before the principal's cutoff and
    decided after it gets the same check. Nodes let go of any stopped spec in
    `workloads`, so older nodes stop it too and no record level is needed.
+
+   A stop isn't a ban. A request after the cutoff comes with a token Felix
+   issued under the rules as they now are, and is decided as any request is:
+   admission checks inputs against the owner's grants only for requests
+   stamped before a cutoff. Checking every accept would refuse any owner
+   without `stream.subscribe` on its inputs, which the submitter role doesn't
+   carry.
+
+   Admission's steps grow with the tenant: a revocation of everyone checks
+   every running workload. `felixd init` gives admission four times a
+   workload's default fuel a step, and 1,000 workloads with 5,000 rules take
+   under a quarter of it (`crates/felixd/tests/admission_fuel.rs`).
 
 ## Why a log of grants
 

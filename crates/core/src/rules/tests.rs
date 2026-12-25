@@ -50,18 +50,61 @@ fn the_same_rules_hash_the_same_in_any_order() {
 #[test]
 fn a_principal_holds_its_own_grants_and_its_roles_and_roles_of_roles() {
     let r = rules();
-    assert!(r.allows("p:bob", "stream.subscribe", "stream:t/ns/orders"));
-    assert!(r.allows("p:bob", "stream.subscribe", "stream:t/ns/prices"));
-    assert!(r.allows("p:bob", "stream.subscribe", "stream:t/ns.sys/sys.facts"));
-    assert!(!r.allows("p:bob", "stream.subscribe", "stream:t/ns/secret"));
-    assert!(!r.allows("p:bob", "stream.publish", "stream:t/ns/orders"));
-    assert!(!r.allows("p:dave", "stream.subscribe", "stream:t/ns/orders"));
+    assert!(r.holds("p:bob", "stream.subscribe", "stream:t/ns/orders"));
+    assert!(r.holds("p:bob", "stream.subscribe", "stream:t/ns/prices"));
+    assert!(r.holds("p:bob", "stream.subscribe", "stream:t/ns.sys/sys.facts"));
+    assert!(!r.holds("p:bob", "stream.subscribe", "stream:t/ns/secret"));
+    assert!(!r.holds("p:bob", "stream.publish", "stream:t/ns/orders"));
+    assert!(!r.holds("p:dave", "stream.subscribe", "stream:t/ns/orders"));
 }
 
-/// Who is in a group cannot be told, so its grants count for everyone.
+/// Who is in a group cannot be told. So a group's grant gives nobody
+/// anything (`holds`), and nobody is taken to have lost one (`may_hold`).
 #[test]
-fn a_group_grant_counts_as_held() {
-    assert!(rules().allows("p:dave", "vm.create", "vm:t/ns/vm/7f3c"));
+fn a_group_grant_is_held_by_nobody_and_may_be_held_by_anybody() {
+    let r = rules();
+    assert!(!r.holds("p:dave", "vm.create", "vm:t/ns/vm/7f3c"));
+    assert!(r.may_hold("p:dave", "vm.create", "vm:t/ns/vm/7f3c"));
+    // Not other actions, and a principal's own grant counts either way.
+    assert!(!r.may_hold("p:dave", "vm.delete", "vm:t/ns/vm/7f3c"));
+    assert!(r.holds("p:carol", "vm.create", "vm:t/ns/vm/7f3c"));
+    assert!(r.may_hold("p:carol", "vm.create", "vm:t/ns/vm/7f3c"));
+}
+
+/// Two copies whose records interleave, as two holders' can on
+/// `sys.intake`, are each put together; a part with another ledger offset
+/// is another copy.
+#[test]
+fn interleaved_copies_are_each_assembled() {
+    let copy = |n: usize, at: u64| {
+        let grants: Vec<Grant> = (0..60)
+            .map(|i| grant(&format!("p:{n}-{i}"), "stream.subscribe", "stream:t/ns/s"))
+            .collect();
+        let mut whole = Rules::of("t", "ns", &grants, &[]);
+        whole.at = Some(at);
+        let parts = whole.clone().split(1_500);
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|p| p.at == Some(at)));
+        (whole, parts)
+    };
+    let (a, a_parts) = copy(1, 10);
+    let (b, b_parts) = copy(2, 20);
+    let mut assembler = Assembler::default();
+    let mut got = Vec::new();
+    for i in 0..a_parts.len().max(b_parts.len()) {
+        for parts in [&a_parts, &b_parts] {
+            if let Some(part) = parts.get(i) {
+                got.extend(assembler.push(part.clone()));
+            }
+        }
+    }
+    assert_eq!(got.len(), 2);
+    assert!(got.contains(&a) && got.contains(&b));
+    // The same rules from another place in the ledger are not mixed in.
+    let mut moved = a_parts.clone();
+    moved[1].at = Some(11);
+    let mut assembler = Assembler::default();
+    assert!(moved.into_iter().all(|p| assembler.push(p).is_none()));
 }
 
 #[test]
@@ -89,7 +132,10 @@ fn objects_match_as_casbin_key_match2_does() {
     assert!(object_matches("a/one", "a/one-*"));
     assert!(object_matches("a/one--", "a/one-*"));
     assert!(!object_matches("a/one-0", "a/one-*"));
-    assert!(object_matches("a/ask.vm.create.web-1", "a/ask.vm.create.*"));
+    assert!(object_matches(
+        "a/ask.vm.create=web-1",
+        "a/ask.vm.create=.*"
+    ));
     // The whole object must match.
     assert!(!object_matches("stream:t/ns/ordersx", "stream:t/ns/orders"));
     assert!(!object_matches("xstream:t/ns/orders", "stream:t/ns/orders"));

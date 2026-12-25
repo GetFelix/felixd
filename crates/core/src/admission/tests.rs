@@ -964,7 +964,7 @@ fn copy() -> Rules {
         "ns",
         &[Grant {
             subject: "role:vm-maker".to_owned(),
-            object: "stream:t/ns.sys/ask.vm.create.*".to_owned(),
+            object: "stream:t/ns.sys/ask.vm.create=.*".to_owned(),
             action: "stream.publish".to_owned(),
         }],
         &[Assignment {
@@ -1065,7 +1065,7 @@ fn a_typed_request_needs_its_types_grant_on_its_object() {
     let deleted = ask(&mut owners, 5, ALICE, "ninelives:vm/delete@1", "a1");
     assert_eq!(rejected(&deleted), Reason::NoGrant);
     assert!(
-        detail(&deleted).contains("stream.publish on stream:t/ns.sys/ask.vm.delete.a1"),
+        detail(&deleted).contains("stream.publish on stream:t/ns.sys/ask.vm.delete=a1"),
         "{deleted:?}"
     );
 }
@@ -1161,8 +1161,17 @@ fn tenant_rules(alice_reads_in: bool) -> Rules {
     Rules::of("t", "ns", &grants, &[])
 }
 
+/// A revocation as the copier writes it, with the rules it read after the
+/// feed row: Alice no longer reads `in`.
 fn revocation(seq: u64, principal: &str, revoked_at: i64) -> Revocation {
-    Revocation::of(seq, principal, revoked_at, &[], &[])
+    let rules = tenant_rules(false);
+    Revocation::of(
+        seq,
+        principal,
+        revoked_at,
+        &rules.grants,
+        &rules.assignments,
+    )
 }
 
 /// Steps `payload` from `who` at `offset`, appended at second `at`.
@@ -1463,4 +1472,141 @@ fn a_policy_allows_a_kind_a_target_and_a_credential_together() {
     named.spec.inputs = vec!["another".to_owned()];
     let decision = decide(&policy, 7, Some(ALICE), &named.encode());
     assert_eq!(rejected(&decision), Reason::InvalidSpec);
+}
+
+/// A grant given to an IdP group gives a typed request nothing: who is in
+/// the group can't be told, and the refusal says so.
+#[test]
+fn a_typed_request_is_not_granted_through_a_group() {
+    use crate::revocations::Grant;
+    let mut owners = Owners::default();
+    let group = Rules::of(
+        "t",
+        "ns",
+        &[Grant {
+            subject: "group:vm-makers".to_owned(),
+            object: "stream:t/ns.sys/ask.vm.create=.*".to_owned(),
+            action: "stream.publish".to_owned(),
+        }],
+        &[],
+    );
+    let copiers = [COPIER.to_owned()];
+    step(
+        &typed_policy(),
+        &mut owners,
+        1,
+        0,
+        Some(COPIER),
+        &group.encode(),
+        &copiers,
+    );
+    let asked = ask(&mut owners, 2, "p:bob", "ninelives:vm/create@1", "b1");
+    assert_eq!(rejected(&asked), Reason::NoGrant);
+    assert!(detail(&asked).contains("group"), "{asked:?}");
+}
+
+/// A copy from earlier in the copier's ledger than the one admission has,
+/// as a holder that stalled and lost its lease hands over, is not taken.
+#[test]
+fn an_older_copy_does_not_put_old_rules_back() {
+    let copiers = [COPIER.to_owned()];
+    let mut owners = Owners::default();
+    let mut newer = copy();
+    newer.grants.clear();
+    let mut newer = Rules::of("t", "ns", &newer.grants, &newer.assignments);
+    newer.at = Some(9);
+    let mut older = copy();
+    older.at = Some(4);
+    let mut hand = |offset: u64, rules: &Rules| {
+        step(
+            &typed_policy(),
+            &mut owners,
+            offset,
+            0,
+            Some(COPIER),
+            &rules.encode(),
+            &copiers,
+        )
+    };
+    hand(1, &newer);
+    hand(2, &older);
+    assert_eq!(owners.rules.as_ref().map(|r| r.at), Some(Some(9)));
+    let asked = ask(&mut owners, 3, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(rejected(&asked), Reason::NoGrant);
+    // A later one is.
+    let mut later = copy();
+    later.at = Some(12);
+    step(
+        &typed_policy(),
+        &mut owners,
+        4,
+        0,
+        Some(COPIER),
+        &later.encode(),
+        &copiers,
+    );
+    let asked = ask(&mut owners, 5, ALICE, "ninelives:vm/create@1", "a1");
+    assert!(
+        matches!(asked.outcome, Outcome::Granted { .. }),
+        "{asked:?}"
+    );
+}
+
+/// A revocation is checked against the grants it carries, read after the
+/// feed row, not against an older copy of the rules that still has them.
+#[test]
+fn a_revocation_is_checked_against_its_own_grants() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    at(&mut owners, 2, 10, ALICE, &reads("a-in", "in"));
+    at(&mut owners, 3, 10, ALICE, &reads("a-ops", "ops"));
+    // No new copy has arrived: the copy still says Alice reads `in`.
+    let stopped = at(
+        &mut owners,
+        4,
+        20,
+        COPIER,
+        &revocation(7, ALICE, 20).encode(),
+    );
+    let ids: Vec<&str> = stopped.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["a-in"], "the group's `ops` may still reach her");
+}
+
+/// `=` keeps one grant's rule off another whose name only starts the same,
+/// and a policy whose grants a `.` would mix is refused.
+#[test]
+fn grants_are_told_apart_in_rules() {
+    use crate::rules::object_matches;
+    let any = format!("stream:t/ns.sys/{}", grant_object("vm.create", ".*"));
+    let object = |grant: &str, key: &str| format!("stream:t/ns.sys/{}", grant_object(grant, key));
+    assert!(object_matches(&object("vm.create", "web-1"), &any));
+    assert!(!object_matches(
+        &object("vm.create-from-backup", "web-1"),
+        &any
+    ));
+    assert!(!object_matches(
+        &object("vm.create", "x"),
+        &object("vm.create", "web-.*")
+    ));
+    assert!(object_matches(
+        &object("vm.create", "web-1"),
+        &object("vm.create", "web-.*")
+    ));
+    // `web-*` is `web` and any number of `-`, not a prefix.
+    assert!(!object_matches(
+        &object("vm.create", "web-1"),
+        &object("vm.create", "web-*")
+    ));
+
+    let rule = |grant: &'static str| TypeRule {
+        kind: "ninelives:vm/create@1",
+        grant,
+        check: create,
+    };
+    assert_eq!(overlapping_grants(TYPES), Ok(()));
+    assert_eq!(
+        overlapping_grants(&[rule("vm.create"), rule("vm.create-from-backup")]),
+        Ok(())
+    );
+    assert!(overlapping_grants(&[rule("vm.create"), rule("vm-create")]).is_err());
 }
