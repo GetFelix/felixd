@@ -83,6 +83,7 @@ services:
               {"subject":"p:felixd-node","object":"stream:dev/none/none","action":"stream.subscribe"},
               {"subject":"p:felixd-admission","object":"stream:dev/none/none","action":"stream.subscribe"},
               {"subject":"p:felixd-submitter","object":"stream:dev/none/none","action":"stream.subscribe"},
+              {"subject":"p:felixd-viewer","object":"stream:dev/none/none","action":"stream.subscribe"},
               {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-hosts/h1.vm-qemu","action":"cache.read"},
               {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-hosts/h1.vm-qemu","action":"cache.write"},
               {"subject":"p:felixd-driver","object":"cache:dev/granted/driver-host-epochs/h1.vm-qemu","action":"cache.read"},
@@ -92,6 +93,7 @@ services:
               {"user":"p:felixd-node","role":"role:felixd.granted.node"},
               {"user":"p:felixd-admission","role":"role:felixd.granted.admission"},
               {"user":"p:felixd-submitter","role":"role:felixd.granted.submitter"},
+              {"user":"p:felixd-viewer","role":"role:felixd.granted.viewer"},
               {"user":"p:felixd-driver","role":"role:felixd.granted.driver-vm-qemu"}]}' \
             "X-Felix-Bootstrap-Token: $$BT"
           [ -n "$$status" ] && break
@@ -133,7 +135,7 @@ services:
         # felixd's roles in namespace `granted`. `felixd init` writes their
         # grants, so until then each holds only a grant on a stream that does
         # not exist, and the tests refresh these after init.
-        for role in node admission submitter; do
+        for role in node admission submitter viewer; do
           mint "{\"principal\":\"p:felixd-$$role\",\"audience\":\"felix-broker\",\"requested\":[\"stream.publish\",\"stream.subscribe\",\"cache.read\",\"cache.write\"]}"
           field refresh_token > "$$OUT/felixd-$$role-refresh.jwt"
           mint "{\"principal\":\"p:felixd-$$role\",\"audience\":\"felix-controlplane\"}"

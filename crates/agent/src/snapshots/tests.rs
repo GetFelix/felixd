@@ -9,6 +9,7 @@ fn chunked(chunks: &[u64]) -> Snapshot {
                 input_offset: 9,
                 output_tail: 10,
                 outstanding: 0,
+                alarm: None,
             },
             epoch: 1,
         },
@@ -20,6 +21,7 @@ fn chunked(chunks: &[u64]) -> Snapshot {
             })
             .collect(),
         abi: None,
+        addresses: Vec::new(),
     })
 }
 
@@ -39,6 +41,7 @@ fn a_whole_snapshot_is_restorable_wherever_it_sits() {
             input_offset: 1,
             output_tail: 2,
             outstanding: 0,
+            alarm: None,
         },
         epoch: 1,
     };
@@ -52,6 +55,7 @@ fn record(taken_step: u64, chunks: &[u64]) -> Bytes {
                 input_offset: taken_step,
                 output_tail: 0,
                 outstanding: 0,
+                alarm: None,
             },
             epoch: 1,
         },
@@ -63,6 +67,7 @@ fn record(taken_step: u64, chunks: &[u64]) -> Bytes {
             })
             .collect(),
         abi: None,
+        addresses: Vec::new(),
     };
     Bytes::from(snapshot::encode_manifest(&manifest))
 }

@@ -32,6 +32,7 @@
 //! - [`web`]: the kinds that call the web, and their requests and answers.
 
 pub mod admission;
+pub mod alarm;
 pub mod calls;
 pub mod check;
 pub mod class;

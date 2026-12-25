@@ -336,12 +336,13 @@ pub const NAMES_READS: u32 = 14;
 
 /// The record level of a spec whose workload takes calls (#457), and of
 /// answers folded with a time to live.
-pub const ANSWERS_READS: u32 = 15;
+pub const ANSWERS_READS: u32 = 17;
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 15] = [
+pub const LEVELLED: [(u32, &str); 16] = [
     (ANSWERS_READS, "answers"),
+    (crate::alarm::READS, "an alarm"),
     (NAMES_READS, "names"),
     (SETTINGS_READS, "settings"),
     (11, "an archive tier"),
@@ -455,6 +456,7 @@ impl WorkloadSpec {
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
             self.answers.is_some(),
+            self.effects.kinds.contains(crate::alarm::KIND),
             !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),
@@ -743,11 +745,14 @@ impl WorkloadSpec {
 /// no other workload can read it.
 pub fn validate_inputs(workload: &str, inputs: &[String]) -> Result<(), InvalidInputs> {
     validate_input_list(inputs)?;
-    if let Some(input) = inputs
-        .iter()
-        .find(|input| input.starts_with(names::SYSTEM_PREFIX))
-        && !names::is_system(workload)
-    {
+    // Admission and the scheduler read the system streams; a system program
+    // that takes requests reads only its own, `sys.<id>.in` (#465); no other
+    // workload reads any.
+    if let Some(input) = inputs.iter().find(|input| {
+        input.starts_with(names::SYSTEM_PREFIX)
+            && !names::reads_system(workload)
+            && !(names::REQUESTED.contains(&workload) && **input == names::system_input(workload))
+    }) {
         return Err(InvalidInputs::System(input.clone()));
     }
     Ok(())

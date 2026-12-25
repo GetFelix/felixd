@@ -693,7 +693,7 @@ running the 0.3 admission. A felixd from this release on that meets a contract
 version it does not know leaves the module to an operator, as for a 0.1 module,
 and does not fail the workload; earlier builds fail it as poison. The examples show every version: the `faulty` fixture is built
 against 0.4, `admission` against 0.3, `counter`, `window` and `scheduler`
-against 0.2, and `threshold`, `summary`, `latest` and `route` against 0.5.
+against 0.2, and `threshold` and the others that take settings against 0.5.
 
 ## 0.1 workloads
 
@@ -745,6 +745,21 @@ written is answered `unknown`, since it may have been performed, and the
 workload decides what that means for it. `now` is safe to perform again, so it
 is the exception: one whose executor was lost before its answer was written is
 performed again by the next and answered `ok`, never `unknown`.
+
+A workload has one alarm (#456), set with a request of kind
+`felixd:time/alarm@0.1.0` whose body is the time to be woken at, in
+microseconds since the Unix epoch as 8 bytes big endian, and cleared with one
+whose body is empty. It takes no credential, target or key; a body of any
+other length breaks the contract. Asking again replaces the alarm, and within
+one step the last request counts; what was replaced or cleared is never
+answered. When the alarm is due, the step is given the answer to the request
+that set it, `ok` with the time it fired, never before the time asked for, as
+`now` answers. An alarm due while nobody holds the workload fires once the
+next holder has resumed, late and once; a time already past fires at once. An
+alarm is never held and does not count as outstanding. It carries over an
+upgrade, and one whose spec no longer binds the kind clears it at its input.
+A workload that wants many timers keeps them in its state and sets the alarm
+to the earliest.
 
 A spec may bound the requests a workload has outstanding, asked for and not
 yet answered (`felixd run --max-outstanding <n>`). A request asked for at the

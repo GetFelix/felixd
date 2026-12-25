@@ -142,6 +142,7 @@ The agent's own flags, all optional:
 | `--workers` (`FELIXD_WORKERS`) | `off` | Where Wasm runs. `on` runs it in worker processes, `felixd worker`, which the agent starts from its own binary with an empty environment and which hold no token, key or connection to Felix; each sandboxes itself as far as the platform allows ([Worker processes](#worker-processes)). Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. `required` does the same and refuses to start, and refuses any worker, unless the worker applies `no_new_privs`, seccomp and Landlock |
 | `--executor-service KIND=SOCKET` | none | An effect kind this node performs through a local executor service listening on the Unix socket. Repeat for several. The node then says it performs the kind. Run each service under its own user with only its kinds' credentials; it answers only the agent's user ([executor services](design.md#effects)) |
 | `--executor-service-limit-ms` (`FELIXD_EXECUTOR_SERVICE_LIMIT_MS`) | `30000` | How long an executor service may wait before it starts a call. Past it, the service does not start the call and the request is answered `timeout` |
+| `--executor-service-finish-ms` (`FELIXD_EXECUTOR_SERVICE_FINISH_MS`) | `30000` | How long the executor waits for a service's reply past the call's start deadline, 30000 to 600000, for a service whose calls take minutes, such as `felixd-http` with `slow` targets. Above 30000 each call tells the service when the agent stops waiting, which a service built with an older `felixd-service` refuses, so the request is lost with it: upgrade the node's services first |
 | `--worker-ns-per-fuel` (`FELIXD_WORKER_NS_PER_FUEL`) | `25` | With workers on, the bound on nanoseconds per unit of fuel a call's deadline assumes. A call that may spend F fuel (`fuel_per_call` for a step, `snapshot_fuel` for a snapshot or restore) is given 4 × F × this, and at least 5 s; a compile gets 120 s. A call that waits behind others in the same worker is given the time they may take as well. A worker that misses a deadline is killed. Raise it on a slow or overloaded machine whose workloads are released for hanging |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
@@ -257,7 +258,11 @@ The configuration is JSON; every field may be left out:
   whole only with TLS's close_notify; without it, it is lost. Roots are the system's and `ca_file`'s; no
   switch turns verification off.
 - **Bounds.** A request may lower `call_ms` (`within_ms`) and `answer_bytes` (`max_bytes`) and
-  never raise them. `answer_bytes` is at most what a response record holds. A call also ends
+  never raise them. `slow` gives some targets a longer ceiling, up to ten minutes, such as a model
+  that answers at length: `"slow": {"https://models.example/v1/": 600000}`. Those calls end when
+  the agent stops waiting too, so run the agent with `--executor-service-finish-ms` as long. A workload's
+  calls go one at a time, so its other calls wait behind a slow one: give slow targets a workload of
+  their own. `answer_bytes` is at most what a response record holds. A call also ends
   5 s before the agent stops waiting for it, its start deadline and 30 s, so a slow server is
   answered rather than asked again. A call waits for a place among `calls` and `per_target` until its start
   deadline (`--executor-service-limit-ms`), and is answered `timeout` if none frees.
@@ -280,6 +285,33 @@ address, 19 no connection, 20 TLS, 21 incomplete, 22 too large, 23 credential in
 body that is not a head and bytes. The service sends `Idempotency-Key`, the SHA-256 of the tenant
 and the request's key in hex; a workload that wants `unknown` to be safe names its own key, asks
 again, and relies on the server honouring the header.
+
+#### Posting an alert
+
+The [`alert`](../workloads/alert/README.md) example posts each record it reads to a webhook, such
+as the alerts of a `threshold` workload, and writes down what came of each post. Bind its `hook`
+to the webhook with a credential `felixd-http` holds for that address:
+
+```sh
+cat > /etc/felixd-http.json <<'JSON'
+{"credential": {"ops-hook": {"file": "/run/credentials/felixd-http/ops-hook",
+                             "header": "authorization", "prefix": "Bearer ",
+                             "targets": ["https://alerts.example/hooks/ops"]}}}
+JSON
+cat > names.json <<'JSON'
+{"in":   {"read": "wl.cpu-alarm.out"},
+ "hook": {"ask": {"kind": "felixd:http/fetch@0.1.0",
+                  "target": "https://alerts.example/hooks/ops",
+                  "credential": "ops-hook"}}}
+JSON
+felixd run --id cpu-alert --names names.json alert.wasm
+```
+
+Each post is `{"text": "<the record>"}` (`--set field=NAME` for another field) with a key from the
+input's place, so the same alert asked again is the same post to a webhook that honours
+`Idempotency-Key`. A 2xx answer is written under `sent`, anything else under `failed` with what
+happened, and `unknown` under `unknown`: the webhook may have taken it. A replay reads the recorded
+answers and needs no service.
 
 ### Calls and answers
 
@@ -318,7 +350,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
 | Submitter | `felixd run` through admission | Put modules, and a large module's chunks in `chunks` under addresses keyed with the namespace's secret, which it reads in `secrets`; publish requests on `sys.intake`, read decisions and specs |
 | Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log and events, or that resource's entry in `observed`. One principal per host and plugin, holding no other felixd role |
-| Viewer | `felixd ps`, `check`, `replay` | Read everything but the `secrets` cache, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read. A rule on every cache covers `secrets` too, so grant the others by name if a viewer must not be able to test the store for a known file |
+| Viewer | `felixd ps`, `check`, `replay`, `at`, and tools that only look | Read every stream and every cache but `secrets`, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read. `init` writes the role. It reads every workload's inputs, outputs and snapshots, so give it only to someone who may see all of them, never as a status-only role |
 | Operator | `felixd init`, `drain`, `gc`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache. `gc --modules` reads `workloads`, `sys.specs`, `sys.intake` and `wl.admission.out`, and reads, writes and deletes in `modules` and `chunks` |
 
 [design.md](design.md#grants) has the exact rules. To set them up:
@@ -331,9 +363,10 @@ submit anything:
    build it from `workloads/admission` as the Dockerfile does.
 2. Run `felixd init admission.wasm` once per namespace, as an operator. It creates the namespace
    and its system namespace (`<namespace>.sys`, where `sys.specs`, `sys.intake` and `sys.facts`
-   live, out of reach of a node's grant on the workload streams), writes the policies of three
-   roles, `role:felixd.<namespace>.node`, `.admission` and `.submitter`, and writes admission's
-   spec. Running it again changes nothing.
+   live, out of reach of a node's grant on the workload streams), writes the policies of four
+   roles, `role:felixd.<namespace>.node`, `.admission`, `.submitter` and `.viewer`, makes the
+   namespace's chunk secret, and writes admission's spec. Running it again adds what an earlier
+   `init` did not write, and changes nothing else.
 3. Assign each principal to its role with `felixctl`, using a control plane token with
    `rbac.policy.manage`. Every principal gets one role; the admission principal must not also be a
    node. `felixctl` is Felix's command line and takes its connection settings the same way.
@@ -344,6 +377,7 @@ submit anything:
    felixctl rbac grouping add p:node-1 role:felixd.default.node
    felixctl rbac grouping add p:admission role:felixd.default.admission
    felixctl rbac grouping add p:ci role:felixd.default.submitter
+   felixctl rbac grouping add p:oncall role:felixd.default.viewer
    ```
 
 4. Start one agent with admission's credential, so a node runs the admission workload:
@@ -752,8 +786,11 @@ one it asked for and exits with an error saying so. Upgrade admission and submit
 a deployment allows in its `Policy` ([workloads/admission](../workloads/admission/README.md)).
 
 The holder of a workload that binds effects runs its executor (#71), which answers each request on
-`wl.<id>.resp`. This build performs only `felixd:time/now@0.1.0` and answers any other kind with
-`error` 1. With lease tokens, run `felixd init` again so the node role carries the template for
+`wl.<id>.resp`. This build performs `felixd:time/now@0.1.0` and the workload's alarm,
+`felixd:time/alarm@0.1.0`, and answers any other kind with `error` 1. A spec that binds the alarm
+needs record level 16. An alarm is due by the holder's clock or by the newest append time it has
+read on the workload's streams, so a node whose clock runs ahead fires alarms early by as much: keep
+the clocks of nodes that hold workloads with alarms right, as you would for Felix. With lease tokens, run `felixd init` again so the node role carries the template for
 `.resp`; until then a holder writes the response stream with its node token. An older node that
 holds such a workload runs no executor, so its requests wait until a newer node holds it; upgrade
 every node first.
@@ -789,7 +826,7 @@ build; upgrade admission too, or it drops the labels and `felixd run` exits with
 the accepted spec differs.
 
 `felixd agent --claims system` keeps a node for the control plane (#395): it claims only
-admission and the scheduler, whatever an assignment says and with or without a scheduler, and the
+the system workloads, admission, the scheduler and a NineLives name service (`names`, #465), whatever an assignment says and with or without a scheduler, and the
 scheduler gives it no other workload and does not count its room for them. `felixd ps` shows
 `(system)` after its id, and says so of a user workload when every node that is up claims system
 workloads only; such a workload waits until a node that claims all comes up. The default is

@@ -573,6 +573,11 @@ async fn ensure_streams(
     if submission.inputs.contains(&own) {
         admin::ensure_stream(settings, &own, kind).await?;
     }
+    // A system program's requests, in the system namespace (#465).
+    let requests = names::system_input(&submission.id);
+    if names::REQUESTED.contains(&submission.id.as_str()) && submission.inputs.contains(&requests) {
+        admin::ensure_stream(settings, &requests, kind).await?;
+    }
     admin::ensure_stream(settings, &names::output_stream(&submission.id), kind).await?;
     admin::ensure_stream(settings, &names::snapshot_stream(&submission.id), kind).await?;
     // An archive kept from the spec before was made when that one was.

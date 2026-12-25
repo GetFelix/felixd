@@ -275,3 +275,92 @@ async fn at_a_time_whose_inputs_are_deleted_reads_the_archive_by_its_own_times()
     );
     assert!(said.contains("may be missing"), "{said}");
 }
+
+/// With the namespace's chunk secret, an archived snapshot keeps its chunks
+/// in the `chunks` cache under keyed addresses, and the archive holds only
+/// its manifest, rendering and stamp (#77). `at` and a replay read it as
+/// before, and `gc --modules` keeps the chunks it names.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archived_snapshot_keeps_its_chunks_in_the_chunks_cache() {
+    let Some(t) = test_felix().await else { return };
+    let kind = felixd_agent::admin::StreamKind {
+        replication_factor: common::replication_factor(),
+    };
+    felixd_agent::admin::ensure_chunk_secret(&t.settings, &t.felix, kind)
+        .await
+        .unwrap();
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1",
+            "--render",
+            "--keep-snapshots",
+            "1",
+            "--archive-every",
+            "3",
+        ],
+    )
+    .await;
+    let _agent = t.start_agent();
+    t.publish_all(
+        INPUT,
+        inputs(&["chunks:2", "touch:0", "touch:1", "touch:0"]),
+    )
+    .await;
+    let offsets: Vec<u64> = t.read_all(INPUT).await.iter().map(|(o, _)| *o).collect();
+    let archive = names::archive_stream(ID);
+    let snapshots = names::snapshot_stream(ID);
+    let archived = eventually("two archived snapshots", SOON, || async {
+        let (kept, _) = manifests(&t, &snapshots).await;
+        let (archived, chunks) = manifests(&t, &archive).await;
+        (archived.len() == 2
+            && kept
+                .iter()
+                .all(|(_, m)| m.taken.header.input_offset > offsets[1]))
+        .then_some((archived, chunks))
+    })
+    .await;
+    let (archived, chunk_records) = archived;
+    assert!(chunk_records.is_empty(), "chunks on the archive");
+    for (_, manifest) in &archived {
+        assert!(manifest.keyed());
+        for address in &manifest.addresses {
+            let key: String = address.iter().map(|b| format!("{b:02x}")).collect();
+            assert!(
+                t.felix
+                    .cache_get(names::CHUNKS, &key)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "chunk {key} is not in the chunks cache"
+            );
+        }
+    }
+    let (ok, past, said) = at(&t, &["--to", &offsets[1].to_string()]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!(
+            "after input {}, from the snapshot at {archive}:",
+            offsets[0]
+        )),
+        "{said}"
+    );
+    let tail = t.felix.tail(INPUT).await.unwrap();
+    t.felix
+        .trim_before(INPUT, offsets[1], tail)
+        .await
+        .expect("trim the first inputs");
+    let (ok, replayed) = t.replay(&["--id", ID, "--to", &offsets[0].to_string()]);
+    assert!(ok, "{replayed}");
+    assert_eq!(replayed, past);
+    // What the archive names is kept by a collection.
+    let out = t
+        .felixd(&["gc", "--modules", "--grace-secs", "0"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains(" 0 waiting"), "{said}");
+}

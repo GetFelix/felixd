@@ -48,7 +48,9 @@ calls has to record publishers, as admission already asks.
 
 A gateway publishes with its own token for people who have none. It puts who
 it checked in the head's `as`. A workload believes `as` only from a publisher
-its settings name as a gateway.
+its settings name as a gateway. The same holds for `web`, where a gateway for
+the web puts what the browser sent: the method, the path, the query and some
+headers.
 
 ### 3. From another workload: `wl.<id>.calls`
 
@@ -90,6 +92,22 @@ caller is `p/` and the publisher or `w/` and the workload's id, with `/` and
 | `answered` | The body is the result |
 | `refused` | Nothing was done. `code` and `detail` say why |
 | `expired` | It arrived after `by`, and nothing was done |
+| `unknown` | It was taken up, and it may or may not have happened. `detail` says what was lost |
+
+`unknown` is for a workload that asked something else on the way: a web server,
+a program in a VM, a machine's power. Its own request came back `unknown`, since
+the executor was lost after it may have acted, and it has nobody left to ask.
+Without this outcome it would have to say `refused`, which claims that nothing
+was done, or say nothing until the caller gives up.
+
+- It is an answer like the others: written once, kept, and given again to the
+  same call sent again. Sending it again doesn't find out more.
+- A caller that wants the thing done after all sends a call with a new `id`. Only
+  the caller knows whether doing it twice does harm.
+- A workload may ask its own question again before it answers, when that is
+  safe, as long as `by` allows.
+- It never stands for a mistake in the workload. A step that fails is not an
+  answer.
 
 A workload that takes calls has `answers` in its spec, with how long an answer
 is kept (`"answers": {"keep_s": 600}`, at most a day). The holder folds
@@ -131,7 +149,10 @@ because a workload without the SDK has to follow them too.
 
 For a workload that asked, the outcomes mean what they mean for every effect.
 
-- `ok`: the answer, whatever its `outcome` says.
+- `ok`: the answer, whatever its `outcome` says. An answer `unknown` is the
+  callee saying that it can't tell. The effect's own `unknown`, below, is the
+  platform saying that it can't tell what the callee did. A program does the same
+  about both, and the SDK gives them as one error.
 - `timeout`: nothing happened, and nothing will. The executor says so only
   when it can show it: the call is not on `.calls`, and a later record there
   has an append time past `by`. A copy made after that is expired.
@@ -202,7 +223,8 @@ the same owner, or be on the policy's list of shared ones. Publishing to
 5. The measurement, on three machines.
 
 Tests that say it is done: the holder is killed before it answers and the
-client gets one answer; the same call sent twice acts once; one principal
+client gets one answer; the same call sent twice acts once; a callee whose own
+request came back `unknown` answers `unknown`, twice if it is asked twice; one principal
 can't read another's answers; one workload asks another, and the first one's
 replay runs with the second one's streams deleted; the callee's holder is
 killed between the copy and the merge, and the call is taken up once.
@@ -214,7 +236,7 @@ Steps 1 and 2. `felixd_core::calls` has the head (`Call`, with `as` read as
 `unknown` among them), the shared refusal codes (`id_reused`
 1, `by_too_far` 2, `malformed` 3), the caller and key forms, and
 `Call::take_up`, which says whether a call appended at a time may be taken up
-under `keep_s`. A spec's `answers` (`--answers-keep-s`) is record level 15.
+under `keep_s`. A spec's `answers` (`--answers-keep-s`) is record level 17.
 Its holder folds `answer` outputs into `views` with a time to live, and keeps
 `.out` until they are folded, as for a view.
 

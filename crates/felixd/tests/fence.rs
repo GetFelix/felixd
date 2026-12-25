@@ -179,6 +179,7 @@ async fn a_resume_passes_over_claims_between_outputs() {
         input_offset: at[3],
         output_tail: fourth + 1,
         outstanding: 0,
+        alarm: None,
     };
     t.publish_all(SNAPSHOTS, [snapshot::encode(header, 1, &state[0])])
         .await;

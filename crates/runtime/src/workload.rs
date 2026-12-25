@@ -419,5 +419,13 @@ fn valid(index: usize, request: &Request) -> Called<()> {
         target: request.target.as_deref(),
         key: request.key.as_deref(),
     })
-    .map_err(|invalid| broke(format!("output {index} is an effect request: {invalid}")))
+    .map_err(|invalid| broke(format!("output {index} is an effect request: {invalid}")))?;
+    if request.kind == felixd_core::alarm::KIND
+        && let Err(invalid) = felixd_core::alarm::due_of(request)
+    {
+        return Err(broke(format!(
+            "output {index} asks for an alarm: {invalid}"
+        )));
+    }
+    Ok(())
 }

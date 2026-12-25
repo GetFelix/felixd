@@ -1,8 +1,8 @@
 # Proposal: calling the web (#455)
 
-Status: accepted; steps 1 to 3 built (see "As built" at the end). It needs
-names in a spec ([#454](454-names-in-a-spec.md)): a workload may call only what
-a name in its spec is bound to.
+Status: accepted, 2026-12-25; steps 1 to 4 built (see "As built" at the end). It
+needs names in a spec ([#454](454-names-in-a-spec.md)): a workload may call only
+what a name in its spec is bound to.
 
 ## The problem
 
@@ -177,7 +177,7 @@ request; `felixd replay` runs with the network off.
 
 ## As built
 
-Steps 1 to 3, in the `felixd-http` crate, with the formats and codes in
+Steps 1 to 4, in the `felixd-http` crate and the `alert` example, with the formats and codes in
 `felixd_core::web`. Where it differs from the text above:
 
 - **The configuration is JSON**, as felixd's other files are, and the
@@ -218,5 +218,6 @@ Steps 1 to 3, in the `felixd-http` crate, with the formats and codes in
   `x-http-method` and `x-method-override`, since a binding for `get` alone
   mustn't write. A refused credential says the same whatever the reason.
 
-Step 4, an example that posts an alert, comes after names in a spec are merged,
-with the broker tests that kill a holder between a `fetch` and its answer.
+- **Step 4** is the `alert` example workload, with a broker test against an
+  in-test service that answers 200, 503 or loses the connection. A test that
+  kills the holder between a `fetch` and its answer is still to come.

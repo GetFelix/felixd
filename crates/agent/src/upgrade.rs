@@ -181,14 +181,18 @@ impl<'a> Upgrades<'a> {
                         upgrade.at
                     )
                 })?;
-                next.restore(chunks.all().await?, workload.outstanding())
-                    .await?
-                    .with_context(|| {
-                        format!(
-                            "the module of input {} could not restore the state",
-                            upgrade.at
-                        )
-                    })?;
+                next.restore(
+                    chunks.all().await?,
+                    workload.outstanding(),
+                    workload.alarm(),
+                )
+                .await?
+                .with_context(|| {
+                    format!(
+                        "the module of input {} could not restore the state",
+                        upgrade.at
+                    )
+                })?;
             }
             *workload = next;
         }
@@ -220,7 +224,7 @@ pub(crate) async fn rebuild(
                 continue;
             };
             workload
-                .step(input)
+                .step(step.at, input)
                 .await?
                 .with_context(|| format!("step {} failed", step.at))?;
         }

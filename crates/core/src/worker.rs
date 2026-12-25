@@ -894,16 +894,23 @@ pub fn check_stepped(answer: &StepAnswer, check: StepCheck<'_>) -> Result<u64, F
                             "output {index} names a credential the spec does not bind"
                         )));
                     }
-                    let held = effects
-                        .max_outstanding
-                        .is_some_and(|bound| outstanding >= u64::from(bound));
+                    let alarm = request.kind == crate::alarm::KIND;
+                    if alarm && crate::alarm::due_of(request).is_err() {
+                        return Err(invalid(format!(
+                            "output {index} asks for an alarm that does not read"
+                        )));
+                    }
+                    let held = !alarm
+                        && effects
+                            .max_outstanding
+                            .is_some_and(|bound| outstanding >= u64::from(bound));
                     if request.held != held {
                         return Err(invalid(format!(
                             "output {index} is marked held {}, and {outstanding} outstanding against the bound makes it {held}",
                             request.held
                         )));
                     }
-                    if !held {
+                    if !held && !alarm {
                         outstanding += 1;
                     }
                 }
