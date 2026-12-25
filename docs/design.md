@@ -3168,7 +3168,10 @@ the merge log is claimed, finds the requests already answered, reads `.out`
 from the oldest record Felix holds and answers each other request with a
 `publish_if` at the tail. One kind is served, `felixd:time/now@0.1.0`, which
 answers `ok` with the executor's clock in microseconds; any other kind is
-answered `error` 1, and a credential `now` takes none of `error` 2. Built
+answered `error` 1, and a credential `now` takes none of `error` 2. A result
+too large for one response record, as a misbehaving service can return, is
+answered `error` 3 in its place (#446): written as it is, its publish would fail
+after the start, and again after every settle. Built
 (#71, fourth part): `unknown`. The executor appends a start for a request
 before it performs it, and the next holder's executor answers a request
 started and not answered `unknown` instead of performing it again, so every

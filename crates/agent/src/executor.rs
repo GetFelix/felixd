@@ -89,6 +89,32 @@ pub const NOT_SERVED: u32 = 1;
 /// The `error` code for a request that names a credential its kind takes
 /// none of.
 pub const NO_CREDENTIAL: u32 = 2;
+/// The `error` code for a request whose result is too large for one
+/// response record (#446).
+pub const TOO_LARGE: u32 = 3;
+
+/// `response` encoded under `epoch`. An outcome too large for one record is
+/// answered `error` [`TOO_LARGE`] instead: a publish of it would fail after
+/// the start, and again after every settle that got the same result, so the
+/// workload's effects would wait for good.
+fn bounded(epoch: u64, response: Response) -> (Vec<u8>, Response) {
+    let record = response::encode(epoch, &response);
+    if record.len() <= felixd_core::MAX_WRITE_BYTES {
+        return (record, response);
+    }
+    let response = Response {
+        request: response.request,
+        outcome: Outcome::Error {
+            code: TOO_LARGE,
+            detail: format!(
+                "the result is {} bytes, more than a response record holds ({})",
+                record.len(),
+                felixd_core::MAX_WRITE_BYTES
+            ),
+        },
+    };
+    (response::encode(epoch, &response), response)
+}
 
 /// How long the executor waits before it starts again after an error.
 const RETRY: Duration = Duration::from_secs(1);
@@ -339,10 +365,8 @@ async fn serve(
             None => perform(&requested, serving.token, serving.targets, &request),
         };
         faults::after_effect_performed();
-        let response = Response { request, outcome };
-        writer
-            .append(response::encode(fence.epoch(), &response), request)
-            .await?;
+        let (record, response) = bounded(fence.epoch(), Response { request, outcome });
+        writer.append(record, request).await?;
         metrics::effect(requested.kind, &response.outcome, Some(began.elapsed()));
         reach();
     }
@@ -628,13 +652,9 @@ impl<'a> Writer<'a> {
                 outcome = ?outcome,
                 "an effect's executor was lost after it started it"
             );
-            let response = Response {
-                request,
-                outcome: outcome.clone(),
-            };
-            let record = response::encode(self.fence.epoch(), &response);
+            let (record, response) = bounded(self.fence.epoch(), Response { request, outcome });
             self.append(record, request).await?;
-            self.lost.insert(request, outcome);
+            self.lost.insert(request, response.outcome);
         }
         Ok(())
     }
