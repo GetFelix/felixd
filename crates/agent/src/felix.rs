@@ -921,7 +921,7 @@ fn unix_secs() -> u64 {
 }
 
 /// The broker refused the request for want of a grant.
-fn forbidden(error: &anyhow::Error) -> bool {
+pub(crate) fn forbidden(error: &anyhow::Error) -> bool {
     error
         .chain()
         .filter_map(|e| e.downcast_ref::<BrokerError>())

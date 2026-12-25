@@ -258,6 +258,14 @@ pub fn can_restore(recorded: &ModuleInfo, candidate: &ModuleInfo) -> Result<(), 
 }
 
 const FORMAT: u32 = 1;
+/// A manifest whose chunks are in the `chunks` cache under keyed addresses
+/// (#77). A build below [`KEYED_READS`] refuses it.
+const KEYED_FORMAT: u32 = 2;
+
+/// The record level that reads a manifest of [`KEYED_FORMAT`]: a spec whose
+/// module was stored so says it needs it, so a node below it leaves the
+/// workload (records.md, Record levels).
+pub const KEYED_READS: u32 = 13;
 const WASM_MAGIC: &[u8] = b"\0asm";
 
 /// Why a module's length is not allowed, if it is not: the one message
@@ -312,6 +320,7 @@ pub fn split(module: &[u8]) -> Parts<'_> {
         format: FORMAT,
         bytes: module.len() as u64,
         chunks: parts.iter().map(|part| hash(part)).collect(),
+        addresses: Vec::new(),
     };
     Parts {
         head: Cow::Owned(serde_json::to_vec(&manifest).expect("a manifest encodes")),
@@ -320,6 +329,27 @@ pub fn split(module: &[u8]) -> Parts<'_> {
             .enumerate()
             .map(|(n, part)| (chunk_key(&key, n), part))
             .collect(),
+    }
+}
+
+/// Cuts `module` as [`split`] does, with its chunks named by their keyed
+/// addresses under `secret`, for the `chunks` cache (#77). A module stored
+/// whole is stored as before.
+pub fn split_keyed<'a>(module: &'a [u8], secret: &crate::keyed::Secret) -> Parts<'a> {
+    if module.len() <= MAX_WHOLE_BYTES {
+        return split(module);
+    }
+    let parts: Vec<&[u8]> = module.chunks(CHUNK_BYTES).collect();
+    let addresses: Vec<String> = parts.iter().map(|part| secret.address(part)).collect();
+    let manifest = Manifest {
+        format: KEYED_FORMAT,
+        bytes: module.len() as u64,
+        chunks: parts.iter().map(|part| hash(part)).collect(),
+        addresses: addresses.clone(),
+    };
+    Parts {
+        head: Cow::Owned(serde_json::to_vec(&manifest).expect("a manifest encodes")),
+        chunks: addresses.into_iter().zip(parts).collect(),
     }
 }
 
@@ -335,9 +365,33 @@ pub struct Manifest {
     bytes: u64,
     /// The sha256 of each chunk, in order.
     chunks: Vec<String>,
+    /// With [`KEYED_FORMAT`], each chunk's keyed address in the `chunks`
+    /// cache, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    addresses: Vec<String>,
 }
 
 impl Manifest {
+    /// Where chunk `n` of module `key` is: the cache and the key in it.
+    pub fn chunk_at(&self, key: &str, n: usize) -> (&'static str, String) {
+        match self.addresses.get(n) {
+            Some(address) => (crate::names::CHUNKS, address.clone()),
+            None => (crate::names::MODULES, chunk_key(key, n)),
+        }
+    }
+
+    /// Whether the chunks are in the `chunks` cache, which a build below
+    /// [`KEYED_READS`] does not read.
+    pub fn keyed(&self) -> bool {
+        self.format == KEYED_FORMAT
+    }
+
+    /// The keyed addresses of its chunks, empty for a manifest whose chunks
+    /// are in `modules`.
+    pub fn addresses(&self) -> &[String] {
+        &self.addresses
+    }
+
     /// The module's length.
     pub fn bytes(&self) -> u64 {
         self.bytes
@@ -390,6 +444,16 @@ impl Manifest {
         if self.chunks.len() as u64 != self.bytes.div_ceil(CHUNK_BYTES as u64) {
             return Err(bad("names the wrong number of chunks for its length"));
         }
+        let keyed = self.format == KEYED_FORMAT;
+        if keyed != !self.addresses.is_empty() {
+            return Err(bad("names addresses that its format does not have"));
+        }
+        if keyed
+            && (self.addresses.len() != self.chunks.len()
+                || !self.addresses.iter().all(|a| crate::keyed::is_address(a)))
+        {
+            return Err(bad("names an address that is not one"));
+        }
         Ok(())
     }
 }
@@ -416,7 +480,7 @@ pub fn read_head(key: &str, value: &[u8]) -> Result<Head, Corrupt> {
     }
     let Format { format } =
         serde_json::from_slice(value).map_err(|_| Corrupt::NotAModule(key.to_owned()))?;
-    if format != FORMAT {
+    if format != FORMAT && format != KEYED_FORMAT {
         return Err(Corrupt::UnknownFormat {
             hash: key.to_owned(),
             format,

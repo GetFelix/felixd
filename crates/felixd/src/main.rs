@@ -1687,6 +1687,17 @@ async fn felixd(cli: Cli) -> Result<()> {
                 drivers: grant_drivers.clone(),
             };
             felixd_agent::admin::ensure_grants(&settings, extras).await?;
+            // Made here, so modules put from now on keep their chunks under
+            // keyed addresses (#77). A namespace from before gets one too.
+            if felixd_agent::admin::ensure_chunk_secret(
+                &settings,
+                &felix,
+                felixd_agent::admin::StreamKind { replication_factor },
+            )
+            .await?
+            {
+                println!("made the namespace's chunk secret");
+            }
             // Made here too, so `init` on a namespace admission already runs
             // in adds it.
             felixd_agent::admin::ensure_cache(
