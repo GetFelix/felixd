@@ -568,6 +568,7 @@ impl Scheduler {
                 // A skip record is not a spec.
                 if record.id != names::SCHEDULER && !record.skipped {
                     let running = record.spec.state == WorkloadState::Running;
+                    let kinds = record.spec.bound_kinds();
                     let group = record.spec.group.filter(|_| running);
                     let declared = match group {
                         Some(group) => self.declared.insert(record.id.clone(), group.clone()),
@@ -594,8 +595,7 @@ impl Scheduler {
                         self.switches.insert(record.id.clone(), switches)
                     };
                     wanted_changed |= switched.as_ref() != self.switches.get(&record.id);
-                    let kinds = Some(record.spec.effects.kinds)
-                        .filter(|kinds| running && !kinds.is_empty());
+                    let kinds = Some(kinds).filter(|kinds| running && !kinds.is_empty());
                     let bound = match kinds {
                         Some(kinds) => self.bound.insert(record.id.clone(), kinds),
                         None => self.bound.remove(&record.id),

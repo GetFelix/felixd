@@ -1,5 +1,7 @@
 use super::*;
 
+static NO_NAMES: std::sync::LazyLock<GuestNames> = std::sync::LazyLock::new(GuestNames::default);
+
 #[test]
 fn node_info_round_trips() {
     let info = NodeInfo {
@@ -286,6 +288,7 @@ fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
 fn needs<'a>(abi: Option<&'a str>, bound: &'a BTreeSet<String>) -> Needs<'a> {
     static NONE: Labels = Labels::new();
     Needs {
+        names: &NO_NAMES,
         id: "w",
         abi,
         upgrades: &[],
@@ -317,6 +320,7 @@ fn a_node_takes_a_workload_only_if_it_has_every_label_its_spec_lists() {
     assert!(String::from_utf8_lossy(&bytes).contains(r#""zone":"a""#));
     assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
     let on = |on: &'static Labels| Needs {
+        names: &NO_NAMES,
         id: "w",
         abi: None,
         upgrades: &[],
@@ -421,6 +425,7 @@ fn a_node_takes_a_workload_that_switches_to_its_abi() {
         reads: READS,
     };
     let upgrades = [Upgrade {
+        names: None,
         settings: None,
         at: 10,
         module: "ab".repeat(32),
@@ -429,6 +434,7 @@ fn a_node_takes_a_workload_that_switches_to_its_abi() {
         from_start: false,
     }];
     let switching = Needs {
+        names: &NO_NAMES,
         id: "w",
         abi: Some("A"),
         upgrades: &upgrades,

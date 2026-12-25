@@ -587,7 +587,7 @@ impl Projector {
             if spec.archive_every.is_some() {
                 admin::ensure_stream(settings, &names::archive_stream(&id), kind).await?;
             }
-            if !spec.effects.is_empty() {
+            if spec.asks() {
                 admin::ensure_stream(settings, &names::response_stream(&id), kind).await?;
             }
         }
@@ -800,9 +800,9 @@ pub async fn request(
     // Admission records the owner (#380); a change built from the current
     // spec carries it, and a request may not.
     spec.owner = None;
-    // Admission does not run the module, so whether it takes its settings is
-    // found here, before anything is asked.
-    let contract = crate::submit::configured(&module, spec.limits, &spec.settings)?;
+    // Admission does not run the module, so whether it takes its settings and
+    // names is found here, before anything is asked.
+    let contract = crate::submit::configured(&module, spec.limits, &spec.given_at(0))?;
     let needs = crate::submit::needs_for(&spec, &contract);
     spec.reads = needs.map_or(0, |(level, _)| level);
     let decisions = names::output_stream(names::ADMISSION);
@@ -979,6 +979,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         inputs,
         output: names::output_stream(id),
         settings: Default::default(),
+        names: Default::default(),
         snapshot_every: felixd_core::spec::DEFAULT_SNAPSHOT_EVERY,
         snapshot_every_ms: None,
         snapshot_every_fuel: None,

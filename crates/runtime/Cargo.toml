@@ -22,6 +22,7 @@ seccompiler = { workspace = true }
 
 [dev-dependencies]
 felixd-testkit = { workspace = true }
+serde_json = { workspace = true }
 wat = { workspace = true }
 
 [lints]

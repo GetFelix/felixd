@@ -158,6 +158,11 @@ pub(crate) fn render(report: &Report) -> String {
                 unserved.join(", ")
             ));
         }
+        details.extend(w.names.iter().map(|(name, binding)| {
+            let from = binding.from.as_ref();
+            let from = from.map_or(String::new(), |path| format!(" (from {path})"));
+            format!("{}: {name} {}{from}", w.id, binding.to)
+        }));
         if !w.on.is_empty() {
             // A node up without one of the labels never claims it (#100).
             let placed = report.nodes.iter().any(|n| {

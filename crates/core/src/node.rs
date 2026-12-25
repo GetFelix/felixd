@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::DecodeError;
+use crate::guest_names::GuestNames;
 use crate::labels::Labels;
 use crate::names;
 use crate::spec::{Upgrade, WorkloadSpec};
@@ -30,8 +31,9 @@ const DRAIN_FORMAT: u32 = 1;
 /// key (kinds 13 and 14); level 11 adds a spec's `archive_every` and
 /// `keep_archive`, and the archive stream with its stamp records; level 12
 /// adds a spec's `settings` and an upgrade's, and modules on workload contract
-/// 0.5, which take them (records.md, Record levels).
-pub const READS: u32 = 12;
+/// 0.5, which take them; level 13 adds a spec's `names` and an upgrade's, and
+/// modules on workload contract 0.6 (records.md, Record levels).
+pub const READS: u32 = 13;
 
 /// Which workloads a node claims (#395): every one it has room for; only
 /// the system workloads, [`names::SYSTEM`], as on a machine that runs the
@@ -113,6 +115,8 @@ pub struct Needs<'a> {
     /// Its upgrades, whose ABIs it is pinned to after each switch.
     pub upgrades: &'a [Upgrade],
     pub bound: &'a BTreeSet<String>,
+    /// Its names, which bind effect kinds too (#454), as its upgrades' do.
+    pub names: &'a GuestNames,
     pub on: &'a Labels,
 }
 
@@ -123,6 +127,7 @@ impl<'a> Needs<'a> {
             abi: spec.abi.as_deref(),
             upgrades: &spec.upgrades,
             bound: &spec.effects.kinds,
+            names: &spec.names,
             on: &spec.on,
         }
     }
@@ -311,6 +316,10 @@ impl NodeInfo {
                         .any(|u| u.abi.as_deref() == own && own.is_some())
             })
             && needs.bound.is_subset(&self.serves)
+            && std::iter::once(needs.names)
+                .chain(needs.upgrades.iter().filter_map(|u| u.names.as_ref()))
+                .flat_map(GuestNames::asks)
+                .all(|ask| self.serves.contains(&ask.kind))
             && crate::labels::matches(&self.labels, needs.on)
             && self.claims.takes(needs.id, Some(needs.on), &self.labels)
     }

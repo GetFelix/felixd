@@ -186,7 +186,7 @@ impl Steps<'_> {
     /// from their heads, and `.out` goes first, so it never finds a request
     /// whose answer is deleted. What does not land waits for the next trim.
     async fn delete_responses(&mut self, trim: &Trim, id: &str) {
-        if self.spec.effects.is_empty() || self.deleted.out_floor == 0 {
+        if !self.spec.asks() || self.deleted.out_floor == 0 {
             return;
         }
         let Some(&need) = trim.input_floors.get(self.spec.inputs.len()) else {

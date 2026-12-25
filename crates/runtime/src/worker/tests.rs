@@ -81,7 +81,7 @@ fn compiled(driver: &mut Driver, name: &str) -> String {
 
 fn instance(driver: &mut Driver, module: &str, id: u64) {
     let answer = driver.call(Call::Instantiate {
-        settings: Default::default(),
+        given: Default::default(),
         instance: id,
         module: module.to_owned(),
         under: RunsUnder::default(),
@@ -216,7 +216,7 @@ fn failures_and_refused_modules_come_back_as_answers() {
     });
     assert!(matches!(answer, Answer::NotLoaded(_)), "{answer:?}");
     let answer = driver.call(Call::Instantiate {
-        settings: Default::default(),
+        given: Default::default(),
         instance: 2,
         module: "0".repeat(64),
         under: RunsUnder::default(),
@@ -237,14 +237,15 @@ fn a_worker_gives_an_instance_its_settings_or_says_why_not() {
     let mut driver = Driver::start();
     let threshold = compiled(&mut driver, "threshold");
     let counter = compiled(&mut driver, "counter");
-    let mut instantiate = |instance, module: &str, settings| {
-        driver.call(Call::Instantiate {
-            instance,
-            module: module.to_owned(),
-            under: RunsUnder::default(),
-            settings,
-        })
-    };
+    let mut instantiate =
+        |instance, module: &str, settings: felixd_core::guest_settings::GuestSettings| {
+            driver.call(Call::Instantiate {
+                instance,
+                module: module.to_owned(),
+                under: RunsUnder::default(),
+                given: settings.into(),
+            })
+        };
     assert_eq!(
         instantiate(1, &threshold, given(&[("above", "80")])),
         Answer::Instantiated
@@ -383,7 +384,7 @@ fn an_instantiate_dropped_before_its_answer_leaves_no_instance() {
     for id in 1..=50 {
         let answers = driver.all_at_once(vec![
             Call::Instantiate {
-                settings: Default::default(),
+                given: Default::default(),
                 instance: id,
                 module: module.clone(),
                 under: RunsUnder::default(),

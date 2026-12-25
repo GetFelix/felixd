@@ -1,0 +1,168 @@
+package felixd:workload@0.6.0;
+
+interface step {
+  /// One input record and where it sits in the input.
+  record input {
+    /// Its place in the input: its offset in the one stream the workload
+    /// reads, or in the order several were merged in.
+    offset: u64,
+    /// The broker's append time, in microseconds since the Unix epoch.
+    timestamp-micros: u64,
+    body: input-body,
+  }
+
+  variant input-body {
+    /// A record from a stream the workload reads. `key` is the key it was addressed
+    /// with, when it is another workload's output.
+    %record(record-in),
+    /// The answer to an effect request, read from the workload's response
+    /// stream (#71).
+    response(effect-response),
+  }
+
+  record record-in {
+    /// The workload's own name for the stream it came from: one that
+    /// `configure` was given as `read`. The stream's real name is in the
+    /// spec, not here.
+    name: string,
+    key: option<list<u8>>,
+    payload: list<u8>,
+    /// Who published the record: the principal the broker authenticated the
+    /// write from, as the broker stored it. `none` when the broker did not
+    /// record one, and always `none` when the record is another workload's
+    /// output. It vouches for the publisher only, not for the payload.
+    publisher: option<string>,
+  }
+
+  /// Something a step produces.
+  variant output {
+    /// A record for the named output, under an optional key.
+    %record(addressed),
+    /// A request for an effect, by one of the workload's names (#454). The
+    /// spec says what the name is bound to, and the holder's executor
+    /// performs it (#71).
+    request(effect-request),
+  }
+
+  record addressed {
+    /// Lowercase ASCII letters, digits and `-`, 1 to 64 bytes.
+    name: string,
+    key: option<list<u8>>,
+    payload: list<u8>,
+  }
+
+  record effect-request {
+    /// One of the workload's names, which `configure` was given as `ask`. Its
+    /// binding in the spec holds the effect's kind, its target and the
+    /// credential it uses. The body follows the interface of the kind. Any
+    /// other name breaks the contract and the workload fails.
+    name: string,
+    /// Which of the things below the name's target, when it is bound to all
+    /// that lies below one (`https://models.example/v1/`, `vm/`), and `none`
+    /// when it is bound to one thing. Printable ASCII without spaces, no
+    /// empty, `.` or `..` segment, and at most 255 bytes with the target.
+    path: option<string>,
+    /// What the target deduplicates on. Derive it from the resource and the
+    /// intent, so a request reissued after `unknown` names the same key.
+    /// Without it, the request's effect id is the key, which a reissued
+    /// request does not share. 1 to 255 bytes of printable ASCII, no spaces.
+    key: option<string>,
+    body: list<u8>,
+  }
+
+  record effect-response {
+    /// The request's id: the output header it was written with.
+    request: effect-id,
+    outcome: outcome,
+  }
+
+  record effect-id {
+    input-offset: u64,
+    index: u32,
+    epoch: u64,
+  }
+
+  variant outcome {
+    ok(list<u8>),
+    error(error-code),
+    timeout,
+    /// The executor was lost after it may have acted.
+    unknown,
+    /// The executor's queue was full; nothing was done.
+    backpressure,
+  }
+
+  record error-code {
+    /// What a program compares.
+    code: u32,
+    /// Detail for people. Never compared.
+    detail: string,
+  }
+
+  variant step-error {
+    /// The input is bad and the workload carries on. Recorded on the
+    /// output stream; produces no outputs.
+    reject(error-code),
+    /// The workload cannot go on. It fails with this reason.
+    poison(string),
+  }
+
+  step: func(input: input) -> result<list<output>, step-error>;
+}
+
+interface state {
+  /// Starts a snapshot and returns how many chunks it has. The host calls
+  /// `snapshot-chunk` for each index in order before anything else.
+  snapshot: func() -> u32;
+  /// Chunk `index` of the snapshot `snapshot` started.
+  snapshot-chunk: func(index: u32) -> list<u8>;
+  /// Starts a restore of `chunks` chunks on a fresh instance. The host then
+  /// calls `restore-chunk` for each index in order.
+  restore: func(chunks: u32);
+  restore-chunk: func(index: u32, chunk: list<u8>);
+  /// The state as JSON, for replay and inspection.
+  inspect: func() -> string;
+}
+
+/// What makes one module serve many workloads: the names and settings the
+/// spec gives it.
+interface settings {
+  record setting {
+    /// 1 to 64 characters of `a-z`, `0-9` and `-`. Each name comes once, in
+    /// ascending order.
+    name: string,
+    value: string,
+  }
+
+  /// One thing the workload may touch. What it is bound to is in the spec.
+  record name {
+    /// 1 to 64 characters of `a-z`, `0-9` and `-`. Each name comes once, in
+    /// ascending order.
+    name: string,
+    %use: binding,
+  }
+
+  enum binding {
+    /// A stream whose records come as inputs under this name.
+    read,
+    /// Effects a step may ask for under this name.
+    ask,
+  }
+
+  /// Gives the workload its names and settings, none of them left out. The
+  /// host calls it once on every fresh instance, first of all calls: before
+  /// `restore` when it resumes, and before the first `step` when it does not.
+  /// New settings, or names bound to something else, come to a new instance,
+  /// which is then restored from the old one's snapshot.
+  ///
+  /// An error says why they cannot be used, such as a number that does not
+  /// parse, a name the workload needs and was not given, or one it does not
+  /// know. `felixd run` refuses them then, before it writes anything.
+  configure: func(names: list<name>, settings: list<setting>) -> result<_, string>;
+}
+
+world workload {
+  export step;
+  export state;
+  export settings;
+}
