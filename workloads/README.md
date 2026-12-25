@@ -6,16 +6,16 @@ described in [`../docs/contract.md`](../docs/contract.md). Both write every outp
 `out` with no key, and snapshot their state as one chunk. `scheduler` is on 0.2 too. They stay on 0.2
 on purpose: felixd runs both contract versions, and these never need the publisher. `admission` and
 the `faulty` fixture are built against 0.3 ([`../wit/0.3/workload.wit`](../wit/0.3/workload.wit)),
-which adds the publisher of each input record. `threshold`, `summary`, `latest` and `route` are on
-0.5 ([`../wit/0.5/workload.wit`](../wit/0.5/workload.wit)), which gives a workload settings, and
-`relay` is on 0.6 ([`../wit/0.6/workload.wit`](../wit/0.6/workload.wit)), which has it go by names.
+which adds the publisher of each input record. The eight below that take settings
+are on 0.5 ([`../wit/0.5/workload.wit`](../wit/0.5/workload.wit)), and `relay` is on 0.6
+([`../wit/0.6/workload.wit`](../wit/0.6/workload.wit)), which has it go by names.
 
 | Workload | What it does |
 |---|---|
 | `counter` | Counts its input records. Each step outputs the new total as eight big-endian bytes. |
 | `window` | Groups `(timestamp_ms, value)` records into ten second windows. The record that opens a later window closes the open one and outputs its count, sum, min and max as JSON. Every other step outputs nothing. A record that is not 16 bytes is rejected with code 1. |
 
-Four take their settings from the spec (`felixd run --set name=value`) and read JSON records, so each
+Eight take their settings from the spec (`felixd run --set name=value`) and read JSON records, so each
 serves many workloads as it is. They share `stream-kit`, which reads settings, finds a field in a
 record and keeps state by key. They are tested in `crates/runtime/tests/library_streams.rs`, and
 `threshold` on a broker in `crates/felixd/tests/settings.rs`.
@@ -26,6 +26,10 @@ record and keeps state by key. They are tested in `crates/runtime/tests/library_
 | [`summary`](summary/README.md) | The count, mean, least and most of a number for each key and stretch of time. |
 | [`latest`](latest/README.md) | Keeps the newest record of each key where one lookup finds it. |
 | [`route`](route/README.md) | Sends each record to an output named for the value of one field, and drops the rest. |
+| [`dedupe`](dedupe/README.md) | Passes a record on once and drops the ones like it for a while. |
+| [`changes`](changes/README.md) | Passes a record on when what it says of its thing has changed. |
+| [`mask`](mask/README.md) | Takes fields out of a record, or puts a digest in their place, before others read it. |
+| [`validate`](validate/README.md) | Passes on the records of the shape it is given, and rejects the rest with the reason. |
 
 [`relay`](relay/README.md) passes records on to a service and writes down what it answers, going by
 its own names for both, which the spec binds (`felixd run --names`). It is tested in

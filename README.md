@@ -371,8 +371,8 @@ a module reads streams and asks for effects by names of its own, and the spec
 binds each to a stream or to a service and its credential (`--names`); see
 `relay` in [workloads](workloads/README.md). From 0.5 a
 module takes settings, given with `--set name=value`, so one module serves many
-workloads that differ in a limit or a field name; see `threshold`, `summary`,
-`latest` and `route` in [workloads](workloads/README.md).
+workloads that differ in a limit or a field name; the eight in
+[workloads](workloads/README.md) are used as they are.
 Each step gets the input's stream, offset, append time, key, payload and, from
 0.3, the publisher: the identity the broker authenticated the write from, which
 is `none` unless the broker records publishers (see below). A step returns outputs, each with a name and an optional key, or
