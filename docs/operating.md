@@ -367,7 +367,16 @@ the same check. A plain run that leaves out `--fuel` or `--max-memory` lowers a 
 to the default, so it is checked too. `--lower-limits` runs it anyway (#101).
 
 **Modules.** A module can be up to 64 MiB; one over 8 MiB is stored in chunks
-([design.md](design.md#modules)).
+([design.md](design.md#modules)). Nothing deletes a module on its own: the chunks of a put that
+failed part way, a module admission refused and the module of a deleted workload stay in the
+`modules` cache. `felixd gc --modules` deletes what no workload's spec in `workloads` names, its
+own module or an upgrade's. A key is deleted only once it has been found unnamed and unchanged for
+`--grace-secs` (an hour by default), so the first run records what it found, under `gc.modules`
+in the cache, and a run after the grace period deletes it. A module put again meanwhile, as every
+`felixd run` does, is written again and kept. `--dry-run` prints what would be deleted and writes
+nothing. Run it as an operator who reads `workloads` and writes `modules`. It reads every module
+whole, so run it when the cache is quiet. A replay or `check` of a deleted workload needs its
+module put again.
 
 **Request size.** Felix refuses a frame over 16 MiB by default. A cache value is sent as base64, so
 one over about 12 MiB does not fit, and neither does a conditional publish that big. felixd checks
