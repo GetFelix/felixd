@@ -77,8 +77,10 @@ by whoever wrote it.
    service. A bound target that ends in `/` covers what is below it, and the
    request's `path` says which. The target recorded is the two joined. A path
    is printable ASCII without spaces, does not begin with `/`, and has no
-   empty, `.` or `..` segment, in plain or percent-encoded form. The joined
-   target keeps today's limit of 255 bytes.
+   empty, `.` or `..` segment, in plain or percent-encoded form. It holds no
+   `?`, `#` or `\`, and no percent-encoded `/`, `\` or `%`: a server that
+   decodes before it splits would read `a%2f..%2f..` as a way out of the
+   prefix. The joined target keeps today's limit of 255 bytes.
    A bound target without the final `/` is exact, and a request that gives it
    a path breaks the contract. `/` alone, an empty target that ends in `/`,
    and a bare scheme such as `https://` are refused in a spec, so "everything"
@@ -194,4 +196,5 @@ by whoever wrote it.
 Tests that say it is done: one module run twice with one local name on
 different streams and targets; a request for an unknown name fails at the same
 input on two nodes and in replay; `replay --diff` across a rebinding uses each
-input's own binding; a path with `..` or `%2e%2e` never reaches a service.
+input's own binding; a path with `..`, `%2e%2e`, `..%2f` or `%252e` never
+reaches a service.
