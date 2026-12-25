@@ -404,6 +404,11 @@ fn the_last_of_several_upgrades_at_one_input_counts() {
     let ahead = spec.upgrades_after(Some(3));
     assert_eq!(ahead, [&spec.upgrades[1], &spec.upgrades[2]]);
     assert_eq!(spec.upgrades_after(Some(5)), [&spec.upgrades[2]]);
+    // The last changed only the module, and what the first set still holds.
+    spec.upgrades[0].settings = Some(given(&[("above", "90")]));
+    assert_eq!(spec.settings_at(5).get("above"), Some("90"));
+    assert_eq!(spec.gives_at(5), (true, false));
+    assert_eq!(spec.gives_at(9), (false, false));
     // At the first input there is no state before, so it starts as it is.
     let first = upgraded(&[0, 7]);
     assert_eq!(first.module_at(0), first.upgrades[0].module);
