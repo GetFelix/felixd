@@ -3968,9 +3968,9 @@ request each:
    runs. The first records every key not marked, with its version and the time, under
    `gc.modules` in the cache. A run a grace period (an hour) later marks again and deletes the
    keys still not marked, a module's own key before its chunks, each only at the version
-   recorded. `--dry-run` writes nothing. Built: requests waiting are those after the one whose
-   spec admission's projector recorded last, so a refused request's module is kept until a later
-   spec is recorded. A put still under
+   recorded. `--dry-run` writes nothing. Built: requests waiting are those from the one whose
+   spec admission's projector recorded last, which `workloads` may not name yet if the projector
+   stopped there. A refused request's module is kept until a later spec is recorded. A put still under
    way, or one that wrote the same chunk again in between, has changed the version, so its chunks
    stay. Counting references would need every writer to update a count in the same step as its
    write, which a Felix cache cannot do across keys; a mark is wrong only by keeping too much. It

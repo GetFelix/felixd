@@ -371,7 +371,7 @@ to the default, so it is checked too. `--lower-limits` runs it anyway (#101).
 failed part way, a module admission refused and the module of a deleted workload stay in the
 `modules` cache. `felixd gc --modules` deletes what no workload's spec in `workloads` names, its
 own module or an upgrade's, nor any request that may still become a workload: where admission
-runs, every request in `sys.intake` after the one whose spec admission's projector recorded last.
+runs, every request in `sys.intake` from the one whose spec admission's projector recorded last.
 A key is deleted only once it has been found unnamed and unchanged for
 `--grace-secs` (an hour by default), so the first run records what it found, under `gc.modules`
 in the cache, and a run after the grace period deletes it. A module put again meanwhile, as every

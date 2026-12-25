@@ -5,8 +5,9 @@
 //!
 //! What is live is found by marking, not counted: every spec in `workloads`,
 //! and in each request still waiting in `sys.intake`, names its module and
-//! the module of each upgrade, and a chunk is live when its module is. A Felix cache cannot update a count in the same step as a
-//! write to another key, and a mark is wrong only by keeping too much.
+//! the module of each upgrade, and a chunk is live when its module is. A
+//! Felix cache cannot update a count in the same step as a write to another
+//! key, and a mark is wrong only by keeping too much.
 //!
 //! A key is deleted only once it has been found unnamed, at the same
 //! version, for the grace period. Cache entries carry no time, so each run
@@ -26,7 +27,7 @@ use felixd_core::spec::{SpecRecord, WorkloadSpec};
 use felixd_core::{names, output};
 use serde::{Deserialize, Serialize};
 
-use crate::felix::Felix;
+use crate::felix::{Felix, Lookup};
 
 /// The key the candidates are recorded under. Not a module's key, which is
 /// lowercase hex, so no module is ever stored there.
@@ -132,9 +133,18 @@ pub fn plan(
 /// unchanged, and records the rest. With `dry_run` it reads only.
 pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Report> {
     let mut specs = Vec::new();
-    let mut admission = false;
+    // Requests wait in `sys.intake` only where admission runs. Where they
+    // start is read before `workloads`: a request admission's projector
+    // records after this is still read as one waiting, whether or not its
+    // spec was in `workloads` by then.
+    let waits = match felix
+        .cache_lookup(names::WORKLOADS, names::ADMISSION)
+        .await?
+    {
+        Lookup::Value(Some(_)) => Some(waiting_from(felix).await?),
+        Lookup::Value(None) | Lookup::NoCache => None,
+    };
     for (id, value) in felix.entries(names::WORKLOADS).await? {
-        admission |= id == names::ADMISSION;
         // A spec that cannot be read might name anything, so nothing is
         // deleted.
         let spec = WorkloadSpec::decode(&value).with_context(|| {
@@ -142,9 +152,8 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
         })?;
         specs.push(spec);
     }
-    // Requests wait in `sys.intake` only where admission runs.
-    if admission {
-        specs.extend(waiting(felix).await?);
+    if let Some(from) = waits {
+        specs.extend(waiting(felix, from).await?);
     }
     let named = named(&specs);
     let mut report = Report::default();
@@ -216,18 +225,27 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
 /// record.
 const SPECS_WINDOW: u64 = 64;
 
-/// The specs of the requests in `sys.intake` that may still become a
-/// workload: every request after the one whose accepted spec admission's
-/// projector recorded last. That covers the requests admission has not
+/// The `sys.intake` offset of the first request that may still become a
+/// workload, or change one, without `workloads` naming it yet: the one whose
+/// accepted spec admission's projector recorded last. The projector writes a
+/// record on `sys.specs` first and points `workloads` at it after, so if it
+/// stopped between the two, that request's module is named nowhere else. It
+/// handles one decision at a time, so every earlier one is in `workloads`.
+/// 0 when no such record or decision is held.
+async fn waiting_from(felix: &Felix) -> Result<u64> {
+    match projected(felix).await? {
+        Some(decision) => Ok(decided_request(felix, decision).await?.unwrap_or(0)),
+        None => Ok(0),
+    }
+}
+
+/// The specs of the requests in `sys.intake` from `from` on
+/// ([`waiting_from`]): the one projected last, those admission has not
 /// decided, and those it accepted that the projector has not recorded yet.
 /// It also keeps the modules of requests refused since, until the projector
 /// records a later one: a mark is wrong only by keeping too much. A request
 /// that does not decode can never be admitted, so it names nothing.
-async fn waiting(felix: &Felix) -> Result<Vec<WorkloadSpec>> {
-    let from = match projected(felix).await? {
-        Some(decision) => decided_request(felix, decision).await?.map_or(0, |r| r + 1),
-        None => 0,
-    };
+async fn waiting(felix: &Felix, from: u64) -> Result<Vec<WorkloadSpec>> {
     let tail = felix.tail(names::INTAKE).await?;
     if from >= tail {
         return Ok(Vec::new());
