@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::output::{Addressed, EffectId, OutputHeader, Rejected};
@@ -70,6 +70,14 @@ fn request(credential: Option<&str>, held: bool) -> Emit {
     })
 }
 
+fn given(pairs: &[(&str, &str)]) -> GuestSettings {
+    let map: BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    map.try_into().unwrap()
+}
+
 fn calls() -> Vec<Call> {
     let mut responding = input();
     responding.key = None;
@@ -87,11 +95,13 @@ fn calls() -> Vec<Call> {
             bytes: b"\0asm\x0d\0\x01\0".to_vec(),
         },
         Call::Instantiate {
+            settings: given(&[("limit", "30"), ("value", "/temp °C"), ("zero", "")]),
             instance: 1,
             module: MODULE.to_owned(),
             under: under(),
         },
         Call::Instantiate {
+            settings: Default::default(),
             instance: 2,
             module: MODULE.to_owned(),
             under: RunsUnder {
@@ -157,6 +167,8 @@ fn answers() -> Vec<Answer> {
         Answer::NotLoaded(LoadError::UnknownContract(vec!["0.9".to_owned()])),
         Answer::NotLoaded(LoadError::NotAWorkload(Vec::new())),
         Answer::NotLoaded(LoadError::Instantiate("no".to_owned())),
+        Answer::NotLoaded(LoadError::Settings("no limit".to_owned())),
+        Answer::NotLoaded(LoadError::TakesNoSettings("0.4.0".to_owned())),
         Answer::Stepped(StepAnswer {
             stepped: Stepped::Outputs(vec![
                 record("out", None, b"a"),
@@ -399,6 +411,44 @@ fn only_a_call_in_flight_is_answered_and_only_once() {
     );
     assert_eq!(in_flight.admit(&h(7, Kind::Failed)), Ok(Kind::Restore));
     assert!(in_flight.is_empty());
+}
+
+/// A worker takes only the settings a spec may hold, in their one order, so
+/// what it hands a guest is what every other holder does.
+#[test]
+fn settings_out_of_order_or_out_of_bounds_are_refused() {
+    let call = |settings| Call::Instantiate {
+        instance: 1,
+        module: MODULE.to_owned(),
+        under: RunsUnder::default(),
+        settings,
+    };
+    let body = |settings| encode_call(1, &call(settings)).unwrap()[HEADER_BYTES..].to_vec();
+    let decode = |body: &[u8]| {
+        let h = Header {
+            call: 1,
+            kind: Kind::Instantiate,
+            body: body.len(),
+        };
+        decode_call(&h, body.to_vec())
+    };
+    let two = body(given(&[("a", "1"), ("b", "2")]));
+    assert!(decode(&two).is_ok());
+    let at = |name: u8| {
+        two.windows(2)
+            .rposition(|w| w == [1, name])
+            .expect("the name follows its length")
+            + 1
+    };
+    let mut swapped = two.clone();
+    swapped[at(b'a')] = b'c';
+    assert!(matches!(decode(&swapped), Err(FrameError::Invalid(_))));
+    let mut twice = two.clone();
+    twice[at(b'b')] = b'a';
+    assert!(matches!(decode(&twice), Err(FrameError::Invalid(_))));
+    let mut misnamed = two.clone();
+    misnamed[at(b'b')] = b'~';
+    assert!(matches!(decode(&misnamed), Err(FrameError::Invalid(_))));
 }
 
 #[test]
@@ -718,7 +768,7 @@ fn bodies_are_decoded_strictly() {
     assert!(refuse(Kind::Ready, &ready).is_err());
     assert!(refuse(Kind::Failed, &[2]).is_err());
     assert!(refuse(Kind::Failed, &[0, 6]).is_err());
-    assert!(refuse(Kind::NotLoaded, &[7]).is_err());
+    assert!(refuse(Kind::NotLoaded, &[9]).is_err());
     assert!(refuse(Kind::Stepped, &[2; 17]).is_err());
     // Text that is not UTF-8.
     assert!(refuse(Kind::Inspected, &[0xff]).is_err());
@@ -881,6 +931,7 @@ fn every_frame_this_build_writes_is_read_back_exactly() {
 fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
     use crate::spec::{WorkloadSpec, WorkloadState};
     WorkloadSpec {
+        settings: Default::default(),
         owner: owner.map(str::to_owned),
         on: Default::default(),
         labels: Default::default(),

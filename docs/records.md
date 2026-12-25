@@ -741,7 +741,11 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   upgrade, which no other recorded upgrade allows. Absent once settled. An upgrade in `upgrades` has
   `from_start`, `true`, when its module builds its state by running every step before `at` from
   the initial state, its outputs dropped, instead of restoring the state of the module before it
-  (#380); absent otherwise. A spec admission created has `owner`, the principal whose request for
+  (#380); absent otherwise. A spec that gives its module settings has `settings`, an object from
+  each one's name to its value, both text, in force from the first input on ([contract.md](contract.md#settings));
+  absent when it gives none. An upgrade in `upgrades` that changes them has `settings`, all of the
+  ones in force from `at` on, and may name the module already running; absent, the ones before stay.
+  A spec admission created has `owner`, the principal whose request for
   it admission first accepted, which admission sets and a request may not (#380); absent for a
   workload admission did not create or created before it recorded owners. A spec with a view has
   `view`, the name of the outputs its holder folds into cache `views` (see below); absent when it
@@ -816,9 +820,11 @@ without one is level 0.
 | 9 | Starts at a service (kind 3) on `wl.<id>.resp` |
 | 10 | Addressed requests (kinds 13 and 14) on output streams, from a module on workload contract 0.4 |
 | 11 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` with its stamp records (kind 4) |
+| 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 8 when it has a
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 12 when it or an
+upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its
 snapshots, level 2 when it lists node labels, and otherwise level 1 when it has a group, an ABI pin, effect bindings or skipped

@@ -421,6 +421,7 @@ fn a_node_takes_a_workload_that_switches_to_its_abi() {
         reads: READS,
     };
     let upgrades = [Upgrade {
+        settings: None,
         at: 10,
         module: "ab".repeat(32),
         abi: Some("B".to_owned()),

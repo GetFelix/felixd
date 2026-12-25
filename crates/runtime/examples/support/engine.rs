@@ -67,7 +67,7 @@ impl Engine {
                     .find(|(n, _)| n == module)
                     .expect("compiled");
                 runtime
-                    .instantiate(c, limits)
+                    .instantiate(c, limits, &Default::default())
                     .map(|w| Instance::Local(Box::new(w)))
                     .map_err(|e| format!("instantiate {module}: {e}"))
             }
@@ -88,6 +88,7 @@ impl Engine {
                         limits,
                         effects: Effects::default(),
                     },
+                    settings: Default::default(),
                 })? {
                     Answer::Instantiated => Ok(Instance::Worker(id)),
                     other => Err(format!("instantiate {module}: {other:?}")),

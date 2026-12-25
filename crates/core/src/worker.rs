@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use crate::codec::Reader;
+use crate::guest_settings::{GuestSettings, MAX_SETTINGS, MAX_SETTINGS_BYTES};
 use crate::module::{CodeError, MAX_MODULE_BYTES};
 use crate::names::validate_id;
 use crate::output::{Requested, validate_effect_kind, validate_name, validate_request};
@@ -55,7 +56,7 @@ use crate::{DecodeError, MAX_WRITE_BYTES};
 
 /// The version of this encoding. `hello` and `ready` carry it, and an agent
 /// refuses a worker of another.
-pub const PROTOCOL: u16 = 2;
+pub const PROTOCOL: u16 = 3;
 
 /// `len (4) | call (8) | kind (1)`.
 pub const HEADER_BYTES: usize = 13;
@@ -151,7 +152,7 @@ impl Kind {
         match self {
             Kind::Hello | Kind::Ready | Kind::Compiled => 2 * MAX_LABEL_BYTES + 8,
             Kind::Compile => 1 + 64 + MAX_MODULE_BYTES as usize,
-            Kind::Instantiate => 8 + 1 + 64 + MAX_RUNS_UNDER_BYTES,
+            Kind::Instantiate => 8 + 1 + 64 + MAX_RUNS_UNDER_BYTES + MAX_SETTINGS_BYTES + SLACK,
             Kind::RunUnder => 8 + MAX_RUNS_UNDER_BYTES,
             Kind::Restore | Kind::SetOutstanding => 16,
             Kind::RestoreChunk | Kind::Chunk => MAX_CHUNK_BYTES,
@@ -307,11 +308,14 @@ pub enum Call {
         module: String,
         bytes: Vec<u8>,
     },
-    /// An instance of a compiled module, in its initial state.
+    /// An instance of a compiled module, given its settings, in its initial
+    /// state. The settings last as long as the instance: a change of them
+    /// makes another.
     Instantiate {
         instance: u64,
         module: String,
         under: RunsUnder,
+        settings: GuestSettings,
     },
     RunUnder {
         instance: u64,
@@ -483,10 +487,12 @@ pub fn encode_call(call: u64, frame_of: &Call) -> Result<Vec<u8>, FrameError> {
             instance,
             module,
             under,
+            settings,
         } => {
             w.u64(*instance);
             w.module(module)?;
             w.runs_under(under)?;
+            w.settings(settings)?;
         }
         Call::RunUnder { instance, under } => {
             w.u64(*instance);
@@ -586,6 +592,7 @@ pub fn decode_call(header: &Header, body: Vec<u8>) -> Result<Call, FrameError> {
                     instance: r.u64()?,
                     module: get_module(&mut r)?,
                     under: get_runs_under(&mut r)?,
+                    settings: get_settings(&mut r)?,
                 },
                 Kind::RunUnder => Call::RunUnder {
                     instance: r.u64()?,
@@ -1109,6 +1116,29 @@ fn get_runs_under(r: &mut Reader<'_>) -> Result<RunsUnder, FrameError> {
     })
 }
 
+fn get_settings(r: &mut Reader<'_>) -> Result<GuestSettings, FrameError> {
+    let count = usize::from(r.u8()?);
+    if count > MAX_SETTINGS {
+        return Err(invalid(format!("{count} settings")));
+    }
+    let mut settings = BTreeMap::new();
+    let mut last: Option<String> = None;
+    for _ in 0..count {
+        let len = usize::from(r.u8()?);
+        let name = get_text(r, len)?;
+        let len = usize::from(r.u16()?);
+        let value = get_text(r, len)?;
+        if last.as_ref().is_some_and(|last| *last >= name) {
+            return Err(invalid("settings are not in ascending order"));
+        }
+        last = Some(name.clone());
+        settings.insert(name, value);
+    }
+    settings
+        .try_into()
+        .map_err(|e: crate::guest_settings::InvalidSettings| invalid(e.to_string()))
+}
+
 fn get_input(r: &mut Reader<'_>) -> Result<Input, FrameError> {
     let len = r.u16()? as usize;
     let stream = get_text(r, len)?;
@@ -1293,6 +1323,8 @@ fn get_load_error(r: &mut Reader<'_>) -> Result<LoadError, FrameError> {
         4 => LoadError::UnknownContract(get_strings(r)?),
         5 => LoadError::NotAWorkload(get_strings(r)?),
         6 => LoadError::Instantiate(rest(r)?),
+        7 => LoadError::Settings(rest(r)?),
+        8 => LoadError::TakesNoSettings(rest(r)?),
         other => return Err(invalid(format!("unknown load error tag {other}"))),
     })
 }
@@ -1391,6 +1423,15 @@ impl Writer {
         )?;
         if self.0.len() - start > MAX_RUNS_UNDER_BYTES {
             return Err(invalid("a spec's limits and effects do not fit in a frame"));
+        }
+        Ok(())
+    }
+
+    fn settings(&mut self, settings: &GuestSettings) -> Result<(), FrameError> {
+        self.u8(u8::try_from(settings.len()).map_err(|_| invalid("too many settings"))?);
+        for (name, value) in settings.iter() {
+            self.sized::<1>(name.as_bytes())?;
+            self.sized::<2>(value.as_bytes())?;
         }
         Ok(())
     }
@@ -1538,6 +1579,14 @@ impl Writer {
             LoadError::Instantiate(message) => {
                 self.u8(6);
                 self.raw(message.as_bytes());
+            }
+            LoadError::Settings(message) => {
+                self.u8(7);
+                self.raw(message.as_bytes());
+            }
+            LoadError::TakesNoSettings(contract) => {
+                self.u8(8);
+                self.raw(contract.as_bytes());
             }
         }
     }

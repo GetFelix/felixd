@@ -1,17 +1,21 @@
-# The workload contract, version 0.4
+# The workload contract, version 0.5
 
 This is the interface between felixd and a workload, and what each side
-promises. `wit/0.4/workload.wit` holds the WIT below.
+promises. `wit/0.5/workload.wit` holds the WIT below.
 
-Version 0.4 adds two optional fields to an effect request: its **target**, what
+Version 0.5 adds **settings**: names and values in the workload's spec that the
+host hands the guest before anything else, so one module can serve many
+workloads that differ in a limit or a field name. Nothing else changed. Version
+0.4 added two optional fields to an effect request: its **target**, what
 the call acts on, and its **key**, what the target deduplicates on, so a
 request the workload asks for again after `unknown` reaches the target as the
-same call (#382). Nothing else changed. Version 0.3 added the **publisher** of
+same call (#382). Version 0.3 added the **publisher** of
 each input record, the identity the broker authenticated the write from. felixd
-runs workloads built against 0.4, 0.3 and 0.2, so no existing workload has to
-be rebuilt; a 0.3 workload never names a target or key, and a 0.2 workload
-never sees the publisher. [Upgrading from 0.3](#upgrading-from-03) and
-[Upgrading from 0.2](#upgrading-from-02) say what to change in a workload that
+runs workloads built against 0.5, 0.4, 0.3 and 0.2, so no existing workload has
+to be rebuilt; a 0.4 workload takes no settings, a 0.3 workload never names a
+target or key, and a 0.2 workload never sees the publisher.
+[Upgrading from 0.4](#upgrading-from-04), [Upgrading from 0.3](#upgrading-from-03)
+and [Upgrading from 0.2](#upgrading-from-02) say what to change in a workload that
 wants them.
 
 The contract settles the outline in
@@ -21,22 +25,23 @@ another breaking change.
 
 ## Naming and versions
 
-The WIT package is `felixd:workload@0.4.0`. A workload exports two
+The WIT package is `felixd:workload@0.5.0`. A workload exports three
 interfaces and imports nothing:
 
 | Export | Holds |
 |---|---|
-| `felixd:workload/step@0.4.0` | the input and output types and `step` |
-| `felixd:workload/state@0.4.0` | `snapshot`, `snapshot-chunk`, `restore`, `restore-chunk`, `inspect` |
+| `felixd:workload/step@0.5.0` | the input and output types and `step` |
+| `felixd:workload/state@0.5.0` | `snapshot`, `snapshot-chunk`, `restore`, `restore-chunk`, `inspect` |
+| `felixd:workload/settings@0.5.0` | `configure` |
 
-The world is `felixd:workload/workload@0.4.0`. The types live in the `step`
+The world is `felixd:workload/workload@0.5.0`. The types live in the `step`
 interface rather than a types-only interface, because a component that uses
 a types-only interface imports it, and a workload imports nothing.
 
 The host identifies the contract by the exported interface names, which carry
-the version. A component that exports the `@0.4.0` interfaces runs as 0.4; one
-that exports the `@0.3.0` or `@0.2.0` interfaces runs as that version, from
-`wit/0.3/workload.wit` or `wit/0.2/workload.wit`, which are unchanged. Anything
+the version. A component that exports the `@0.5.0` interfaces runs as 0.5; one
+that exports the `@0.4.0`, `@0.3.0` or `@0.2.0` interfaces runs as that
+version, from `wit/0.4`, `wit/0.3` or `wit/0.2`, which are unchanged. Anything
 else is refused ([0.1 workloads](#01-workloads)). The versions run side by side
 on one node, and a replay of a workload uses the
 version its module was built against.
@@ -59,7 +64,7 @@ loops and ifs. The host counts these before it compiles anything, so every node
 and every replay refuses the same module, and `felixd run` refuses it before
 anything is written. The example workloads hold under 600 KiB of code.
 
-A minor version (0.4.x) may only add what an older guest never sees. Anything
+A minor version (0.5.x) may only add what an older guest never sees. Anything
 that changes a type a guest already uses is a new version, as the component
 model requires anyway: an added variant case or record field does not
 typecheck against the old one. That is why 0.4 is a new version and not 0.3.1:
@@ -69,7 +74,7 @@ have the cases effects need.
 ## The interface
 
 ```wit
-package felixd:workload@0.4.0;
+package felixd:workload@0.5.0;
 
 interface step {
   /// Where an input came from, as recorded in the workload's spec when it
@@ -199,9 +204,32 @@ interface state {
   inspect: func() -> string;
 }
 
+/// What makes one module serve many workloads: the names and values the spec
+/// gives it.
+interface settings {
+  record setting {
+    /// 1 to 64 characters of `a-z`, `0-9` and `-`. Each name comes once, in
+    /// ascending order.
+    name: string,
+    value: string,
+  }
+
+  /// Gives the workload its settings, none of them left out. The host calls
+  /// it once on every fresh instance, first of all calls: before `restore`
+  /// when it resumes, and before the first `step` when it does not. New
+  /// settings come to a new instance, which is then restored from the old
+  /// one's snapshot.
+  ///
+  /// An error says why the settings cannot be used, such as a number that
+  /// does not parse, a missing one or a name the workload does not know.
+  /// `felixd run` refuses them then, before it writes anything.
+  configure: func(settings: list<setting>) -> result<_, string>;
+}
+
 world workload {
   export step;
   export state;
+  export settings;
 }
 ```
 
@@ -269,6 +297,42 @@ live, after a takeover, from a snapshot resume, in a merged workload, in
 different module. A merge log entry names a record by input and offset, so the
 publisher is read back from that record each time and is never copied into the
 merge log.
+
+### `settings`
+
+The host calls `configure` once on every fresh instance, before any other
+call: before `restore` when the instance resumes from a snapshot, and before
+the first `step` when it starts from the initial state. So a guest reads its
+settings in one place, checks them once and keeps them for as long as the
+instance lives. It runs under `fuel_per_call`.
+
+- **Where they come from.** The spec's `settings` hold from the first input,
+  and an upgrade may name others, all of them, from its own input on
+  ([records.md](records.md#caches)). `felixd run --set limit=30` sets them for a
+  new workload, and `--upgrade-at N --set limit=40` changes them for a running
+  one, with a new module or without. A change is an upgrade like any other: the
+  old instance's snapshot is restored into a new one, which was given the new
+  settings, and every node, `felixd check` and `felixd replay` do so at the same
+  input. `--from-start` builds the state over every earlier input under the new
+  settings instead, for one the old state makes no sense under.
+- **The settings are not part of the snapshot.** An instance is always given the
+  ones in force at its input, so a snapshot need not hold them. What a guest
+  derives from them and keeps in its state, such as the end of the window it has
+  open, is state, and is restored as it was.
+- **An error** says the settings cannot be used. `felixd run` gives them to the
+  module before it writes anything and refuses the run with the guest's reason,
+  so a node meets such settings only in a spec written some other way, and then
+  the workload fails there as poison, as it would on any node. Refuse a value
+  that does not parse, a missing one there is no default for, and a name the
+  workload does not know, which is most likely a misspelled one.
+- **Limits.** At most 64 settings, each name 1 to 64 characters of `a-z`, `0-9`
+  and `-`, each value up to 4 KiB of UTF-8, and 32 KiB together.
+- **They are not secret.** The spec record is on `sys.specs`, where everyone with
+  a read grant sees it. A secret is a credential's name on an effect request
+  ([Effects](#effects)).
+
+A module on an older contract takes no settings. A spec that gives it any is
+refused, by `felixd run` and by a node, so they are never silently left out.
 
 ### `state`
 
@@ -467,6 +531,22 @@ another. Replay, a resume after takeover and `felixd check` read the merge log
 and step the same records in the same order. An output's input offset is the
 step's offset on the merge log ([records.md](records.md#merge-log-records)).
 
+## Upgrading from 0.4
+
+A 0.4 workload keeps running as it is. To take settings, rebuild it against 0.5:
+
+1. Point the bindings at `wit/0.5` instead of `wit/0.4`.
+2. Export `settings` with `configure`. A workload with no settings refuses a
+   list that is not empty. One that has some keeps them outside its snapshot.
+3. Say in the workload's README what each setting means and what it is when left
+   out.
+
+A node or an admission from before 0.5 knows neither the contract nor the
+settings in a spec, so both need record level 12
+([records.md](records.md#record-levels)): `felixd run` refuses the spec while a
+node that is up reads below it, or admission's module does. Upgrade every node,
+admission and the `felixd` CLI first.
+
 ## Upgrading from 0.3
 
 A 0.3 workload keeps running as it is. To name what a request acts on, or the
@@ -518,15 +598,15 @@ Upgrade every node and the `felixd` CLI before submitting a 0.3 module or
 running the 0.3 admission. A felixd from this release on that meets a contract
 version it does not know leaves the module to an operator, as for a 0.1 module,
 and does not fail the workload; earlier builds fail it as poison. The examples show every version: the `faulty` fixture is built
-against 0.4, `admission` against 0.3, and `counter`, `window` and `scheduler`
-against 0.2.
+against 0.4, `admission` against 0.3, `counter`, `window` and `scheduler`
+against 0.2, and `threshold`, `summary`, `latest` and `route` against 0.5.
 
 ## 0.1 workloads
 
-The host refuses a component that exports none of the 0.4, 0.3 and 0.2
-interfaces. It names what it found: a component with the 0.1 top-level `step`,
+The host refuses a component that exports the interfaces of none of 0.5, 0.4,
+0.3 and 0.2. It names what it found: a component with the 0.1 top-level `step`,
 `snapshot`, `restore` and `inspect` functions is reported as "built against
-felixd:workload@0.1.0, rebuild it against 0.4". `felixd run` refuses it
+felixd:workload@0.1.0, rebuild it against 0.5". `felixd run` refuses it
 before storing anything. An agent that finds one in a spec does not run
 the workload and does not mark it failed: it is a needs-operator condition,
 recorded once on the output stream (design.md, System records and errors),
@@ -618,3 +698,17 @@ design.md fixes the outline. These are the choices this note adds:
    not published by anyone.
 10. The publisher of another workload's output is always `none`, so a
     pipeline's downstream does not depend on which node wrote the record.
+11. Settings are an export the host calls once on a fresh instance, not an
+    argument of `step` or an import. An argument would be lowered into the
+    guest and read again on every step, and could be refused only at the first
+    one. An import would end "imports nothing", which is what keeps the host
+    from handing a guest anything its inputs and spec do not hold. Called again
+    on a live instance, a guest could change its state in the call, and one
+    that resumed after it would not have; with one call per instance, before
+    `restore`, there is no such call to miss.
+12. Settings are positioned in the input and not taken from the spec in force,
+    as limits are. A resume steps the inputs since the last snapshot again: under
+    other settings it would produce other outputs than the ones on the stream.
+13. Settings are names and text, not a schema. What each means is the module's
+    to say and to refuse; a catalogue that wants a form describes them beside
+    the module.

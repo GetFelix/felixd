@@ -155,3 +155,19 @@ fn a_contract_04_module_that_binds_effects_needs_level_10() {
         Some(10)
     );
 }
+
+/// A module on contract 0.5 is one no build below the level knows, whether
+/// or not its spec gives it settings, and settings need the level whatever
+/// their module is on.
+#[test]
+fn a_contract_05_module_or_settings_need_the_settings_level() {
+    use felixd_core::spec::SETTINGS_READS;
+    let mut spec = admission::running("wl", "abc", vec!["in".to_owned()]);
+    let level = |spec: &_, contract| super::needs_for(spec, contract).map(|(level, _)| level);
+    assert_eq!(level(&spec, "0.5.0"), Some(SETTINGS_READS));
+    spec.settings = std::collections::BTreeMap::from([("above".to_owned(), "80".to_owned())])
+        .try_into()
+        .unwrap();
+    assert_eq!(level(&spec, "0.5.0"), Some(SETTINGS_READS));
+    assert_eq!(spec.reads_needed(), Some((SETTINGS_READS, "settings")));
+}

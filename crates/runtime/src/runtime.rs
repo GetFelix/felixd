@@ -1,3 +1,4 @@
+use felixd_core::guest_settings::GuestSettings;
 use felixd_core::module::{CodeError, check_code};
 use felixd_core::workload::LoadError;
 use wasmtime::component::{Component, Linker};
@@ -88,6 +89,9 @@ pub fn abi() -> String {
     )
 }
 
+/// Every contract version this build runs, the newest first.
+const VERSIONS: [Version; 4] = [Version::V05, Version::V04, Version::V03, Version::V02];
+
 /// The top-level functions a 0.1 workload exports.
 const CONTRACT_01: [&str; 4] = ["step", "snapshot", "restore", "inspect"];
 
@@ -107,15 +111,25 @@ impl Runtime {
         })
     }
 
-    /// Loads `bytes` as a component and instantiates it under `limits`. The
-    /// state is the workload's initial state; call [`Workload::restore`] to
-    /// resume.
+    /// Loads `bytes` as a component and instantiates it under `limits`, with
+    /// no settings. The state is the workload's initial state; call
+    /// [`Workload::restore`] to resume.
     pub fn load(&self, bytes: &[u8], limits: Limits) -> Result<Workload, LoadError> {
-        self.instantiate(&self.compile(bytes)?, limits)
+        self.load_with(bytes, limits, &GuestSettings::default())
+    }
+
+    /// As [`Runtime::load`], with `settings`.
+    pub fn load_with(
+        &self,
+        bytes: &[u8],
+        limits: Limits,
+        settings: &GuestSettings,
+    ) -> Result<Workload, LoadError> {
+        self.instantiate(&self.compile(bytes)?, limits, settings)
     }
 
     /// Compiles `bytes` as a component and checks it imports nothing and
-    /// exports the interfaces of contract 0.4, 0.3 or 0.2. This is the slow part of [`Runtime::load`].
+    /// exports the interfaces of a contract from 0.2 to 0.5. This is the slow part of [`Runtime::load`].
     /// A module over the code bounds of [`check_code`] is refused before the
     /// compiler sees it.
     pub fn compile(&self, bytes: &[u8]) -> Result<Compiled, LoadError> {
@@ -139,22 +153,21 @@ impl Runtime {
             .map(|(name, _)| name.to_string())
             .collect();
         let has = |name: &str| exports.iter().any(|e| e == name);
-        let version = [Version::V04, Version::V03, Version::V02]
-            .into_iter()
-            .find(|version| {
-                let (step, state) = version.interfaces();
-                has(step) && has(state)
-            });
+        let version = VERSIONS.into_iter().find(|version| {
+            let (step, state) = version.interfaces();
+            has(step) && has(state) && version.settings().is_none_or(has)
+        });
         // Interfaces of this package at a version this build does not know.
-        let known = [Version::V04, Version::V03, Version::V02].map(Version::interfaces);
+        let known = |name: &str| {
+            VERSIONS.iter().any(|version| {
+                let (step, state) = version.interfaces();
+                name == step || name == state || version.settings() == Some(name)
+            })
+        };
         let newer: Vec<String> = exports
             .iter()
             .filter(|e| e.starts_with("felixd:workload/"))
-            .filter(|e| {
-                !known
-                    .iter()
-                    .any(|(step, state)| e.as_str() == *step || e.as_str() == *state)
-            })
+            .filter(|e| !known(e))
             .cloned()
             .collect();
         if let Some(version) = version {
@@ -169,16 +182,30 @@ impl Runtime {
     }
 
     /// Instantiates a compiled component under `limits`, in its initial
-    /// state.
-    pub fn instantiate(&self, compiled: &Compiled, limits: Limits) -> Result<Workload, LoadError> {
+    /// state, and gives it `settings`, which last as long as the instance.
+    /// Settings it refuses are [`LoadError::Settings`], the same on every
+    /// node, and settings for a contract without them are
+    /// [`LoadError::TakesNoSettings`]. A guest that traps on them loads
+    /// failed ([`Workload::failure`]).
+    pub fn instantiate(
+        &self,
+        compiled: &Compiled,
+        limits: Limits,
+        settings: &GuestSettings,
+    ) -> Result<Workload, LoadError> {
         let Compiled(component, version) = compiled;
+        if !settings.is_empty() && version.settings().is_none() {
+            return Err(LoadError::TakesNoSettings(version.number().to_owned()));
+        }
         let mut store = self.store(limits);
         store
             .set_fuel(limits.fuel_per_call)
             .map_err(|e| LoadError::Instantiate(e.to_string()))?;
         let guest = Guest::instantiate(*version, &mut store, component, &Linker::new(&self.engine))
             .map_err(|e| LoadError::Instantiate(e.to_string()))?;
-        Ok(Workload::new(store, guest, limits))
+        let mut workload = Workload::new(store, guest, limits);
+        workload.configure(settings)?;
+        Ok(workload)
     }
 
     pub(crate) fn store(&self, limits: Limits) -> Store<HostLimits> {

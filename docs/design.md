@@ -296,9 +296,10 @@ can lose its disk and rejoin.
 ## The workload contract
 
 A workload is a Wasm component that implements the WIT world in
-`wit/0.3/workload.wit`, workload contract 0.3, or the 0.2 world in
-`wit/0.2/workload.wit`, which the host still runs. [contract.md](contract.md)
-gives the interface and what each side guarantees. In short, `step` gets one
+`wit/0.5/workload.wit`, workload contract 0.5, or the world of 0.4, 0.3 or
+0.2 beside it, which the host still runs. [contract.md](contract.md) gives the
+interface and what each side guarantees. In short, a fresh instance gets its
+settings, from 0.5, and `step` gets one
 input record with its stream, offset, append time, key and, from 0.3, the
 authenticated publisher, and returns outputs
 addressed by name and key, or rejects the input, or poisons the workload. The
@@ -1370,6 +1371,14 @@ is written after the record, so its owner is not held back, and neither is the
 owner of any later spec. If `felixd run` stops between the two writes, the old
 spec keeps running without snapshots until the next `felixd run`.
 
+An upgrade can also change the workload's settings, with a new module or with
+the one running: `felixd run --upgrade-at N --set limit=40` needs no module
+file, and the settings it does not name stay. The switch is the same one, into
+an instance that was given the new settings, so a limit changes at the same
+input on every node and in every replay. `felixd replay --what-if --set
+limit=40` lists first what the limit would have changed over the recorded
+inputs, and `--shadow` checks it as it checks a module.
+
 Outputs are not held back the same way. An output the old module writes at or
 past the upgrade's input is replayed under the new module when the new spec
 resumes, and a different result fails the workload as a divergence. Choose an
@@ -1407,9 +1416,9 @@ Upgrades are an operator action. `felixd run --upgrade-at` writes the spec
 directly and does not go through admission, which rejects a request that names
 upgrades. A rollback is a new upgrade to the old module at a later input.
 `felixd run --rollback-at` writes one without the old module's file: it takes
-the module the spec ran before its latest change of module from the
-`modules` cache, and runs the usual upgrade checks, so an old module that
-cannot restore the new one's snapshots is refused.
+the module and settings the spec ran before its latest change of either, the
+module from the `modules` cache, and runs the usual upgrade checks, so an old
+module that cannot restore the new one's snapshots is refused.
 `felixd run --dry-run` makes the same checks against the live spec and history
 (the input not yet run, the snapshot layout, the settings carried over) and
 prints the spec it would write, without writing it, the module or any stream.
@@ -2229,6 +2238,26 @@ another workload, which a node wrote and which names no one useful to the next
 stage. A workload that needs an identity treats `none` as unknown. The host
 runs 0.2 and 0.3 workloads side by side, so only a workload that wants the
 publisher is rebuilt. [contract.md](contract.md#the-publisher) has the rules.
+
+## The workload contract, version 0.5
+
+One module should serve many workloads: an alert needs a limit, a summary the
+length of its windows, and both the name of the field to read. Built into the
+module, every limit is another module, with nothing to say that two of them are
+the same program. Read from an input, a change of limit races the records it is
+meant for. So settings are in the spec, positioned in the input like the module
+([Switching to the new module](#switching-to-the-new-module)), and version 0.5
+adds the export that takes them. [contract.md](contract.md#settings) has the
+rules.
+
+A workload may also read a stream of its own, `wl.<id>.in`, which `felixd run`,
+or admission's projector for an accepted request, makes with its other streams.
+Admission makes no other input. The name holds the workload's id, so the stream
+belongs to whoever owns the workload, by the rule that decides who may read
+`wl.<id>.*`: a request that names another principal's is refused as
+`not_reader`, whether that workload exists yet or not, and one principal cannot
+take a plain name another was going to use. Making a stream grants nobody
+publish on it; an operator does that, as for any input.
 
 ## Upgrading felixd and scale
 

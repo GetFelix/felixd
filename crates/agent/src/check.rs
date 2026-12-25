@@ -167,7 +167,14 @@ async fn check_one(
     let module = spec.module_at(trim.as_ref().map_or(0, |t| t.step));
     let bytes = module_bytes(felix, module).await?;
     let key = Key::of(id, &spec, module);
-    let mut workload = engine.load(&key, bytes.into(), spec.runs_under()).await?;
+    let mut workload = engine
+        .load(
+            &key,
+            bytes.into(),
+            spec.runs_under(),
+            spec.settings_at(trim.as_ref().map_or(0, |t| t.step)),
+        )
+        .await?;
     // From the trim's floor, or from the oldest snapshot Felix holds: the
     // snapshot stream's head is deleted below the last trim.
     let (snapshots, _) = felix

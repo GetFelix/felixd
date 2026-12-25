@@ -1,8 +1,9 @@
+use felixd_core::guest_settings::GuestSettings;
 use felixd_core::output::{Requested, validate_name, validate_request};
 use felixd_core::response::Response;
 use felixd_core::snapshot::{MAX_CHUNK_BYTES, MAX_CHUNKS};
 use felixd_core::workload::{
-    Emit, Failure, FailureKind, Output, Request, Stepped, WorkloadError, hold,
+    Emit, Failure, FailureKind, LoadError, Output, Request, Stepped, WorkloadError, hold,
 };
 use wasmtime::{Store, Trap};
 
@@ -69,6 +70,24 @@ impl Workload {
             outstanding: 0,
             step_fuel: 0,
             failure: None,
+        }
+    }
+
+    /// Gives the guest its settings, under one call's fuel. Called once, on a
+    /// fresh instance, before anything else is. A trap in it fails the
+    /// workload as one in a step does, so the next call returns the failure
+    /// with its kind, which says whether another node could get past it.
+    pub(crate) fn configure(&mut self, settings: &GuestSettings) -> Result<(), LoadError> {
+        let fuel = self.limits.fuel_per_call;
+        match self.attempt(fuel, |guest, store| {
+            Ok(Ok(guest.configure(store, settings)?))
+        }) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refused)) => Err(LoadError::Settings(refused)),
+            Err(failure) => {
+                self.failure = Some(failure);
+                Ok(())
+            }
         }
     }
 

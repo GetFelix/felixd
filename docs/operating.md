@@ -261,13 +261,36 @@ submitted directly before `init` stops running after it, because nodes now want 
 decision, so run `init` first or submit it again. Without admission, an operator submits
 directly with a control plane token and `felixd run`.
 
-Submit a workload with the submitter's token (the input stream must already exist, and
-`counter.wasm` is an example workload at `/usr/local/share/felixd/counter.wasm` in the container
-image; the README's [Try it](../README.md#try-it) builds it):
+Submit a workload with the submitter's token (the input stream must already exist, unless it is
+the workload's own, below; `counter.wasm` is an example workload at
+`/usr/local/share/felixd/counter.wasm` in the container image, and the README's
+[Try it](../README.md#try-it) builds it):
 
 ```
 felixd run --id counter --input in --replication-factor 3 counter.wasm
 ```
+
+A workload that reads `wl.<id>.in`, its own input stream, gets it made with its other streams, by
+`felixd run` or, with admission, by the node that runs admission. Whoever feeds it needs publish on
+that stream, which the submitter role does not give: grant it to the producer's principal. Only the
+workload's owner may have another workload read it.
+
+```
+felixd run --id boiler --input wl.boiler.in --set value=/temp --set above=80 --set for=3m threshold.wasm
+```
+
+`--set` gives the module its settings, for a module on workload contract 0.5
+([contract.md](contract.md#settings)). They are on `sys.specs` for every reader of it, so they are no
+place for a secret. To change one later, name the input it changes at; the others stay:
+
+```
+felixd replay --id boiler --what-if --set above=85
+felixd run --id boiler --input wl.boiler.in --upgrade-at 150000 --set above=85
+```
+
+This writes the spec directly, as every `--upgrade-at` does. Where admission runs, nodes run a
+workload only under a spec it accepted and a request cannot name an upgrade, so there the settings
+of a workload that has run are changed by submitting it under a new id.
 
 ### Lease tokens
 
@@ -575,6 +598,10 @@ poison at once, and the failure names the old node; submit the workload again on
 Upgrade every node before you skip an input with `felixd run --skip` (#98). An older node reads
 the spec without its `skips`, steps the poison input again and fails the workload again under the
 new spec.
+
+Upgrade every node, and admission's module, before you run a workload with `--set` or a module on
+contract 0.5. Both need record level 12, so an older node leaves the workload and `felixd run`
+refuses it while such a node is up or admission's module reads below that.
 
 Upgrade every node, and admission's module, before you run a workload with `--effect` or
 `--credential` (#97). An older node reads the spec without its binding, so the workload's first
