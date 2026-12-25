@@ -1,1 +1,0 @@
-`felixd-driver` reports observed state: a resource's entry in `observed`, written with the resource claim's lease token, and an event on `obs.<host>.<plugin>` for each change, written with the host claim's. A report never moves an entry back to an older desired version or over a later claim's (ninelives#264).

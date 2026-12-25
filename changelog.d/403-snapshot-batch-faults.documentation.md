@@ -1,1 +1,0 @@
-- Fault tests stop a snapshot's holder between two of its writes: a crash, after which the next owner resumes from the snapshot before; a lost lease, after which the old holder writes nothing more; and a record at the tail, after which the manifest is written again for its new offsets (#403).

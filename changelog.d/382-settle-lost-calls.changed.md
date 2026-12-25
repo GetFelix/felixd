@@ -1,1 +1,0 @@
-A new holder settles a call to an executor service that the last holder started and did not answer: once the call's deadline has passed it asks the service, and answers `timeout` when the service never started it, or what came of it when it did, instead of `unknown`. A service's `Target` opts in with `settle`, keeping the keys it started for at least the limit (#382).
