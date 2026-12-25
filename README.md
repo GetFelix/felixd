@@ -23,7 +23,7 @@
 A node agent that runs programs across a cluster with
 [Felix](https://github.com/GetFelix/felix) as its only backend.
 
-> **Status:** 0.2.0-preview.3, on Felix 0.8.1. Milestones
+> **Status:** 0.2.0-preview.4, on Felix 0.8.1. Milestones
 > 0 to 3 are done and most of 4 and 5. Agents hold a lease per workload, spread
 > workloads across nodes, and take a dead node's workloads over within one
 > lease TTL. A new owner fences the output stream with a claim record, so a
@@ -48,8 +48,10 @@ A node agent that runs programs across a cluster with
 ## Install
 
 Each `v*` release has builds for Linux x86_64, Linux aarch64 and macOS aarch64
-(Apple silicon), a `SHA256SUMS` file and its Sigstore signature. Download the
-archive for your platform with those two files from the
+(Apple silicon), the nine [library workloads](workloads/README.md) as
+`threshold.wasm`, `summary.wasm` and so on, a `SHA256SUMS` file covering all of
+these and its Sigstore signature. Download the archive for your platform with
+those two files from the
 [releases page](https://github.com/GetFelix/felixd/releases), then check the
 signature, which proves the checksums came from this repository's release
 workflow, and the archive:
@@ -69,7 +71,9 @@ different directories and fails unless the archives match byte for byte, with
 a locked `Cargo.lock`, the pinned toolchain, `SOURCE_DATE_EPOCH` set to the
 commit time and build paths remapped. To check one yourself, check out the
 tag and run `scripts/release-build.sh <archive-name> out` with the same
-toolchain on the same platform, then compare the archive's hash.
+toolchain on the same platform, then compare the archive's hash. The modules
+are built the same way, twice and again on a clean runner:
+`scripts/release-modules.sh out` on Linux x86_64 rebuilds them.
 
 ## Try it
 

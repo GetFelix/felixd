@@ -861,11 +861,14 @@ impl WorkloadSpec {
 /// no other workload can read it.
 pub fn validate_inputs(workload: &str, inputs: &[String]) -> Result<(), InvalidInputs> {
     validate_input_list(inputs)?;
-    if let Some(input) = inputs
-        .iter()
-        .find(|input| input.starts_with(names::SYSTEM_PREFIX))
-        && !names::is_system(workload)
-    {
+    // Admission and the scheduler read the system streams; a system program
+    // that takes requests reads only its own, `sys.<id>.in` (#465); no other
+    // workload reads any.
+    if let Some(input) = inputs.iter().find(|input| {
+        input.starts_with(names::SYSTEM_PREFIX)
+            && !names::reads_system(workload)
+            && !(names::REQUESTED.contains(&workload) && **input == names::system_input(workload))
+    }) {
         return Err(InvalidInputs::System(input.clone()));
     }
     Ok(())

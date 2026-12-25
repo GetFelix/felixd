@@ -120,6 +120,7 @@ fn system_streams_and_admissions_are_no_admitted_workloads_input() {
         names::INTAKE,
         names::SPECS,
         names::FACTS,
+        "sys.names.in",
         decisions.as_str(),
     ] {
         let mut request = request("wl");
@@ -141,6 +142,8 @@ fn system_workloads_are_refused_through_intake_and_need_no_decision() {
         assert!(!needs_decision(id, true), "{id}");
     }
     assert!(names::is_system(names::SCHEDULER));
+    // The name service runs only as an operator writes it (#465).
+    assert!(names::is_system(names::NAME_SERVICE));
 }
 
 #[test]
