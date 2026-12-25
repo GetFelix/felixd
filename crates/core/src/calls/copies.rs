@@ -30,6 +30,17 @@ use crate::output::{EffectId, OutputHeader};
 /// ([`super::Answer`]).
 pub const KIND: &str = "felixd:workload/call@0.1.0";
 
+/// The `error` codes of a call to another workload, after the web calls'
+/// (#455).
+pub mod error {
+    /// The request's target names no workload ([`super::callee`]).
+    pub const NO_CALLEE: u32 = 32;
+    /// The request's body is not a call, a head and a body.
+    pub const NOT_A_CALL: u32 = 33;
+    /// A call takes no credential.
+    pub const CREDENTIAL: u32 = 34;
+}
+
 const VERSION: u8 = 1;
 const CLAIM: u8 = 1;
 const COPY: u8 = 2;

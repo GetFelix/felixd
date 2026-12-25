@@ -304,6 +304,39 @@ its own calls by key; a grant on `views` lets it read the rest of the cache too.
 large for a cache value is read from the workload's output stream, which needs `stream.subscribe`
 on it.
 
+### Calls between workloads
+
+A workload on contract 0.6 calls another with a name bound to it:
+
+```json
+"desk": {"ask": {"kind": "felixd:workload/call@0.1.0", "target": "receipts-desk"}}
+```
+
+A request under that name has a call as its body, a head and a body as `felixd call` sends, and
+its `ok` answer is the callee's answer, a head and a body. Nothing waits in a step:
+
+1. The request is on the asker's output stream, as every request is.
+2. The callee's holder follows the output of every workload whose spec binds it, and copies each
+   call to it to the callee's calls stream, `wl.<id>.calls`, with the asker's id. The callee takes
+   calls (`--answers-keep-s`), and the calls stream is merged into its input, so it is given the
+   call as contract 0.6's `call` input with `asker` set. Only the asker's holder can have written
+   the request, so that is who asked. A module below contract 0.6 passes such an input over.
+3. The callee answers as any call, under the key `w/<asker>/<id>`.
+4. The asker's executor reads the answer where the callee's holder keeps it, in cache `views`, and
+   gives it to the asker as the request's answer. Calls are waited on beside the other requests.
+
+When `by` and 5 s more have passed with no answer, the asker is answered `timeout` if the call is
+not on the callee's calls stream and a later record there was appended after `by`, so no copy of
+it can be taken up, and `unknown` otherwise. A call whose `by` has passed is never copied.
+Waiting is safe to do again: a new holder of the asker waits again, and a new holder of the
+callee copies on from where the last claim and copies reached. A replay of either reads its own
+streams only.
+
+Admission lets a workload call one of its owner's own, or another's whose calls stream the policy
+lists as shared (`wl.<id>.calls` in its shared inputs), and refuses a call to every workload under
+a prefix but for an operator. The calls stream is one more stream a holder writes, so on a
+namespace set up before this, run `felixd init` again so lease tokens cover it.
+
 ## Who may do what
 
 Felix decides, with RBAC policies on each token. felixd needs a different set for each job, so use

@@ -1026,3 +1026,50 @@ fn a_policy_allows_a_kind_a_target_and_a_credential_together() {
     let decision = decide(&policy, 7, Some(ALICE), &named.encode());
     assert_eq!(rejected(&decision), Reason::InvalidSpec);
 }
+
+/// Workload `id`, reading `in`, with a name bound to call `target` (#457).
+fn calling(id: &str, target: &str) -> Request {
+    let mut spec = spec(id);
+    spec.names = serde_json::from_value(serde_json::json!({
+        "in": {"read": "in"},
+        "desk": {"ask": {"kind": crate::calls::copies::KIND, "target": target}},
+    }))
+    .unwrap();
+    Request::new(id, spec, 1000, 1)
+}
+
+#[test]
+fn a_workload_calls_its_owners_other_workloads_and_shared_ones_only() {
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[
+            (ALICE, &request("desk")),
+            (ALICE, &calling("a", "desk")),
+            (BOB, &calling("b", "desk")),
+            (ALICE, &calling("c", "c")),
+            (ALICE, &calling("d", "orders/")),
+            (BOB, &calling("e", "ghost")),
+        ],
+    );
+    assert!(decisions[1].accepted().is_some(), "{:?}", decisions[1]);
+    // The projector checks the callee's recorded owner, as for an input.
+    assert_eq!(decisions[1].owned_inputs, ["wl.desk.calls"]);
+    for refused in &decisions[2..] {
+        assert_eq!(rejected(refused), Reason::NotReader, "{refused:?}");
+    }
+    assert!(detail(&decisions[4]).contains("prefix"), "{decisions:?}");
+    let policy = Policy {
+        shared_inputs: &["wl.desk.calls"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &policy,
+        &mut owners,
+        &[(ALICE, &request("desk")), (BOB, &calling("b", "desk"))],
+    );
+    assert!(decisions[1].accepted().is_some(), "{:?}", decisions[1]);
+    assert!(decisions[1].owned_inputs.is_empty());
+}

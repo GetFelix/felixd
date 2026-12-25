@@ -744,6 +744,12 @@ async fn run(
             workload_metrics.clone(),
         )
     });
+    // Copies the calls other workloads ask of it while this holder runs
+    // (#457).
+    let _calling = spec
+        .answers
+        .is_some()
+        .then(|| crate::calling::start(felix.clone(), id.to_owned(), fence.clone()));
     let output_tail = log.tail();
     // Every module the workload will run, so a missing one stops it now
     // and not at the input it takes over.

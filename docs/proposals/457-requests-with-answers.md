@@ -219,7 +219,28 @@ sends the same call again every `--again-secs` until `by`. It exits 0, 2, 3 or
 With `--id` it reads the answer before sending anything, and `--by` sends a
 call again byte for byte.
 
+Steps 3 and 4. A spec that takes calls merges `wl.<id>.calls` into its
+input, after its response stream, at the same record level 15. The callee's
+holder finds its askers in cache `workloads` and copies each call to it from
+their outputs (`felixd_core::calls::copies`: a claim with each asker's
+reached offset, then copies, each fenced as the response stream is). Contract
+0.6 gives a copy as `input-body::call` with the asker's id; an older module
+passes it over, and the worker frame protocol is 5. The asker's executor
+serves `felixd:workload/call@0.1.0` as safe to do again: it waits beside the
+other requests, reads the answer from cache `views`, and once `by` and 5 s
+have passed settles `timeout` or `unknown` from the callee's calls stream as
+6 says. A call whose `by` has passed is not copied. Admission checks a callee
+as a read of its calls stream (7), and refuses a prefix target but for an
+operator, since a workload another principal adds there later would be called
+too. The SDK keeps ids (#458) and takes `Input::Call`.
+
+Tests: one workload calls another and is answered; a new holder of the
+callee copies on without copying a call again; a late call is settled
+`timeout` once a later record is on the calls stream, and a call to a
+workload that takes none is `unknown`; the asker's replay checks against its
+own streams.
+
 Not yet: believing a gateway's `as`, `as_groups` and `web`, which a workload
-does only from publishers its settings name; `.calls` between workloads (step 3); the executor's kind
-(step 4); the grant on a caller's own prefix, since Felix grants cache keys
-one by one; and keeping ids in the guest's state, which the SDK does (#458).
+does only from publishers its settings name; calls to a prefix by anyone but
+an operator; the grant on a caller's own prefix, since Felix grants cache
+keys one by one; and the measurement (step 5).

@@ -843,7 +843,7 @@ without one is level 0.
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 | 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
 | 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
-| 15 | A spec's `answers`, whose answers are kept in cache `views` with a time to live |
+| 15 | A spec's `answers`, whose answers are kept in cache `views` with a time to live, and the calls stream `wl.<id>.calls` merged into its input, with its claim and copy records |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
 nodes, so a node never meets such a spec until it is upgraded. A spec needs level 15 when it takes calls, level 14 when it or an upgrade has names, level 12 when it or an

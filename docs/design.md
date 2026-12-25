@@ -362,6 +362,7 @@ stops no claim. `--replication-factor 1` is for a single development broker.
 | `wl.<id>.out` | stream, 1 shard, `Quorum` | | output records | the lease holder, with `publish_if` |
 | `wl.<id>.snap` | stream, 1 shard, `Quorum` | | snapshots | the lease holder |
 | `wl.<id>.arch` | stream, 1 shard, `Quorum`, only with `archive_every` | | every Nth snapshot, whole ([History without recomputation](#history-without-recomputation)) | the lease holder |
+| `wl.<id>.calls` | stream, 1 shard, `Quorum`, only with `answers` | | the calls other workloads asked of it, copied from their outputs, and the holders' claims ([operating.md](operating.md#calls-between-workloads), #457) | the lease holder |
 | `wl.<id>.placed` | stream, 1 shard, `Quorum` ([Placement rules](#one-placement-authority-per-workload)) | | placement records, at least one per claim ([records.md](records.md#placement-records)) | the lease holder |
 
 A workload's input is any stream: one written by an outside producer, or
