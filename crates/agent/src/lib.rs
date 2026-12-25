@@ -45,6 +45,7 @@ pub mod check;
 pub mod drain;
 pub mod executor;
 pub mod felix;
+pub mod gc;
 pub mod metrics;
 pub mod module_store;
 pub mod ps;
