@@ -793,24 +793,30 @@ async fn start<'a>(
     }
     // From the oldest snapshot Felix holds, on the snapshot stream and the
     // archive (#76): `keep_snapshots` and `keep_archive` delete the rest.
+    let snap_stream = names::snapshot_stream(id);
+    let archive = names::archive_stream(id);
+    let snap_tail = felix.tail(&snap_stream).await?;
+    // A workload that never archived has no archive. One whose spec keeps it
+    // has, so its owner is waited for.
+    let archive_tail = match spec.archive_every {
+        Some(_) => felix.read_tail_if_exists(&archive).await?,
+        None => felix.tail_if_served(&archive).await?,
+    };
     let mut found = Vec::new();
-    for stream in [names::snapshot_stream(id), names::archive_stream(id)] {
-        let tail = match felix.tail(&stream).await {
-            Ok(tail) => tail,
-            // A workload that never archived has no archive.
-            Err(error) if crate::felix::not_found(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let (records, _) = felix.read_back(&stream, 0, tail).await?;
-        let held = snapshots::restorable(&stream, records.iter().map(|r| (r.offset, &r.payload)))?;
-        found.extend(held.into_iter().map(|snapshot| (stream.clone(), snapshot)));
+    for (stream, tail) in [(&snap_stream, Some(snap_tail)), (&archive, archive_tail)] {
+        let Some(tail) = tail else { continue };
+        let (records, _) = felix.read_back(stream, 0, tail).await?;
+        let held = snapshots::restorable(stream, records.iter().map(|r| (r.offset, &r.payload)))?;
+        found.extend(held.into_iter().map(|snapshot| (stream, snapshot)));
     }
     // By input. Where both hold one, the snapshot stream's goes last, so
     // the nearest snapshot, which takes the last of equals, is the one
     // resume reads.
-    let snap_stream = names::snapshot_stream(id);
     found.sort_by_key(|(stream, snapshot)| {
-        (snapshot.taken().header.input_offset, *stream == snap_stream)
+        (
+            snapshot.taken().header.input_offset,
+            *stream == &snap_stream,
+        )
     });
     let headers = found.iter().map(|(_, s)| s.taken().header);
     let kept: Vec<u64> = headers.clone().map(|h| h.input_offset).collect();
