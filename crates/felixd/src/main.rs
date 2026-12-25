@@ -169,6 +169,13 @@ enum Command {
         /// several. The node then says it performs the kind.
         #[arg(long = "executor-service", value_name = "KIND=SOCKET", value_parser = parse_service)]
         executor_services: Vec<(String, PathBuf)>,
+        /// A family of effect kinds whose service says which it performs
+        /// now, as `PREFIX=SOCKET`, such as `ninelives:app/vm-=/run/x.sock`
+        /// (#382). The node performs the kinds under the prefix that the
+        /// service names, which change while it runs, and lets a workload go
+        /// once its kind is no longer named. Repeat for several.
+        #[arg(long = "executor-services-of", value_name = "PREFIX=SOCKET", value_parser = parse_service)]
+        executor_families: Vec<(String, PathBuf)>,
         /// The longest, in milliseconds, an executor service may wait before
         /// it starts a call: past it, the service does not start the call and
         /// the request is answered `timeout`.
@@ -850,6 +857,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             claims,
             workers,
             executor_services,
+            executor_families,
             executor_service_limit_ms,
         } => {
             let admission_token = admission_token_file
@@ -902,6 +910,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 Ok(settings) => {
                     configure_services(
                         executor_services,
+                        executor_families,
                         executor_service_limit_ms,
                         &settings.tenant,
                     )?;
@@ -1897,10 +1906,11 @@ fn parse_service(arg: &str) -> Result<(String, PathBuf), String> {
 /// starts.
 fn configure_services(
     services: Vec<(String, PathBuf)>,
+    families: Vec<(String, PathBuf)>,
     limit_ms: u64,
     tenant: &str,
 ) -> anyhow::Result<()> {
-    if services.is_empty() {
+    if services.is_empty() && families.is_empty() {
         return Ok(());
     }
     let mut sockets = std::collections::BTreeMap::new();
@@ -1910,9 +1920,19 @@ fn configure_services(
             "--executor-service names {kind} twice"
         );
     }
-    felixd_agent::executor::services::configure(felixd_agent::executor::services::Services::new(
-        sockets,
-        Duration::from_millis(limit_ms),
-        tenant,
-    )?)
+    let mut prefixes = std::collections::BTreeMap::new();
+    for (prefix, socket) in families {
+        anyhow::ensure!(
+            prefixes.insert(prefix.clone(), socket).is_none(),
+            "--executor-services-of names {prefix} twice"
+        );
+    }
+    felixd_agent::executor::services::configure(
+        felixd_agent::executor::services::Services::with_families(
+            sockets,
+            prefixes,
+            Duration::from_millis(limit_ms),
+            tenant,
+        )?,
+    )
 }

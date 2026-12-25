@@ -260,7 +260,8 @@ pub struct Policy {
     pub requesters: &'static [&'static str],
     /// The effect kinds a spec may bind. Empty allows none, so an admission
     /// built before effects existed, and one that names none, admit no
-    /// workload that asks for effects.
+    /// workload that asks for effects. One that ends in `*` allows every
+    /// kind it is a prefix of, a family's (#382).
     pub effect_kinds: &'static [&'static str],
     /// The credential names a spec may bind. Empty allows none.
     pub credentials: &'static [&'static str],
@@ -622,7 +623,7 @@ fn check<'a>(
         ));
     }
     for kind in &spec.effects.kinds {
-        if !policy.effect_kinds.contains(&kind.as_str()) {
+        if !allows_kind(policy.effect_kinds, kind) {
             return Err((
                 Reason::EffectNotAllowed,
                 format!("the policy does not allow {kind} effects"),
@@ -638,6 +639,15 @@ fn check<'a>(
         }
     }
     Ok(requester)
+}
+
+/// Whether `allowed`, a policy's effect kinds, allows `kind`: one of them is
+/// it, or one ending in `*` is a prefix of it.
+fn allows_kind(allowed: &[&str], kind: &str) -> bool {
+    allowed.iter().any(|entry| match entry.strip_suffix('*') {
+        Some(prefix) => kind.starts_with(prefix),
+        None => *entry == kind,
+    })
 }
 
 /// No admitted workload reads a system stream or one of admission's own.

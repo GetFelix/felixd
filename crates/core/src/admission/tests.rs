@@ -483,6 +483,19 @@ fn a_policy_allows_only_the_kinds_and_credentials_it_lists() {
 }
 
 #[test]
+fn a_policy_allows_a_family_of_kinds_by_its_prefix() {
+    let policy = Policy {
+        effect_kinds: &["ninelives:app/vm-*"],
+        ..Policy::default()
+    };
+    let decide_with = |request: &Request| decide(&policy, 7, Some(ALICE), &request.encode());
+    let vm = "ninelives:app/vm-7f3c@0.1.0";
+    assert!(decide_with(&binding(&[vm], &[])).accepted().is_some());
+    let other = decide_with(&binding(&["ninelives:app/other@0.1.0"], &[]));
+    assert_eq!(rejected(&other), Reason::EffectNotAllowed);
+}
+
+#[test]
 fn a_decision_that_dropped_the_bindings_admits_no_spec_with_them() {
     // An admission built before effects reads the request without them and
     // accepts the spec it read; agents compare the whole spec, so the spec
