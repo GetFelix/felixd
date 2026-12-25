@@ -413,7 +413,8 @@ different addresses, and someone who can read the cache but not the secret canno
 holds a known file. A spec whose module is stored so needs record level 13, and keeps it for its
 later changes, so a node of an older build leaves it. An admission module of an older build cannot
 read such a module, so upgrade admission before you run one. Without the secret, chunks go to
-`modules` as before. Deleting a namespace's data means deleting `secrets` and `chunks` with it:
+`modules` as before. So do those of a module that a spec below level 13 names already, since a module
+has one manifest for all who run it, and a node of an older build could not read the new kind. Deleting a namespace's data means deleting `secrets` and `chunks` with it:
 with the secret gone, nothing can compute an address to ask for what is left.
 
 **Request size.** Felix refuses a frame over 16 MiB by default. A cache value is sent as base64, so
