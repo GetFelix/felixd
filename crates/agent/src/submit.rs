@@ -442,6 +442,11 @@ async fn write_or_plan(
         admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
         admin::ensure_stream(settings, &names::response_stream(&submission.id), kind).await?;
     }
+    if write == Write::Yes && resolved.answers.is_some() {
+        // The calls other workloads ask of it are merged in too (#457).
+        admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
+        admin::ensure_stream(settings, &names::calls_stream(&submission.id), kind).await?;
+    }
     let mut spec = WorkloadSpec {
         // An operator's change keeps whoever owns the workload (#380).
         owner: previous.as_ref().and_then(|p| p.owner.clone()),

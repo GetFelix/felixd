@@ -8,6 +8,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use felix_client::StreamRecord;
 use felixd_core::DecodeError;
+use felixd_core::calls::copies;
 use felixd_core::check::Produced;
 use felixd_core::class::OperatorReason;
 use felixd_core::merge;
@@ -31,6 +32,9 @@ pub(crate) struct StepInput {
     /// The answer to an effect request, when the input is the workload's
     /// response stream.
     response: Option<Response>,
+    /// The workload that asked, when the input is a call copied to the
+    /// workload's calls stream (#457).
+    asker: Option<String>,
 }
 
 impl StepInput {
@@ -54,6 +58,9 @@ impl StepInput {
     ) -> anyhow::Result<Option<StepInput>> {
         if names::is_response_stream(stream) {
             return StepInput::response(stream, offset, timestamp_micros, record);
+        }
+        if names::is_calls_stream(stream) {
+            return StepInput::call(stream, offset, timestamp_micros, record);
         }
         let (key, payload, publisher) = if names::is_output_stream(stream) {
             match output::addressed_to(record, DEFAULT_NAME) {
@@ -86,6 +93,7 @@ impl StepInput {
             payload,
             publisher,
             response: None,
+            asker: None,
         }))
     }
 
@@ -125,6 +133,44 @@ impl StepInput {
             payload: Bytes::new(),
             publisher: None,
             response: Some(response),
+            asker: None,
+        }))
+    }
+
+    /// The call at `offset` on the workload's calls stream, `None` for a
+    /// holder's claim. A record this build does not know is
+    /// [`NeedsOperator`], and one that does not decode poison, as for a
+    /// response.
+    fn call(
+        stream: &str,
+        offset: u64,
+        timestamp_micros: u64,
+        record: &Bytes,
+    ) -> anyhow::Result<Option<StepInput>> {
+        let copy = match copies::decode(record) {
+            Ok(copies::Record::Copy(copy)) => copy,
+            Ok(copies::Record::Claim(_)) => return Ok(None),
+            Err(error) => {
+                let detail = format!(
+                    "input {offset} on {stream} is not a calls record this build reads: {error}"
+                );
+                return Err(match error {
+                    DecodeError::UnknownVersion(_) | DecodeError::UnknownKind(_) => {
+                        newer(NeedsOperator::new(OperatorReason::InputUnreadable, detail).into())
+                    }
+                    _ => poison(detail),
+                });
+            }
+        };
+        Ok(Some(StepInput {
+            stream: stream.to_owned(),
+            offset,
+            timestamp_micros,
+            key: None,
+            payload: Bytes::from(copy.call),
+            publisher: None,
+            response: None,
+            asker: Some(copy.asker),
         }))
     }
 
@@ -158,6 +204,7 @@ impl StepInput {
             payload: input.payload.to_vec(),
             publisher: input.publisher.map(str::to_owned),
             response: input.response.cloned(),
+            asker: input.asker.map(str::to_owned),
         }
     }
 
@@ -172,6 +219,7 @@ impl StepInput {
             payload: &self.payload,
             publisher: self.publisher.as_deref(),
             response: self.response.as_ref(),
+            asker: self.asker.as_deref(),
         }
     }
 }

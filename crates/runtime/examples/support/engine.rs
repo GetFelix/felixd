@@ -20,6 +20,7 @@ pub(crate) fn input(offset: u64, payload: &[u8]) -> Input<'_> {
         payload,
         publisher: None,
         response: None,
+        asker: None,
     }
 }
 
@@ -120,6 +121,7 @@ impl Engine {
                         payload: input.payload.to_vec(),
                         publisher: input.publisher.map(str::to_owned),
                         response: input.response.cloned(),
+                        asker: None,
                     },
                 })?;
                 match answer {

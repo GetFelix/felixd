@@ -14,6 +14,8 @@ use exports::felixd::workload::step::{
     self, Addressed, EffectRequest, Input, InputBody, Outcome, Output, StepError,
 };
 
+use felixd_core::calls;
+
 /// The name of the service it asks unless a record says another.
 const SERVICE: &str = "service";
 
@@ -40,6 +42,9 @@ impl settings::Guest for Relay {
 impl step::Guest for Relay {
     fn step(input: Input) -> Result<Vec<Output>, StepError> {
         let output = match input.body {
+            InputBody::Record(record) if record.payload.starts_with(b"call@") => {
+                call(&record.payload)?
+            }
             InputBody::Record(record) => match asked(&record.payload) {
                 Some((name, path, body)) => Output::Request(EffectRequest {
                     name: name.to_owned(),
@@ -49,6 +54,7 @@ impl step::Guest for Relay {
                 }),
                 None => written("read", Some(record.name), record.payload),
             },
+            InputBody::Call(call) => answer(&call.asker, &call.payload),
             InputBody::Response(response) => {
                 ANSWERS.set(ANSWERS.get() + 1);
                 let (key, payload) = match response.outcome {
@@ -79,6 +85,60 @@ fn asked(payload: &[u8]) -> Option<(&str, Option<&str>, &str)> {
         Some(path).filter(|path| *path != "-"),
         words.next().unwrap_or_default(),
     ))
+}
+
+/// A record `call@<name> <id> <by> <body>` as a call to the workload `name`
+/// is bound to: a head with that id and `by`, and the body.
+fn call(payload: &[u8]) -> Result<Output, StepError> {
+    let text = std::str::from_utf8(payload).map_err(|_| reject("not UTF-8"))?;
+    let rest = text.strip_prefix("call@").unwrap_or_default();
+    let mut words = rest.splitn(4, ' ');
+    let (Some(name), Some(id), Some(by)) = (words.next(), words.next(), words.next()) else {
+        return Err(reject("call@<name> <id> <by> <body>"));
+    };
+    let by = by.parse().map_err(|_| reject("by is microseconds"))?;
+    let head = calls::Call {
+        call: calls::VERSION,
+        id: id.to_owned(),
+        what: "relay:call@1".to_owned(),
+        key: None,
+        by,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    Ok(Output::Request(EffectRequest {
+        name: name.to_owned(),
+        path: None,
+        key: None,
+        body: head.encode(words.next().unwrap_or_default().as_bytes()),
+    }))
+}
+
+/// The answer to a call another workload asked: its body, back.
+fn answer(asker: &str, payload: &[u8]) -> Output {
+    let (key, answer) = match calls::Call::decode(payload) {
+        Ok((call, body)) => (
+            calls::answer_key(&calls::workload_caller(asker), &call.id),
+            calls::Answer::Answered.encode(body),
+        ),
+        Err(error) => (
+            format!("{}/-", calls::workload_caller(asker)),
+            calls::Answer::Refused {
+                code: calls::refused::MALFORMED,
+                detail: error.to_string(),
+            }
+            .encode(b""),
+        ),
+    };
+    written(calls::ANSWER, Some(key), answer)
+}
+
+fn reject(detail: &str) -> StepError {
+    StepError::Reject(step::ErrorCode {
+        code: 1,
+        detail: detail.to_owned(),
+    })
 }
 
 fn written(name: &str, key: Option<String>, payload: Vec<u8>) -> Output {

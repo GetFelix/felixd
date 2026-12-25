@@ -228,6 +228,15 @@ pub enum Input<'a> {
     },
     /// The answer to the request written as output `index` of its step.
     Response { index: u32, outcome: Outcome },
+    /// A call another workload asked (#457), which the platform copied to
+    /// this one's calls: contract 0.6's `call`.
+    Call {
+        /// The workload that asked, as the platform says.
+        asker: &'a str,
+        payload: &'a [u8],
+        /// The broker's append time of the copy.
+        appended: u64,
+    },
 }
 
 /// One of a step's outputs.
@@ -347,7 +356,14 @@ impl<S: Service> Workload<S> {
             } => {
                 self.sweep_ids(appended);
                 if let Ok((head, body)) = calls::Call::decode(payload) {
-                    return self.called(&head, body, payload, publisher, appended);
+                    let Some(publisher) = publisher.filter(|p| !p.is_empty()) else {
+                        return Stepped::Rejected(Refused::new(
+                            code::NO_CALLER,
+                            "a call with no publisher has no caller to answer",
+                        ));
+                    };
+                    let caller = calls::publisher_caller(publisher);
+                    return self.called(&head, body, payload, caller, appended);
                 }
                 match read_call::<S>(key, payload) {
                     Ok((name, call)) => self.take(&name, call, Reply::Out, &mut outs),
@@ -355,6 +371,23 @@ impl<S: Service> Workload<S> {
                 }
             }
             Input::Response { index, outcome } => self.answered(index, outcome, &mut outs),
+            Input::Call {
+                asker,
+                payload,
+                appended,
+            } => {
+                self.sweep_ids(appended);
+                return match calls::Call::decode(payload) {
+                    Ok((head, body)) => {
+                        let caller = calls::workload_caller(asker);
+                        self.called(&head, body, payload, caller, appended)
+                    }
+                    Err(error) => Stepped::Rejected(Refused::new(
+                        code::NOT_A_CALL,
+                        format!("a call from {asker} is not a head and a body: {error}"),
+                    )),
+                };
+            }
         };
         match result {
             Ok(Ok(())) => Stepped::Outputs(outs),
@@ -363,22 +396,15 @@ impl<S: Service> Workload<S> {
         }
     }
 
-    /// A call with a head (#457), from `publisher`, appended at `appended`.
+    /// A call with a head (#457), from `caller`, appended at `appended`.
     fn called(
         &mut self,
         head: &calls::Call,
         body: &[u8],
         record: &[u8],
-        publisher: Option<&str>,
+        caller: String,
         appended: u64,
     ) -> Stepped {
-        let Some(publisher) = publisher.filter(|p| !p.is_empty()) else {
-            return Stepped::Rejected(Refused::new(
-                code::NO_CALLER,
-                "a call with no publisher has no caller to answer",
-            ));
-        };
-        let caller = calls::publisher_caller(publisher);
         let reply = Reply::Answer {
             caller: caller.clone(),
             id: head.id.clone(),

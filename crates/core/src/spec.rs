@@ -491,7 +491,7 @@ impl WorkloadSpec {
     /// Whether the workload steps more than one stream, and so has a merge
     /// log: several inputs, or effects whose responses it reads.
     pub fn merged(&self) -> bool {
-        self.inputs.len() > 1 || self.asks()
+        self.sources().len() > 1
     }
 
     /// Whether the workload may ask for effects, whose answers are merged
@@ -573,13 +573,18 @@ impl WorkloadSpec {
 
     /// The streams the workload steps, in the order merge entries number
     /// them: its inputs, then its response stream when it binds effects
-    /// (#71), whose records are the answers to its requests.
+    /// (#71), whose records are the answers to its requests, then its calls
+    /// stream when it takes calls (#457), whose records are the calls other
+    /// workloads asked of it.
     pub fn sources(&self) -> Vec<String> {
         let mut sources = self.inputs.clone();
-        if self.asks()
-            && let Some(id) = names::output_of(&self.output)
-        {
-            sources.push(names::response_stream(id));
+        if let Some(id) = names::output_of(&self.output) {
+            if self.asks() {
+                sources.push(names::response_stream(id));
+            }
+            if self.answers.is_some() {
+                sources.push(names::calls_stream(id));
+            }
         }
         sources
     }
@@ -609,6 +614,15 @@ impl WorkloadSpec {
                     .to_owned()
             } else {
                 "it binds effects, whose responses are merged into the input".to_owned()
+            })
+        } else if self.answers.is_some() != next.answers.is_some() {
+            // Calls from other workloads are merged in, so taking calls or
+            // no longer taking them changes what numbers its steps.
+            Some(if self.answers.is_none() {
+                "it takes no calls, and taking them merges the calls stream into the input"
+                    .to_owned()
+            } else {
+                "it takes calls, which are merged into the input".to_owned()
             })
         } else if !self.skips.is_subset(&next.skips) {
             // The workload ran on past a skipped step without it.

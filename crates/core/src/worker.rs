@@ -57,7 +57,7 @@ use crate::{DecodeError, MAX_WRITE_BYTES};
 
 /// The version of this encoding. `hello` and `ready` carry it, and an agent
 /// refuses a worker of another.
-pub const PROTOCOL: u16 = 4;
+pub const PROTOCOL: u16 = 5;
 
 /// `len (4) | call (8) | kind (1)`.
 pub const HEADER_BYTES: usize = 13;
@@ -294,6 +294,8 @@ pub struct Input {
     pub payload: Vec<u8>,
     pub publisher: Option<String>,
     pub response: Option<Response>,
+    /// The workload that asked, for a call copied to the calls stream (#457).
+    pub asker: Option<String>,
 }
 
 /// A frame from the agent.
@@ -1228,6 +1230,12 @@ fn get_input(r: &mut Reader<'_>) -> Result<Input, FrameError> {
     } else {
         None
     };
+    let asker = if flag(r)? {
+        let len = r.u16()? as usize;
+        Some(get_text(r, len)?)
+    } else {
+        None
+    };
     let len = r.u32()? as usize;
     let payload = r.bytes(len)?.to_vec();
     Ok(Input {
@@ -1239,6 +1247,7 @@ fn get_input(r: &mut Reader<'_>) -> Result<Input, FrameError> {
         payload,
         publisher,
         response,
+        asker,
     })
 }
 
@@ -1536,6 +1545,10 @@ impl Writer {
         self.flag(input.response.is_some());
         if let Some(response) = &input.response {
             self.sized::<4>(&response::encode(0, response))?;
+        }
+        self.flag(input.asker.is_some());
+        if let Some(asker) = &input.asker {
+            self.sized::<2>(asker.as_bytes())?;
         }
         self.sized::<4>(&input.payload)
     }

@@ -225,9 +225,13 @@ contract!(
     |input, name, response| wit::Input {
         offset: input.offset,
         timestamp_micros: input.timestamp_micros,
-        body: match response {
-            Some(response) => wit::InputBody::Response(response),
-            None => wit::InputBody::Record(wit::RecordIn {
+        body: match (response, input.asker) {
+            (Some(response), _) => wit::InputBody::Response(response),
+            (None, Some(asker)) => wit::InputBody::Call(wit::CallIn {
+                asker: asker.to_owned(),
+                payload: input.payload.to_vec(),
+            }),
+            (None, None) => wit::InputBody::Record(wit::RecordIn {
                 name: name.to_owned(),
                 key: input.key.map(<[u8]>::to_vec),
                 payload: input.payload.to_vec(),
@@ -375,6 +379,11 @@ impl Guest {
         input: &Input<'_>,
         name: &str,
     ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
+        // A call from another workload (#457) is given only to a workload
+        // that can tell it from a record; an older one passes it over.
+        if input.asker.is_some() && !matches!(self, Guest::V06(_)) {
+            return Ok(Ok(Vec::new()));
+        }
         match self {
             Guest::V02(guest) => v02::step(guest, store, input, name),
             Guest::V03(guest) => v03::step(guest, store, input, name),

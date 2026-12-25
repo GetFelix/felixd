@@ -53,6 +53,7 @@ fn stage(module: &[u8], inputs: &[Keyed]) -> Vec<Keyed> {
             payload,
             publisher: None,
             response: None,
+            asker: None,
         };
         if let Stepped::Outputs(outputs) = workload.step(input).unwrap() {
             out.extend(

@@ -174,6 +174,18 @@ where
         })
     }
 
+    /// Sends the call `head` with `body` as the workload `asker` asked it,
+    /// copied to this one's calls (#457).
+    pub fn ask_from_workload(&mut self, asker: &str, head: &calls::Call, body: &[u8]) -> Stepped {
+        let record = head.encode(body);
+        let appended = self.now;
+        self.send(Input::Call {
+            asker,
+            payload: &record,
+            appended,
+        })
+    }
+
     /// The answer to `publisher`'s call `id` since it was last taken, if it
     /// has one: its outcome, and what it answered when it was answered.
     pub fn answer_to(
@@ -181,7 +193,21 @@ where
         publisher: &str,
         id: &str,
     ) -> Option<(calls::Answer, Option<S::Answer>)> {
-        let key = calls::answer_key(&calls::publisher_caller(publisher), id);
+        self.answer_for(&calls::publisher_caller(publisher), id)
+    }
+
+    /// The answer to the workload `asker`'s call `id`, as
+    /// [`Harness::answer_to`] finds a publisher's.
+    pub fn answer_to_workload(
+        &mut self,
+        asker: &str,
+        id: &str,
+    ) -> Option<(calls::Answer, Option<S::Answer>)> {
+        self.answer_for(&calls::workload_caller(asker), id)
+    }
+
+    fn answer_for(&mut self, caller: &str, id: &str) -> Option<(calls::Answer, Option<S::Answer>)> {
+        let key = calls::answer_key(caller, id);
         let at = self
             .answers
             .iter()
