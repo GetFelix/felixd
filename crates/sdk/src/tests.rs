@@ -560,17 +560,114 @@ fn ids_are_forgotten_once_their_by_has_passed() {
     };
     workload.step(input(1_000_000));
     assert_eq!(workload.ids_kept(), 1);
-    // A sweep visits every group once in GROUPS records.
+    let other = |appended| Input::Record {
+        key: Some(b"b"),
+        payload: br#"{"Add":1}"#,
+        publisher: None,
+        appended,
+    };
+    // A sweep visits every group once in GROUPS records. Past `by` the id
+    // is still kept for a while, for copies sent just before it.
+    for n in 0..u64::from(GROUPS) {
+        workload.step(other(3_000_000 + n));
+    }
+    assert_eq!(workload.ids_kept(), 1);
+    for n in 0..u64::from(GROUPS) {
+        workload.step(other(2_000_000 + KEEP_AFTER_BY + 1 + n));
+    }
+    assert_eq!(workload.ids_kept(), 0);
+    assert_eq!(workload.len(), 2);
+}
+
+/// A copy of a call that was answered, appended after its `by` but sent
+/// before it, is the same call: no second answer, and not `expired`.
+#[test]
+fn a_late_copy_of_an_answered_call_says_nothing() {
+    let mut test = Harness::<Counter>::new();
+    let head = calls::Call {
+        call: calls::VERSION,
+        id: "once".into(),
+        what: "test:sdk/call@1".into(),
+        key: Some("a".into()),
+        by: test.now() + 1_000_000,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let body = serde_json::to_vec(&Call::Add(1)).unwrap();
+    test.ask_with(ANA, &head, &body);
+    let answered = test.answer_to(ANA, "once");
+    assert!(
+        matches!(answered, Some((calls::Answer::Answered, _))),
+        "{answered:?}"
+    );
+    test.advance(2_000_000);
+    let record = head.encode(&body);
+    let stepped = test.send(Input::Record {
+        key: None,
+        payload: &record,
+        publisher: Some(ANA),
+        appended: test.now(),
+    });
+    assert_eq!(stepped, Stepped::Outputs(Vec::new()));
+    // Nothing more was said of it.
+    assert_eq!(test.answer_to(ANA, "once"), None);
+    assert_eq!(test.inspect(), r#"{"a":{"state":{"count":1}}}"#);
+}
+
+/// With two inputs the records' own times can go back. A copy of a call on
+/// the slower input, appended before the call's `by` but read after a record
+/// from much later, is not taken up again.
+#[test]
+fn a_copy_on_a_slower_input_is_not_taken_up_twice() {
+    let mut workload = Workload::<Counter>::default();
+    let head = calls::Call {
+        call: calls::VERSION,
+        id: "twice".into(),
+        what: "test:sdk/call@1".into(),
+        key: Some("a".into()),
+        by: 2_000_000,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let body = serde_json::to_vec(&Call::Add(1)).unwrap();
+    let record = head.encode(&body);
+    let copy = |appended| Input::Record {
+        key: None,
+        payload: &record,
+        publisher: Some(ANA),
+        appended,
+    };
+    workload.step(copy(1_000_000));
+    // The faster input moves on far past `by`, and its sweeps forget the id.
     for n in 0..u64::from(GROUPS) {
         workload.step(Input::Record {
             key: Some(b"b"),
             payload: br#"{"Add":1}"#,
             publisher: None,
-            appended: 3_000_000 + n,
+            appended: 2_000_000 + KEEP_AFTER_BY + 1 + n,
         });
     }
-    assert_eq!(workload.ids_kept(), 0);
-    assert_eq!(workload.len(), 2);
+    // The copy on the slower input, appended before `by`, is judged by the
+    // latest time read: too late to take up, so `a` counts one call.
+    let stepped = workload.step(copy(1_500_000));
+    let Stepped::Outputs(outs) = stepped else {
+        panic!("{stepped:?}")
+    };
+    let answers: Vec<_> = outs
+        .iter()
+        .filter_map(|out| match out {
+            Out::Answer { payload, .. } => calls::Answer::decode(payload).ok().map(|(a, _)| a),
+            Out::Request(_) => None,
+        })
+        .collect();
+    assert_eq!(answers, [calls::Answer::Expired]);
+    assert!(
+        workload.inspect().contains(r#""a":{"state":{"count":1}}"#),
+        "{}",
+        workload.inspect()
+    );
 }
 
 #[test]
