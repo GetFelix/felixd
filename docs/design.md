@@ -3955,12 +3955,16 @@ Proposed (#77), one pull request each:
 1. **Collecting unreferenced module chunks.** Before any new store, free what the `modules` cache
    leaks today: chunks no manifest names, from a put that failed part way or a module admission
    rejected. Liveness is found by marking, not counted: a collector reads every spec in
-   `workloads` and the upgrades in each, marks the modules they name and their chunks, and deletes
-   a `<sha256>/<n>` key no live manifest names once it is older than a grace period (an hour), so
-   a put still under way is never collected. Counting references would need every writer to
-   update a count in the same step as its write, which a Felix cache cannot do across keys; a
-   mark is wrong only by keeping too much. It runs as `felixd gc --modules`, an operator
-   command with a dry run, not inside the agent.
+   `workloads`, the upgrades in each, and the requests still waiting in `sys.intake`, and marks
+   the modules they name and their chunks. A cache entry carries no write time, so it takes two
+   runs. The first, a dry run, lists every key not marked with its version. The second, given
+   that list a grace period (an hour) later, marks again and deletes the keys still not marked, a
+   module's own key before its chunks, each only at the version on the list. A put still under
+   way, or one that wrote the same chunk again in between, has changed the version, so its chunks
+   stay. Counting references would need every writer to update a count in the same step as its
+   write, which a Felix cache cannot do across keys; a mark is wrong only by keeping too much. It
+   runs as `felixd gc --modules`, an operator command, not inside the agent. A module that only
+   `replay --module` names is collected too, and has to be put again.
 2. **Keyed addresses per tenant.** A new `chunks` cache in the workload namespace, keyed by
    HMAC-SHA256 of the bytes under a 32-byte secret of the namespace's tenant. `felixd init`
    makes the secret once and keeps it in a cache only the node and submitter roles of that
