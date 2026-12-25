@@ -31,7 +31,9 @@ impl settings::Guest for Echo {
 impl step::Guest for Echo {
     fn step(input: Input) -> Result<Vec<Output>, StepError> {
         let InputBody::Record(record) = input.body else {
-            return Err(StepError::Poison("echo-calls asks for no effects".to_owned()));
+            return Err(StepError::Poison(
+                "echo-calls asks for no effects".to_owned(),
+            ));
         };
         let reject = |detail: String| {
             StepError::Reject(ErrorCode {
