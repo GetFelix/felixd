@@ -327,14 +327,14 @@ impl State {
                 instance,
                 module,
                 under,
-                settings,
+                given,
             } => {
                 let Some(compiled) = lock(&self.compiled).get(&module).cloned() else {
                     return Ok(Answer::NotLoaded(felixd_core::workload::LoadError::Instantiate(
                         format!("module {module} was not compiled in this worker"),
                     )));
                 };
-                match self.runtime.instantiate(&compiled, under.limits, &settings) {
+                match self.runtime.instantiate(&compiled, under.limits, &given) {
                     Ok(mut workload) => {
                         workload.set_effects(under.effects);
                         let slot = Slot {

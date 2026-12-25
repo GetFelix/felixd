@@ -37,7 +37,7 @@ fn compiled(name: &str) -> (Runtime, Compiled) {
 
 fn try_load(name: &str, pairs: &[(&str, &str)]) -> Result<Workload, LoadError> {
     let (runtime, compiled) = compiled(name);
-    runtime.instantiate(&compiled, Limits::default(), &settings(pairs))
+    runtime.instantiate(&compiled, Limits::default(), &settings(pairs).into())
 }
 
 fn load(name: &str, pairs: &[(&str, &str)]) -> Workload {

@@ -298,11 +298,11 @@ can lose its disk and rejoin.
 ## The workload contract
 
 A workload is a Wasm component that implements the WIT world in
-`wit/0.5/workload.wit`, workload contract 0.5, or the world of 0.4, 0.3 or
+`wit/0.6/workload.wit`, workload contract 0.6, or the world of 0.5, 0.4, 0.3 or
 0.2 beside it, which the host still runs. [contract.md](contract.md) gives the
 interface and what each side guarantees. In short, a fresh instance gets its
-settings, from 0.5, and `step` gets one
-input record with its stream, offset, append time, key and, from 0.3, the
+settings, from 0.5, and its names, from 0.6, and `step` gets one
+input record with its stream (from 0.6, the workload's own name for it), offset, append time, key and, from 0.3, the
 authenticated publisher, and returns outputs
 addressed by name and key, or rejects the input, or poisons the workload. The
 state is snapshotted and restored in chunks, and `inspect` returns it as JSON.
@@ -1379,7 +1379,8 @@ file, and the settings it does not name stay. The switch is the same one, into
 an instance that was given the new settings, so a limit changes at the same
 input on every node and in every replay. `felixd replay --what-if --set
 limit=40` lists first what the limit would have changed over the recorded
-inputs, and `--shadow` checks it as it checks a module.
+inputs, and `--shadow` checks it as it checks a module. What the workload's names
+are bound to changes the same way, with `--names`.
 
 Outputs are not held back the same way. An output the old module writes at or
 past the upgrade's input is replayed under the new module when the new spec
@@ -2260,6 +2261,29 @@ belongs to whoever owns the workload, by the rule that decides who may read
 `not_reader`, whether that workload exists yet or not, and one principal cannot
 take a plain name another was going to use. Making a stream grants nobody
 publish on it; an operator does that, as for any input.
+
+## The workload contract, version 0.6
+
+Before 0.6 a spec said what a workload may touch in places that did not meet: a
+list of streams, a list of effect kinds and a list of credentials. A module told
+its inputs apart by names that belong to one deployment, it could send any
+credential it was granted with any request, and nothing in the spec said what a
+request may act on. That matters most once a request leaves the cluster: a
+credential for one host could be sent to another by a mistake in a module, or by
+whoever wrote it.
+
+So a spec may give a workload `names` (#454), each bound to one stream, or to one
+effect with its target and its credential. The guest knows only the names. The
+host looks each up in the spec, writes the request record it always has, with the
+target and the credential filled in, and fails the step for anything no name
+covers. The lookup is in the spec in force at the input, so a resume and a replay
+make the same one, and no name is resolved while a workload runs
+([Names and incarnations](#names-and-incarnations) says why). Admission's policy
+lists a kind, a target and a credential together (`Policy::asks`), which decides
+what a requester may bind. A holder checks what a worker process says a step asked
+for against the same names, so a guest that broke out of its sandbox gains no
+other pairing either.
+[contract.md](contract.md#names) has the rules.
 
 ## Upgrading felixd and scale
 

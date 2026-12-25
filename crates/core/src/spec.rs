@@ -8,6 +8,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::class::{ErrorClass, Failure};
+use crate::guest_names::{Ask, Given, GuestNames};
 use crate::guest_settings::GuestSettings;
 use crate::labels::Labels;
 use crate::merge::MAX_INPUTS;
@@ -77,6 +78,13 @@ pub struct WorkloadSpec {
     /// before the field, gives it none.
     #[serde(default, skip_serializing_if = "GuestSettings::is_empty")]
     pub settings: GuestSettings,
+    /// All the workload may touch, by the names its module uses (#454), from
+    /// the first input on, until an upgrade names others
+    /// ([`Upgrade::names`]). With any, `effects` lists no kind and no
+    /// credential, since the names do, and each input is read under exactly
+    /// one of them. Empty for a module below workload contract 0.6.
+    #[serde(default, skip_serializing_if = "GuestNames::is_empty")]
+    pub names: GuestNames,
     pub state: WorkloadState,
     /// The group this workload starts with: no member is claimed until the
     /// scheduler places the whole group, or the group bound passes
@@ -192,6 +200,10 @@ pub struct Upgrade {
     /// the one already running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<GuestSettings>,
+    /// The names in force from `at` on, all of them, when the upgrade changes
+    /// what they are bound to (#454). `None` keeps the ones before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<GuestNames>,
 }
 
 /// The restart intensity limit: more than `max_takeovers` takeovers within
@@ -236,9 +248,7 @@ impl Effects {
 
     /// Checks every kind and credential name, and the bound.
     pub fn validate(&self) -> Result<(), crate::output::InvalidRequest> {
-        if self.max_outstanding == Some(0)
-            || (self.max_outstanding.is_some() && self.kinds.is_empty())
-        {
+        if self.max_outstanding == Some(0) {
             return Err(crate::output::InvalidRequest::Bound);
         }
         for kind in &self.kinds {
@@ -315,9 +325,14 @@ fn default_snapshot_every() -> u64 {
 /// neither.
 pub const SETTINGS_READS: u32 = 12;
 
+/// The record level a spec with names needs, and so does one whose module is
+/// on workload contract 0.6, which takes them (#454).
+pub const NAMES_READS: u32 = 14;
+
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 13] = [
+pub const LEVELLED: [(u32, &str); 14] = [
+    (NAMES_READS, "names"),
     (SETTINGS_READS, "settings"),
     (11, "an archive tier"),
     (8, "a view"),
@@ -414,7 +429,7 @@ impl WorkloadSpec {
     /// Run elsewhere, a request of a missing kind would be answered that no
     /// executor performs it, and the workload's history keeps that answer.
     pub fn served_by(&self, serves: &BTreeSet<String>) -> bool {
-        self.effects.kinds.is_subset(serves)
+        self.bound_kinds().is_subset(serves)
     }
 
     /// Whether a node labelled `labels` may run the workload: it has every
@@ -429,6 +444,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),
             self.view.is_some(),
@@ -464,7 +480,84 @@ impl WorkloadSpec {
     /// Whether the workload steps more than one stream, and so has a merge
     /// log: several inputs, or effects whose responses it reads.
     pub fn merged(&self) -> bool {
-        self.inputs.len() > 1 || !self.effects.is_empty()
+        self.inputs.len() > 1 || self.asks()
+    }
+
+    /// Whether the workload may ask for effects, whose answers are merged
+    /// into its input. The same for every input ([`WorkloadSpec::bindings_problem`]).
+    pub fn asks(&self) -> bool {
+        !self.effects.is_empty() || self.names.asks().next().is_some()
+    }
+
+    /// Every set of names the workload runs under, the first one first.
+    fn all_names(&self) -> impl Iterator<Item = &GuestNames> {
+        std::iter::once(&self.names).chain(self.upgrades.iter().filter_map(|u| u.names.as_ref()))
+    }
+
+    /// Every effect kind some input may ask for, by the spec's list or its
+    /// names: what a node must serve to run the workload whole (#71).
+    pub fn bound_kinds(&self) -> BTreeSet<String> {
+        let mut kinds = self.effects.kinds.clone();
+        kinds.extend(self.all_names().flat_map(GuestNames::kinds));
+        kinds
+    }
+
+    /// Every effect some input may ask for by a name.
+    pub fn bound_asks(&self) -> BTreeSet<Ask> {
+        self.all_names()
+            .flat_map(GuestNames::asks)
+            .cloned()
+            .collect()
+    }
+
+    /// Why what the spec says the workload may touch does not hold together, if
+    /// it does not: a bound on requests nothing asks for, names beside a list
+    /// of effects, names that do not read each input once, or an upgrade
+    /// whose names add the first effect or drop the last, which changes what
+    /// numbers the workload's steps.
+    pub fn bindings_problem(&self) -> Option<String> {
+        if !self.names.is_empty() && !self.effects.is_empty() {
+            return Some(
+                "it lists effects beside its names, which say what it may ask for".to_owned(),
+            );
+        }
+        if self.effects.max_outstanding.is_some() && !self.asks() {
+            return Some(crate::output::InvalidRequest::Bound.to_string());
+        }
+        let read: BTreeSet<&str> = self.inputs.iter().map(String::as_str).collect();
+        for names in self.all_names().filter(|names| !names.is_empty()) {
+            // No stream is read under two names, so equal sets pair them.
+            let named: BTreeSet<&str> = names.reads().collect();
+            if let Some(input) = read.difference(&named).next() {
+                return Some(format!("no name reads its input {input}"));
+            }
+            if let Some(stream) = named.difference(&read).next() {
+                return Some(format!("a name reads {stream}, which is not an input"));
+            }
+        }
+        for upgrade in &self.upgrades {
+            let Some(names) = &upgrade.names else {
+                continue;
+            };
+            // Without names, a module asks what `effects` lists.
+            let asks = if names.is_empty() {
+                !self.effects.is_empty()
+            } else {
+                names.asks().next().is_some()
+            };
+            if asks != self.asks() {
+                return Some(format!(
+                    "the names from input {} on {}, and an answer is merged into the input",
+                    upgrade.at,
+                    if asks {
+                        "ask for effects where the ones before asked for none"
+                    } else {
+                        "ask for no effect where the ones before did"
+                    }
+                ));
+            }
+        }
+        None
     }
 
     /// The streams the workload steps, in the order merge entries number
@@ -472,7 +565,7 @@ impl WorkloadSpec {
     /// (#71), whose records are the answers to its requests.
     pub fn sources(&self) -> Vec<String> {
         let mut sources = self.inputs.clone();
-        if !self.effects.is_empty()
+        if self.asks()
             && let Some(id) = names::output_of(&self.output)
         {
             sources.push(names::response_stream(id));
@@ -495,10 +588,12 @@ impl WorkloadSpec {
                 "it began with other settings, which change at an input as a module does"
                     .to_owned(),
             )
-        } else if self.effects.is_empty() != next.effects.is_empty() {
+        } else if self.names != next.names {
+            Some("it began with other names, which change at an input as a module does".to_owned())
+        } else if self.asks() != next.asks() {
             // Responses are merged in, so binding the first effect or
             // dropping the last changes what numbers its steps.
-            Some(if self.effects.is_empty() {
+            Some(if !self.asks() {
                 "it binds no effects, and binding some merges its responses into the input"
                     .to_owned()
             } else {
@@ -541,18 +636,34 @@ impl WorkloadSpec {
             .unwrap_or(&self.settings)
     }
 
-    /// What a rollback of the latest upgrade returns to (#102): the module and
-    /// settings of the last stretch of inputs that ran under another pair
-    /// than the one the spec ends on. An upgrade that only moves the ABI
-    /// keeps both, so it is passed over. `None` when the spec has had one
-    /// pair only.
-    pub fn rolled_back(&self) -> Option<(&str, &GuestSettings)> {
-        let mut ran = vec![(self.module.as_str(), &self.settings)];
-        for upgrade in &self.upgrades {
-            let before = ran.last().expect("the first is there").1;
-            let settings = upgrade.settings.as_ref().unwrap_or(before);
-            ran.push((upgrade.module.as_str(), settings));
+    /// The names input `offset` runs under, as [`WorkloadSpec::settings_at`].
+    pub fn names_at(&self, offset: u64) -> &GuestNames {
+        self.upgrades
+            .iter()
+            .rev()
+            .filter(|u| u.at <= offset)
+            .find_map(|u| u.names.as_ref())
+            .unwrap_or(&self.names)
+    }
+
+    /// What an instance that runs input `offset` is given.
+    pub fn given_at(&self, offset: u64) -> Given {
+        Given {
+            settings: self.settings_at(offset).clone(),
+            names: self.names_at(offset).clone(),
         }
+    }
+
+    /// What a rollback of the latest upgrade returns to (#102): the module,
+    /// and what it was given, of the last stretch of inputs that ran under
+    /// others than the spec ends on. An upgrade that only moves the ABI
+    /// keeps them, so it is passed over. `None` when the spec has had one
+    /// module, given one thing, only.
+    pub fn rolled_back(&self) -> Option<(&str, Given)> {
+        let starts = std::iter::once(0).chain(self.upgrades.iter().map(|u| u.at));
+        let mut ran: Vec<(&str, Given)> = starts
+            .map(|at| (self.module_at(at), self.given_at(at)))
+            .collect();
         let last = ran.pop()?;
         ran.into_iter().rev().find(|pair| *pair != last)
     }

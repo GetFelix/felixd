@@ -585,8 +585,10 @@ is left out when there are none, and by a module from before it:
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
   `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list),
   `not_owner` (11, the workload is owned by another principal and the requester is not an
-  operator the policy lists) and `not_reader` (12, the spec reads a stream its owner may not have
-  it read: another principal's workload stream, or one the policy does not list as shared).
+  operator the policy lists), `not_reader` (12, the spec reads a stream its owner may not have
+  it read: another principal's workload stream, or one the policy does not list as shared) and
+  `name_not_allowed` (13, a name of the spec is bound to a target or a credential the policy does not
+  list with that kind).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
 Every request gets exactly one decision. A reader refuses another format.
@@ -745,6 +747,11 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   each one's name to its value, both text, in force from the first input on ([contract.md](contract.md#settings));
   absent when it gives none. An upgrade in `upgrades` that changes them has `settings`, all of the
   ones in force from `at` on, and may name the module already running; absent, the ones before stay.
+  A spec whose module goes by names has `names`, an object from each name to what it is bound to:
+  `{"read": stream}`, or `{"ask": {"kind", "target", "credential"}}`, the last two left out when there
+  is none, and either with a `from`, a path for people that nothing reads (#454,
+  [contract.md](contract.md#names)). Each input then has exactly one `read` name and `effects` lists no kind
+  and no credential. An upgrade that changes them has `names`, all of the ones in force from `at` on.
   A spec admission created has `owner`, the principal whose request for
   it admission first accepted, which admission sets and a request may not (#380); absent for a
   workload admission did not create or created before it recorded owners. A spec with a view has
@@ -822,9 +829,10 @@ without one is level 0.
 | 11 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` with its stamp records (kind 4) |
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 | 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
+| 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

@@ -10,15 +10,11 @@ async fn load(engine: &Engine, bytes: Vec<u8>) -> Instance {
         module: felixd_core::module::hash(&bytes),
         kinds: Default::default(),
         credentials: Default::default(),
+        asks: Default::default(),
         inputs: vec!["in".to_owned()],
     };
     engine
-        .load(
-            &key,
-            bytes.into(),
-            RunsUnder::default(),
-            &GuestSettings::default(),
-        )
+        .load(&key, bytes.into(), RunsUnder::default(), &Given::default())
         .await
         .unwrap()
 }
@@ -45,7 +41,7 @@ async fn state_carries_over_at_the_input_an_upgrade_names() {
     let mut upgrades = Upgrades {
         engine,
         pending: vec![Pending {
-            settings: Default::default(),
+            given: Default::default(),
             at: 12,
             module: felixd_core::module::hash(&changed),
             bytes: changed.into(),
@@ -72,7 +68,7 @@ async fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
     let mut upgrades = Upgrades {
         engine,
         pending: vec![Pending {
-            settings: Default::default(),
+            given: Default::default(),
             at: 12,
             module: felixd_core::module::hash(&changed),
             bytes: changed.into(),
@@ -92,13 +88,14 @@ async fn an_upgrade_applies_at_the_next_input_when_its_own_is_passed_over() {
     assert_eq!(count(&mut workload).await, r#"{"count":15}"#);
 }
 
-fn above(limit: &str) -> GuestSettings {
-    std::collections::BTreeMap::from([
+fn above(limit: &str) -> Given {
+    let settings: GuestSettings = std::collections::BTreeMap::from([
         ("above".to_owned(), limit.to_owned()),
         ("for".to_owned(), "2s".to_owned()),
     ])
     .try_into()
-    .unwrap()
+    .unwrap();
+    settings.into()
 }
 
 /// A change of settings alone: the module stays and its state crosses into an
@@ -114,6 +111,7 @@ async fn settings_change_at_their_input_and_the_state_crosses() {
         module: hash.clone(),
         kinds: Default::default(),
         credentials: Default::default(),
+        asks: Default::default(),
         inputs: vec!["in".to_owned()],
     };
     let mut workload = engine
@@ -126,7 +124,7 @@ async fn settings_change_at_their_input_and_the_state_crosses() {
             at: 3,
             module: hash,
             bytes: module,
-            settings: above("90"),
+            given: above("90"),
             from_start: false,
         }],
         history: None,

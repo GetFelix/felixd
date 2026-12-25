@@ -1,20 +1,24 @@
-# The workload contract, version 0.5
+# The workload contract, version 0.6
 
 This is the interface between felixd and a workload, and what each side
-promises. `wit/0.5/workload.wit` holds the WIT below.
+promises. `wit/0.6/workload.wit` holds the WIT below.
 
-Version 0.5 adds **settings**: names and values in the workload's spec that the
+Version 0.6 goes by **names** (#454): the guest reads its streams and asks for
+effects by names of its own, and the workload's spec says which stream, service
+and credential each is. So one module runs against a test service and the real
+one, and a credential goes nowhere but to the target it is bound with. Version
+0.5 added **settings**: names and values in the workload's spec that the
 host hands the guest before anything else, so one module can serve many
-workloads that differ in a limit or a field name. Nothing else changed. Version
+workloads that differ in a limit or a field name. Version
 0.4 added two optional fields to an effect request: its **target**, what
 the call acts on, and its **key**, what the target deduplicates on, so a
 request the workload asks for again after `unknown` reaches the target as the
 same call (#382). Version 0.3 added the **publisher** of
 each input record, the identity the broker authenticated the write from. felixd
-runs workloads built against 0.5, 0.4, 0.3 and 0.2, so no existing workload has
-to be rebuilt; a 0.4 workload takes no settings, a 0.3 workload never names a
+runs workloads built against 0.6, 0.5, 0.4, 0.3 and 0.2, so no existing workload has
+to be rebuilt; a 0.5 workload has no names, a 0.4 workload takes no settings, a 0.3 workload never names a
 target or key, and a 0.2 workload never sees the publisher.
-[Upgrading from 0.4](#upgrading-from-04), [Upgrading from 0.3](#upgrading-from-03)
+[Upgrading from 0.5](#upgrading-from-05), [Upgrading from 0.4](#upgrading-from-04), [Upgrading from 0.3](#upgrading-from-03)
 and [Upgrading from 0.2](#upgrading-from-02) say what to change in a workload that
 wants them.
 
@@ -25,23 +29,23 @@ another breaking change.
 
 ## Naming and versions
 
-The WIT package is `felixd:workload@0.5.0`. A workload exports three
+The WIT package is `felixd:workload@0.6.0`. A workload exports three
 interfaces and imports nothing:
 
 | Export | Holds |
 |---|---|
-| `felixd:workload/step@0.5.0` | the input and output types and `step` |
-| `felixd:workload/state@0.5.0` | `snapshot`, `snapshot-chunk`, `restore`, `restore-chunk`, `inspect` |
-| `felixd:workload/settings@0.5.0` | `configure` |
+| `felixd:workload/step@0.6.0` | the input and output types and `step` |
+| `felixd:workload/state@0.6.0` | `snapshot`, `snapshot-chunk`, `restore`, `restore-chunk`, `inspect` |
+| `felixd:workload/settings@0.6.0` | `configure` |
 
-The world is `felixd:workload/workload@0.5.0`. The types live in the `step`
+The world is `felixd:workload/workload@0.6.0`. The types live in the `step`
 interface rather than a types-only interface, because a component that uses
 a types-only interface imports it, and a workload imports nothing.
 
 The host identifies the contract by the exported interface names, which carry
-the version. A component that exports the `@0.5.0` interfaces runs as 0.5; one
-that exports the `@0.4.0`, `@0.3.0` or `@0.2.0` interfaces runs as that
-version, from `wit/0.4`, `wit/0.3` or `wit/0.2`, which are unchanged. Anything
+the version. A component that exports the `@0.6.0` interfaces runs as 0.6; one
+that exports the `@0.5.0`, `@0.4.0`, `@0.3.0` or `@0.2.0` interfaces runs as that
+version, from `wit/0.5`, `wit/0.4`, `wit/0.3` or `wit/0.2`, which are unchanged. Anything
 else is refused ([0.1 workloads](#01-workloads)). The versions run side by side
 on one node, and a replay of a workload uses the
 version its module was built against.
@@ -64,7 +68,7 @@ loops and ifs. The host counts these before it compiles anything, so every node
 and every replay refuses the same module, and `felixd run` refuses it before
 anything is written. The example workloads hold under 600 KiB of code.
 
-A minor version (0.5.x) may only add what an older guest never sees. Anything
+A minor version (0.6.x) may only add what an older guest never sees. Anything
 that changes a type a guest already uses is a new version, as the component
 model requires anyway: an added variant case or record field does not
 typecheck against the old one. That is why 0.4 is a new version and not 0.3.1:
@@ -74,23 +78,13 @@ have the cases effects need.
 ## The interface
 
 ```wit
-package felixd:workload@0.5.0;
+package felixd:workload@0.6.0;
 
 interface step {
-  /// Where an input came from, as recorded in the workload's spec when it
-  /// was written. Never looked up again, so replay sees the same values.
-  record source {
-    /// The input stream's name.
-    %stream: string,
-    /// The Felix incarnation the name resolved to. 0 until specs record
-    /// incarnations (#72).
-    incarnation: u64,
-  }
-
   /// One input record and where it sits in the input.
   record input {
-    source: source,
-    /// The record's offset in the input stream.
+    /// Its place in the input: its offset in the one stream the workload
+    /// reads, or in the order several were merged in.
     offset: u64,
     /// The broker's append time, in microseconds since the Unix epoch.
     timestamp-micros: u64,
@@ -98,7 +92,7 @@ interface step {
   }
 
   variant input-body {
-    /// A record from the input stream. `key` is the key it was addressed
+    /// A record from a stream the workload reads. `key` is the key it was addressed
     /// with, when it is another workload's output.
     %record(record-in),
     /// The answer to an effect request, read from the workload's response
@@ -107,6 +101,10 @@ interface step {
   }
 
   record record-in {
+    /// The workload's own name for the stream it came from: one that
+    /// `configure` was given as `read`. The stream's real name is in the
+    /// spec, not here.
+    name: string,
     key: option<list<u8>>,
     payload: list<u8>,
     /// Who published the record: the principal the broker authenticated the
@@ -120,8 +118,9 @@ interface step {
   variant output {
     /// A record for the named output, under an optional key.
     %record(addressed),
-    /// A request for an effect: checked against what the spec binds (#97)
-    /// and performed by the holder's executor (#71).
+    /// A request for an effect, by one of the workload's names (#454). The
+    /// spec says what the name is bound to, and the holder's executor
+    /// performs it (#71).
     request(effect-request),
   }
 
@@ -133,15 +132,17 @@ interface step {
   }
 
   record effect-request {
-    /// The versioned interface the body follows, such as
-    /// `felixd:http/fetch@0.1.0`. It states the kind's guarantee.
-    kind: string,
-    /// A credential's name, resolved by the executor. Never a secret.
-    credential: option<string>,
-    /// What the call acts on: a stable id such as `vm/7f3c…` or
-    /// `bmc/rack3-u12`, which the target checks belongs to the tenant before
-    /// it acts. 1 to 255 bytes of printable ASCII, no spaces.
-    target: option<string>,
+    /// One of the workload's names, which `configure` was given as `ask`. Its
+    /// binding in the spec holds the effect's kind, its target and the
+    /// credential it uses. The body follows the interface of the kind. Any
+    /// other name breaks the contract and the workload fails.
+    name: string,
+    /// Which of the things below the name's target, when it is bound to all
+    /// that lies below one (`https://models.example/v1/`, `vm/`), and `none`
+    /// when it is bound to one thing. Printable ASCII without spaces, no
+    /// empty, `.` or `..` segment, no `?`, `#` or `\`, and at most 255 bytes
+    /// with the target.
+    path: option<string>,
     /// What the target deduplicates on. Derive it from the resource and the
     /// intent, so a request reissued after `unknown` names the same key.
     /// Without it, the request's effect id is the key, which a reissued
@@ -204,8 +205,8 @@ interface state {
   inspect: func() -> string;
 }
 
-/// What makes one module serve many workloads: the names and values the spec
-/// gives it.
+/// What makes one module serve many workloads: the names and settings the
+/// spec gives it.
 interface settings {
   record setting {
     /// 1 to 64 characters of `a-z`, `0-9` and `-`. Each name comes once, in
@@ -214,16 +215,31 @@ interface settings {
     value: string,
   }
 
-  /// Gives the workload its settings, none of them left out. The host calls
-  /// it once on every fresh instance, first of all calls: before `restore`
-  /// when it resumes, and before the first `step` when it does not. New
-  /// settings come to a new instance, which is then restored from the old
-  /// one's snapshot.
+  /// One thing the workload may touch. What it is bound to is in the spec.
+  record name {
+    /// 1 to 64 characters of `a-z`, `0-9` and `-`. Each name comes once, in
+    /// ascending order.
+    name: string,
+    %use: binding,
+  }
+
+  enum binding {
+    /// A stream whose records come as inputs under this name.
+    read,
+    /// Effects a step may ask for under this name.
+    ask,
+  }
+
+  /// Gives the workload its names and settings, none of them left out. The
+  /// host calls it once on every fresh instance, first of all calls: before
+  /// `restore` when it resumes, and before the first `step` when it does not.
+  /// New settings, or names bound to something else, come to a new instance,
+  /// which is then restored from the old one's snapshot.
   ///
-  /// An error says why the settings cannot be used, such as a number that
-  /// does not parse, a missing one or a name the workload does not know.
-  /// `felixd run` refuses them then, before it writes anything.
-  configure: func(settings: list<setting>) -> result<_, string>;
+  /// An error says why they cannot be used, such as a number that does not
+  /// parse, a name the workload needs and was not given, or one it does not
+  /// know. `felixd run` refuses them then, before it writes anything.
+  configure: func(names: list<name>, settings: list<setting>) -> result<_, string>;
 }
 
 world workload {
@@ -262,8 +278,9 @@ The guest returns its outputs in order, or an error:
   host, is retried once first, on a fresh instance and usually another node.
 
 A step whose result breaks the contract is poison too, since it would break
-the same way on any node: an output name that is not valid, a request (until
-effects exist), or more output than one write to Felix may hold.
+the same way on any node: an output name that is not valid, a request by a name
+the workload does not have or one that is not to be asked ([Names](#names)), or
+more output than one write to Felix may hold.
 
 ### The publisher
 
@@ -298,6 +315,63 @@ different module. A merge log entry names a record by input and offset, so the
 publisher is read back from that record each time and is never copied into the
 merge log.
 
+### Names
+
+A workload's `names` are all it may touch, by the names its module uses. They
+are in the spec, and each is bound to one thing:
+
+```json
+"names": {
+  "in":    {"read": "orders", "from": "/app/receipts/in"},
+  "model": {"ask": {"kind": "felixd:http/fetch@0.1.0",
+                    "target": "https://models.example/v1/",
+                    "credential": "model-key"}},
+  "clock": {"ask": {"kind": "felixd:time/now@0.1.0"}}
+}
+```
+
+- **`read`** is a stream the workload is fed. Each of the spec's inputs has
+  exactly one name, and a record comes with it in `record-in.name`. The guest
+  is not told the stream's own name.
+- **`ask`** is an effect it may ask for: a kind, what it acts on and the
+  credential it uses, together. A request gives the name, and the host writes
+  the kind, the target and the credential it is bound to into the request
+  record, so an executor and a service see what they always have. A workload
+  with names lists no kinds and no credentials in `effects`; the bound on
+  outstanding requests stays there.
+- **A target that ends in `/`** covers what lies below it, and a request's
+  `path` says which: `chat` under the name above is
+  `https://models.example/v1/chat`. A path is printable ASCII without spaces,
+  does not begin with `/`, and has no part that is empty, `.` or `..`, written
+  plainly or percent-encoded, or before a `;`. It holds no `?`, `#` or `\` and
+  no percent-encoded `/`, `\` or `%`, which a server that decodes once more
+  would read as other parts. With its target it is at most 255 bytes. Any other
+  target is exact, and a request for it gives no path. A spec cannot bind `/`,
+  or a scheme alone such as `https://`, which would be everything.
+- **Anything else breaks the contract.** A name the spec does not have, one
+  bound to a stream, a path that is not below its target, or a missing one fails the
+  workload as poison, with the name in the reason, at the same input on every
+  node and in every replay.
+- **`configure` is given the names**, each with `read` or `ask`, beside the
+  settings. A guest that needs one it was not given says so there, and
+  `felixd run` refuses the spec before it writes anything.
+- **They change as settings do**, at an input: `felixd run --upgrade-at N
+  --names other.json`, with a new module or without. All of them are given
+  again. An `ask` may be bound to something else, come or go; the first one
+  cannot come later, nor the last one go, because answers are merged into the
+  input. The streams a workload reads stay the ones it began with.
+- **Limits.** At most 64 names, each 1 to 64 characters of `a-z`, `0-9` and
+  `-`, and 32 KiB together with what they are bound to. `from` is the path a
+  person or a tool resolved, up to 255 bytes, for people: nothing reads it.
+
+`felixd run --names names.json` takes the object above from a file, in place of
+`--input`, `--effect` and `--credential`. `felixd ps` lists each name and what it
+is bound to, and `felixd replay --what-if --names other.json` lists which
+requests would have gone somewhere else. A module on an older contract cannot be
+given names, and one on 0.6 cannot run without them: `felixd run` and a node both
+refuse the mix. The [`relay`](../workloads/relay/README.md) example is a module
+that goes by names.
+
 ### `settings`
 
 The host calls `configure` once on every fresh instance, before any other
@@ -331,7 +405,7 @@ instance lives. It runs under `fuel_per_call`.
   a read grant sees it. A secret is a credential's name on an effect request
   ([Effects](#effects)).
 
-A module on an older contract takes no settings. A spec that gives it any is
+A module on a contract before 0.5 takes no settings. A spec that gives it any is
 refused, by `felixd run` and by a node, so they are never silently left out.
 
 ### `state`
@@ -524,12 +598,32 @@ rejections and other names are passed over ([design.md, Pipelines](design.md#pip
 A spec may name several input streams. The lease holder merges their records
 as they arrive and appends the order it chose to the workload's merge log,
 `wl.<id>.merge`, before it steps any of them. Each step gets the record's own
-`source.stream`, `offset`, `timestamp-micros` and `publisher`; `source.stream`
-tells a step its inputs apart. Within one input the records come in offset order; across inputs
+`timestamp-micros` and `publisher`, and the workload's name for the stream it came
+from, which tells a step its inputs apart (before 0.6, the stream itself, in
+`source.stream`). Within one input the records come in offset order; across inputs
 the order is whatever the holder recorded, and the guest must not assume
 another. Replay, a resume after takeover and `felixd check` read the merge log
 and step the same records in the same order. An output's input offset is the
 step's offset on the merge log ([records.md](records.md#merge-log-records)).
+
+## Upgrading from 0.5
+
+A 0.5 workload keeps running as it is. To go by names, rebuild it against 0.6:
+
+1. Point the bindings at `wit/0.6` instead of `wit/0.5`.
+2. Take `names` in `configure`, and refuse a list that lacks one the workload
+   needs.
+3. Tell inputs apart by `record-in.name` instead of `source.stream`.
+4. Ask for effects by name, with a `path` where the name is bound to all that
+   lies below a target. The kind, target and credential leave the module.
+5. Say in the workload's README which names it needs and what each is for.
+
+A running workload moves over with an upgrade that has both the module and the
+names: `felixd run --upgrade-at N --names names.json new.wasm`. Its `read` names
+are the streams it already reads. What its spec said it may ask for before stays
+on record for the inputs already run. A node or an admission that reads below
+record level 14 ([records.md](records.md#record-levels)) knows neither, so upgrade
+every node, admission and the `felixd` CLI first.
 
 ## Upgrading from 0.4
 

@@ -243,6 +243,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "route"
 version = "0.0.0"
 dependencies = [
