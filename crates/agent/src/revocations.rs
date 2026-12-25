@@ -15,6 +15,14 @@
 //! appends them to [`names::GRANTS`] when they differ from the last whole
 //! copy there ([`RulesCopier`]), so admission can decide what a requester may
 //! do (docs/proposals/typed-requests.md).
+//!
+//! Admission reads only `sys.intake`, so each record goes there first, and
+//! then to its own stream, which is the copier's ledger of what it copied. A
+//! holder that dies between the two copies the record again, which admission
+//! takes as a copy or a revocation it already has. Only while admission's
+//! spec names copiers, though: an admission that takes none would answer
+//! each as a request that does not read. Once it names them, the current
+//! copy goes to `sys.intake` too, though the ledger has it.
 
 use std::time::Duration;
 
@@ -99,6 +107,7 @@ pub(crate) async fn copy(felix: &Felix, settings: &Settings, mut stop: watch::Re
                 felix,
                 settings,
                 feed: Feed::Tenant,
+                forwarding: forwarding(felix).await?,
             };
             found
                 .sync(&mut ends, &settings.tenant, &settings.namespace)
@@ -224,6 +233,7 @@ impl Copier {
             felix,
             settings,
             feed: self.feed,
+            forwarding: forwarding(felix).await?,
         };
         self.walk(&mut ends, &settings.tenant).await
     }
@@ -268,7 +278,11 @@ impl Copier {
                 )
                 .split(MAX_RECORD_BYTES);
                 for record in records {
-                    let Some(offset) = ends.append(record.encode(), self.tail).await? else {
+                    let record = record.encode();
+                    if ends.forwarding() {
+                        ends.forward(record.clone()).await?;
+                    }
+                    let Some(offset) = ends.append(record, self.tail).await? else {
                         // Another copier got there first: start again from
                         // what landed.
                         bail!("{} moved on while copying", names::REVOCATIONS);
@@ -291,6 +305,8 @@ pub(crate) struct RulesCopier {
     /// The hash of the last whole copy on the stream, `None` when there is
     /// none or the last was cut short, so the next is written whole.
     last: Option<String>,
+    /// The hash of the last copy this copier handed to admission.
+    forwarded: Option<String>,
     /// The tail of the stream it expects to append at.
     tail: u64,
 }
@@ -316,6 +332,7 @@ impl RulesCopier {
         }
         Ok(RulesCopier {
             last: last.filter(Rules::is_last).map(|r| r.hash),
+            forwarded: None,
             tail,
         })
     }
@@ -325,15 +342,27 @@ impl RulesCopier {
     async fn sync(&mut self, ends: &mut impl Ends, tenant: &str, namespace: &str) -> Result<bool> {
         let (grants, assignments) = ends.rules().await?;
         let copy = Rules::of(tenant, namespace, &grants, &assignments);
-        if self.last.as_deref() == Some(copy.hash.as_str()) {
+        let hash = copy.hash.clone();
+        let copied = self.last.as_deref() == Some(hash.as_str());
+        let forward = ends.forwarding() && self.forwarded.as_deref() != Some(hash.as_str());
+        if copied && !forward {
             return Ok(false);
         }
-        let hash = copy.hash.clone();
         for record in copy.split(MAX_RECORD_BYTES) {
-            let Some(offset) = ends.append_rules(record.encode(), self.tail).await? else {
+            let record = record.encode();
+            if forward {
+                ends.forward(record.clone()).await?;
+            }
+            if copied {
+                continue;
+            }
+            let Some(offset) = ends.append_rules(record, self.tail).await? else {
                 bail!("{} moved on while copying", names::GRANTS);
             };
             self.tail = offset + 1;
+        }
+        if forward {
+            self.forwarded = Some(hash.clone());
         }
         tracing::info!(%hash, "copied the tenant's rules");
         self.last = Some(hash);
@@ -352,6 +381,10 @@ trait Ends {
     async fn append(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>>;
     /// Appends `record` to [`names::GRANTS`] at `tail`, as [`Self::append`].
     async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>>;
+    /// Appends `record` to [`names::INTAKE`], for admission.
+    async fn forward(&mut self, record: Vec<u8>) -> Result<()>;
+    /// Whether admission takes such records: its spec names copiers.
+    fn forwarding(&self) -> bool;
 }
 
 /// Felix and its control plane.
@@ -359,6 +392,8 @@ struct Live<'a> {
     felix: &'a Felix,
     settings: &'a Settings,
     feed: Feed,
+    /// Whether to hand records to admission ([`Ends::forwarding`]).
+    forwarding: bool,
 }
 
 impl Ends for Live<'_> {
@@ -377,6 +412,29 @@ impl Ends for Live<'_> {
     async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
         append_to(self.felix, names::GRANTS, record, tail).await
     }
+
+    async fn forward(&mut self, record: Vec<u8>) -> Result<()> {
+        self.felix.publish(names::INTAKE, record).await
+    }
+
+    fn forwarding(&self) -> bool {
+        self.forwarding
+    }
+}
+
+/// Whether admission's spec in force names copiers, so it takes the records
+/// a copier hands it on `sys.intake`.
+async fn forwarding(felix: &Felix) -> Result<bool> {
+    let Some(spec) = felix.cache_get(names::WORKLOADS, names::ADMISSION).await? else {
+        return Ok(false);
+    };
+    Ok(
+        felixd_core::spec::WorkloadSpec::decode(&spec).is_ok_and(|spec| {
+            spec.settings_at(u64::MAX)
+                .get("copiers")
+                .is_some_and(|copiers| !copiers.trim().is_empty())
+        }),
+    )
 }
 
 async fn append_to(felix: &Felix, stream: &str, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {

@@ -59,14 +59,21 @@ grants its owner still has.
    takes such a record only from a publisher it is told to trust: the
    principals that hold admission's role, which `felixd init` names in
    admission's spec settings (`copiers`), with the settings in a spec that
-   the workload library needs anyway. Until a copy from such a publisher
+   the workload library needs anyway. `felixd init --copier` names them
+   instead, for a holder whose principal reaches the role through a group. Until a copy from such a publisher
    arrives, every typed request is refused as `no_grant`, and a revocation
    stops nothing.
 
    A typed request is accepted only if its requester, or a role it reaches,
-   holds the type's grant on `{resource}:{tenant}/{namespace}/{key}`,
-   matched as Felix matches (Casbin's `keyMatch2`). A grant held through a
-   group counts as held, since admission cannot tell who is in it.
+   holds the type's grant on its key, matched as Felix matches (Casbin's
+   `keyMatch2`). Felix accepts only its own actions in a rule, so a type's
+   grant, such as `vm.create`, is written as `stream.publish` on a name in
+   the system namespace that no stream has: `ask.vm.create.<key>`. A rule on
+   `stream:{tenant}/{namespace}.sys/ask.vm.create.*` lets its holder create
+   any VM; one on `.../ask.vm.create.web-1` that one VM. A plugin's own
+   actions in Felix would read better and can replace this later without a
+   change to requests. A grant held through a group counts as held, since
+   admission cannot tell who is in it.
 
 4. **The decision.** An accepted typed request is a decision like a
    workload's, with the type, the key and the body. A system program for the
@@ -117,8 +124,8 @@ tenant's rules are hundreds of rows, not millions.
 
 1. felixd: `sys.grants` and the copier's poll, beside the revocation copier.
    Built.
-2. felixd: the copier also appends to `sys.intake`, and `init` names the
-   copiers in admission's settings, once spec settings exist.
+2. felixd: the copier also appends to `sys.intake`, admission takes
+   contract 0.5 and its copiers from its settings, and `init` names them.
 3. felixd-core: the typed request, the rule table, grant matching, and
    admission taking copies from its copiers; `unknown_type` and `no_grant`.
 4. felixd-core and agent: the `stopped` outcome and its projection (#394

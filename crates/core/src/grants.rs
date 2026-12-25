@@ -103,6 +103,8 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             // to decide what a requester may do (typed requests).
             ("stream.subscribe", stream(&sys, names::GRANTS)),
             ("stream.publish", stream(&sys, names::GRANTS)),
+            // Handing both to admission, whose one input is sys.intake.
+            ("stream.publish", stream(&sys, names::INTAKE)),
             ("rbac.view", format!("tenant:{tenant}")),
             ("cache.read", cache(names::MODULES)),
             ("cache.read", cache(names::WORKLOADS)),

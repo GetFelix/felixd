@@ -957,8 +957,8 @@ fn copy() -> Rules {
         "ns",
         &[Grant {
             subject: "role:vm-maker".to_owned(),
-            object: "vm:t/ns/*".to_owned(),
-            action: "vm.create".to_owned(),
+            object: "stream:t/ns.sys/ask.vm.create.*".to_owned(),
+            action: "stream.publish".to_owned(),
         }],
         &[Assignment {
             user: ALICE.to_owned(),
@@ -1058,7 +1058,7 @@ fn a_typed_request_needs_its_types_grant_on_its_object() {
     let deleted = ask(&mut owners, 5, ALICE, "ninelives:vm/delete@1", "a1");
     assert_eq!(rejected(&deleted), Reason::NoGrant);
     assert!(
-        detail(&deleted).contains("vm.delete on vm:t/ns/a1"),
+        detail(&deleted).contains("stream.publish on stream:t/ns.sys/ask.vm.delete.a1"),
         "{deleted:?}"
     );
 }

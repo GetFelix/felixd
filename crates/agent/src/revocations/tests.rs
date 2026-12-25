@@ -11,6 +11,10 @@ struct Fake {
     appended: Vec<Revocation>,
     /// The records appended to the rules stream.
     rules_appended: Vec<Rules>,
+    /// The records handed to admission on `sys.intake`.
+    forwarded: Vec<Vec<u8>>,
+    /// Admission names no copiers, so nothing is handed to it.
+    not_forwarding: bool,
     /// The grants `rules` answers, one per subject; one for `p:bob` unless
     /// set.
     subjects: Option<Vec<String>>,
@@ -52,6 +56,15 @@ impl Ends for Fake {
         assert_eq!(tail, self.appended.len() as u64, "appends at the tail");
         self.appended.push(Revocation::decode(&record).unwrap());
         Ok(Some(tail))
+    }
+
+    async fn forward(&mut self, record: Vec<u8>) -> Result<()> {
+        self.forwarded.push(record);
+        Ok(())
+    }
+
+    fn forwarding(&self) -> bool {
+        !self.not_forwarding
     }
 
     async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
@@ -144,6 +157,12 @@ async fn a_refused_append_leaves_the_copier_after_the_last_landed_row() {
         async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
             self.0.append_rules(record, tail).await
         }
+        async fn forward(&mut self, record: Vec<u8>) -> Result<()> {
+            self.0.forward(record).await
+        }
+        fn forwarding(&self) -> bool {
+            self.0.forwarding()
+        }
     }
     let mut second = Second(std::mem::take(&mut fake));
     assert!(copier.walk(&mut second, "t").await.is_err());
@@ -214,12 +233,15 @@ async fn the_rules_are_copied_when_they_change() {
     let mut fake = Fake::default();
     let mut rules = RulesCopier {
         last: None,
+        forwarded: None,
         tail: 0,
     };
     assert!(rules.sync(&mut fake, "t", "ns").await.unwrap());
     assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
     assert_eq!(fake.rules_appended.len(), 1);
     assert_eq!(fake.rules_appended[0].tenant, "t");
+    // Each record goes to admission first, then to the ledger.
+    assert_eq!(fake.forwarded, [fake.rules_appended[0].encode()]);
 
     fake.subjects = Some(
         (0..60_000)
@@ -245,4 +267,27 @@ async fn the_rules_are_copied_when_they_change() {
         rules.last.as_deref(),
         Some(fake.rules_appended[0].hash.as_str())
     );
+}
+
+/// While admission names no copiers nothing is handed to it; once it does,
+/// the current copy is, though the ledger already has it, and only once.
+#[tokio::test]
+async fn the_current_copy_is_handed_to_admission_once_it_takes_copies() {
+    let mut fake = Fake {
+        not_forwarding: true,
+        ..Fake::default()
+    };
+    let mut rules = RulesCopier {
+        last: None,
+        forwarded: None,
+        tail: 0,
+    };
+    assert!(rules.sync(&mut fake, "t", "ns").await.unwrap());
+    assert!(fake.forwarded.is_empty());
+    fake.not_forwarding = false;
+    assert!(rules.sync(&mut fake, "t", "ns").await.unwrap());
+    assert_eq!(fake.forwarded, [fake.rules_appended[0].encode()]);
+    assert_eq!(fake.rules_appended.len(), 1, "the ledger has it once");
+    assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
+    assert_eq!(fake.forwarded.len(), 1);
 }

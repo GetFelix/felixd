@@ -236,7 +236,11 @@ submit anything:
    and its system namespace (`<namespace>.sys`, where `sys.specs`, `sys.intake` and `sys.facts`
    live, out of reach of a node's grant on the workload streams), writes the policies of three
    roles, `role:felixd.<namespace>.node`, `.admission` and `.submitter`, and writes admission's
-   spec. Running it again changes nothing.
+   spec. Running it again changes nothing. Name admission's principal with `--copier p:admission`:
+   admission takes the tenant's rules and revocations on `sys.intake` only from it, and without
+   them refuses every typed request and stops nothing when a grant is revoked. Without
+   `--copier`, `init` names the principals already assigned to admission's role, and says when
+   there are none.
 3. Assign each principal to its role with `felixctl`, using a control plane token with
    `rbac.policy.manage`. Every principal gets one role; the admission principal must not also be a
    node. `felixctl` is Felix's command line and takes its connection settings the same way.

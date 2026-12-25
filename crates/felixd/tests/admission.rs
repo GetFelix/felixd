@@ -1231,3 +1231,130 @@ async fn a_typed_request_is_answered_and_passed_over_by_the_projector() {
     let counter = felixd_testkit::workload("counter");
     assert!(t.run("after-typed", &counter, INPUT, &[]).success());
 }
+
+/// Calls the control plane's RBAC API as the operator.
+fn rbac(t: &TestFelix, method: &str, what: &str, body: serde_json::Value) {
+    let url = format!(
+        "{}/v1/tenants/{}/rbac/{what}",
+        t.settings.controlplane_url.trim_end_matches('/'),
+        t.settings.tenant
+    );
+    let token = t.settings.controlplane_token.as_ref().unwrap().current();
+    let bearer = format!("Bearer {}", token.expose());
+    let sent = match method {
+        "POST" => ureq::post(&url)
+            .header("Authorization", &bearer)
+            .send_json(&body),
+        _ => ureq::delete(&url)
+            .header("Authorization", &bearer)
+            .force_send_body()
+            .send_json(&body),
+    };
+    assert!(
+        sent.is_ok() || matches!(sent, Err(ureq::Error::StatusCode(409))),
+        "{method} rbac/{what}: {sent:?}"
+    );
+}
+
+/// `felixd init --copier` names admission's copiers in its settings. The copier hands the tenant's rules to admission on
+/// `sys.intake`, and a typed request is decided by them: granted once the
+/// requester holds the type's grant on its key, refused for a key the grant
+/// does not cover, and refused by the type's rule for a thing that exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_request_is_decided_by_the_rules_the_copier_hands_admission() {
+    let Some(t) = test_felix().await else { return };
+    ensure_stream(&t.settings, INPUT, kind()).await.unwrap();
+    // The tests' agents hold admission with the operator's credential.
+    let me = "p:dev";
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("admission-types.wasm");
+    std::fs::write(&path, felixd_testkit::workload("admission-types")).unwrap();
+    let replicas = replication_factor().to_string();
+    let status = t
+        .felixd(&["init", "--replication-factor", &replicas, "--copier", me])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "felixd init failed");
+    let spec = WorkloadSpec::decode(
+        &t.felix
+            .cache_get(names::WORKLOADS, names::ADMISSION)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spec.settings.get("copiers"), Some(me));
+
+    let a = t.start_agent();
+    admission_held_by(&t, &a.node_id).await;
+    let grant = serde_json::json!({
+        "subject": me,
+        "object": format!(
+            "stream:{}/{}.sys/ask.thing.make.one-.*",
+            t.settings.tenant, t.settings.namespace
+        ),
+        "action": "stream.publish",
+    });
+    rbac(&t, "POST", "policies", grant.clone());
+    let ask = |key: &str| {
+        felixd_core::admission::TypedRequest::new("test:thing/make@1", key, serde_json::json!({}))
+    };
+    let decided = |key: &'static str| {
+        let t = &t;
+        async move {
+            eventually(
+                "the typed request decided",
+                Duration::from_secs(60),
+                || async { decisions_for(t, &format!("thing/{key}")).await.pop() },
+            )
+            .await
+            .1
+        }
+    };
+    // Until the copy with the grant is in, the request is refused; ask until
+    // it is granted.
+    let mut granted = None;
+    for attempt in 0..30 {
+        let key: &'static str = Box::leak(format!("one-{attempt}").into_boxed_str());
+        t.publish_all(names::INTAKE, [ask(key).encode()]).await;
+        let decision = decided(key).await;
+        if matches!(decision.outcome, Outcome::Granted { .. }) {
+            granted = Some(decision);
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let granted = granted.expect("granted once the copy with the grant is in");
+    assert_eq!(granted.requester.as_deref(), Some(me));
+
+    // A key the grant does not cover is refused, and one it does, once
+    // made, by the type's rule.
+    t.publish_all(names::INTAKE, [ask("two").encode()]).await;
+    match decided("two").await.outcome {
+        Outcome::Rejected { reason, .. } => assert_eq!(reason, Reason::NoGrant),
+        other => panic!("{other:?}"),
+    }
+    let made: &'static str = Box::leak(
+        granted
+            .id
+            .strip_prefix("thing/")
+            .unwrap()
+            .to_owned()
+            .into_boxed_str(),
+    );
+    t.publish_all(names::INTAKE, [ask(made).encode()]).await;
+    let again = eventually("asked again", Duration::from_secs(60), || async {
+        let found = decisions_for(&t, &format!("thing/{made}")).await;
+        (found.len() == 2).then(|| found[1].1.clone())
+    })
+    .await;
+    match again.outcome {
+        Outcome::Rejected { reason, .. } => assert_eq!(reason, Reason::Refused),
+        other => panic!("{other:?}"),
+    }
+    // Removing a grant is not tried here: it would revoke the operator's
+    // credential this test and its agent use. The copier's test covers a
+    // removal reaching the copy.
+}

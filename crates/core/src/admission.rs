@@ -137,13 +137,19 @@ impl TypedRequest {
             .then_some(resource)
     }
 
-    /// The Felix object its grant is checked on, in `tenant`'s `namespace`.
-    pub fn object(&self, tenant: &str, namespace: &str) -> Option<String> {
-        Some(format!(
-            "{}:{tenant}/{namespace}/{}",
-            self.resource()?,
-            self.key
-        ))
+    /// The Felix rule that holds `grant`, such as `vm.create`, for this
+    /// request's key in `tenant`'s `namespace`: its action and object.
+    ///
+    /// Felix knows only its own actions, so a type's grant is written as one
+    /// of them: `stream.publish` on a name in the system namespace that no
+    /// stream has, `ask.<grant>.<key>`. A rule on `ask.vm.create.*` lets its
+    /// holder create any VM, and one on `ask.vm.create.web-1` that one VM.
+    pub fn grant_rule(&self, grant: &str, tenant: &str, namespace: &str) -> (&'static str, String) {
+        let system = names::system_namespace(namespace);
+        (
+            "stream.publish",
+            format!("stream:{tenant}/{system}/ask.{grant}.{}", self.key),
+        )
     }
 }
 
@@ -893,13 +899,14 @@ fn typed_check(
             "admission has no copy of the tenant's rules yet".to_owned(),
         ));
     };
-    let object = request
-        .object(&rules.tenant, &rules.namespace)
-        .expect("the type's shape was checked");
-    if !rules.allows(requester, rule.grant, &object) {
+    let (action, object) = request.grant_rule(rule.grant, &rules.tenant, &rules.namespace);
+    if !rules.allows(requester, action, &object) {
         return Err((
             Reason::NoGrant,
-            format!("{requester} does not hold {} on {object}", rule.grant),
+            format!(
+                "{requester} does not hold {} on {}: {action} on {object}",
+                rule.grant, request.key
+            ),
         ));
     }
     (rule.check)(request, &owners.resources).map_err(|detail| (Reason::Refused, detail))

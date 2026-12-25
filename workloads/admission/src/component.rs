@@ -3,12 +3,13 @@
 // in `policy()`.
 
 wit_bindgen::generate!({
-    path: "../../wit/0.3",
+    path: "../../wit/0.5",
     world: "workload",
 });
 
 use std::cell::{Cell, RefCell};
 
+use exports::felixd::workload::settings::{self, Setting};
 use exports::felixd::workload::state;
 use exports::felixd::workload::step::{self, Addressed, Input, InputBody, Output, StepError};
 use felixd_core::admission::{Owners, step};
@@ -30,6 +31,9 @@ thread_local! {
     static ENCODED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// How many chunks the restore under way reads.
     static RESTORING: Cell<u32> = const { Cell::new(0) };
+    /// The principals whose copies of the tenant's rules and revocations on
+    /// `sys.intake` admission takes, from the `copiers` setting.
+    static COPIERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Component;
@@ -47,20 +51,18 @@ impl step::Guest for Component {
         };
         // The publisher is what the broker authenticated. Nothing inside the
         // payload says who asked.
-        // Who copies the tenant's rules comes with spec settings; until
-        // then no copy is taken, and every typed request is refused as
-        // holding no grant.
-        let copiers: [String; 0] = [];
-        let decisions = OWNERS.with_borrow_mut(|owners| {
-            step(
-                &policy(),
-                owners,
-                input.offset,
-                input.timestamp_micros,
-                record.publisher.as_deref(),
-                &record.payload,
-                &copiers,
-            )
+        let decisions = COPIERS.with_borrow(|copiers| {
+            OWNERS.with_borrow_mut(|owners| {
+                step(
+                    &policy(),
+                    owners,
+                    input.offset,
+                    input.timestamp_micros,
+                    record.publisher.as_deref(),
+                    &record.payload,
+                    copiers,
+                )
+            })
         });
         Ok(decisions
             .into_iter()
@@ -75,6 +77,32 @@ impl step::Guest for Component {
             .collect())
     }
 }
+impl settings::Guest for Component {
+    /// `copiers`: the principals, separated by commas, whose copies of the
+    /// tenant's rules and revocations admission takes from `sys.intake`.
+    /// Without it, none: every typed request is refused as holding no grant,
+    /// and a revocation stops nothing.
+    fn configure(settings: Vec<Setting>) -> Result<(), String> {
+        let mut copiers = Vec::new();
+        for setting in settings {
+            match setting.name.as_str() {
+                "copiers" => {
+                    copiers = setting
+                        .value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                other => return Err(format!("admission takes no setting {other:?}")),
+            }
+        }
+        COPIERS.set(copiers);
+        Ok(())
+    }
+}
+
 impl state::Guest for Component {
     fn snapshot() -> u32 {
         let encoded = OWNERS.with_borrow(Owners::encode);

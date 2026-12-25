@@ -209,7 +209,8 @@ impl Assembler {
 /// Whether `object` matches `pattern` as Casbin's `keyMatch2`, which Felix's
 /// RBAC uses: the pattern is a regular expression in which `/*` stands for
 /// `/` and anything after it and `:name` for one path segment, so a `.`
-/// matches any character, and the whole object must match.
+/// matches any character, a `*` repeats what is before it, and the whole
+/// object must match. Other regular expression syntax is taken as written.
 pub fn object_matches(object: &str, pattern: &str) -> bool {
     let tokens = tokens(pattern);
     matches(object.as_bytes(), &tokens)
@@ -225,6 +226,8 @@ enum Token {
     AnyRun,
     /// `[^/]+`: one or more bytes, none a `/`.
     Segment,
+    /// `x*`: any run of one byte.
+    Repeat(u8),
 }
 
 fn tokens(pattern: &str) -> Vec<Token> {
@@ -253,6 +256,10 @@ fn tokens(pattern: &str) -> Vec<Token> {
                 out.push(Token::Any);
                 i += 1;
             }
+            byte if bytes.get(i + 1) == Some(&b'*') => {
+                out.push(Token::Repeat(byte));
+                i += 2;
+            }
             byte => {
                 out.push(Token::Byte(byte));
                 i += 1;
@@ -270,6 +277,10 @@ fn matches(object: &[u8], tokens: &[Token]) -> bool {
         Token::Byte(byte) => object.first() == Some(byte) && matches(&object[1..], rest),
         Token::Any => !object.is_empty() && matches(&object[1..], rest),
         Token::AnyRun => (0..=object.len()).any(|skip| matches(&object[skip..], rest)),
+        Token::Repeat(byte) => {
+            let run = object.iter().take_while(|b| *b == byte).count();
+            (0..=run).any(|take| matches(&object[take..], rest))
+        }
         Token::Segment => {
             let run = object.iter().take_while(|b| **b != b'/').count();
             (1..=run).any(|take| matches(&object[take..], rest))

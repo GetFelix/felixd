@@ -27,6 +27,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "admission-types"
+version = "0.0.0"
+dependencies = [
+ "felixd-core",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"

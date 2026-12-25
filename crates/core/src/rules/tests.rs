@@ -85,6 +85,11 @@ fn objects_match_as_casbin_key_match2_does() {
         "stream:t/nsxsys/sysxfacts",
         "stream:t/ns.sys/sys.facts"
     ));
+    // A `*` after anything but `/` or `.` repeats it, as in a regex.
+    assert!(object_matches("a/one", "a/one-*"));
+    assert!(object_matches("a/one--", "a/one-*"));
+    assert!(!object_matches("a/one-0", "a/one-*"));
+    assert!(object_matches("a/ask.vm.create.web-1", "a/ask.vm.create.*"));
     // The whole object must match.
     assert!(!object_matches("stream:t/ns/ordersx", "stream:t/ns/orders"));
     assert!(!object_matches("xstream:t/ns/orders", "stream:t/ns/orders"));
