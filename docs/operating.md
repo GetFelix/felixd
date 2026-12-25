@@ -142,6 +142,7 @@ The agent's own flags, all optional:
 | `--workers` (`FELIXD_WORKERS`) | `off` | Where Wasm runs. `on` runs it in worker processes, `felixd worker`, which the agent starts from its own binary with an empty environment and which hold no token, key or connection to Felix; each sandboxes itself as far as the platform allows ([Worker processes](#worker-processes)). Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. `required` does the same and refuses to start, and refuses any worker, unless the worker applies `no_new_privs`, seccomp and Landlock |
 | `--executor-service KIND=SOCKET` | none | An effect kind this node performs through a local executor service listening on the Unix socket. Repeat for several. The node then says it performs the kind. Run each service under its own user with only its kinds' credentials; it answers only the agent's user ([executor services](design.md#effects)) |
 | `--executor-service-limit-ms` (`FELIXD_EXECUTOR_SERVICE_LIMIT_MS`) | `30000` | How long an executor service may wait before it starts a call. Past it, the service does not start the call and the request is answered `timeout` |
+| `--executor-service-finish-ms` (`FELIXD_EXECUTOR_SERVICE_FINISH_MS`) | `30000` | How long the executor waits for a service's reply past the call's start deadline, 30000 to 600000, for a service whose calls take minutes, such as `felixd-http` with `slow` targets. Above 30000 each call tells the service when the agent stops waiting, which a service built with an older `felixd-service` refuses, so the request is lost with it: upgrade the node's services first |
 | `--worker-ns-per-fuel` (`FELIXD_WORKER_NS_PER_FUEL`) | `25` | With workers on, the bound on nanoseconds per unit of fuel a call's deadline assumes. A call that may spend F fuel (`fuel_per_call` for a step, `snapshot_fuel` for a snapshot or restore) is given 4 × F × this, and at least 5 s; a compile gets 120 s. A call that waits behind others in the same worker is given the time they may take as well. A worker that misses a deadline is killed. Raise it on a slow or overloaded machine whose workloads are released for hanging |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
@@ -257,7 +258,9 @@ The configuration is JSON; every field may be left out:
   whole only with TLS's close_notify; without it, it is lost. Roots are the system's and `ca_file`'s; no
   switch turns verification off.
 - **Bounds.** A request may lower `call_ms` (`within_ms`) and `answer_bytes` (`max_bytes`) and
-  never raise them. `answer_bytes` is at most what a response record holds. A call also ends
+  never raise them. `slow` gives some targets a longer ceiling, up to ten minutes, such as a model
+  that answers at length: `"slow": {"https://models.example/v1/": 600000}`. Those calls end when
+  the agent stops waiting too, so run the agent with `--executor-service-finish-ms` as long. `answer_bytes` is at most what a response record holds. A call also ends
   5 s before the agent stops waiting for it, its start deadline and 30 s, so a slow server is
   answered rather than asked again. A call waits for a place among `calls` and `per_target` until its start
   deadline (`--executor-service-limit-ms`), and is answered `timeout` if none frees.

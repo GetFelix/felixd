@@ -23,6 +23,7 @@ fn config() -> Config {
         limits: Limits::default(),
         private: Vec::new(),
         plain: Vec::new(),
+        slow: Default::default(),
         cluster: Vec::new(),
         ca_file: None,
         credential: Default::default(),
@@ -161,6 +162,7 @@ fn call(kind: &str, target: &str, head: Head, body: &[u8]) -> Perform {
         target: Some(target.to_owned()),
         deadline: felixd_service::now_micros() + 5_000_000,
         body: web::encode(&head, body),
+        answer_by: None,
     }
 }
 
@@ -741,4 +743,67 @@ fn a_configuration_cannot_take_answers_larger_than_a_response_holds() {
     );
     config.limits.answer_bytes = config::MAX_ANSWER_BYTES;
     config.check().unwrap();
+}
+
+/// A plain server that answers `OK` a while after the request.
+fn answering_after(delay: Duration) -> (String, mpsc::Receiver<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().unwrap().port()
+    );
+    let (send, seen) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        if let Some(request) = read_request(&mut stream) {
+            let _ = send.send(request);
+        }
+        thread::sleep(delay);
+        let _ = stream.write_all(OK);
+    });
+    (base, seen)
+}
+
+#[test]
+fn a_slow_target_takes_its_own_time_and_never_more_than_the_agent_waits() {
+    let mut fast = config();
+    fast.limits.call_ms = 300;
+    let (base, _) = answering_after(Duration::from_secs(1));
+    let (first, _) = code(call_plain(fast.clone(), &call(web::GET, &base, get(), b"")));
+    assert_eq!(first, web::INCOMPLETE);
+
+    let mut slow = fast.clone();
+    let (base, _) = answering_after(Duration::from_secs(1));
+    slow.slow.insert(base.clone(), 3_000);
+    assert!(matches!(
+        call_plain(slow.clone(), &call(web::GET, &base, get(), b"")),
+        Reply::Ok(_)
+    ));
+
+    // The agent says it stops waiting soon: the service ends the call so
+    // its answer is heard, however long the target may take.
+    let (base, _) = answering_after(Duration::from_secs(1));
+    let mut slow = fast;
+    slow.slow.insert(base.clone(), 3_000);
+    let mut soon = call(web::GET, &base, get(), b"");
+    soon.answer_by = Some(felixd_service::now_micros() + 5_400_000);
+    let began = Instant::now();
+    assert_eq!(code(call_plain(slow, &soon)).0, web::INCOMPLETE);
+    assert!(began.elapsed() < Duration::from_millis(900));
+}
+
+#[test]
+fn a_slow_target_takes_at_most_ten_minutes() {
+    let mut config = config();
+    config
+        .slow
+        .insert("https://models.example/v1/".to_owned(), 600_000);
+    config.check().unwrap();
+    config
+        .slow
+        .insert("https://models.example/v1/".to_owned(), 600_001);
+    assert!(config.check().is_err());
+    let mut config = self::config();
+    config.slow.insert("not a target".to_owned(), 1_000);
+    assert!(config.check().is_err());
 }

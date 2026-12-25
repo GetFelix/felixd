@@ -204,9 +204,8 @@ pub fn prepare(call: &Perform, config: &Config) -> Result<Prepared, Refusal> {
         secret
     });
     headers.push(("idempotency-key".to_owned(), idempotency_key(call)));
-    let within_ms = head
-        .within_ms
-        .map_or(config.limits.call_ms, |w| w.min(config.limits.call_ms));
+    let call_ms = config.call_ms(&url);
+    let within_ms = head.within_ms.map_or(call_ms, |w| w.min(call_ms));
     let max_bytes = head.max_bytes.map_or(config.limits.answer_bytes, |m| {
         m.min(config.limits.answer_bytes)
     });
