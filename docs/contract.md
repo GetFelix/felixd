@@ -342,9 +342,9 @@ are in the spec, and each is bound to one thing:
   `path` says which: `chat` under the name above is
   `https://models.example/v1/chat`. A path is printable ASCII without spaces,
   does not begin with `/`, and has no part that is empty, `.` or `..`, written
-  plainly or percent-encoded, nor behind a `\` or an encoded slash. With its
-  target it is at most 255 bytes. Any other target is exact, and a request for
-  it gives no path. A spec cannot bind `/`, or a scheme alone such as
+  plainly or percent-encoded, once or more, nor behind a `\` or an encoded
+  slash, nor before a `;`. With its target it is at most 255 bytes. Any other
+  target is exact, and a request for it gives no path. A spec cannot bind `/`, or a scheme alone such as
   `https://`, which would be everything.
 - **Anything else breaks the contract.** A name the spec does not have, one
   bound to a stream, a path that is not below its target, or a missing one fails the

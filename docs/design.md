@@ -4036,7 +4036,7 @@ chunk store (#77):
   ([Modules](#modules), #21). This store shares those chunks across
   modules and frees what nothing names.
 
-Status of the rest of this section: accepted (#77), not built yet. It changes the first point
+Status of the rest of this section: accepted (#77); piece 1 is built. It changes the first point
 above: chunks are found unused by marking, not by a reference count. Four pieces, one pull
 request each:
 
@@ -4045,9 +4045,12 @@ request each:
    rejected. Liveness is found by marking, not counted: a collector reads every spec in
    `workloads`, the upgrades in each, and the requests still waiting in `sys.intake`, and marks
    the modules they name and their chunks. A cache entry carries no write time, so it takes two
-   runs. The first, a dry run, lists every key not marked with its version. The second, given
-   that list a grace period (an hour) later, marks again and deletes the keys still not marked, a
-   module's own key before its chunks, each only at the version on the list. A put still under
+   runs. The first records every key not marked, with its version and the time, under
+   `gc.modules` in the cache. A run a grace period (an hour) later marks again and deletes the
+   keys still not marked, a module's own key before its chunks, each only at the version
+   recorded. `--dry-run` writes nothing. Built: requests waiting are those from the one whose
+   spec admission's projector recorded last, which `workloads` may not name yet if the projector
+   stopped there. A refused request's module is kept until a later spec is recorded. A put still under
    way, or one that wrote the same chunk again in between, has changed the version, so its chunks
    stay. Counting references would need every writer to update a count in the same step as its
    write, which a Felix cache cannot do across keys; a mark is wrong only by keeping too much. It

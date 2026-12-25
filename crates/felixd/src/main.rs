@@ -371,6 +371,28 @@ enum Command {
         #[arg(long, default_value_t = felixd_agent::submit::DEFAULT_REPLICATION_FACTOR)]
         replication_factor: u32,
     },
+    /// Delete what the `modules` cache holds that no workload's spec names:
+    /// the chunks of a put that failed part way, a module admission
+    /// refused, a module only a deleted workload ran. A key is deleted once
+    /// it has been found unnamed and unchanged for `--grace-secs`, so the
+    /// first run records what it found and a later one deletes it. A module
+    /// put again meanwhile is kept. A replay of a deleted workload needs its
+    /// module put again.
+    Gc {
+        #[command(flatten)]
+        connection: Connection,
+        /// Collect the `modules` cache. Required: the only collection so
+        /// far, named so a later one is never run by mistake.
+        #[arg(long, required = true)]
+        modules: bool,
+        /// How long a key waits, unnamed and unchanged, before it is
+        /// deleted.
+        #[arg(long, default_value_t = felixd_agent::gc::DEFAULT_GRACE_SECS)]
+        grace_secs: u64,
+        /// Print what would be deleted, and record and delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Lift a node's drain mark, so it claims work again.
     Undrain {
         #[command(flatten)]
@@ -1074,6 +1096,33 @@ async fn felixd(cli: Cli) -> Result<()> {
                 );
             }
             println!("{}", rendered.text);
+            Ok(())
+        }
+        Command::Gc {
+            connection,
+            modules: _,
+            grace_secs,
+            dry_run,
+        } => {
+            let felix = Felix::connect(&connection.settings()?).await?;
+            let report =
+                felixd_agent::gc::modules(&felix, grace_secs.saturating_mul(1000), dry_run).await?;
+            let verb = if dry_run { "would delete" } else { "deleted" };
+            for key in &report.deleted {
+                println!("{verb} {key}");
+            }
+            for key in &report.changed {
+                println!("kept {key}: written again since it was found unnamed");
+            }
+            for (key, left) in &report.waiting {
+                println!("waiting {key}: unnamed, deleted after {left} more seconds");
+            }
+            println!(
+                "{} keys named by a spec, {} {verb}, {} waiting",
+                report.live,
+                report.deleted.len(),
+                report.waiting.len()
+            );
             Ok(())
         }
         Command::Undrain { connection, node } => {
