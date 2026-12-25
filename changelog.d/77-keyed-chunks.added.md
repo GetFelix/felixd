@@ -1,0 +1,1 @@
+With the chunk secret `felixd init` now makes, a module over 8 MiB keeps its chunks in the `chunks` cache under HMAC-SHA256 addresses keyed per namespace, and its spec needs record level 13; `felixd gc --modules` collects that cache too (#77). Run `felixd init` again to make the secret on a namespace from before, and upgrade admission before running such a module.

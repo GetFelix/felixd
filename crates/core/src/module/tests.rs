@@ -438,13 +438,13 @@ fn a_manifest_that_lies_or_is_from_the_future_is_refused() {
     let key = hash(b"x");
     let bad = |json: &str| read_head(&key, json.as_bytes()).unwrap_err();
     assert!(matches!(
-        bad(r#"{"format":2,"bytes":9437184,"chunks":["a","b","c"]}"#),
-        Corrupt::UnknownFormat { format: 2, .. }
+        bad(r#"{"format":3,"bytes":9437184,"chunks":["a","b","c"]}"#),
+        Corrupt::UnknownFormat { format: 3, .. }
     ));
     // A later format may change the shape; it is still told from junk.
     assert!(matches!(
-        bad(r#"{"format":2,"parts":{"a":1}}"#),
-        Corrupt::UnknownFormat { format: 2, .. }
+        bad(r#"{"format":3,"parts":{"a":1}}"#),
+        Corrupt::UnknownFormat { format: 3, .. }
     ));
     for json in [
         // Wrong chunk count for the length.
@@ -591,4 +591,90 @@ fn bytes_that_do_not_parse_are_reported_as_such() {
         check_code(b"\0asm\x01\0\0\0\x0a\xff"),
         Err(CodeError::Module(_))
     ));
+}
+
+#[test]
+fn a_keyed_module_names_its_chunks_by_address_in_the_chunks_cache() {
+    let secret = crate::keyed::Secret::new([9; crate::keyed::SECRET_BYTES]);
+    let module = wasm(2 * CHUNK_BYTES + 77);
+    let key = hash(&module);
+    let laid = split_keyed(&module, &secret);
+    assert_eq!(laid.chunks.len(), 3);
+    let Ok(Head::Chunked(manifest)) = read_head(&key, &laid.head) else {
+        panic!("not a manifest");
+    };
+    assert!(manifest.keyed());
+    let mut joined = Vec::new();
+    for (n, (address, chunk)) in laid.chunks.iter().enumerate() {
+        assert_eq!(*address, secret.address(chunk));
+        assert_eq!(
+            manifest.chunk_at(&key, n),
+            (crate::names::CHUNKS, address.clone())
+        );
+        manifest.check_chunk(&key, n, chunk).unwrap();
+        joined.extend_from_slice(chunk);
+    }
+    verify(&key, &joined).unwrap();
+    assert_eq!(manifest.addresses().len(), 3);
+    // Another secret, other addresses for the same bytes.
+    let other = crate::keyed::Secret::new([8; crate::keyed::SECRET_BYTES]);
+    assert_ne!(split_keyed(&module, &other).chunks[0].0, laid.chunks[0].0);
+    // A module stored whole is stored as before.
+    let small = wasm(1000);
+    assert_eq!(split_keyed(&small, &secret), split(&small));
+}
+
+#[test]
+fn a_plain_manifest_names_chunks_in_modules() {
+    let module = wasm(MAX_WHOLE_BYTES + 1);
+    let key = hash(&module);
+    let Ok(Head::Chunked(manifest)) = read_head(&key, &split(&module).head) else {
+        panic!("not a manifest");
+    };
+    assert!(!manifest.keyed());
+    assert!(manifest.addresses().is_empty());
+    assert_eq!(
+        manifest.chunk_at(&key, 1),
+        (crate::names::MODULES, format!("{key}/1"))
+    );
+}
+
+#[test]
+fn a_keyed_manifest_must_name_one_address_per_chunk() {
+    let key = hash(&wasm(MAX_WHOLE_BYTES + 1));
+    let chunks = r#"["a","b","c"]"#;
+    let bytes = MAX_WHOLE_BYTES + 1;
+    let address = "f".repeat(64);
+    for (json, ok) in [
+        (
+            format!(
+                r#"{{"format":2,"bytes":{bytes},"chunks":{chunks},"addresses":["{address}","{address}","{address}"]}}"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"{{"format":2,"bytes":{bytes},"chunks":{chunks},"addresses":["{address}"]}}"#
+            ),
+            false,
+        ),
+        (
+            format!(r#"{{"format":2,"bytes":{bytes},"chunks":{chunks}}}"#),
+            false,
+        ),
+        (
+            format!(
+                r#"{{"format":2,"bytes":{bytes},"chunks":{chunks},"addresses":["x","{address}","{address}"]}}"#
+            ),
+            false,
+        ),
+        (
+            format!(
+                r#"{{"format":1,"bytes":{bytes},"chunks":{chunks},"addresses":["{address}","{address}","{address}"]}}"#
+            ),
+            false,
+        ),
+    ] {
+        assert_eq!(read_head(&key, json.as_bytes()).is_ok(), ok, "{json}");
+    }
 }

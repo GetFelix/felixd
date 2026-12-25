@@ -449,7 +449,7 @@ read as a module that does not match its hash.
 A reader tells the two apart by the first bytes: WebAssembly starts with
 `\0asm` and a manifest is JSON. It checks every chunk's length and hash as it
 reads it, then the joined bytes against the key, so a missing chunk is an
-error that names it (`chunk 2 of module <sha256> is not in the modules cache`)
+error that names it (`chunk 2 of module <sha256>, in modules, is missing`)
 and a wrong one fails the workload as poison. Nothing runs on a module that
 fails a check. Every reader goes through `felixd_agent::module_store::fetch`:
 nodes starting a workload, `felixd check`, `felixd replay` and admission's
@@ -1443,12 +1443,12 @@ reaches none of them.
 | Principal | May |
 |---|---|
 | Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs`, `nodes` and `views` ([Views](#views)). A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
-| Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`; read and publish `sys.revocations`, and `rbac.view` over the tenant, to copy Felix's revocations with the rules that reached each principal (#394). A node holds it with `--admission-token-file` and its control plane token |
-| Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request, or of a first request refused only for what it reads, owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all. A spec reads another workload's streams only if both have one owner or the policy lists the stream as shared, and other streams only if the policy allows them; otherwise `not_reader` |
+| Admission | Read `wl.admission.out`, `sys.specs`, `modules` and `chunks`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`; read and publish `sys.revocations`, and `rbac.view` over the tenant, to copy Felix's revocations with the rules that reached each principal (#394). A node holds it with `--admission-token-file` and its control plane token |
+| Submitter (`felixd run`) | Put on `modules` and `chunks`, read `secrets` (#77); publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request, or of a first request refused only for what it reads, owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all. A spec reads another workload's streams only if both have one owner or the policy lists the stream as shared, and other streams only if the policy allows them; otherwise `not_reader` |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
 | Operator (`felixd run` without admission, a system workload) | Read and write `workloads`, `sys.specs` and `modules`, and create streams and caches. Not written by `init` |
 | Driver of a plugin, `driver-<plugin>` (a driver process, [driver workloads](driver-workloads.md)) | Written only by `init --grant-driver <plugin>`, once per plugin. Read and write the plugin's keys, `<plugin>.*`, in `driver-leases` and `driver-epochs`, and no other plugin's; read `driver-hosts`, `observed`, and the plugin's keys in `desired`, where the controllers write what they want of each resource. Lease templates for publish and subscribe on `drv.{driver-hosts}.actions` and publish on `obs.{driver-hosts}`, so a host claim's token writes only that host's action log and events, and for write on `observed/{driver-leases}`, so a resource claim's token writes only that resource's entry. A host's key in `driver-hosts` and `driver-host-epochs`, `<host>.<plugin>`, is granted to that host's driver principal alone, by whoever makes it (`felixd_core::grants::driver_host_policies`). Nothing by wildcard but the plugin's key prefixes, and nothing in `<namespace>.sys` |
-| Viewer (`replay`, `check`, `ps`) | Read everything, including `sys.specs`, write nothing. Not written by `init`. `check` and `replay` ask a stream's tail with a read past its end, so the read grant is enough |
+| Viewer (`replay`, `check`, `ps`) | Read everything, including `sys.specs`, but the `secrets` cache; write nothing. Not written by `init`. `check` and `replay` ask a stream's tail with a read past its end, so the read grant is enough |
 | Operator (`felixd drain`, `felixd undrain`) | Write `drains`; create it through the control plane. Not written by `init` |
 
 The node role's write on `workloads`, with which builds before #238 marked
@@ -3995,7 +3995,7 @@ chunk store (#77):
   ([Modules](#modules), #21). This store shares those chunks across
   modules and frees what nothing names.
 
-Status of the rest of this section: accepted (#77); piece 1 is built. It changes the first point
+Status of the rest of this section: accepted (#77); pieces 1 and 2 are built. It changes the first point
 above: chunks are found unused by marking, not by a reference count. Four pieces, one pull
 request each:
 

@@ -11,6 +11,14 @@ pub const EPOCHS: &str = "epochs";
 pub const NODES: &str = "nodes";
 /// Cache of module bytes, keyed by the module's sha256 in hex.
 pub const MODULES: &str = "modules";
+/// Cache of the chunks of modules stored in chunks, keyed by their keyed
+/// address under the namespace's secret ([`crate::keyed`], #77).
+pub const CHUNKS: &str = "chunks";
+/// Cache of the namespace's secrets. Only the node and submitter roles read
+/// it. Holds the chunk secret under [`CHUNK_SECRET`].
+pub const SECRETS: &str = "secrets";
+/// The key of the chunk secret in [`SECRETS`].
+pub const CHUNK_SECRET: &str = "chunks";
 /// Cache of drain marks, keyed by node id. No TTL: a mark stays until an
 /// operator lifts it.
 pub const DRAINS: &str = "drains";

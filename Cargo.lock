@@ -770,6 +770,7 @@ dependencies = [
  "felixd-runtime",
  "felixd-service",
  "felixd-testkit",
+ "getrandom 0.3.4",
  "libc",
  "quinn",
  "rustix",

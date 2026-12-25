@@ -50,7 +50,8 @@ async fn gc_deletes_what_no_spec_names_on_a_later_run() {
     // chunk of a put that failed part way.
     let stray = module_store::put(&t.felix, &felixd_testkit::workload("faulty"))
         .await
-        .unwrap();
+        .unwrap()
+        .key;
     let orphan = format!("{}/0", "c".repeat(64));
     t.felix
         .cache_put(
@@ -117,7 +118,7 @@ async fn gc_keeps_the_module_of_a_request_admission_has_not_decided() {
     init(&t);
 
     let bytes = felixd_testkit::workload("faulty");
-    let asked = module_store::put(&t.felix, &bytes).await.unwrap();
+    let asked = module_store::put(&t.felix, &bytes).await.unwrap().key;
     let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
         "module": asked,
         "input": "in",
