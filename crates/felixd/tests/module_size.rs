@@ -286,6 +286,7 @@ async fn spec_for(t: &common::TestFelix, module: &[u8]) -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,

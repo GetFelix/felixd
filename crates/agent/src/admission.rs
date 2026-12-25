@@ -945,7 +945,7 @@ async fn module_reads(felix: &Felix, decisions: &str, tail: u64) -> Result<Optio
 const MAX_DECISION_WINDOW: u64 = 1024;
 
 /// Reads `stream` from `from` until `find` matches a record, or `deadline`.
-async fn wait_for<T>(
+pub(crate) async fn wait_for<T>(
     felix: &Felix,
     stream: &str,
     mut from: u64,
@@ -987,6 +987,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,

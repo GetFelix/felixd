@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::labels::Labels;
 use crate::node::{Claims, Resources};
-use crate::spec::{DEFAULT_MAX_MEMORY_BYTES, Group, SpecRecord, WorkloadState};
+use crate::spec::{ChangeFact, DEFAULT_MAX_MEMORY_BYTES, Group, SpecRecord, WorkloadState};
 use crate::{DecodeError, codec, names};
 
 /// The `sys.facts` record format this build writes and reads.
@@ -627,6 +627,8 @@ impl Scheduler {
                     };
                 }
             }
+            // What a workload's holder says about a change places nothing.
+            names::FACTS if ChangeFact::decode(payload).is_ok() => return Ok(Vec::new()),
             names::FACTS => {
                 let fact = NodeFact::decode(payload).map_err(Refused::Fact)?;
                 if fact.relist != 0 && !fact.draining {

@@ -285,8 +285,13 @@ place for a secret. To change one later, name the input it changes at; the other
 
 ```
 felixd replay --id boiler --what-if --set above=85
-felixd run --id boiler --input wl.boiler.in --upgrade-at 150000 --set above=85
+felixd run --id boiler --input wl.boiler.in --upgrade-at next --set above=85
 ```
+
+`next` is the next input the workload steps. The node that runs it stops there, tries the settings on
+the state it has, and `felixd run` prints the input the change starts at, or why the module refused it
+and that nothing changed. A number in its place, such as `--upgrade-at 150000`, names the input
+yourself; it has to be one the workload has not reached yet.
 
 This writes the spec directly, as every `--upgrade-at` does. Where admission runs, nodes run a
 workload only under a spec it accepted and a request cannot name an upgrade, so there the settings

@@ -584,6 +584,9 @@ fn check<'a>(
     if !spec.upgrades.is_empty() {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }
+    if spec.change.is_some() {
+        return invalid("a request names no change; an operator changes what a workload runs");
+    }
     if !spec.skips.is_empty() {
         return invalid("a request names no skipped inputs; an operator skips an input");
     }

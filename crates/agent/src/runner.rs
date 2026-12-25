@@ -14,7 +14,7 @@ use felixd_core::merge::{self, Entry};
 use felixd_core::output::{self, OutputHeader};
 use felixd_core::resume::{self, Found, LastOutput, Resume};
 use felixd_core::snapshot::{self, Manifest, SnapshotHeader, Taken};
-use felixd_core::spec::{Upgrade, WorkloadSpec};
+use felixd_core::spec::{ChangeFact, ChangeFound, NextChange, Upgrade, WorkloadSpec};
 use felixd_core::trim::{self, Deleted, Owned, Trim};
 use felixd_core::worker::Key;
 use felixd_core::{MAX_WRITE_BYTES, names};
@@ -747,7 +747,7 @@ async fn run(
     let output_tail = log.tail();
     // Every module the workload will run, so a missing one stops it now
     // and not at the input it takes over.
-    for module in spec.modules() {
+    for module in spec.modules_run() {
         runtime
             .compiled(felix, module, &Key::of(id, spec, module))
             .await?;
@@ -818,7 +818,7 @@ async fn run(
     // A step lost with others in its worker is stepped again with the
     // worker to itself, so a second loss is that step's (#379).
     workload.set_alone(progress.alone_through().is_some());
-    let mut upgrades = spec.upgrades_after(taken).to_vec();
+    let mut upgrades: Vec<Upgrade> = spec.upgrades_after(taken).into_iter().cloned().collect();
     upgrades.reverse();
     match &merge {
         None => not_behind(
@@ -934,6 +934,7 @@ async fn run(
     let mut events = felix.subscribe_from(input, resume.next_input).await?;
     let mut next_input = resume.next_input;
     loop {
+        steps.wait_on_change(next_input).await?;
         let event = events
             .next_event()
             .await?
@@ -956,6 +957,7 @@ async fn run(
             // too, so read the gap back to see which it was.
             for record in felix.read_range(input, next_input, offset).await? {
                 if record.offset >= next_input {
+                    steps.wait_on_change(next_input).await?;
                     steps
                         .read(
                             input,
@@ -995,6 +997,10 @@ const MERGE_BATCH: usize = 256;
 /// How often a holder waiting on a provisional upgrade checks its lease.
 const PROVISIONAL_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How many of those polls apart a holder waiting on a change says again what
+/// it found, for whoever settles it and was not there before.
+const CHANGE_SAID_EVERY: u32 = 10;
+
 /// Runs a workload with several inputs. Entries already on the merge log
 /// past the last step are stepped first: an earlier holder merged them and
 /// stopped before stepping them all, and the order it chose stands. Then the
@@ -1025,6 +1031,9 @@ async fn merged(
         }
         next = after;
     }
+    // Before anything more is merged, so the change can start at the entry
+    // after the last.
+    steps.wait_on_change(next).await?;
 
     let sources = spec.sources();
     let mut cursor = merge.next().to_vec();
@@ -1544,6 +1553,118 @@ impl Steps<'_> {
                 return Err(LostLease.into());
             }
             tokio::time::sleep(PROVISIONAL_POLL).await;
+        }
+    }
+
+    /// Under a spec with a change, steps nothing past the inputs an earlier
+    /// holder stepped ([`WorkloadSpec::change`]): it tries the change on the
+    /// state before input `next`, says on `sys.facts` that it can start there or
+    /// why it cannot, and waits for the spec that settles it, which restarts
+    /// the holder. It keeps its lease, and stops once the lease is lost.
+    async fn wait_on_change(&mut self, next: u64) -> Result<()> {
+        let spec = self.spec;
+        let Some(change) = &spec.change else {
+            return Ok(());
+        };
+        if next < self.resume.stepped_to() {
+            return Ok(());
+        }
+        let found = match self.try_change(change, next).await? {
+            None => ChangeFound::Ready(next),
+            Some(why) => ChangeFound::Refused(why),
+        };
+        tracing::info!(
+            workload = self.id,
+            input = next,
+            module = change.module,
+            ?found,
+            "tried the change the spec asks for, waiting for a spec that settles it"
+        );
+        let fact = ChangeFact {
+            workload: self.id.to_owned(),
+            record: self.spec.record.context("the spec names no spec record")?,
+            epoch: self.fence.epoch(),
+            found,
+        }
+        .encode();
+        for poll in 0_u32.. {
+            if !self.fence.held().await {
+                break;
+            }
+            if poll.is_multiple_of(CHANGE_SAID_EVERY) {
+                self.felix.publish(names::FACTS, fact.clone()).await?;
+            }
+            tokio::time::sleep(PROVISIONAL_POLL).await;
+        }
+        Err(LostLease.into())
+    }
+
+    /// Why `change` cannot take over before input `next`, if it cannot: its
+    /// module does not load, takes neither its settings nor its names, or
+    /// cannot restore the state. The workload itself is not touched. An error
+    /// is this node's trouble, not the change's.
+    async fn try_change(&mut self, change: &NextChange, next: u64) -> Result<Option<String>> {
+        if let Some(upgrade) = self.spec.upgrades.last()
+            && upgrade.at > next
+        {
+            return Ok(Some(format!(
+                "the upgrade at input {} is still to come",
+                upgrade.at
+            )));
+        }
+        // A fault of the change's module, wherever it shows. The worker is that
+        // module's own.
+        let fault = |error: anyhow::Error| {
+            if error.is::<Poison>()
+                || error.is::<NeedsOperator>()
+                || error.is::<ModuleMissing>()
+                || error.is::<CallLost>()
+            {
+                Ok(Some(format!("{error:#}")))
+            } else {
+                Err(error)
+            }
+        };
+        let tried = async {
+            let key = Key::of(self.id, self.spec, &change.module);
+            let compiled = self
+                .modules
+                .compiled(self.felix, &change.module, &key)
+                .await?;
+            self.modules
+                .engine
+                .instantiate(
+                    &compiled,
+                    self.spec.runs_under(),
+                    &self.spec.given_next(change),
+                )
+                .await?
+                .map_err(poison)
+        };
+        let mut instance = match tried.await {
+            Ok(instance) => instance,
+            Err(error) => return fault(error),
+        };
+        // Nothing was stepped, so it begins from its own initial state.
+        if next == 0 {
+            return Ok(None);
+        }
+        // One before `next` has not run a step yet where nothing came in since,
+        // or only claims did on the merge log. The change takes over from it.
+        self.reach_upgrades(next.saturating_sub(1)).await?;
+        let chunks = match self.workload.snapshot().await? {
+            Ok(chunks) => chunks.all().await?,
+            Err(error) => return fault(failed(error).context("taking the state")),
+        };
+        let restored = async {
+            instance
+                .restore(chunks, self.workload.outstanding())
+                .await?
+                .map_err(failed)
+        };
+        match restored.await {
+            Ok(()) => Ok(None),
+            Err(error) => fault(error.context("restoring the state")),
         }
     }
 

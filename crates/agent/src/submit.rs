@@ -1,8 +1,9 @@
 //! `felixd run`: store a module and start a workload.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use felix_client::ConditionalWrite;
 use felixd_core::guest_names::{Given, GuestNames};
 use felixd_core::guest_settings::{Change, GuestSettings};
@@ -10,8 +11,9 @@ use felixd_core::labels::Labels;
 use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
-    DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SETTINGS_READS, SpecRecord,
-    Upgrade, WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
+    ChangeFact, ChangeFound, DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, NextChange,
+    RestartIntensity, SETTINGS_READS, SpecRecord, Upgrade, WorkloadSpec, WorkloadState,
+    validate_abi, validate_group, validate_inputs,
 };
 use felixd_core::{module, names, node, output};
 use felixd_runtime::Runtime;
@@ -43,6 +45,10 @@ pub struct Submission {
     /// Replace the workload's module with `module` from this input on, and
     /// keep running its earlier inputs under the old one.
     pub upgrade_at: Option<u64>,
+    /// Ask for the module, settings and names to take over at the next input,
+    /// wherever that is ([`WorkloadSpec::change`]). [`change_next`] writes it
+    /// and settles it.
+    pub at_next: bool,
     /// Steps to pass over, for a workload that failed at one of them (#98).
     /// Their inputs are copied to the workload's dead-letter stream first.
     pub skips: BTreeSet<u64>,
@@ -53,7 +59,8 @@ pub struct Submission {
     pub settle: Option<Settle>,
     /// Write only if the workload's current spec is still the spec record at
     /// this `sys.specs` offset, so a run that wrote a provisional upgrade and
-    /// settles it later never settles a spec someone else wrote since.
+    /// settles it later never settles a spec someone else wrote since. What
+    /// the submission leaves out stays as that spec has it.
     pub expected_record: Option<u64>,
     /// The module of `upgrade_at` builds its state from the initial state
     /// over every step before it, instead of restoring the old module's
@@ -103,6 +110,11 @@ pub enum Settle {
 }
 
 impl Submission {
+    /// Whether it changes a spec, and so keeps what it does not name.
+    fn replaces(&self) -> bool {
+        self.upgrade_at.is_some() || self.at_next || self.expected_record.is_some()
+    }
+
     pub fn new(id: &str, module: Vec<u8>, input: &str) -> Submission {
         Submission {
             id: id.to_owned(),
@@ -111,6 +123,7 @@ impl Submission {
             named: Named::default(),
             replication_factor: DEFAULT_REPLICATION_FACTOR,
             upgrade_at: None,
+            at_next: false,
             skips: BTreeSet::new(),
             provisional: false,
             settle: None,
@@ -267,6 +280,79 @@ pub async fn plan(settings: &Settings, submission: Submission) -> Result<Workloa
     Ok(write_or_plan(settings, submission, Write::No).await?.1)
 }
 
+/// Changes what a workload runs at its next input, whichever that is when its
+/// holder reads of it, and returns that input: writes a spec with the change,
+/// waits up to `within` for the holder to say where it can start, and writes the
+/// spec with the upgrade there. A change the holder refuses, or nobody answers,
+/// is taken back, and the workload runs on as it did.
+///
+/// A run that ends between the two writes leaves the workload waiting at its
+/// next input. The same run again settles it, and `--withdraw-upgrade` takes it
+/// back.
+pub async fn change_next(
+    settings: &Settings,
+    submission: Submission,
+    within: Duration,
+) -> Result<(String, u64)> {
+    let id = submission.id.clone();
+    let felix = Felix::connect(settings).await?;
+    // Read first, so the holder's answer is after it.
+    let facts_from = felix.read_tail(names::FACTS).await?;
+    let asked = Submission {
+        at_next: true,
+        upgrade_at: None,
+        ..submission.clone()
+    };
+    let (hash, spec) = write_or_plan(settings, asked, Write::Yes).await?;
+    let record = spec.record.context("the spec was written as no record")?;
+    let answer = crate::admission::wait_for(
+        &felix,
+        names::FACTS,
+        facts_from,
+        Instant::now() + within,
+        |payload| {
+            ChangeFact::decode(payload)
+                .ok()
+                .filter(|fact| fact.workload == id && fact.record == record)
+                .map(|fact| fact.found)
+        },
+    )
+    .await;
+    let why = match answer {
+        Ok((ChangeFound::Ready(at), _)) => {
+            let settled = Submission {
+                upgrade_at: Some(at),
+                at_next: false,
+                expected_record: Some(record),
+                ..submission
+            };
+            submit(settings, settled).await.with_context(|| {
+                format!(
+                    "the change can start at input {at}, and writing that failed; run it again, or \
+                     take it back with --withdraw-upgrade"
+                )
+            })?;
+            return Ok((hash, at));
+        }
+        Ok((ChangeFound::Refused(why), _)) => why,
+        Err(error) => format!(
+            "no node running it answered in {} s ({error:#})",
+            within.as_secs()
+        ),
+    };
+    let (_, bytes) = provisional_module(settings, &id).await?;
+    let mut back = Submission::new(&id, bytes, "");
+    back.inputs = spec.inputs.clone();
+    back.replication_factor = submission.replication_factor;
+    back.settle = Some(Settle::Withdraw);
+    back.expected_record = Some(record);
+    let taken = match submit(settings, back).await {
+        Ok(_) => "so it was taken back and nothing changed".to_owned(),
+        Err(error) => format!("and taking it back failed: {error:#}"),
+    };
+    bail!("workload {id} cannot change: {why}, {taken}")
+}
+
 /// Whether [`write_or_plan`] writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Write {
@@ -327,6 +413,16 @@ async fn write_or_plan(
     if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
         bail!("skip an input and upgrade the module in two runs");
     }
+    if submission.at_next
+        && (submission.upgrade_at.is_some()
+            || submission.provisional
+            || submission.from_start
+            || submission.settle.is_some()
+            || !submission.skips.is_empty()
+            || named.abi.is_some())
+    {
+        bail!("a change at the next input is a run of its own, and moves no ABI");
+    }
     if submission.provisional && submission.upgrade_at.is_none() {
         bail!("only an upgrade can be provisional");
     }
@@ -371,11 +467,7 @@ async fn write_or_plan(
     // Before anything is written, so a module that cannot use what it is
     // given is never on record with it.
     let limits = named
-        .over(
-            previous
-                .as_ref()
-                .filter(|_| submission.upgrade_at.is_some()),
-        )
+        .over(previous.as_ref().filter(|_| submission.replaces()))
         .limits;
     let contract = configured(&submission.module, limits, &wanted)?;
     if write == Write::Yes {
@@ -396,12 +488,29 @@ async fn write_or_plan(
     }
     let (module, upgrades, checked) =
         modules_for(&felix, &submission, &hash, previous.as_ref(), &wanted).await?;
+    let change = match &previous {
+        _ if !submission.at_next => None,
+        Some(previous) => Some(NextChange {
+            module: hash.clone(),
+            settings: Some(&wanted.settings)
+                .filter(|s| *s != previous.settings_at(u64::MAX))
+                .cloned(),
+            names: Some(&wanted.names)
+                .filter(|n| *n != previous.names_at(u64::MAX))
+                .cloned(),
+        }),
+        None => None,
+    };
     let from_start = match &previous {
         // An upgrade's settings and names are in `upgrades`, from its input on.
-        Some(previous) if submission.upgrade_at.is_some() || wanted == running => Given {
-            settings: previous.settings.clone(),
-            names: previous.names.clone(),
-        },
+        Some(previous)
+            if submission.upgrade_at.is_some() || submission.at_next || wanted == running =>
+        {
+            Given {
+                settings: previous.settings.clone(),
+                names: previous.names.clone(),
+            }
+        }
         Some(_) if !upgrades.is_empty() => bail!(
             "workload {} has run inputs under other settings or names; give the input the new \
              ones start at with --upgrade-at",
@@ -413,7 +522,8 @@ async fn write_or_plan(
         skip::skips_for(&felix, &submission.id, previous.as_ref(), &submission.skips).await?;
     // `modules_for` refuses an upgrade, and `skips_for` a skip, with no
     // spec to replace. Both keep the spec's settings.
-    let changes_history = submission.upgrade_at.is_some() || submission.settle.is_some();
+    let changes_history =
+        submission.upgrade_at.is_some() || submission.at_next || submission.settle.is_some();
     let kept = previous
         .as_ref()
         .filter(|_| changes_history || !submission.skips.is_empty());
@@ -441,6 +551,7 @@ async fn write_or_plan(
         keep_archive: resolved.keep_archive,
         restart_intensity: resolved.restart_intensity,
         upgrades,
+        change,
         state: WorkloadState::Running,
         group: resolved.group,
         limits: resolved.limits,
@@ -657,6 +768,20 @@ async fn modules_for(
             None,
         ));
     }
+    if submission.at_next {
+        let previous = running_alone(id, previous, "change")?;
+        let running = previous.module_at(u64::MAX);
+        if running == hash && previous.given_at(u64::MAX) == *wanted {
+            bail!("workload {id} already runs module {hash} with these settings and names");
+        }
+        // The holder tries it whole; this refuses the plain case before the
+        // workload is held.
+        let snap_tail = felix.tail(&names::snapshot_stream(id)).await?;
+        let stepped = stepped(felix, id, previous, snap_tail).await?;
+        let state_of = previous.module_at(stepped.unwrap_or(0));
+        takes_over(felix, state_of, &submission.module).await?;
+        return Ok((previous.module.clone(), previous.upgrades.clone(), None));
+    }
     let Some(at) = submission.upgrade_at else {
         return Ok(match previous {
             Some(previous)
@@ -667,15 +792,7 @@ async fn modules_for(
             _ => (hash.to_owned(), Vec::new(), None),
         });
     };
-    let Some(previous) = previous else {
-        bail!("workload {id} does not exist, so there is no module to upgrade");
-    };
-    if let Some(pending) = previous.upgrades.last().filter(|u| u.provisional) {
-        bail!(
-            "workload {id} has a provisional upgrade at input {}; confirm or withdraw it first",
-            pending.at
-        );
-    }
+    let previous = running_alone(id, previous, "upgrade")?;
     let running = previous.module_at(u64::MAX);
     // With `--abi`, the upgrade moves the workload to that determinism ABI
     // at `at` (#62), with the module it names, which may be the same.
@@ -706,14 +823,17 @@ async fn modules_for(
         upgrades,
         ..previous.clone()
     };
-    if at == 0 {
+    // Where the holder named the input, nothing at or past it has run, not even
+    // under an upgrade already there.
+    let holders = submission.expected_record.is_some();
+    if at == 0 && !holders {
         bail!(
             "a module, settings or names cannot take over at input 0; submit the workload under a \
              new id"
         );
     }
     if let Some(last) = previous.upgrades.last()
-        && at <= last.at
+        && (at < last.at || at == last.at && !holders)
     {
         bail!(
             "the module of input {} is already recorded; an upgrade must come after it",
@@ -726,14 +846,8 @@ async fn modules_for(
     if submission.from_start {
         from_start_allowed(felix, id, &next).await?;
     } else {
-        let old = module_info(felix, running).await?;
-        let new = ModuleInfo::of(&submission.module).map_err(|e| anyhow!("the new module: {e}"))?;
-        if let Err(why) = module::can_restore(&old, &new) {
-            bail!(
-                "the new module cannot take over the state of {running}: {why}; \
-                 --from-start builds its state from the first input instead"
-            );
-        }
+        let state_of = previous.module_at(at.saturating_sub(1));
+        takes_over(felix, state_of, &submission.module).await?;
     }
     let checked = Checked {
         snapshots,
@@ -741,6 +855,38 @@ async fn modules_for(
         at,
     };
     Ok((previous.module.clone(), next.upgrades, Some(checked)))
+}
+
+/// The spec workload `id` runs under, `previous`, to `what`, with no
+/// provisional upgrade left open.
+fn running_alone<'a>(
+    id: &str,
+    previous: Option<&'a WorkloadSpec>,
+    what: &str,
+) -> Result<&'a WorkloadSpec> {
+    let Some(previous) = previous else {
+        bail!("workload {id} does not exist, so there is no module to {what}");
+    };
+    if let Some(pending) = previous.upgrades.last().filter(|u| u.provisional) {
+        bail!(
+            "workload {id} has a provisional upgrade at input {}; confirm or withdraw it first",
+            pending.at
+        );
+    }
+    Ok(previous)
+}
+
+/// Refuses `module` if it cannot restore the state of module `running`.
+async fn takes_over(felix: &Felix, running: &str, module: &[u8]) -> Result<()> {
+    let old = module_info(felix, running).await?;
+    let new = ModuleInfo::of(module).map_err(|e| anyhow!("the new module: {e}"))?;
+    if let Err(why) = module::can_restore(&old, &new) {
+        bail!(
+            "the new module cannot take over the state of {running}: {why}; \
+             --from-start builds its state from the first input instead"
+        );
+    }
+    Ok(())
 }
 
 /// Whether workload `id`, under `spec`, may take an upgrade from the start:
@@ -810,6 +956,17 @@ async fn settled(
     previous: &WorkloadSpec,
     settle: Settle,
 ) -> Result<Vec<Upgrade>> {
+    if previous.change.is_some() {
+        // Its holder steps nothing while it waits, so nothing has to be
+        // checked: the spec written next has no change.
+        if settle == Settle::Confirm {
+            bail!(
+                "workload {id} waits on a change at its next input; run it again to settle it, \
+                 or withdraw it"
+            );
+        }
+        return Ok(previous.upgrades.clone());
+    }
     let Some(pending) = previous.upgrades.last().filter(|u| u.provisional) else {
         bail!("workload {id} has no provisional upgrade to confirm or withdraw");
     };
@@ -875,8 +1032,9 @@ async fn module_info(felix: &Felix, hash: &str) -> Result<ModuleInfo> {
     ModuleInfo::of(&bytes).map_err(|e| anyhow!("module {hash}: {e}"))
 }
 
-/// The module of workload `id`'s provisional upgrade, as its hash and bytes
-/// from the `modules` cache, for a run that confirms or withdraws it (#102).
+/// The module of workload `id`'s provisional upgrade, or the running one while
+/// a change waits, as its hash and bytes from the `modules` cache, for a run
+/// that confirms or withdraws it (#102).
 pub async fn provisional_module(settings: &Settings, id: &str) -> Result<(String, Vec<u8>)> {
     let felix = Felix::connect(settings).await?;
     let spec = previous_spec(&felix, id)
@@ -887,6 +1045,11 @@ pub async fn provisional_module(settings: &Settings, id: &str) -> Result<(String
         .last()
         .filter(|u| u.provisional)
         .map(|u| u.module.clone())
+        .or_else(|| {
+            spec.change
+                .is_some()
+                .then(|| spec.module_at(u64::MAX).to_owned())
+        })
         .ok_or_else(|| {
             anyhow!("workload {id} has no provisional upgrade to confirm or withdraw")
         })?;

@@ -1677,7 +1677,8 @@ async fn before_claim(
         let missing_until = tokio::time::Instant::now() + RECORD_WAIT;
         loop {
             let mut missing = None;
-            for module in spec.modules() {
+            // A module it should change to is the change's problem, not its own.
+            for module in spec.modules_run() {
                 let key = felixd_core::worker::Key::of(id, spec, module);
                 if let Err(error) = node.modules.compiled(&node.felix, module, &key).await {
                     missing = Some(error);

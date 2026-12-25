@@ -19,6 +19,7 @@ fn spec() -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,
@@ -376,11 +377,102 @@ fn a_spec_without_a_fuel_trigger_is_written_as_before() {
 }
 
 #[test]
-fn upgrades_must_ascend_after_input_zero() {
-    for at in [&[0][..], &[5, 5], &[9, 4]] {
-        let json = upgraded(at).encode();
-        assert!(WorkloadSpec::decode(&json).is_err(), "{at:?}");
+fn upgrades_must_ascend() {
+    let json = upgraded(&[9, 4]).encode();
+    assert!(WorkloadSpec::decode(&json).is_err());
+}
+
+/// Builds below the level refuse a spec with either.
+#[test]
+fn an_upgrade_at_the_first_input_or_at_anothers_needs_the_level_of_a_change() {
+    for at in [&[0][..], &[5, 5], &[5, 9, 9]] {
+        let spec = upgraded(at);
+        assert_eq!(WorkloadSpec::decode(&spec.encode()), Ok(spec.clone()));
+        assert_eq!(spec.reads_needed().unwrap().0, CHANGE_READS, "{at:?}");
     }
+    assert_eq!(upgraded(&[5, 9]).reads_needed(), None);
+}
+
+/// Of several upgrades at one input the last runs it, on the state of what ran
+/// the input before.
+#[test]
+fn the_last_of_several_upgrades_at_one_input_counts() {
+    let mut spec = upgraded(&[5, 5, 9]);
+    spec.upgrades[1].module = "cd".repeat(32);
+    assert_eq!(spec.module_at(4), spec.module);
+    assert_eq!(spec.module_at(5), "cd".repeat(32));
+    let ahead = spec.upgrades_after(Some(3));
+    assert_eq!(ahead, [&spec.upgrades[1], &spec.upgrades[2]]);
+    assert_eq!(spec.upgrades_after(Some(5)), [&spec.upgrades[2]]);
+    // At the first input there is no state before, so it starts as it is.
+    let first = upgraded(&[0, 7]);
+    assert_eq!(first.module_at(0), first.upgrades[0].module);
+    assert_eq!(first.upgrades_after(None), [&first.upgrades[1]]);
+    // Both stay on record.
+    let kept = upgraded(&[5]);
+    assert_eq!(kept.conflicts_with_history(&upgraded(&[5, 5])), None);
+    assert!(upgraded(&[5, 5]).conflicts_with_history(&kept).is_some());
+    let conflict = upgraded(&[5, 5]).upgrade_conflict(&kept, Some(5));
+    assert!(conflict.unwrap().contains("has already run"));
+}
+
+#[test]
+fn a_change_at_the_next_input_is_in_the_spec_until_it_is_settled() {
+    let plain = spec();
+    assert!(
+        !String::from_utf8(plain.encode())
+            .unwrap()
+            .contains("change")
+    );
+    let mut spec = upgraded(&[5]);
+    spec.settings = given(&[("above", "80")]);
+    let change = NextChange {
+        module: "cd".repeat(32),
+        settings: Some(given(&[("above", "90")])),
+        names: None,
+    };
+    spec.change = Some(change.clone());
+    assert_eq!(WorkloadSpec::decode(&spec.encode()), Ok(spec.clone()));
+    assert_eq!(spec.reads_needed().unwrap().0, CHANGE_READS);
+    // It names the module, so a clean-up keeps it, and runs nothing of it yet.
+    assert!(spec.modules().any(|m| m == change.module));
+    assert!(!spec.modules_run().any(|m| m == change.module));
+    assert_eq!(spec.settings_at(u64::MAX).get("above"), Some("80"));
+    assert_eq!(spec.given_next(&change).settings.get("above"), Some("90"));
+    // Asking for one, and taking it back, is not history.
+    let without = WorkloadSpec {
+        change: None,
+        ..spec.clone()
+    };
+    assert_eq!(without.conflicts_with_history(&spec), None);
+    assert_eq!(spec.conflicts_with_history(&without), None);
+}
+
+#[test]
+fn a_change_fact_says_where_or_why_not() {
+    for found in [
+        ChangeFound::Ready(0),
+        ChangeFound::Refused("above is a number".to_owned()),
+    ] {
+        let fact = ChangeFact {
+            workload: "wl".to_owned(),
+            record: 7,
+            epoch: 3,
+            found,
+        };
+        assert_eq!(ChangeFact::decode(&fact.encode()), Ok(fact));
+    }
+    // A module's own words are cut, and never in the middle of a letter.
+    let long = ChangeFact {
+        workload: "wl".to_owned(),
+        record: 7,
+        epoch: 3,
+        found: ChangeFound::Refused("ä".repeat(MAX_CHANGE_WHY)),
+    };
+    let ChangeFound::Refused(why) = ChangeFact::decode(&long.encode()).unwrap().found else {
+        panic!("it was refused");
+    };
+    assert_eq!(why, "ä".repeat(MAX_CHANGE_WHY / 2));
 }
 
 #[test]

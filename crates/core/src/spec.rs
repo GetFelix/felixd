@@ -62,7 +62,8 @@ pub struct WorkloadSpec {
     /// any number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_intensity: Option<RestartIntensity>,
-    /// Modules that replace `module` at an input offset, ascending. Input
+    /// Modules that replace `module` at an input offset, ascending, the last of
+    /// several at one input counting. Input
     /// `at` and every later one run the module of the last upgrade with
     /// `at` at or below it. `module` stays the one the workload began with,
     /// so the lineage rules that compare it still hold.
@@ -72,6 +73,12 @@ pub struct WorkloadSpec {
         deserialize_with = "ascending_upgrades"
     )]
     pub upgrades: Vec<Upgrade>,
+    /// What should take over at the next input, wherever that is. The holder
+    /// steps none past the ones already on its output, tries it, and says
+    /// where it can start or why it cannot ([`ChangeFact`]). A later spec then
+    /// has it as an upgrade at that input, or not at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<NextChange>,
     /// The settings the module is given from the first input on, until an
     /// upgrade names others ([`Upgrade::settings`]). Fixed like the module:
     /// inputs already run were run under them. Empty, as every spec was
@@ -270,6 +277,67 @@ pub struct RunsUnder {
     pub effects: Effects,
 }
 
+/// A module, settings, names or several of them that should take over at the
+/// next input a workload steps ([`WorkloadSpec::change`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextChange {
+    /// Hex sha256 of the module. It may be the one already running.
+    pub module: String,
+    /// All the settings from then on. `None` keeps the ones in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<GuestSettings>,
+    /// All the names from then on. `None` keeps the ones in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<GuestNames>,
+}
+
+/// The [`names::FACTS`] record format of a [`ChangeFact`], beside a node's own
+/// facts.
+const CHANGE_FACT_FORMAT: u32 = 2;
+
+/// The longest reason a [`ChangeFact`] gives, in bytes. A module's own words
+/// are cut there.
+pub const MAX_CHANGE_WHY: usize = 4 << 10;
+
+/// What a workload's holder says about the [`WorkloadSpec::change`] it waits
+/// on, as a record on [`names::FACTS`]. It says it again while it waits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeFact {
+    pub workload: String,
+    /// The `sys.specs` offset of the spec record with the change.
+    pub record: u64,
+    /// The holder's epoch.
+    pub epoch: u64,
+    #[serde(flatten)]
+    pub found: ChangeFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeFound {
+    /// It can take over at this input, which nothing has stepped and nothing
+    /// will before a later spec.
+    Ready(u64),
+    /// It cannot take over, and why.
+    Refused(String),
+}
+
+impl ChangeFact {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fact = self.clone();
+        if let ChangeFound::Refused(why) = &mut fact.found
+            && why.len() > MAX_CHANGE_WHY
+        {
+            why.truncate(why.floor_char_boundary(MAX_CHANGE_WHY));
+        }
+        codec::encode_json(CHANGE_FACT_FORMAT, &fact)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<ChangeFact, DecodeError> {
+        codec::decode_json(CHANGE_FACT_FORMAT, bytes)
+    }
+}
+
 /// What a workload may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -329,9 +397,14 @@ pub const SETTINGS_READS: u32 = 12;
 /// on workload contract 0.6, which takes them (#454).
 pub const NAMES_READS: u32 = 13;
 
+/// The record level a spec with a change at the next input needs
+/// ([`WorkloadSpec::change`]).
+pub const CHANGE_READS: u32 = 14;
+
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 14] = [
+pub const LEVELLED: [(u32, &str); 15] = [
+    (CHANGE_READS, "a change at the next input"),
     (NAMES_READS, "names"),
     (SETTINGS_READS, "settings"),
     (11, "an archive tier"),
@@ -444,6 +517,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.change.is_some() || self.changed_twice(),
             !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),
@@ -463,6 +537,16 @@ impl WorkloadSpec {
             .into_iter()
             .zip(present)
             .find_map(|((level, field), present)| present.then_some((level, field)))
+    }
+
+    /// Whether an upgrade takes over at an input another one has, or at the
+    /// first, which only a change at the next input asks for and a build below
+    /// [`CHANGE_READS`] refuses.
+    fn changed_twice(&self) -> bool {
+        let mut before = 0;
+        self.upgrades
+            .iter()
+            .any(|u| std::mem::replace(&mut before, u.at) == u.at)
     }
 
     /// Sets [`WorkloadSpec::reads`] to the level this spec needs, so a
@@ -491,7 +575,9 @@ impl WorkloadSpec {
 
     /// Every set of names the workload runs under, the first one first.
     fn all_names(&self) -> impl Iterator<Item = &GuestNames> {
-        std::iter::once(&self.names).chain(self.upgrades.iter().filter_map(|u| u.names.as_ref()))
+        std::iter::once(&self.names)
+            .chain(self.upgrades.iter().filter_map(|u| u.names.as_ref()))
+            .chain(self.change.iter().filter_map(|c| c.names.as_ref()))
     }
 
     /// Every effect kind some input may ask for, by the spec's list or its
@@ -535,8 +621,16 @@ impl WorkloadSpec {
                 return Some(format!("a name reads {stream}, which is not an input"));
             }
         }
-        for upgrade in &self.upgrades {
-            let Some(names) = &upgrade.names else {
+        let upgrades = self
+            .upgrades
+            .iter()
+            .map(|u| (format!("input {}", u.at), &u.names));
+        let change = self
+            .change
+            .iter()
+            .map(|c| ("the next input".to_owned(), &c.names));
+        for (at, names) in upgrades.chain(change) {
+            let Some(names) = names else {
                 continue;
             };
             // Without names, a module asks what `effects` lists.
@@ -547,8 +641,7 @@ impl WorkloadSpec {
             };
             if asks != self.asks() {
                 return Some(format!(
-                    "the names from input {} on {}, and an answer is merged into the input",
-                    upgrade.at,
+                    "the names from {at} on {}, and an answer is merged into the input",
                     if asks {
                         "ask for effects where the ones before asked for none"
                     } else {
@@ -669,15 +762,40 @@ impl WorkloadSpec {
     }
 
     /// The upgrades still ahead of a workload whose state is after input
-    /// `taken`, or its initial state for `None`.
-    pub fn upgrades_after(&self, taken: Option<u64>) -> &[Upgrade] {
-        let past = taken.map_or(0, |taken| self.upgrades.partition_point(|u| u.at <= taken));
-        &self.upgrades[past..]
+    /// `taken`, or its initial state for `None`, which is the one of whatever
+    /// runs the first input. Of several at one input the last counts, and takes
+    /// over from what ran the input before.
+    pub fn upgrades_after(&self, taken: Option<u64>) -> Vec<&Upgrade> {
+        let taken = taken.unwrap_or(0);
+        let mut ahead: Vec<&Upgrade> = Vec::new();
+        for upgrade in self.upgrades.iter().filter(|u| u.at > taken) {
+            if ahead.last().is_some_and(|last| last.at == upgrade.at) {
+                ahead.pop();
+            }
+            ahead.push(upgrade);
+        }
+        ahead
+    }
+
+    /// Every module the spec names, the first one first: the ones the workload
+    /// runs, and the one it should change to.
+    pub fn modules(&self) -> impl Iterator<Item = &str> {
+        self.modules_run()
+            .chain(self.change.iter().map(|c| c.module.as_str()))
     }
 
     /// Every module the workload runs, the first one first.
-    pub fn modules(&self) -> impl Iterator<Item = &str> {
+    pub fn modules_run(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.module.as_str()).chain(self.upgrades.iter().map(|u| u.module.as_str()))
+    }
+
+    /// What an instance of [`WorkloadSpec::change`]'s module is given.
+    pub fn given_next(&self, change: &NextChange) -> Given {
+        let now = self.given_at(u64::MAX);
+        Given {
+            settings: change.settings.clone().unwrap_or(now.settings),
+            names: change.names.clone().unwrap_or(now.names),
+        }
     }
 
     /// Why `self` cannot follow `previous`, the spec it replaces, if it
@@ -921,14 +1039,8 @@ mod inputs_field {
 fn ascending_upgrades<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Upgrade>, D::Error> {
     use serde::de::Error as _;
     let upgrades = Vec::<Upgrade>::deserialize(d)?;
-    let mut after = 0;
-    for upgrade in &upgrades {
-        if upgrade.at <= after {
-            return Err(D::Error::custom(
-                "upgrades must ascend and come after input 0",
-            ));
-        }
-        after = upgrade.at;
+    if !upgrades.is_sorted_by_key(|u| u.at) {
+        return Err(D::Error::custom("upgrades must ascend"));
     }
     if upgrades.iter().rev().skip(1).any(|u| u.provisional) {
         return Err(D::Error::custom("only the last upgrade may be provisional"));

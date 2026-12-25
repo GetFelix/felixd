@@ -23,8 +23,8 @@ use felixd_agent::replay::{
 };
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{
-    Named, Settle, Submission, Wanted, configured, current_record, plan, provisional_module,
-    rolled_back, running_module, submit,
+    Named, Settle, Submission, Wanted, change_next, configured, current_record, plan,
+    provisional_module, rolled_back, running_module, submit,
 };
 use felixd_core::grants::Extras;
 use felixd_core::guest_names::GuestNames;
@@ -656,8 +656,14 @@ enum Command {
         /// everything the workload has run; check the module first with
         /// `felixd replay --diff --module`. Writes the spec directly, so it
         /// needs the operator's token and does not go through admission.
-        #[arg(long, group = "upgrade", value_parser = clap::value_parser!(u64).range(1..))]
-        upgrade_at: Option<u64>,
+        ///
+        /// `next` in place of a number takes the next input the workload
+        /// steps: its holder stops there, tries the module with its settings
+        /// and names on the state it has, and the upgrade is written at that
+        /// input, or not at all where it cannot take over. The run waits up to
+        /// `--wait-secs` for the holder.
+        #[arg(long, group = "upgrade", value_name = "INPUT")]
+        upgrade_at: Option<UpgradeAt>,
         /// Before an upgrade, run the new module over the last this many
         /// inputs on the workload's input stream, as far as it has run them,
         /// from the snapshot before them, and
@@ -753,6 +759,29 @@ enum Command {
         ])]
         module: Option<PathBuf>,
     },
+}
+
+/// Where an upgrade takes over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpgradeAt {
+    Input(u64),
+    /// At the next input the workload steps, which its holder names.
+    Next,
+}
+
+impl std::str::FromStr for UpgradeAt {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "next" {
+            return Ok(UpgradeAt::Next);
+        }
+        match text.parse() {
+            Ok(0) => Err("no module takes over at input 0".to_owned()),
+            Ok(at) => Ok(UpgradeAt::Input(at)),
+            Err(_) => Err("an input's offset, or next".to_owned()),
+        }
+    }
 }
 
 /// The stack of each runtime thread. A held workload's task polls a deep
@@ -1280,6 +1309,17 @@ async fn felixd(cli: Cli) -> Result<()> {
                 Some(names) => names.reads().map(str::to_owned).collect(),
                 None => inputs,
             };
+            let at_next = upgrade_at == Some(UpgradeAt::Next);
+            if at_next && shadow_live.is_some() {
+                anyhow::bail!(
+                    "a live shadow runs before the input an upgrade names, so --upgrade-at next \
+                     has none; --shadow runs the module over recorded inputs"
+                );
+            }
+            let upgrade_at = match upgrade_at {
+                Some(UpgradeAt::Input(at)) => Some(at),
+                Some(UpgradeAt::Next) | None => None,
+            };
             // The module's bytes, and what a shadow run loads it by: the file,
             // or its hash in the `modules` cache where no file is given.
             let (bytes, candidate, upgrade_at) = match (rollback_at, module) {
@@ -1294,7 +1334,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     names = Some(before.names);
                     (bytes, hash, Some(at))
                 }
-                (None, None) if upgrade_at.is_some() => {
+                (None, None) if upgrade_at.is_some() || at_next => {
                     let (hash, bytes) = running_module(&settings, &id).await?;
                     (bytes, hash, upgrade_at)
                 }
@@ -1366,7 +1406,12 @@ async fn felixd(cli: Cli) -> Result<()> {
             if let Some(labels) = &named.labels {
                 felixd_core::labels::validate_all(labels)?;
             }
-            if settle.is_none() && upgrade_at.is_none() && skips.is_empty() && !lower_limits {
+            if settle.is_none()
+                && upgrade_at.is_none()
+                && !at_next
+                && skips.is_empty()
+                && !lower_limits
+            {
                 let limits = named.over(None).limits;
                 let checked = lowered(&settings, &id, limits, LOWERED_WINDOW)
                     .await
@@ -1393,6 +1438,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             if !names::is_system(&id)
                 && settle.is_none()
                 && upgrade_at.is_none()
+                && !at_next
                 && skips.is_empty()
             {
                 let felix = Felix::connect(&settings).await?;
@@ -1517,6 +1563,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             submission.settle = settle;
             submission.settings = wanted;
             submission.names.clone_from(&names);
+            submission.at_next = at_next;
             if dry_run {
                 let spec = plan(&settings, submission).await?;
                 eprintln!("workload {id}: a dry run; every check passed and nothing was written");
@@ -1586,6 +1633,12 @@ async fn felixd(cli: Cli) -> Result<()> {
                 println!(
                     "workload {id} runs module {hash} from input {at}, confirmed by the live shadow"
                 );
+                return Ok(());
+            }
+            if at_next {
+                let within = Duration::from_secs(wait_secs);
+                let (hash, at) = change_next(&settings, submission, within).await?;
+                println!("workload {id} runs module {hash} from input {at}");
                 return Ok(());
             }
             let hash = submit(&settings, submission).await?;

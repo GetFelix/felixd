@@ -1380,6 +1380,33 @@ limit=40` lists first what the limit would have changed over the recorded
 inputs, and `--shadow` checks it as it checks a module. What the workload's names
 are bound to changes the same way, with `--names`.
 
+`--upgrade-at next` names no input: the workload's holder picks it. `felixd
+run` writes a spec whose `change` holds the module, and the settings and names
+where they change. The next holder goes to the end of what an earlier one
+stepped and stops there, before input N. It starts the new module with its
+settings and names, restores the state into it as the switch would, and says on
+`sys.facts` that the change can start at N, or in the module's own words why it
+can't. It then waits as it does before a provisional upgrade. `felixd run` reads
+the answer and writes a second spec, with the upgrade at N or without the
+change, and the workload goes on under that. So:
+
+- No input is guessed, and none runs under both. The holder that said N had not
+  run it, and nothing runs it before the second spec.
+- A change the module cannot make fails nothing. The workload runs on as it was.
+- A holder that dies while it waits is followed by one that says the same. If the
+  first answered N, inputs below N run under the old module whoever steps them.
+- With several inputs, N is the entry after the last on the merge log.
+- Two changes with no input between them are two upgrades at one input. The last
+  one counts, and takes over from what ran the input before. Before the first
+  input N is 0, and the workload begins with the change.
+- The workload stands still between the two specs, and starts twice.
+- When no node runs the workload, `felixd run` waits `--wait-secs` and takes the
+  change back. If it dies between the two specs the workload waits: run it again,
+  or `felixd run --withdraw-upgrade`.
+
+It needs record level 14. Admission refuses a request with a change, since it
+could not settle one yet.
+
 Outputs are not held back the same way. An output the old module writes at or
 past the upgrade's input is replayed under the new module when the new spec
 resumes, and a different result fails the workload as a divergence. Choose an
