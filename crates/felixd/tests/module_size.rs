@@ -179,7 +179,7 @@ async fn a_corrupt_or_missing_chunk_is_an_error_and_a_re_put_repairs_it() {
     modules_cache(&t).await;
     let module = counter_of(CHUNK_BYTES * 2 + 100);
     let felix = &t.felix;
-    let key = module_store::put(felix, &module).await.unwrap();
+    let key = module_store::put(felix, &module).await.unwrap().key;
     assert_eq!(key, module::hash(&module));
     let Fetched::Found(found) = module_store::fetch(felix, &key).await.unwrap() else {
         panic!("not found");
@@ -200,17 +200,17 @@ async fn a_corrupt_or_missing_chunk_is_an_error_and_a_re_put_repairs_it() {
 
     felix.cache_delete(names::MODULES, &chunk).await.unwrap();
     match module_store::fetch(felix, &key).await.unwrap() {
-        Fetched::Missing(what) => assert_eq!(what, format!("chunk 1 of module {key}")),
+        Fetched::Missing(what) => assert_eq!(what, format!("chunk 1 of module {key}, in modules")),
         other => panic!("{other:?}"),
     }
 
     // The same module put again, as `felixd run` does, writes it all back.
-    assert_eq!(module_store::put(felix, &module).await.unwrap(), key);
+    assert_eq!(module_store::put(felix, &module).await.unwrap().key, key);
     assert!(matches!(
         module_store::fetch(felix, &key).await.unwrap(),
         Fetched::Found(_)
     ));
-    assert_eq!(module_store::put(felix, &module).await.unwrap(), key);
+    assert_eq!(module_store::put(felix, &module).await.unwrap().key, key);
 
     // A manifest whose chunks were never written is missing them, not a panic.
     let lone = counter_of(2 * CHUNK_BYTES + 4000);
@@ -251,7 +251,7 @@ async fn measure_stored_modules() {
         let mut module = noise(mib * MIB, 10 + n as u8).to_vec();
         module[..4].copy_from_slice(b"\0asm");
         let started = Instant::now();
-        let key = module_store::put(&t.felix, &module).await.unwrap();
+        let key = module_store::put(&t.felix, &module).await.unwrap().key;
         let put_took = started.elapsed();
         let started = Instant::now();
         let fetched = module_store::fetch(&t.felix, &key).await.unwrap();
@@ -308,7 +308,7 @@ async fn a_node_leaves_a_module_with_a_missing_chunk_to_an_operator() {
     // Another workload, so the caches exist.
     t.submit_as("other", "window", &[]).await;
     let module = counter_of(9 * MIB);
-    let key = module_store::put(&t.felix, &module).await.unwrap();
+    let key = module_store::put(&t.felix, &module).await.unwrap().key;
     t.felix
         .cache_delete(names::MODULES, &module::chunk_key(&key, 2))
         .await
@@ -330,7 +330,7 @@ async fn a_node_fails_a_workload_whose_module_has_a_corrupt_chunk() {
     let Some(t) = test_felix().await else { return };
     t.submit_as("other", "window", &[]).await;
     let module = counter_of(9 * MIB);
-    let key = module_store::put(&t.felix, &module).await.unwrap();
+    let key = module_store::put(&t.felix, &module).await.unwrap().key;
     let mut flipped = module[CHUNK_BYTES..2 * CHUNK_BYTES].to_vec();
     flipped[9] ^= 1;
     t.felix
@@ -364,4 +364,128 @@ async fn felixd_run_refuses_a_module_over_the_limit_and_creates_nothing() {
         let found = t.felix.cache_lookup(cache, ID).await.unwrap();
         assert_eq!(found, Lookup::NoCache, "{cache} was created");
     }
+}
+
+/// With the namespace's chunk secret, which `felixd init` makes, a large
+/// module's chunks go to the `chunks` cache under keyed addresses (#77). The
+/// workload runs from them, its spec needs the level that reads them, and a
+/// changed chunk is caught by its hash as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_module_is_stored_under_keyed_addresses_once_there_is_a_secret() {
+    let Some(t) = test_felix().await else { return };
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    ensure_stream(&t.settings, INPUT, kind).await.unwrap();
+    assert!(
+        felixd_agent::admin::ensure_chunk_secret(&t.settings, &t.felix, kind)
+            .await
+            .unwrap()
+    );
+    // A second `init` keeps it.
+    assert!(
+        !felixd_agent::admin::ensure_chunk_secret(&t.settings, &t.felix, kind)
+            .await
+            .unwrap()
+    );
+    let module = counter_of(9 * MIB + 17);
+    assert!(t.run(ID, &module, INPUT, &[]).success());
+    let key = module::hash(&module);
+    let head = t
+        .felix
+        .cache_get(names::MODULES, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let Ok(module::Head::Chunked(manifest)) = module::read_head(&key, &head) else {
+        panic!("not a manifest");
+    };
+    assert!(manifest.keyed());
+    for n in 0..manifest.len() {
+        assert!(
+            t.felix
+                .cache_get(names::MODULES, &module::chunk_key(&key, n))
+                .await
+                .unwrap()
+                .is_none(),
+            "no chunk in modules"
+        );
+        let (cache, address) = manifest.chunk_at(&key, n);
+        assert_eq!(cache, names::CHUNKS);
+        assert!(t.felix.cache_get(cache, &address).await.unwrap().is_some());
+        // The address is not the chunk's plain hash.
+        let chunk = &module[n * CHUNK_BYTES..((n + 1) * CHUNK_BYTES).min(module.len())];
+        assert_ne!(address, module::hash(chunk));
+    }
+    let spec = t
+        .felix
+        .cache_get(names::WORKLOADS, ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        WorkloadSpec::decode(&spec).unwrap().reads,
+        module::KEYED_READS
+    );
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    assert_uninterrupted(&t, &module, 5).await;
+    // What the spec names is kept by a collection.
+    let out = t
+        .felixd(&["gc", "--modules", "--grace-secs", "0"])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("0 waiting"), "{said}");
+    // A changed chunk is caught by its hash.
+    let (_, address) = manifest.chunk_at(&key, 1);
+    let mut flipped = module[CHUNK_BYTES..2 * CHUNK_BYTES].to_vec();
+    flipped[5] ^= 1;
+    t.felix
+        .cache_put(names::CHUNKS, &address, flipped.into())
+        .await
+        .unwrap();
+    match module_store::fetch(&t.felix, &key).await.unwrap() {
+        Fetched::Corrupt(Corrupt::ChunkHash { n: 1, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A module a workload has run since before the secret keeps its chunks where
+/// they are when another workload runs it, and neither spec needs the level: a
+/// keyed manifest in its place would fail the first on a node of an older
+/// build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_an_older_spec_names_stays_as_it_was_stored() {
+    let Some(t) = test_felix().await else { return };
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    ensure_stream(&t.settings, INPUT, kind).await.unwrap();
+    let module = counter_of(9 * MIB + 23);
+    assert!(t.run(ID, &module, INPUT, &[]).success());
+    assert!(
+        felixd_agent::admin::ensure_chunk_secret(&t.settings, &t.felix, kind)
+            .await
+            .unwrap()
+    );
+    assert!(t.run("second", &module, INPUT, &[]).success());
+    let key = module::hash(&module);
+    let head = t.felix.cache_get(names::MODULES, &key).await;
+    let Ok(module::Head::Chunked(manifest)) = module::read_head(&key, &head.unwrap().unwrap())
+    else {
+        panic!("not a manifest");
+    };
+    assert!(!manifest.keyed());
+    for id in [ID, "second"] {
+        let spec = t.felix.cache_get(names::WORKLOADS, id).await.unwrap();
+        let spec = WorkloadSpec::decode(&spec.unwrap()).unwrap();
+        assert!(spec.reads < module::KEYED_READS, "{id}: {}", spec.reads);
+    }
+    // One nothing named is stored under keyed addresses.
+    let other = counter_of(9 * MIB + 29);
+    let stored = module_store::put(&t.felix, &other).await.unwrap();
+    assert!(stored.keyed);
 }

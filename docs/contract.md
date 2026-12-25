@@ -622,7 +622,7 @@ A running workload moves over with an upgrade that has both the module and the
 names: `felixd run --upgrade-at N --names names.json new.wasm`. Its `read` names
 are the streams it already reads. What its spec said it may ask for before stays
 on record for the inputs already run. A node or an admission that reads below
-record level 13 ([records.md](records.md#record-levels)) knows neither, so upgrade
+record level 14 ([records.md](records.md#record-levels)) knows neither, so upgrade
 every node, admission and the `felixd` CLI first.
 
 ## Upgrading from 0.4
