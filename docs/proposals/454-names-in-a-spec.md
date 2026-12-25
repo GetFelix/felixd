@@ -42,9 +42,9 @@ by whoever wrote it.
    felixd reads it.
 
    `read` binds an input stream. `ask` binds an effect kind, with the target
-   and the credential the kind takes. There is no `write` in this
-   version: a workload writes to its own output stream only, and the names it gives its outputs are
-   labels on that stream.
+   and the credential the kind takes. There is no `write` in this version: a
+   workload writes to its own output stream only, and the names it gives its
+   outputs are labels on that stream.
 
 2. **`inputs` stays, and has to agree.** The merge log numbers a workload's
    inputs by their place in `inputs`, and admission, the archive and older

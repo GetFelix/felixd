@@ -1,7 +1,7 @@
 # Proposal: calling the web (#455)
 
 Status: proposed. Nothing here is built. It needs names in a spec
-([454](https://github.com/GetFelix/felixd/issues/454)): a workload may call
+([#454](454-names-in-a-spec.md)): a workload may call
 only what a name in its spec is bound to.
 
 ## The problem

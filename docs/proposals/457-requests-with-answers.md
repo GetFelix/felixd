@@ -1,7 +1,7 @@
 # Proposal: requests with answers (#457)
 
 Status: proposed. Nothing here is built. It needs names in a spec
-([#454](https://github.com/GetFelix/felixd/issues/454)). It is step 3 of
+([#454](454-names-in-a-spec.md)). It is step 3 of
 [the path](../design.md#the-path).
 
 ## The problem
