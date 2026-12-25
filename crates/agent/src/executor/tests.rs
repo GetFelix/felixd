@@ -83,3 +83,33 @@ fn now_is_safe_to_perform_again_and_nothing_else_is() {
     assert!(!retry_safe("felixd:http/fetch@0.1.0"));
     assert!(RETRY_SAFE.iter().all(|kind| SERVED.contains(kind)));
 }
+
+#[test]
+fn a_result_too_large_for_one_record_is_answered_as_an_error() {
+    let fits = Response {
+        request: id(),
+        outcome: Outcome::Ok(vec![7; 1024]),
+    };
+    let (record, kept) = bounded(3, fits.clone());
+    assert_eq!(kept, fits);
+    assert_eq!(record, response::encode(3, &fits));
+
+    let huge = Response {
+        request: id(),
+        outcome: Outcome::Ok(vec![7; felixd_core::MAX_WRITE_BYTES]),
+    };
+    let (record, answered) = bounded(3, huge);
+    assert!(record.len() <= felixd_core::MAX_WRITE_BYTES);
+    assert_eq!(answered.request, id());
+    match &answered.outcome {
+        Outcome::Error { code, detail } => {
+            assert_eq!(*code, TOO_LARGE);
+            assert!(
+                detail.contains("more than a response record holds"),
+                "{detail}"
+            );
+        }
+        other => panic!("answered {other:?}"),
+    }
+    assert_eq!(record, response::encode(3, &answered));
+}

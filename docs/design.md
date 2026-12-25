@@ -3168,7 +3168,10 @@ the merge log is claimed, finds the requests already answered, reads `.out`
 from the oldest record Felix holds and answers each other request with a
 `publish_if` at the tail. One kind is served, `felixd:time/now@0.1.0`, which
 answers `ok` with the executor's clock in microseconds; any other kind is
-answered `error` 1, and a credential `now` takes none of `error` 2. Built
+answered `error` 1, and a credential `now` takes none of `error` 2. A result
+too large for one response record, as a misbehaving service can return, is
+answered `error` 3 in its place (#446): written as it is, its publish would fail
+after the start, and again after every settle. Built
 (#71, fourth part): `unknown`. The executor appends a start for a request
 before it performs it, and the next holder's executor answers a request
 started and not answered `unknown` instead of performing it again, so every
@@ -3300,8 +3303,9 @@ Proposed (#382, the rest, one pull request each, in this order):
    finished with the outcome it had, so a key names one attempt at one intent: a request that is
    answered `unknown` or `timeout` is asked for again with its key, and one answered `error` is tried
    again with a new one. A target checks that `target`
-   belongs to the tenant before it acts. A spec admitted through admission is not checked for the
-   level yet, as admission does not compile the module.
+   belongs to the tenant before it acts. Admission does not compile the module, so the CLI asks
+   for the level in the request, and admission keeps a requested level above what the spec's
+   fields need.
 4. **Signed replies.** A service signs the request's key and its outcome with its machine's
    identity, and the executor writes the signature beside the outcome, so a holder that was broken
    into cannot record an outcome the service did not give. It waits for machine keys to be issued
@@ -3914,13 +3918,14 @@ Proposed (#76, the two tiers), one pull request each:
      lease template: run `felixd init` again before setting the field. Without it each copy is
      refused, with the warning. Both fields need a new record level, 11, as an older node would
      ignore them.
-2. **`at` and `replay` read both.** Built for `at`; `replay` is not yet. `felixd at --to` takes the latest snapshot at or below the
+2. **`at` and `replay` read both.** Built. `felixd at --to` takes the latest snapshot at or below the
    input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
    has been trimmed past it. A time whose inputs are deleted is answered from the archived
    snapshots' own times: the latest one before it, and `at` says which input and time the state is
-   of, since later inputs before the time asked for may be missing from it. `replay --from` may
+   of, since later inputs before the time asked for may be missing from it. `replay` restores the
+   nearest snapshot on either, the snapshot stream's where both hold the same input, so it can
    start from an archived snapshot when the inputs after it are still held; when they are not, it
-   says which input it would need. Inputs are not kept for the archive: it is for reading past
+   says so as for any trimmed input. Inputs are not kept for the archive: it is for reading past
    states, and a replay of old history needs a `keep_snapshots` high enough to hold its inputs.
    Without `render` an archived state can be read only by replaying from it.
 3. **Runtimes kept per ABI.** Waits on the content-addressed store (#77): an archived snapshot
@@ -3939,20 +3944,20 @@ Sources: Quinlan, McKie and Cox, "Fossil, an Archival File Server"; Plan 9
 Modules, snapshot chunks and archived runtimes live in one content-addressed
 chunk store (#77):
 
-- **Retention is by reference count.** A chunk is kept while a module, a
-  snapshot manifest or a runtime still in retention refers to it, so trimming
-  and redaction actually free data.
+- **Retention is by marking.** A chunk is kept while a module, a snapshot
+  manifest or a runtime still in retention refers to it, so trimming and
+  redaction actually free data. What is live is found by marking from the
+  specs, not by a count (see below).
 - **Addresses are keyed per tenant**: a keyed hash of the contents with a
   per-tenant secret. Two tenants storing the same bytes get different
   addresses, so the store leaks no equality across tenants, and deleting a
   tenant's key and chunks removes its data.
 - Modules over 8 MiB are already cut into hashed chunks in the `modules` cache
-  ([Modules](#modules), #21). This store would share those chunks across
-  modules and free them by reference count.
+  ([Modules](#modules), #21). This store shares those chunks across
+  modules and frees what nothing names.
 
-Status of the rest of this section: proposed (#77), not accepted. None of it is built, and
-nothing that builds on it merges before it is accepted. It would change the first point above:
-chunks would be found unused by marking, not by a reference count. Four pieces, one pull
+Status of the rest of this section: accepted (#77), not built yet. It changes the first point
+above: chunks are found unused by marking, not by a reference count. Four pieces, one pull
 request each:
 
 1. **Collecting unreferenced module chunks.** Before any new store, free what the `modules` cache

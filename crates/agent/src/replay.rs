@@ -791,13 +791,34 @@ async fn start<'a>(
             upgrades,
         ));
     }
+    // From the oldest snapshot Felix holds, on the snapshot stream and the
+    // archive (#76): `keep_snapshots` and `keep_archive` delete the rest.
     let snap_stream = names::snapshot_stream(id);
+    let archive = names::archive_stream(id);
     let snap_tail = felix.tail(&snap_stream).await?;
-    // From the oldest snapshot Felix holds: `keep_snapshots` deletes the rest.
-    let (records, _) = felix.read_back(&snap_stream, 0, snap_tail).await?;
-    let found =
-        snapshots::restorable(&snap_stream, records.iter().map(|r| (r.offset, &r.payload)))?;
-    let headers = found.iter().map(|s| s.taken().header);
+    // A workload that never archived has no archive. One whose spec keeps it
+    // has, so its owner is waited for.
+    let archive_tail = match spec.archive_every {
+        Some(_) => felix.read_tail_if_exists(&archive).await?,
+        None => felix.tail_if_served(&archive).await?,
+    };
+    let mut found = Vec::new();
+    for (stream, tail) in [(&snap_stream, Some(snap_tail)), (&archive, archive_tail)] {
+        let Some(tail) = tail else { continue };
+        let (records, _) = felix.read_back(stream, 0, tail).await?;
+        let held = snapshots::restorable(stream, records.iter().map(|r| (r.offset, &r.payload)))?;
+        found.extend(held.into_iter().map(|snapshot| (stream, snapshot)));
+    }
+    // By input. Where both hold one, the snapshot stream's goes last, so
+    // the nearest snapshot, which takes the last of equals, is the one
+    // resume reads.
+    found.sort_by_key(|(stream, snapshot)| {
+        (
+            snapshot.taken().header.input_offset,
+            *stream == &snap_stream,
+        )
+    });
+    let headers = found.iter().map(|(_, s)| s.taken().header);
     let kept: Vec<u64> = headers.clone().map(|h| h.input_offset).collect();
     let Some(index) = replay::nearest_snapshot(headers, before) else {
         let (workload, ..) = load(None).await?;
@@ -809,7 +830,8 @@ async fn start<'a>(
             upgrades,
         ));
     };
-    let taken = found[index].taken().header.input_offset;
+    let (stream, snapshot) = &found[index];
+    let taken = snapshot.taken().header.input_offset;
     let (mut workload, hash, bytes, recorded) = load(Some(taken)).await?;
     let swapped = hash != recorded;
     if swapped && let Some(why) = unreadable(felix, &recorded, &bytes).await? {
@@ -822,7 +844,7 @@ async fn start<'a>(
             upgrades,
         ));
     }
-    let header = restore(felix, &snap_stream, &found[index], &mut workload, swapped).await?;
+    let header = restore(felix, stream, snapshot, &mut workload, swapped).await?;
     let upgrades = upgrades(Some(taken)).await?;
     Ok((workload, Start::Snapshot(header), kept, upgrades))
 }

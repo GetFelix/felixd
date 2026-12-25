@@ -1,0 +1,1 @@
+A module on workload contract 0.4 that binds effects is recorded at record level 10 through admission too: the CLI asks for the level in the request, and admission keeps a requested level above what the spec's fields need. Needs admission's module from this build (#382).

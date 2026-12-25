@@ -490,9 +490,10 @@ performs itself use neither. A request with a
 target or key is written as kind 13 (or 14, held) on the output stream, which
 needs record level 10 ([records.md](records.md#record-levels)): `felixd run`
 refuses a 0.4 module that binds effects while a node that is up reads below
-it. Upgrade every node and the `felixd` CLI first. A spec recorded through
-admission is not checked this way yet: upgrade every node before admitting a
-0.4 module.
+it. Upgrade every node and the `felixd` CLI first. Through admission, the CLI
+asks for level 10 in the request and admission keeps it in the spec it records,
+so a node below leaves the workload; admission does not look at the nodes, so
+upgrade them first there too, and admission's module to this build.
 
 ## Upgrading from 0.2
 
@@ -562,7 +563,9 @@ The holder's executor answers each request (#71). It performs one kind,
 `felixd:time/now@0.1.0`: `ok` with the time it was performed, in microseconds
 since the Unix epoch as 8 bytes big endian. It takes no body; a request that
 names a credential is answered `error` 2. A request of any other kind is
-answered `error` 1, as no executor performs it. A request is performed at most
+answered `error` 1, as no executor performs it. A result too large for one
+response record (8 MiB), as a service can return, is answered `error` 3 in its
+place, with the size in the detail. A request is performed at most
 once: one whose executor was lost after it started it and before its answer was
 written is answered `unknown`, since it may have been performed, and the
 workload decides what that means for it. `now` is safe to perform again, so it

@@ -361,7 +361,12 @@ pub fn decide(
                 Ok(owner) => {
                     let mut spec = request.spec;
                     spec.owner = Some(owner.clone());
+                    // The level the request asked for stays when it is
+                    // higher: it may come from the module, which admission
+                    // does not read, as for one on contract 0.4 (#382).
+                    let asked = spec.reads;
                     spec.say_reads();
+                    spec.reads = spec.reads.max(asked);
                     owners.workloads.insert(request.id.clone(), owner);
                     Outcome::Accepted {
                         spec,
