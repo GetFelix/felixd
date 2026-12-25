@@ -45,6 +45,25 @@ pub const OBSERVED: &str = "observed";
 /// read its own keys there.
 pub const DESIRED: &str = "desired";
 
+/// Every cache felixd uses in a workload namespace, by name.
+pub const CACHES: [&str; 15] = [
+    WORKLOADS,
+    LEASES,
+    EPOCHS,
+    NODES,
+    MODULES,
+    CHUNKS,
+    SECRETS,
+    DRAINS,
+    VIEWS,
+    DRIVER_LEASES,
+    DRIVER_EPOCHS,
+    DRIVER_HOSTS,
+    DRIVER_HOST_EPOCHS,
+    OBSERVED,
+    DESIRED,
+];
+
 /// Streams named with this prefix live in the system namespace
 /// ([`system_namespace`]), apart from workload streams, so a grant on every
 /// stream of the workload namespace, which every node needs, reaches none of

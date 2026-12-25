@@ -500,3 +500,32 @@ fn only_nodes_and_submitters_read_the_chunk_secret() {
         "cache:t/prod/chunks"
     ));
 }
+
+/// A viewer reads every stream and every cache but the chunk secret, and
+/// writes nothing: no publish, no cache write, no lease template, no control
+/// plane right (#452).
+#[test]
+fn a_viewer_reads_everything_but_the_secret_and_writes_nothing() {
+    let rules = role_policies(Role::Viewer, "t", "prod");
+    assert!(
+        rules
+            .iter()
+            .all(|p| p.action == "stream.subscribe" || p.action == "cache.read"),
+        "{rules:?}"
+    );
+    assert!(holds(Role::Viewer, "stream.subscribe", "stream:t/prod/*"));
+    assert!(holds(
+        Role::Viewer,
+        "stream.subscribe",
+        "stream:t/prod.sys/*"
+    ));
+    for cache in names::CACHES {
+        assert_eq!(
+            holds(Role::Viewer, "cache.read", &format!("cache:t/prod/{cache}")),
+            cache != names::SECRETS,
+            "{cache}"
+        );
+    }
+    assert!(!holds(Role::Viewer, "cache.read", "cache:t/prod/*"));
+    assert_eq!(Role::Viewer.subject("prod"), "role:felixd.prod.viewer");
+}
