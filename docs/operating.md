@@ -275,6 +275,23 @@ body that is not a head and bytes. The service sends `Idempotency-Key`, the SHA-
 and the request's key in hex; a workload that wants `unknown` to be safe names its own key, asks
 again, and relies on the server honouring the header.
 
+### Calls and answers
+
+A workload that takes calls (#457) is run with `--answers-keep-s SECONDS`, which keeps each
+answer it writes, an output named `answer`, in cache `views` for that long. Call it with:
+
+```sh
+felixd call desk receipts:desk/file@1 --key ana --body '{"amount": 12}'
+```
+
+It publishes a call to the workload's first input, waits for the answer kept under its own
+principal, and sends the same call again every 5 s (`--again-secs`) until the call's time is up
+(`--within-secs`, 30 by default). The body goes to stdout. It exits 0 when the call was answered,
+2 when the workload refused it, 3 when it came after its time and nothing was done, and 1 when
+nothing came back: the workload may still have taken it, and `--id` with the same id asks for that
+call again. The caller is the principal the broker records for the token, so a client reads only
+answers to its own calls by key; a grant on `views` lets it read the rest of the cache too.
+
 ## Who may do what
 
 Felix decides, with RBAC policies on each token. felixd needs a different set for each job, so use

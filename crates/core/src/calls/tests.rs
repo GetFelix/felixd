@@ -1,0 +1,122 @@
+use super::*;
+
+fn call() -> Call {
+    Call {
+        call: VERSION,
+        id: "01JG7".into(),
+        what: "receipts:desk/file@1".into(),
+        key: Some("ana".into()),
+        by: 1_798_190_400_000_000,
+        on_behalf: None,
+    }
+}
+
+#[test]
+fn a_call_reads_back_with_its_body() {
+    let record = call().encode(b"{\"amount\":12}");
+    let (read, body) = Call::decode(&record).unwrap();
+    assert_eq!(read, call());
+    assert_eq!(body, b"{\"amount\":12}");
+    let head = std::str::from_utf8(&record[4..record.len() - 13]).unwrap();
+    assert_eq!(
+        head,
+        r#"{"call":1,"id":"01JG7","what":"receipts:desk/file@1","key":"ana","by":1798190400000000}"#
+    );
+    let mut gateway = call();
+    gateway.on_behalf = Some("ana@example".into());
+    assert!(String::from_utf8_lossy(&gateway.encode(b"")).contains(r#""as":"ana@example""#));
+}
+
+#[test]
+fn a_malformed_call_is_refused() {
+    let mut bad = call();
+    bad.call = 2;
+    assert_eq!(bad.validate(), Err(InvalidCall::Version(2)));
+    for id in ["", "a b", &"x".repeat(MAX_ID + 1)] {
+        let mut bad = call();
+        bad.id = id.to_owned();
+        assert_eq!(bad.validate(), Err(InvalidCall::Id), "{id:?}");
+    }
+    let mut bad = call();
+    bad.what = String::new();
+    assert_eq!(bad.validate(), Err(InvalidCall::What));
+    let mut bad = call();
+    bad.key = Some("a\nb".into());
+    assert_eq!(bad.validate(), Err(InvalidCall::Key));
+    assert!(Call::decode(b"\0\0\0\x02{}").is_err());
+    assert!(
+        Call::decode(&crate::web::encode(
+            &serde_json::json!({"call": 1, "id": "a", "what": "w", "by": 1, "extra": 1}),
+            b""
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_call_is_taken_up_only_before_its_by_and_within_the_keep() {
+    let c = call();
+    let second = 1_000_000;
+    assert_eq!(c.take_up(c.by, 600), Ok(()));
+    assert_eq!(c.take_up(c.by - 600 * second, 600), Ok(()));
+    assert_eq!(c.take_up(c.by + 1, 600), Err(Answer::Expired));
+    let Err(Answer::Refused { code, .. }) = c.take_up(c.by - 601 * second, 600) else {
+        panic!()
+    };
+    assert_eq!(code, refused::BY_TOO_FAR);
+}
+
+#[test]
+fn answers_read_back_and_name_their_outcome() {
+    for (answer, json) in [
+        (Answer::Answered, r#"{"outcome":"answered"}"#),
+        (Answer::Expired, r#"{"outcome":"expired"}"#),
+        (
+            Answer::Refused {
+                code: refused::ID_REUSED,
+                detail: "x".into(),
+            },
+            r#"{"outcome":"refused","code":1,"detail":"x"}"#,
+        ),
+    ] {
+        let payload = answer.encode(b"ok");
+        assert_eq!(&payload[4..payload.len() - 2], json.as_bytes());
+        assert_eq!(
+            Answer::decode(&payload).unwrap(),
+            (answer, b"ok".as_slice())
+        );
+    }
+}
+
+#[test]
+fn a_caller_is_one_segment_of_its_answers_keys() {
+    assert_eq!(publisher_caller("p:dev"), "p/p:dev");
+    assert_eq!(publisher_caller("a/b%c"), "p/a%2Fb%25c");
+    assert_eq!(workload_caller("orders-3"), "w/orders-3");
+    let caller = publisher_caller("p:dev");
+    assert_eq!(answer_key(&caller, "01JG7"), "p/p:dev/01JG7");
+    assert_eq!(answers_prefix("desk", &caller), "desk/answer/p/p:dev/");
+    assert_eq!(
+        crate::views::entry_key("desk", ANSWER, &answer_key(&caller, "01JG7")),
+        "desk/answer/p/p:dev/01JG7"
+    );
+    // One caller's prefix is never another's.
+    assert!(
+        !answers_prefix("desk", &publisher_caller("a/b"))
+            .starts_with(&answers_prefix("desk", &publisher_caller("a")))
+    );
+}
+
+#[test]
+fn answers_are_kept_a_second_to_a_day() {
+    assert!(Answers { keep_s: 600 }.validate().is_ok());
+    assert_eq!(Answers { keep_s: 600 }.ttl_ms(), 600_000);
+    assert_eq!(Answers { keep_s: 0 }.validate(), Err(InvalidCall::Keep(0)));
+    assert!(
+        Answers {
+            keep_s: MAX_KEEP_S + 1
+        }
+        .validate()
+        .is_err()
+    );
+}

@@ -165,6 +165,10 @@ pub struct Named {
     /// ([`felixd_core::views`]). `None` was not asked for: a run keeps no
     /// view, and an upgrade keeps the spec's.
     pub view: Option<String>,
+    /// That the workload takes calls, and how long answers are kept (#457).
+    /// `None` was not asked for: a run takes none, and an upgrade keeps the
+    /// spec's.
+    pub answers: Option<felixd_core::calls::Answers>,
 }
 
 /// The settings a spec gets from a submission.
@@ -185,6 +189,7 @@ pub struct Resolved {
     pub labels: Labels,
     pub render: bool,
     pub view: Option<String>,
+    pub answers: Option<felixd_core::calls::Answers>,
 }
 
 impl Named {
@@ -246,6 +251,7 @@ impl Named {
                 .view
                 .clone()
                 .or_else(|| kept.and_then(|k| k.view.clone())),
+            answers: self.answers.or_else(|| kept.and_then(|k| k.answers)),
         }
     }
 }
@@ -323,6 +329,14 @@ async fn write_or_plan(
     if let Some(view) = &named.view {
         felixd_core::output::validate_name(view)
             .map_err(|_| anyhow!("a view names outputs: 1 to 64 bytes of a-z, 0-9 and '-'"))?;
+        anyhow::ensure!(
+            view != felixd_core::calls::ANSWER,
+            "{} is the name of answers, which --answers-keep-s keeps",
+            felixd_core::calls::ANSWER
+        );
+    }
+    if let Some(answers) = &named.answers {
+        answers.validate()?;
     }
     if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
         bail!("skip an input and upgrade the module in two runs");
@@ -462,6 +476,7 @@ async fn write_or_plan(
         render: resolved.render,
         record: None,
         view: resolved.view,
+        answers: resolved.answers,
     };
     if let Some(why) = spec.bindings_problem() {
         bail!("workload {}: {why}", submission.id);

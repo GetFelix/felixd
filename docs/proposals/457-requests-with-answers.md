@@ -1,6 +1,6 @@
 # Proposal: requests with answers (#457)
 
-Status: proposed. Nothing here is built. It needs names in a spec
+Status: accepted; steps 1 and 2 built (see "As built" at the end). It needs names in a spec
 ([#454](454-names-in-a-spec.md)). It is step 3 of
 [the path](../design.md#the-path).
 
@@ -200,3 +200,23 @@ client gets one answer; the same call sent twice acts once; one principal
 can't read another's answers; one workload asks another, and the first one's
 replay runs with the second one's streams deleted; the callee's holder is
 killed between the copy and the merge, and the call is taken up once.
+
+## As built
+
+Steps 1 and 2. `felixd_core::calls` has the head (`Call`, with `as` read as
+`on_behalf`), the outcomes (`Answer`), the shared refusal codes (`id_reused`
+1, `by_too_far` 2, `malformed` 3), the caller and key forms, and
+`Call::take_up`, which says whether a call appended at a time may be taken up
+under `keep_s`. A spec's `answers` (`--answers-keep-s`) is record level 15.
+Its holder folds `answer` outputs into `views` with a time to live, and keeps
+`.out` until they are folded, as for a view.
+
+`felixd call <workload> <what>` publishes to the workload's first input (or
+`--input`), reads the answer under the token's own principal (its `sub`), and
+sends the same call again every `--again-secs` until `by`. It exits 0, 2 or 3
+for answered, refused and expired, and 1 when nothing came back.
+
+Not yet: the gateway's `as`, which a workload believes only from publishers
+its settings name; `.calls` between workloads (step 3); the executor's kind
+(step 4); the grant on a caller's own prefix, since Felix grants cache keys
+one by one; and keeping ids in the guest's state, which the SDK does (#458).

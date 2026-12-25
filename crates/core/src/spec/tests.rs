@@ -34,6 +34,7 @@ fn spec() -> WorkloadSpec {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     }
 }
 

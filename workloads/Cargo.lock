@@ -90,6 +90,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo-calls"
+version = "0.0.0"
+dependencies = [
+ "felixd-core",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

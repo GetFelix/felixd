@@ -2397,6 +2397,17 @@ async fn run_held(
             id.to_owned(),
             view.clone(),
             spec.output.clone(),
+            None,
+        )))
+    });
+    // Answers, each kept for the spec's `keep_s` (#457).
+    let _answers = spec.answers.map(|answers| {
+        AbortOnDrop(tokio::spawn(views::fold(
+            node.felix.clone(),
+            id.to_owned(),
+            felixd_core::calls::ANSWER.to_owned(),
+            spec.output.clone(),
+            Some(answers.ttl_ms()),
         )))
     });
     let progress = Progress::default();
