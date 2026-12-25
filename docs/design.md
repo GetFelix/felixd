@@ -41,7 +41,9 @@ Kubernetes.
 2. **Placement.** Resource-aware scheduling, node labels, spreading and
    draining, all decided through records on the log.
 3. **Services.** Workloads that answer requests, with request and reply over
-   Felix and name-based discovery.
+   Felix and name-based discovery. Proposed:
+   [requests with answers](proposals/457-requests-with-answers.md) and
+   [an SDK for programs that wait](proposals/458-sdk.md).
 4. **Effects.** Controlled access to the outside world (HTTP, files, clocks),
    with every response recorded as an input so replay stays exact.
 5. **Native processes.** Programs that can't be made deterministic, run with
