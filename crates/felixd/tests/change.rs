@@ -233,7 +233,11 @@ async fn a_change_starts_at_the_next_merge_entry() {
     }
     let spec = t.spec().await;
     let at = spec.upgrades[1].at;
-    assert!(spec.upgrades[0].at > last && at > last, "{:?}", spec.upgrades);
+    assert!(
+        spec.upgrades[0].at > last && at > last,
+        "{:?}",
+        spec.upgrades
+    );
     t.publish_all(OTHER, [85].map(reading)).await;
     // A holder's claim on the merge log takes an entry's place too.
     let (step, alert) = alerts(&t, 4).await[3].clone();
