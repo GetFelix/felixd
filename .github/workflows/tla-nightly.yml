@@ -26,10 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # traces: empty walks the default; FelixdMergeFull walks fewer because
-          # it did not finish the default within the timeout.
+          # traces: empty walks the default; FelixdMergeFull and FelixdSpecsFull
+          # walk fewer because the default did not always finish within the timeout.
           - { module: Felixd, config: FelixdFull, traces: "" }
-          - { module: FelixdSpecs, config: FelixdSpecsFull, traces: "" }
+          - { module: FelixdSpecs, config: FelixdSpecsFull, traces: "2000000" }
           - { module: FelixdMerge, config: FelixdMergeFull, traces: "750000" }
           - { module: FelixdPlacement, config: FelixdPlacementFull, traces: "" }
     name: simulate ${{ matrix.config }}
