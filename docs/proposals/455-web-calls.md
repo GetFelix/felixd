@@ -1,8 +1,8 @@
 # Proposal: calling the web (#455)
 
-Status: proposed. Nothing here is built. It needs names in a spec
-([#454](454-names-in-a-spec.md)): a workload may call
-only what a name in its spec is bound to.
+Status: accepted; steps 1 to 3 built (see "As built" at the end). It needs
+names in a spec ([#454](454-names-in-a-spec.md)): a workload may call only what
+a name in its spec is bound to.
 
 ## The problem
 
@@ -174,3 +174,32 @@ record, log line or metric; a call to a host no name covers never reaches the
 service; one to the metadata address is refused when the spec allows it; the
 holder is killed between a `fetch` and its answer, and the server saw one
 request; `felixd replay` runs with the network off.
+
+## As built
+
+Steps 1 to 3, in the `felixd-http` crate, with the formats and codes in
+`felixd_core::web`. Where it differs from the text above:
+
+- **The configuration is JSON**, as felixd's other files are, and the
+  workspace has no TOML reader. Fields as in point 7, under `credential`.
+- **HTTP is spoken by the service**, over `httparse` and `rustls`, not `ureq`:
+  `ureq` expands gzip answers whenever the workspace builds it with gzip, which
+  point 11 rules out, and connecting to a checked address is simpler without it.
+  A connection carries one call and is closed.
+- **More is refused**: a guest can't set `authorization`, `expect`, `te`,
+  `trailer`, `upgrade`, `forwarded` or `via` either, since a secret in a
+  request is on the log and a credential is the way to send one. A `get` with a
+  body is refused. A host with one refused address is refused, even if another
+  is allowed. Reserved ranges (carrier NAT, documentation, benchmarks,
+  `240.0.0.0/4`, broadcast), NAT64, 6to4 and Teredo are refused with the
+  ranges listed in point 9, and the IPv6 metadata address `fd00:ec2::254`
+  stays refused when `private` lists its target.
+- **Code 24, `malformed`**: a body that is not a head and bytes.
+- **A lost `get`**: when the connection to the service is lost after the call
+  was sent, the executor starts again rather than answer `unknown`, so the call
+  is performed again, as after a lost holder.
+- **Waiting for a place**: a call over `calls` or `per_target` waits until its
+  start deadline and is then answered `timeout`.
+
+Step 4, an example that posts an alert, comes after names in a spec are merged,
+with the broker tests that kill a holder between a `fetch` and its answer.

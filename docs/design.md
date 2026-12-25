@@ -3298,6 +3298,13 @@ the service never started it and what came of it when it did; and a workload on 
 what a request acts on and the key its target deduplicates on. Not yet: credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).
 
+Built (web calls, #455): `felixd-http`, an executor service on `felixd-service`, performs
+`felixd:http/get@0.1.0` and `felixd:http/fetch@0.1.0` ([operating](operating.md#web-calls)). A
+`get` is among the kinds safe to perform again: it gets no start, and a call lost with its service
+stops the executor, which starts again and performs it again, as after a lost holder. The kinds are
+not fenced: the service raises no epoch, since a web server knows nothing of one. The request and
+answer formats and the codes are `felixd_core::web`.
+
 Proposed (#382, the rest, one pull request each, in this order):
 
 1. **A start that names its kind and deadline.** Built. A new record on `.resp`, kind 3, start with a
