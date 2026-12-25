@@ -3950,7 +3950,10 @@ chunk store (#77):
   ([Modules](#modules), #21). This store would share those chunks across
   modules and free them by reference count.
 
-Proposed (#77), one pull request each:
+Status of the rest of this section: proposed (#77), not accepted. None of it is built, and
+nothing that builds on it merges before it is accepted. It would change the first point above:
+chunks would be found unused by marking, not by a reference count. Four pieces, one pull
+request each:
 
 1. **Collecting unreferenced module chunks.** Before any new store, free what the `modules` cache
    leaks today: chunks no manifest names, from a put that failed part way or a module admission
@@ -3981,8 +3984,8 @@ Proposed (#77), one pull request each:
 4. **Runtimes per ABI** (#76, piece 3) are the store's next user, once a runtime can be loaded
    from bytes.
 
-Deleting a tenant then means deleting its secret and its namespace's `chunks` cache; with the
-secret gone, nothing can compute an address to ask for what is left.
+Deleting a tenant would then mean deleting its secret and its namespace's `chunks` cache; with
+the secret gone, nothing can compute an address to ask for what is left.
 
 Venti never deleted a block, which made it simple and made deletion
 impossible. Plain content hashes also let anyone who can probe the store
