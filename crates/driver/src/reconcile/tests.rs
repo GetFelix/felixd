@@ -102,6 +102,11 @@ struct Toy {
     happened: StdMutex<bool>,
     /// Answers `Settled` when it is on, and a wait otherwise.
     settled: StdMutex<bool>,
+    /// Probes that fail before one answers, as when the target is out of
+    /// reach for a while.
+    unreachable: StdMutex<u32>,
+    /// Whether `act` fails without an answer.
+    act_fails: StdMutex<bool>,
 }
 
 impl Plugin for Toy {
@@ -168,11 +173,19 @@ impl Plugin for Toy {
             *self.on.lock().unwrap() = step == "start";
         }
         assert_eq!(resource, VM);
+        if *self.act_fails.lock().unwrap() {
+            anyhow::bail!("the connection to the target broke");
+        }
         Ok(verdict)
     }
 
     async fn probe(&self, _: &Intent, key: &ActionKey) -> Result<Verdict> {
         self.probed.lock().unwrap().push(key.to_string());
+        let mut unreachable = self.unreachable.lock().unwrap();
+        if *unreachable > 0 {
+            *unreachable -= 1;
+            anyhow::bail!("the target is out of reach");
+        }
         Ok(if *self.happened.lock().unwrap() {
             Verdict::Done
         } else {
@@ -571,4 +584,112 @@ async fn the_host_settles_the_intents_of_resources_it_does_not_run() {
         r,
         crate::actions::Record::Checkpoint { next, .. } if *next == ours
     )));
+}
+
+/// A probe that fails after a restart leaves the intent open, and no new
+/// step, under a new key the target could not tell from the first, is taken
+/// until a later probe answers (#448).
+#[tokio::test]
+async fn an_intent_whose_probe_fails_stays_open_and_blocks_a_new_step() {
+    let setup = Setup::new();
+    let lost_intent = {
+        let host = held_for_tests("h1.vm-qemu", 1, true);
+        let (mut log, _) = ActionLog::open(setup.stream.clone(), &host, "h1")
+            .await
+            .unwrap();
+        log.intent(Intent {
+            resource: VM.to_owned(),
+            epoch: 6,
+            desired_version: 3,
+            step: "start".to_owned(),
+        })
+        .await
+        .unwrap()
+    };
+    *setup.plugin.unreachable.lock().unwrap() = 1;
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
+    assert!(setup.plugin.acted.lock().unwrap().is_empty());
+    assert!(!setup.records().iter().any(|r| matches!(
+        r,
+        crate::actions::Record::Outcome(o) if o.intent == lost_intent
+    )));
+    // The target answers: the step did not happen, so it is taken now.
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Took {
+            step: "start".to_owned(),
+            verdict: Verdict::Done
+        }
+    );
+    let key = format!("{VM}/3/start/{lost_intent}");
+    assert_eq!(*setup.plugin.probed.lock().unwrap(), [key.clone(), key]);
+    assert!(setup.records().iter().any(|r| matches!(
+        r,
+        crate::actions::Record::Outcome(o) if o.intent == lost_intent && o.result == Verdict::Failed
+    )));
+    assert_eq!(setup.plugin.acted.lock().unwrap().len(), 1);
+}
+
+/// A step that fails with no answer from the target leaves its intent open,
+/// and the next round probes it rather than taking it again.
+#[tokio::test]
+async fn a_step_without_an_answer_is_probed_not_taken_again() {
+    let setup = Setup::new();
+    *setup.plugin.act_fails.lock().unwrap() = true;
+    let mut vm = setup.resource().await;
+    vm.desired = set(3);
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
+    assert_eq!(setup.plugin.acted.lock().unwrap().len(), 1);
+    assert!(
+        !setup
+            .records()
+            .iter()
+            .any(|r| matches!(r, crate::actions::Record::Outcome(_)))
+    );
+    // It happened after all.
+    *setup.plugin.act_fails.lock().unwrap() = false;
+    *setup.plugin.happened.lock().unwrap() = true;
+    *setup.plugin.on.lock().unwrap() = true;
+    vm.round().await.unwrap();
+    assert_eq!(setup.plugin.acted.lock().unwrap().len(), 1);
+    assert_eq!(setup.plugin.probed.lock().unwrap().len(), 1);
+    assert_eq!(vm.acted_on, 3);
+}
+
+/// Another resource's intent whose probe fails stays open for the next call.
+#[tokio::test]
+async fn settling_another_resources_intent_waits_for_an_answer() {
+    let setup = Setup::new();
+    let host = held_for_tests("h1.vm-qemu", 1, true);
+    let (mut log, _) = ActionLog::open(setup.stream.clone(), &host, "h1")
+        .await
+        .unwrap();
+    let moved = log
+        .intent(Intent {
+            resource: "vm-qemu.vm.gone".to_owned(),
+            epoch: 4,
+            desired_version: 2,
+            step: "stop".to_owned(),
+        })
+        .await
+        .unwrap();
+    *setup.plugin.unreachable.lock().unwrap() = 1;
+    let log = Mutex::new(log);
+    assert_eq!(
+        settle_others(setup.plugin.as_ref(), &log, |_| false)
+            .await
+            .unwrap(),
+        0
+    );
+    let open: Vec<u64> = log.lock().await.open_intents().map(|(at, _)| at).collect();
+    assert_eq!(open, [moved]);
+    assert_eq!(
+        settle_others(setup.plugin.as_ref(), &log, |_| false)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(log.lock().await.open_intents().count(), 0);
 }

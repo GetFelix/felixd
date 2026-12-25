@@ -184,7 +184,12 @@ On start or after a lease change, the driver:
 
 1. Reads its action log from the offset in its last checkpoint and finds
    intents with no outcome. For each, it probes the target by its action key,
-   and appends the outcome it finds, or `unknown`.
+   and appends the outcome the target gives, `unknown` included. A probe that
+   gets no answer, such as a target out of reach, leaves the intent open, and
+   the resource takes no other step until a later probe answers: a new step
+   would carry a new key, and the target could not tell it was the same
+   action. A step that gets no answer from the target is left open the same
+   way, and probed on the next round.
 2. Reads the desired entries for the resources it holds, and subscribes to
    changes with a cache watch. A watch resumed from too far back is answered
    with current values, which is what a level-triggered loop wants anyway.

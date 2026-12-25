@@ -142,7 +142,8 @@ pub enum Round {
 /// listed: `runs` says which it does. A resource's own loop settles its
 /// intents on its first held round, so these would otherwise stay open, and
 /// [`ActionLog::checkpoint`] could never pass them. The plugin probes each by
-/// its key, as for its own; a probe that fails records `unknown`. Call it
+/// its key, as for its own; a probe that fails leaves the intent open, to be
+/// probed again on the next call, since the target may yet say. Call it
 /// after opening the log and after each change to the index, with `runs`
 /// covering every resource a loop holds or is about to claim. Returns how
 /// many it settled.
@@ -158,13 +159,14 @@ pub async fn settle_others<P: Plugin, L: Log>(
         .filter(|(_, intent)| !runs(&intent.resource))
         .map(|(at, intent)| (at, intent.clone()))
         .collect();
+    let mut settled = 0;
     for (at, intent) in &open {
         let key = intent.key(*at);
         let verdict = match plugin.probe(intent, &key).await {
             Ok(verdict) => verdict,
             Err(error) => {
-                tracing::warn!(resource = %intent.resource, %key, error = %format!("{error:#}"), "could not find whether a step happened");
-                Verdict::Unknown
+                tracing::warn!(resource = %intent.resource, %key, error = %format!("{error:#}"), "could not find whether a step happened; asking again later");
+                continue;
             }
         };
         log.lock()
@@ -175,8 +177,9 @@ pub async fn settle_others<P: Plugin, L: Log>(
                 "found on settling, for a resource this host does not run",
             )
             .await?;
+        settled += 1;
     }
-    Ok(open.len())
+    Ok(settled)
 }
 
 /// What a new index asks of a host's loops: the resources to claim, and
@@ -288,8 +291,7 @@ where
     /// One pass: settle, see and report, then at most one step.
     pub async fn round(&mut self) -> Result<Round> {
         if !self.settled && self.held() {
-            self.settle().await?;
-            self.settled = true;
+            self.settled = self.settle().await?;
         }
         let seen = self
             .plugin
@@ -331,6 +333,10 @@ where
             // A cache that is behind. What is no longer placed here is
             // stopped whatever its entry says.
             Next::Step(_) if behind && self.placed => return Ok(Round::Waited(None)),
+            // An intent of this resource is still open: whether its step
+            // happened is not known, and a new step, under a new key, could
+            // do it again. Probe again first.
+            Next::Step(_) if !self.settled => return Ok(Round::Waited(None)),
             Next::Step(step) => step,
             Next::Wait => return Ok(Round::Waited(None)),
             Next::WaitFor(wait) => return Ok(Round::Waited(Some(wait))),
@@ -370,9 +376,11 @@ where
                 .await;
             match acted {
                 Ok(verdict) => verdict,
+                // The intent stays open, and the next round probes it by its
+                // key before any other step.
                 Err(error) => {
-                    tracing::warn!(resource = %self.key(), %step, error = %format!("{error:#}"), "a step failed in a way the target could not answer");
-                    Verdict::Unknown
+                    tracing::warn!(resource = %self.key(), %step, error = %format!("{error:#}"), "a step failed in a way the target could not answer; finding out whether it happened");
+                    return Ok(Round::Waited(None));
                 }
             }
         };
@@ -427,8 +435,10 @@ where
     }
 
     /// Settles this resource's intents with no outcome: the plugin finds
-    /// whether each happened, by its key.
-    async fn settle(&mut self) -> Result<()> {
+    /// whether each happened, by its key. False when a probe failed: that
+    /// intent stays open, and no step is taken until a later round settles
+    /// it.
+    async fn settle(&mut self) -> Result<bool> {
         let open: Vec<(u64, Intent)> = self
             .log
             .lock()
@@ -437,13 +447,15 @@ where
             .filter(|(_, intent)| intent.resource == self.claim.key)
             .map(|(at, intent)| (at, intent.clone()))
             .collect();
+        let mut all = true;
         for (at, intent) in open {
             let key = intent.key(at);
             let verdict = match self.plugin.probe(&intent, &key).await {
                 Ok(verdict) => verdict,
                 Err(error) => {
-                    tracing::warn!(resource = %self.key(), %key, error = %format!("{error:#}"), "could not find whether a step happened");
-                    Verdict::Unknown
+                    tracing::warn!(resource = %self.key(), %key, error = %format!("{error:#}"), "could not find whether a step happened; asking again on the next round");
+                    all = false;
+                    continue;
                 }
             };
             self.log
@@ -455,7 +467,7 @@ where
                 self.acted_on = self.acted_on.max(intent.desired_version);
             }
         }
-        Ok(())
+        Ok(all)
     }
 }
 

@@ -1,0 +1,1 @@
+felixd-driver keeps an intent open when its probe, or its step, gets no answer from the target, and takes no other step for that resource until a later probe answers, so an action is not taken twice under a new key after a restart (#448).
