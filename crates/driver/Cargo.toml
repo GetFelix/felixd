@@ -19,7 +19,7 @@ test-util = []
 [dependencies]
 anyhow = "1.0.104"
 bytes = "1.12.1"
-felix-client = "0.8.0-preview.4"
+felix-client = "0.8.0"
 felixd-core = { workspace = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
