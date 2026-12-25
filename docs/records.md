@@ -568,6 +568,12 @@ admission reads it from the record's publisher, the principal the broker authent
 from, which a broker stores only when it is set to (`FELIX_RECORD_PUBLISHERS=true`, or the
 `publisher_principal` fleet feature in a cluster).
 
+A typed request is JSON too: `format` (2), `type`, `publisher:resource/action@major` such as
+`ninelives:vm/create@1`, `key`, the resource it is about, and `body`, which the type's rule in the
+admission module reads ([typed requests](proposals/typed-requests.md)). A copy of the tenant's
+rules ([The tenant's rules](#the-tenants-rules)) may be on `sys.intake` too; admission takes it
+only from a copier it is told to trust, and answers it with nothing.
+
 Admission's outputs on `wl.admission.out` are ordinary output records under the name `out`, keyed
 by the workload id (no key for a request that did not decode). Each payload is JSON: `format` (1),
 `request`, the `sys.intake` offset it answers, `id`, `requester`, the request's publisher, `reads`,
@@ -579,6 +585,8 @@ the spec's owner, which the node checks against the recorded owners before recor
 is left out when there are none, and by a module from before it:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
+- `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
+  `<resource>/<key>`, and the output is keyed by it.
 - `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
@@ -586,10 +594,15 @@ is left out when there are none, and by a module from before it:
   `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list),
   `not_owner` (11, the workload is owned by another principal and the requester is not an
   operator the policy lists) and `not_reader` (12, the spec reads a stream its owner may not have
-  it read: another principal's workload stream, or one the policy does not list as shared).
+  it read: another principal's workload stream, or one the policy does not list as shared),
+  `unknown_type` (13, a typed request of a type the module has no rule for), `no_grant` (14, the
+  requester does not hold the type's grant on the request's object in admission's copy of the
+  tenant's rules, or admission has no copy) and `refused` (15, the type's rule refused it).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
-Every request gets exactly one decision. A reader refuses another format.
+Every request gets exactly one decision. A reader refuses another format. A felixd before typed
+requests cannot read a `granted` decision, and its projector stops at one, so nodes are upgraded
+before admission's module.
 
 ## Revocations
 

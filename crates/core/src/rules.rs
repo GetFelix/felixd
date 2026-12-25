@@ -171,8 +171,9 @@ impl Rules {
 /// last part is read after every earlier one. A part out of order, or of
 /// another copy, starts over, as a copier that stopped part way writes its
 /// copy again whole.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assembler {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parts: Vec<Rules>,
 }
 

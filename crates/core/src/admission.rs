@@ -10,6 +10,12 @@
 //! the same requests decides the same way, and a replay of another module shows which past
 //! requests a policy change would decide differently.
 //!
+//! Beside workload requests, admission decides typed requests
+//! ([`TypedRequest`]), such as a VM to create, by a rule per type that the
+//! admission module is built with ([`TypeRule`]), and against the grants in
+//! the latest copy of the tenant's Felix rules that one of its copiers put on
+//! `sys.intake` (docs/proposals/typed-requests.md).
+//!
 //! The node holding admission's lease then projects each accepted decision
 //! to `sys.specs` as a spec record naming the decision. Once admission's own
 //! record is there, agents run a spec record of any other workload only if
@@ -19,11 +25,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::rules::{Assembler, Rules};
 use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
 use crate::{DecodeError, module, names, node};
 
 /// The request format this build writes and reads.
 const REQUEST_FORMAT: u32 = 1;
+/// The format of a typed request.
+pub const TYPED_FORMAT: u32 = 2;
 /// The decision format this build writes and reads.
 const DECISION_FORMAT: u32 = 1;
 
@@ -70,6 +79,110 @@ impl Request {
         Ok(request)
     }
 }
+
+/// A typed request on `sys.intake`: something other than a workload, such as
+/// a VM to create, which admission decides by the [`TypeRule`] for its type
+/// and the requester's grants. Like a workload request, it names no
+/// requester: that is who published it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedRequest {
+    pub format: u32,
+    /// `publisher:resource/action@major`, such as `ninelives:vm/create@1`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The resource the request is about, unique among the publisher's
+    /// resources of its kind.
+    pub key: String,
+    /// What the type's schema says; admission's rule reads it, felixd does
+    /// not.
+    pub body: serde_json::Value,
+}
+
+impl TypedRequest {
+    pub fn new(kind: &str, key: &str, body: serde_json::Value) -> TypedRequest {
+        TypedRequest {
+            format: TYPED_FORMAT,
+            kind: kind.to_owned(),
+            key: key.to_owned(),
+            body,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a request is always valid JSON")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<TypedRequest, DecodeError> {
+        let request: TypedRequest =
+            serde_json::from_slice(bytes).map_err(|e| DecodeError::Json(e.to_string()))?;
+        if request.format != TYPED_FORMAT {
+            return Err(unknown(request.format));
+        }
+        Ok(request)
+    }
+
+    /// The resource of its type: `vm` in `ninelives:vm/create@1`. `None` for
+    /// a type not of that shape.
+    pub fn resource(&self) -> Option<&str> {
+        let (publisher, rest) = self.kind.split_once(':')?;
+        let (resource, rest) = rest.split_once('/')?;
+        let (action, major) = rest.split_once('@')?;
+        let word = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        (word(publisher) && word(resource) && word(action) && major.parse::<u32>().is_ok())
+            .then_some(resource)
+    }
+
+    /// The Felix object its grant is checked on, in `tenant`'s `namespace`.
+    pub fn object(&self, tenant: &str, namespace: &str) -> Option<String> {
+        Some(format!(
+            "{}:{tenant}/{namespace}/{}",
+            self.resource()?,
+            self.key
+        ))
+    }
+}
+
+/// What admission has accepted of each kind of typed resource: the resource
+/// (`vm`) to each key to the body of the last request that put it.
+pub type Resources = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
+
+/// What an accepted typed request does to [`Resources`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The key now holds the request's body.
+    Put,
+    /// The key no longer exists.
+    Delete,
+    /// Nothing that later requests need to know.
+    Keep,
+}
+
+/// How admission decides one request type. Built into the admission module
+/// with the [`Policy`], so a rule change is a module change, which `felixd
+/// replay --diff --module` tries on past requests.
+#[derive(Clone, Copy, Debug)]
+pub struct TypeRule {
+    /// The request type, such as `ninelives:vm/create@1`.
+    pub kind: &'static str,
+    /// The Felix action the requester must hold on the request's object,
+    /// such as `vm.create`.
+    pub grant: &'static str,
+    /// Checks the request against what admission has accepted: its
+    /// [`Change`], or why not, for people.
+    pub check: fn(&TypedRequest, &Resources) -> Result<Change, String>,
+}
+
+impl PartialEq for TypeRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.grant == other.grant
+    }
+}
+
+impl Eq for TypeRule {}
 
 /// Admission's answer to one request, an output on `wl.admission.out`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +236,13 @@ pub enum Outcome {
         /// For people. Programs compare `reason`.
         detail: String,
     },
+    /// A typed request accepted, with what it asked.
+    Granted {
+        #[serde(rename = "type")]
+        kind: String,
+        key: String,
+        body: serde_json::Value,
+    },
 }
 
 /// Why a request was rejected.
@@ -161,6 +281,14 @@ pub enum Reason {
     /// principal's workload stream, or a stream the policy does not list as
     /// shared.
     NotReader,
+    /// A typed request of a type the admission module has no rule for, or of
+    /// a type not of the shape `publisher:resource/action@major`.
+    UnknownType,
+    /// The requester does not hold the type's grant on the request's object
+    /// in admission's copy of the tenant's rules, or admission has no copy.
+    NoGrant,
+    /// The type's rule refused the request.
+    Refused,
     /// A reason a newer build wrote. Readers of an older build see the
     /// rejection and not an error.
     #[serde(other)]
@@ -183,6 +311,9 @@ impl Reason {
             Reason::EffectNotAllowed => 10,
             Reason::NotOwner => 11,
             Reason::NotReader => 12,
+            Reason::UnknownType => 13,
+            Reason::NoGrant => 14,
+            Reason::Refused => 15,
             Reason::Unknown => 0,
         }
     }
@@ -203,6 +334,9 @@ impl std::fmt::Display for Reason {
             Reason::EffectNotAllowed => "effect_not_allowed",
             Reason::NotOwner => "not_owner",
             Reason::NotReader => "not_reader",
+            Reason::UnknownType => "unknown_type",
+            Reason::NoGrant => "no_grant",
+            Reason::Refused => "refused",
             Reason::Unknown => "unknown",
         })
     }
@@ -235,8 +369,14 @@ impl Decision {
     pub fn accepted(&self) -> Option<&WorkloadSpec> {
         match &self.outcome {
             Outcome::Accepted { spec, .. } => Some(spec),
-            Outcome::Rejected { .. } => None,
+            Outcome::Rejected { .. } | Outcome::Granted { .. } => None,
         }
+    }
+
+    /// Whether this decision answers the request at `sys.intake` offset
+    /// `request`, of the kind a workload request gets.
+    pub fn answers(&self, request: u64) -> bool {
+        self.request == request
     }
 }
 
@@ -278,6 +418,10 @@ pub struct Policy {
     /// not read each other's streams, since the agent reads every input with
     /// the node's grant on the whole namespace, not the requester's.
     pub listed_inputs_only: bool,
+    /// The typed requests admission decides, one rule per type. Empty, as in
+    /// felixd's own admission module, rejects every typed request as
+    /// [`Reason::UnknownType`].
+    pub types: &'static [TypeRule],
 }
 
 impl Default for Policy {
@@ -295,6 +439,7 @@ impl Default for Policy {
             operators: &[],
             shared_inputs: &[],
             listed_inputs_only: false,
+            types: &[],
         }
     }
 }
@@ -306,6 +451,21 @@ impl Default for Policy {
 pub struct Owners {
     /// Workload id to the principal that owns it.
     pub workloads: BTreeMap<String, String>,
+    /// The latest whole copy of the tenant's Felix rules a copier put on
+    /// `sys.intake`. Absent until one arrives, and in the state of an
+    /// admission from before typed requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Rules>,
+    /// The parts of a copy still arriving.
+    #[serde(default, skip_serializing_if = "assembler_empty")]
+    pub assembling: Assembler,
+    /// What admission has accepted of each kind of typed resource.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resources: Resources,
+}
+
+fn assembler_empty(assembler: &Assembler) -> bool {
+    *assembler == Assembler::default()
 }
 
 /// The snapshot layout of [`Owners`], which a stateful admission module
@@ -341,6 +501,13 @@ pub fn decide(
     publisher: Option<&str>,
     payload: &[u8],
 ) -> Decision {
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
+    if serde_json::from_slice::<Format>(payload).is_ok_and(|f| f.format == TYPED_FORMAT) {
+        return decide_typed(policy, owners, offset, publisher, payload);
+    }
     let mut owned_inputs = Vec::new();
     let (id, outcome) = match Request::decode(payload) {
         Ok(request) => {
@@ -394,10 +561,173 @@ pub fn decide(
         reads: Some(node::READS),
         owned_inputs: match outcome {
             Outcome::Accepted { .. } => owned_inputs,
-            Outcome::Rejected { .. } => Vec::new(),
+            Outcome::Rejected { .. } | Outcome::Granted { .. } => Vec::new(),
         },
         outcome,
     }
+}
+
+/// Takes the record at `sys.intake` offset `offset`, published by
+/// `publisher`. A part of a copy of the tenant's rules from one of
+/// `copiers` is kept, and the whole copy, once every part is in, replaces
+/// the one before; it gets no decision. Anything else is a request, which
+/// [`decide`] answers. A copy from anyone else is a request that does not
+/// decode, and is rejected as one.
+pub fn step(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    publisher: Option<&str>,
+    payload: &[u8],
+    copiers: &[String],
+) -> Option<Decision> {
+    if let Some(publisher) = publisher
+        && copiers.iter().any(|copier| copier == publisher)
+        && let Ok(part) = Rules::decode(payload)
+    {
+        if let Some(whole) = owners.assembling.push(part) {
+            owners.rules = Some(whole);
+        }
+        return None;
+    }
+    Some(decide(policy, owners, offset, publisher, payload))
+}
+
+/// Decides typed request `payload` ([`decide`]).
+fn decide_typed(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    publisher: Option<&str>,
+    payload: &[u8],
+) -> Decision {
+    let decision = |id: String, outcome: Outcome| Decision {
+        format: DECISION_FORMAT,
+        request: offset,
+        id,
+        requester: publisher.map(str::to_owned),
+        reads: Some(node::READS),
+        owned_inputs: Vec::new(),
+        outcome,
+    };
+    let rejected = |reason: Reason, detail: String| Outcome::Rejected { reason, detail };
+    let request = match TypedRequest::decode(payload) {
+        Ok(request) => request,
+        Err(error) => {
+            return decision(
+                String::new(),
+                rejected(Reason::Unreadable, error.to_string()),
+            );
+        }
+    };
+    let id = match request.resource() {
+        Some(resource) => format!("{resource}/{}", request.key),
+        None => String::new(),
+    };
+    let outcome = match typed_check(policy, owners, publisher, &request) {
+        Ok(change) => {
+            if let Some(resource) = request.resource() {
+                let keys = owners.resources.entry(resource.to_owned()).or_default();
+                match change {
+                    Change::Put => {
+                        keys.insert(request.key.clone(), request.body.clone());
+                    }
+                    Change::Delete => {
+                        keys.remove(&request.key);
+                    }
+                    Change::Keep => {}
+                }
+                if keys.is_empty() {
+                    owners.resources.remove(resource);
+                }
+            }
+            Outcome::Granted {
+                kind: request.kind,
+                key: request.key,
+                body: request.body,
+            }
+        }
+        Err((reason, detail)) => rejected(reason, detail),
+    };
+    decision(id, outcome)
+}
+
+/// Whether `publisher` may have typed request `request`: the policy lets it
+/// ask, the type has a rule, its key is a usable name, it holds the type's
+/// grant on the request's object in admission's copy of the tenant's rules,
+/// and the rule accepts it.
+fn typed_check(
+    policy: &Policy,
+    owners: &Owners,
+    publisher: Option<&str>,
+    request: &TypedRequest,
+) -> Result<Change, (Reason, String)> {
+    let Some(requester) = publisher else {
+        return Err((
+            Reason::NoRequester,
+            "the broker recorded no publisher for the request".to_owned(),
+        ));
+    };
+    if !policy.requesters.is_empty() && !policy.requesters.contains(&requester) {
+        return Err((
+            Reason::NotPermitted,
+            format!("{requester} is not among the requesters the policy allows"),
+        ));
+    }
+    let Some(rule) = policy.types.iter().find(|rule| rule.kind == request.kind) else {
+        return Err((
+            Reason::UnknownType,
+            format!(
+                "admission has no rule for requests of type {:?}",
+                request.kind
+            ),
+        ));
+    };
+    if request.resource().is_none() {
+        return Err((
+            Reason::UnknownType,
+            format!(
+                "type {:?} is not of the shape publisher:resource/action@major",
+                request.kind
+            ),
+        ));
+    }
+    if !usable_key(&request.key) {
+        return Err((
+            Reason::InvalidId,
+            format!(
+                "key {:?} is not 1 to 128 lowercase letters, digits, '-', '_' and '.'",
+                request.key
+            ),
+        ));
+    }
+    let Some(rules) = &owners.rules else {
+        return Err((
+            Reason::NoGrant,
+            "admission has no copy of the tenant's rules yet".to_owned(),
+        ));
+    };
+    let object = request
+        .object(&rules.tenant, &rules.namespace)
+        .expect("the type's shape was checked");
+    if !rules.allows(requester, rule.grant, &object) {
+        return Err((
+            Reason::NoGrant,
+            format!("{requester} does not hold {} on {object}", rule.grant),
+        ));
+    }
+    (rule.check)(request, &owners.resources).map_err(|detail| (Reason::Refused, detail))
+}
+
+/// Whether `key` may name a typed resource: it is one path segment of a
+/// Felix object, and a `.` alone or doubled would read as a path.
+fn usable_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+        && key != "."
+        && key != ".."
 }
 
 /// The owner workload `id` has once `requester`'s request for it is
@@ -674,6 +1004,7 @@ pub fn admits(output: &[u8], id: &str, spec: &WorkloadSpec) -> Result<(), String
         Outcome::Accepted { spec: accepted, .. } if accepted == spec => Ok(()),
         Outcome::Accepted { .. } => Err("it accepted another spec".to_owned()),
         Outcome::Rejected { reason, .. } => Err(format!("it rejected the request: {reason}")),
+        Outcome::Granted { .. } => Err("it decided a typed request".to_owned()),
     }
 }
 

@@ -858,6 +858,10 @@ pub async fn request(
         })?;
     let decided_in = started.elapsed();
     match decision.outcome {
+        Outcome::Granted { .. } => bail!(
+            "admission answered the request at {}:{asked} as a typed request",
+            names::INTAKE
+        ),
         Outcome::Rejected { reason, detail } => Ok(Submitted::Rejected {
             decision: decision_at,
             reason,

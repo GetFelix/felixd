@@ -58,7 +58,7 @@ fn decided(request: &Request) -> Decision {
 fn rejected(decision: &Decision) -> Reason {
     match decision.outcome {
         Outcome::Rejected { reason, .. } => reason,
-        Outcome::Accepted { .. } => panic!("accepted {decision:?}"),
+        Outcome::Accepted { .. } | Outcome::Granted { .. } => panic!("accepted {decision:?}"),
     }
 }
 
@@ -667,7 +667,7 @@ fn reading(id: &str, inputs: &[&str]) -> Request {
 fn detail(decision: &Decision) -> &str {
     match &decision.outcome {
         Outcome::Rejected { detail, .. } => detail,
-        Outcome::Accepted { .. } => panic!("accepted {decision:?}"),
+        Outcome::Accepted { .. } | Outcome::Granted { .. } => panic!("accepted {decision:?}"),
     }
 }
 
@@ -899,4 +899,221 @@ fn a_requested_level_above_what_the_spec_needs_is_kept() {
     let plain = decided(&request("wl")).accepted().unwrap().clone();
     assert_eq!(plain.reads, owned(spec("wl"), ALICE).reads);
     assert!(plain.reads < 10);
+}
+
+const COPIER: &str = "p:felixd-admission";
+
+/// A VM's create: refused for a VM that exists, and taking up the key.
+fn create(request: &TypedRequest, held: &Resources) -> Result<Change, String> {
+    if request
+        .body
+        .get("vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        > 8
+    {
+        return Err("at most 8 vcpus".to_owned());
+    }
+    match held.get("vm").and_then(|vms| vms.get(&request.key)) {
+        Some(_) => Err(format!("vm {} exists", request.key)),
+        None => Ok(Change::Put),
+    }
+}
+
+fn delete(_: &TypedRequest, _: &Resources) -> Result<Change, String> {
+    Ok(Change::Delete)
+}
+
+const TYPES: &[TypeRule] = &[
+    TypeRule {
+        kind: "ninelives:vm/create@1",
+        grant: "vm.create",
+        check: create,
+    },
+    TypeRule {
+        kind: "ninelives:vm/delete@1",
+        grant: "vm.delete",
+        check: delete,
+    },
+];
+
+fn typed_policy() -> Policy {
+    Policy {
+        types: TYPES,
+        ..Policy::default()
+    }
+}
+
+/// The tenant's rules as a copier puts them on `sys.intake`: Alice may
+/// create VMs, through a role, and nobody may delete them.
+fn copy() -> Rules {
+    use crate::revocations::{Assignment, Grant};
+    Rules::of(
+        "t",
+        "ns",
+        &[Grant {
+            subject: "role:vm-maker".to_owned(),
+            object: "vm:t/ns/*".to_owned(),
+            action: "vm.create".to_owned(),
+        }],
+        &[Assignment {
+            user: ALICE.to_owned(),
+            role: "role:vm-maker".to_owned(),
+        }],
+    )
+}
+
+fn ask(owners: &mut Owners, offset: u64, who: &str, kind: &str, key: &str) -> Decision {
+    let request = TypedRequest::new(kind, key, serde_json::json!({"vcpus": 2}));
+    let copiers = [COPIER.to_owned()];
+    step(
+        &typed_policy(),
+        owners,
+        offset,
+        Some(who),
+        &request.encode(),
+        &copiers,
+    )
+    .expect("a request gets a decision")
+}
+
+/// A copy of the rules from a copier gets no decision and is kept; the same
+/// bytes from anyone else are a request that does not read.
+#[test]
+fn rules_are_taken_from_copiers_only() {
+    let copiers = [COPIER.to_owned()];
+    let mut owners = Owners::default();
+    let forged = step(
+        &typed_policy(),
+        &mut owners,
+        1,
+        Some(ALICE),
+        &copy().encode(),
+        &copiers,
+    )
+    .expect("a forged copy is answered");
+    assert_eq!(rejected(&forged), Reason::Unreadable);
+    assert_eq!(owners.rules, None);
+    assert_eq!(
+        step(
+            &typed_policy(),
+            &mut owners,
+            2,
+            Some(COPIER),
+            &copy().encode(),
+            &copiers
+        ),
+        None
+    );
+    assert_eq!(owners.rules, Some(copy()));
+}
+
+#[test]
+fn a_typed_request_needs_its_types_grant_on_its_object() {
+    let mut owners = Owners::default();
+    // No copy yet: nobody holds anything.
+    let early = ask(&mut owners, 1, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(rejected(&early), Reason::NoGrant);
+    assert_eq!(early.id, "vm/a1");
+
+    let copiers = [COPIER.to_owned()];
+    step(
+        &typed_policy(),
+        &mut owners,
+        2,
+        Some(COPIER),
+        &copy().encode(),
+        &copiers,
+    );
+    let made = ask(&mut owners, 3, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(
+        made.outcome,
+        Outcome::Granted {
+            kind: "ninelives:vm/create@1".to_owned(),
+            key: "a1".to_owned(),
+            body: serde_json::json!({"vcpus": 2}),
+        }
+    );
+    assert_eq!((made.request, made.requester.as_deref()), (3, Some(ALICE)));
+    assert_eq!(
+        owners.resources["vm"]["a1"],
+        serde_json::json!({"vcpus": 2})
+    );
+    // Decisions read back as they were written.
+    assert_eq!(Decision::decode(&made.encode()).unwrap(), made);
+
+    // Bob holds nothing, Alice nothing to delete with.
+    let bobs = ask(&mut owners, 4, "p:bob", "ninelives:vm/create@1", "b1");
+    assert_eq!(rejected(&bobs), Reason::NoGrant);
+    let deleted = ask(&mut owners, 5, ALICE, "ninelives:vm/delete@1", "a1");
+    assert_eq!(rejected(&deleted), Reason::NoGrant);
+    assert!(
+        detail(&deleted).contains("vm.delete on vm:t/ns/a1"),
+        "{deleted:?}"
+    );
+}
+
+#[test]
+fn the_types_rule_decides_against_what_admission_accepted() {
+    let mut owners = Owners {
+        rules: Some(copy()),
+        ..Owners::default()
+    };
+    assert!(matches!(
+        ask(&mut owners, 1, ALICE, "ninelives:vm/create@1", "a1").outcome,
+        Outcome::Granted { .. }
+    ));
+    let again = ask(&mut owners, 2, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(rejected(&again), Reason::Refused);
+    assert_eq!(detail(&again), "vm a1 exists");
+}
+
+#[test]
+fn an_unknown_type_or_a_bad_key_is_refused() {
+    let mut owners = Owners {
+        rules: Some(copy()),
+        ..Owners::default()
+    };
+    let unknown = ask(&mut owners, 1, ALICE, "ninelives:vm/resize@1", "a1");
+    assert_eq!(rejected(&unknown), Reason::UnknownType);
+    // felixd's own admission has no types.
+    let request = TypedRequest::new("ninelives:vm/create@1", "a1", serde_json::json!({}));
+    let none = super::decide(
+        &Policy::default(),
+        &mut owners,
+        2,
+        Some(ALICE),
+        &request.encode(),
+    );
+    assert_eq!(rejected(&none), Reason::UnknownType);
+    for key in ["", "A1", "a/1", "..", &"a".repeat(129)] {
+        let bad = ask(&mut owners, 3, ALICE, "ninelives:vm/create@1", key);
+        assert_eq!(rejected(&bad), Reason::InvalidId, "{key:?}");
+    }
+    assert!(owners.resources.is_empty());
+}
+
+#[test]
+fn a_type_names_its_resource() {
+    let typed = |kind: &str| TypedRequest::new(kind, "k", serde_json::json!(null));
+    assert_eq!(typed("ninelives:vm/create@1").resource(), Some("vm"));
+    assert_eq!(typed("acme-dns:record/put@12").resource(), Some("record"));
+    for bad in [
+        "vm/create@1",
+        "ninelives:vm@1",
+        "ninelives:vm/create",
+        "ninelives:Vm/create@1",
+        "ninelives:vm/create@x",
+    ] {
+        assert_eq!(typed(bad).resource(), None, "{bad}");
+    }
+}
+
+/// Admission's state from before typed requests reads, and reads back the same.
+#[test]
+fn owners_from_before_typed_requests_read() {
+    let old = br#"{"workloads":{"w":"p:alice"}}"#;
+    let owners = Owners::decode(old).unwrap();
+    assert_eq!(owners.workloads["w"], ALICE);
+    assert_eq!(owners.encode(), old.to_vec());
 }

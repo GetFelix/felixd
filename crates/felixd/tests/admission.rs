@@ -1201,3 +1201,32 @@ async fn the_tenants_rules_are_copied_when_they_change() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(rule_copies(&t).await.len(), copies);
 }
+
+/// felixd's own admission decides a typed request too, refusing it as a type
+/// it has no rule for, and the projector, which records workload specs,
+/// passes over the decision and goes on to the next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_request_is_answered_and_passed_over_by_the_projector() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let _a = t.start_agent();
+    let typed = felixd_core::admission::TypedRequest::new(
+        "ninelives:vm/create@1",
+        "a1",
+        serde_json::json!({"vcpus": 2}),
+    );
+    t.publish_all(names::INTAKE, [typed.encode()]).await;
+    let decided = eventually(
+        "the typed request decided",
+        Duration::from_secs(60),
+        || async { decisions_for(&t, "vm/a1").await.pop() },
+    )
+    .await;
+    match &decided.1.outcome {
+        Outcome::Rejected { reason, .. } => assert_eq!(*reason, Reason::UnknownType),
+        other => panic!("decided {other:?}"),
+    }
+    // A workload request after it is decided and recorded as before.
+    let counter = felixd_testkit::workload("counter");
+    assert!(t.run("after-typed", &counter, INPUT, &[]).success());
+}

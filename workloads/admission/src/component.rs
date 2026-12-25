@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 
 use exports::felixd::workload::state;
 use exports::felixd::workload::step::{self, Addressed, Input, InputBody, Output, StepError};
-use felixd_core::admission::{Owners, decide};
+use felixd_core::admission::{Owners, step};
 
 // Admission's state is who owns each workload it created (#380), so its
 // snapshots have a layout of their own. The admission of 0.2 kept none and
@@ -36,7 +36,8 @@ struct Component;
 
 impl step::Guest for Component {
     /// One decision per request, a rejection included, so every request is
-    /// answered on the output stream.
+    /// answered on the output stream. A copy of the tenant's rules from one
+    /// of admission's copiers is kept and gets none.
     fn step(input: Input) -> Result<Vec<Output>, StepError> {
         let InputBody::Record(record) = input.body else {
             return Err(StepError::Poison(
@@ -45,15 +46,23 @@ impl step::Guest for Component {
         };
         // The publisher is what the broker authenticated. Nothing inside the
         // payload says who asked.
+        // Who copies the tenant's rules comes with spec settings; until
+        // then no copy is taken, and every typed request is refused as
+        // holding no grant.
+        let copiers: [String; 0] = [];
         let decision = OWNERS.with_borrow_mut(|owners| {
-            decide(
+            step(
                 &policy(),
                 owners,
                 input.offset,
                 record.publisher.as_deref(),
                 &record.payload,
+                &copiers,
             )
         });
+        let Some(decision) = decision else {
+            return Ok(Vec::new());
+        };
         let key = (!decision.id.is_empty()).then(|| decision.id.as_bytes().to_vec());
         Ok(vec![Output::Record(Addressed {
             name: "out".to_string(),
