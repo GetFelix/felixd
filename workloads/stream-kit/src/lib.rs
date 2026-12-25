@@ -124,6 +124,11 @@ pub fn write(value: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(value).expect("it has no key that is not text")
 }
 
+/// What [`write`] wrote.
+pub fn read<T: DeserializeOwned>(chunk: &[u8]) -> Option<T> {
+    serde_json::from_slice(chunk).ok()
+}
+
 /// The longest key a record may have. A longer one is more likely the wrong
 /// field than a name.
 pub const MAX_KEY_BYTES: usize = 256;
@@ -187,7 +192,7 @@ impl From<Bits> for u64 {
 
 /// How many chunks [`Keyed`] spreads its keys over. It is part of the
 /// snapshot layout.
-const BUCKETS: usize = 32;
+pub const BUCKETS: usize = 32;
 
 /// State by key. Its snapshot is one chunk for `T`, what there is one of,
 /// and [`BUCKETS`] chunks of keys, each key always in the same one. The host
@@ -275,8 +280,9 @@ fn hex(hash: &[u8]) -> String {
         .collect()
 }
 
-/// FNV-1a, which depends on nothing but the key.
-fn bucket_of(key: &str) -> usize {
+/// Which of the [`BUCKETS`] chunks `key` is in: FNV-1a, which depends on
+/// nothing but the key.
+pub fn bucket_of(key: &str) -> usize {
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });

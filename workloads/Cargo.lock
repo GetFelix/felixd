@@ -187,6 +187,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "join"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "stream-kit",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "keyed"
 version = "0.0.0"
 dependencies = [

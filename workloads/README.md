@@ -35,6 +35,10 @@ record and keeps state by key. They are tested in `crates/runtime/tests/library_
 its own names for both, which the spec binds (`felixd run --names`). It is tested in
 `crates/runtime/tests/names.rs` and on a broker in `crates/felixd/tests/names.rs`.
 
+[`join`](join/README.md) is a ninth, on 0.6 because it reads two streams and goes by their names: it adds
+to each record what a slower stream last said of the same thing. It is tested in
+`crates/runtime/tests/join.rs`.
+
 `scheduler` is the placement scheduler, which felixd runs as an ordinary workload. It reads spec
 records and node facts and writes assignments; see [scheduler/README.md](scheduler/README.md).
 

@@ -1,0 +1,1 @@
+- `join`, a workload that is used as it is, with settings: it adds to each record what a slower stream, such as a product list, last said of the same thing (#454).
