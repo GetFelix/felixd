@@ -56,7 +56,10 @@ pub fn check(ip: IpAddr, private: bool, cluster: &[Range]) -> Result<(), Refused
 
 fn check_v4(ip: Ipv4Addr, private: bool) -> Result<(), Refused> {
     let [a, b, c, _] = ip.octets();
-    if ip.is_loopback() {
+    if ip.octets() == [168, 63, 129, 16] {
+        // Azure's host agent, on a public address.
+        Err(Refused::Metadata)
+    } else if ip.is_loopback() {
         Err(Refused::Loopback)
     } else if ip.is_link_local() {
         Err(Refused::LinkLocal)
@@ -94,7 +97,8 @@ fn check_v6(ip: Ipv6Addr, private: bool) -> Result<(), Refused> {
         Err(Refused::LinkLocal)
     } else if ip.is_multicast() {
         Err(Refused::Multicast)
-    } else if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0)
+    } else if (s[..4] == [0; 4] && s[4] == 0xffff && s[5] == 0)
+        || s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0)
         || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
         || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
         || s[0] == 0x2002
@@ -148,6 +152,8 @@ mod tests {
             ("::ffff:127.0.0.1", Refused::Embedded),
             ("::ffff:8.8.8.8", Refused::Embedded),
             ("::127.0.0.1", Refused::Embedded),
+            ("::ffff:0:8.8.8.8", Refused::Embedded),
+            ("168.63.129.16", Refused::Metadata),
             ("64:ff9b::a9fe:a9fe", Refused::Embedded),
             ("2002:a9fe:a9fe::", Refused::Embedded),
             ("2001::1", Refused::Embedded),

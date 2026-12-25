@@ -55,32 +55,45 @@ pub struct Client {
 
 impl Client {
     /// Performs `call`, which may take until `until`.
-    pub fn exchange(&self, call: &Prepared, until: Instant) -> Ended {
-        let addresses = match self.addresses(call, until) {
+    pub fn exchange(&self, call: &Prepared, until: Instant, hold: Arc<dyn Send + Sync>) -> Ended {
+        let addresses = match self.addresses(call, until, hold) {
             Ok(addresses) => addresses,
             Err(ended) => return ended,
         };
         let mut tcp = None;
-        let mut last = String::new();
-        for address in addresses {
+        let mut last = None;
+        let count = addresses.len() as u32;
+        for (tried, address) in addresses.into_iter().enumerate() {
             let Some(left) = until
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             else {
                 return Ended::NotSent;
             };
-            match TcpStream::connect_timeout(&address, left) {
+            // Each address left gets its share of the time, so one that
+            // swallows packets leaves time for the next.
+            let share = left / (count - tried as u32);
+            match TcpStream::connect_timeout(&address, share) {
                 Ok(stream) => {
                     tcp = Some(stream);
                     break;
                 }
-                Err(e) => last = e.kind().to_string(),
+                Err(e) => last = Some(e.kind()),
             }
         }
         let Some(tcp) = tcp else {
+            // Out of time with nothing sent is `timeout`, as for any call
+            // that never started.
+            if last == Some(io::ErrorKind::TimedOut) {
+                return Ended::NotSent;
+            }
             return Ended::Refused {
                 code: web::CONNECT,
-                detail: format!("no connection to {}: {last}", call.target.place()),
+                detail: format!(
+                    "no connection to {}: {}",
+                    call.target.place(),
+                    last.map_or_else(String::new, |k| k.to_string())
+                ),
             };
         };
         let _ = tcp.set_nodelay(true);
@@ -125,11 +138,16 @@ impl Client {
     }
 
     /// The addresses `call`'s host may be reached at, each checked.
-    fn addresses(&self, call: &Prepared, until: Instant) -> Result<Vec<SocketAddr>, Ended> {
+    fn addresses(
+        &self,
+        call: &Prepared,
+        until: Instant,
+        hold: Arc<dyn Send + Sync>,
+    ) -> Result<Vec<SocketAddr>, Ended> {
         let port = call.target.port;
         let found: Vec<IpAddr> = match &call.target.host {
             Host::Ip(ip) => vec![*ip],
-            Host::Name(name) => resolve(name, port, until)?,
+            Host::Name(name) => resolve(name, port, until, hold)?,
         };
         let mut allowed = Vec::new();
         let mut refused = None;
@@ -161,10 +179,18 @@ impl Client {
 }
 
 /// Resolves `name`, giving up at `until`.
-fn resolve(name: &str, port: u16, until: Instant) -> Result<Vec<IpAddr>, Ended> {
+fn resolve(
+    name: &str,
+    port: u16,
+    until: Instant,
+    hold: Arc<dyn Send + Sync>,
+) -> Result<Vec<IpAddr>, Ended> {
     let (send, receive) = mpsc::channel();
     let query = format!("{name}:{port}");
     std::thread::spawn(move || {
+        // Keeps the call's place until the resolve ends, so threads left
+        // behind by slow resolves still count among the calls at a time.
+        let _hold = hold;
         let _ = send.send(
             query
                 .to_socket_addrs()
@@ -262,10 +288,23 @@ fn read_answer<S: Read>(stream: &mut S, call: &Prepared) -> Ended {
             let chunked = headers.iter().any(|(n, v)| {
                 n == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked")
             });
-            let length = headers
+            let mut lengths = headers
                 .iter()
-                .find(|(n, _)| n == "content-length")
-                .map(|(_, v)| v.trim().parse::<u64>());
+                .filter(|(n, _)| n == "content-length")
+                .map(|(_, v)| v.trim());
+            let first = lengths.next();
+            if first.is_some_and(|first| lengths.any(|other| other != first)) {
+                return Ended::Lost {
+                    detail: "an answer with two content-lengths that differ".to_owned(),
+                };
+            }
+            let length = first.map(|v| {
+                if v.bytes().all(|b| b.is_ascii_digit()) {
+                    v.parse::<u64>()
+                } else {
+                    "x".parse::<u64>()
+                }
+            });
             let read = if chunked {
                 read_chunked(stream, buffer, call.max_bytes)
             } else {
@@ -334,9 +373,10 @@ fn read_to_close<S: Read>(
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(Some(body)),
             Ok(n) => body.extend_from_slice(&chunk[..n]),
-            // A server that closes without TLS's close_notify still ended the
-            // body, since it said so by closing.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Some(body)),
+            // Over TLS a body read to the close is whole only with
+            // close_notify, which reads as the end above. A close without it
+            // (UnexpectedEof) can be anyone on the path cutting it (RFC 9112,
+            // 9.8), so it is lost, not ended.
             Err(e) => return Err(e),
         }
     }
@@ -364,6 +404,9 @@ fn read_chunked<S: Read>(
             fill(stream, &mut raw)?;
         };
         let size = line.split(';').next().unwrap_or("").trim();
+        if size.is_empty() || size.len() > 15 || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "a chunk size"));
+        }
         let size = u64::from_str_radix(size, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a chunk size"))?;
         if size == 0 {
@@ -383,7 +426,10 @@ fn read_chunked<S: Read>(
                 fill(stream, &mut raw)?;
             }
         }
-        if body.len() as u64 + size > max {
+        if (body.len() as u64)
+            .checked_add(size)
+            .is_none_or(|all| all > max)
+        {
             return Ok(None);
         }
         while (raw.len() as u64) < size + 2 {
