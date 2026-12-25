@@ -18,6 +18,8 @@ Four take their settings from the spec (`felixd run --set name=value`) and read 
 serves many workloads as it is. They share `stream-kit`, which reads settings, finds a field in a
 record and keeps state by key. They are tested in `crates/runtime/tests/library_streams.rs`, and
 `threshold` on a broker in `crates/felixd/tests/settings.rs`.
+[Releases](https://github.com/GetFelix/felixd/releases) carry them as `<name>.wasm`, ready for
+`felixd run`; a module is named by its sha256, listed in the release's `SHA256SUMS`.
 
 | Workload | What it does |
 |---|---|
