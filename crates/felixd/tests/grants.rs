@@ -1086,7 +1086,10 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
         .cache_delete(names::DESIRED, "vm-qemu.vm.a")
         .await
         .unwrap();
-    assert_eq!(next_desired(&mut watch).await, Desired::Deleted);
+    assert!(matches!(
+        next_desired(&mut watch).await,
+        Desired::Deleted { .. }
+    ));
     let refused = desired::Source::get(&source, "ctr-runc.ctr.a")
         .await
         .unwrap_err();
@@ -1150,23 +1153,40 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
         }
     );
     let found = desired::Source::get(&view, &key).await.unwrap();
-    assert!(desired::Source::vouch(&view, &key, &found).await.unwrap());
     // An entry the controller never wrote, as any node of the namespace
-    // could put there, is not vouched for.
+    // could put there, is never handed out: one that says other than its
+    // output, one naming an offset past the stream's end, and one naming a
+    // record that is not this resource's output.
     put_entry(
         set_at,
         felixd_core::views::Value::Payload(b"forged".to_vec()),
     )
     .await;
-    let forged = desired::Source::get(&view, &key).await.unwrap();
-    assert!(!desired::Source::vouch(&view, &key, &forged).await.unwrap());
+    assert_eq!(
+        desired::Source::get(&view, &key).await.unwrap(),
+        desired::Found::NotYet
+    );
+    put_entry(
+        u64::MAX,
+        felixd_core::views::Value::Payload(b"forged".to_vec()),
+    )
+    .await;
+    assert_eq!(
+        desired::Source::get(&view, &key).await.unwrap(),
+        desired::Found::NotYet
+    );
     // Too large for the cache: read from the output it names.
     put_entry(set_at, felixd_core::views::Value::Elsewhere).await;
     assert_eq!(found, desired::Source::get(&view, &key).await.unwrap());
     let deleted_at = t.felix.tail(&controller).await.unwrap();
     t.felix.publish(&controller, output(b"")).await.unwrap();
     put_entry(deleted_at, felixd_core::views::Value::Deleted).await;
-    assert_eq!(next_desired(&mut watch).await, Desired::Deleted);
+    assert_eq!(
+        next_desired(&mut watch).await,
+        Desired::Deleted {
+            version: Some(deleted_at)
+        }
+    );
     let found = desired::Source::get(&view, &key).await.unwrap();
     assert_eq!(
         found,
@@ -1174,7 +1194,6 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
             version: deleted_at
         }
     );
-    assert!(desired::Source::vouch(&view, &key, &found).await.unwrap());
     // Not another plugin's keys of the view.
     let refused = desired::Source::get(&view, "ctr-runc.ctr.a")
         .await

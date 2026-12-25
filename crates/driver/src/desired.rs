@@ -48,13 +48,15 @@ pub const CONFIRM: Duration = Duration::from_secs(5);
 pub enum Desired {
     /// The entry at `version`.
     Set { version: u64, value: Vec<u8> },
-    /// The entry is gone: the controllers want the resource removed. A read
-    /// from a cache that is behind can say so of an entry that is there, so
-    /// a [`Watch`] that read it hands it out only after a second read,
-    /// [`CONFIRM`] later, still finds nothing. That narrows the window and
-    /// does not close it (docs/driver-workloads.md, "When the cache is
-    /// behind").
-    Deleted,
+    /// The entry is gone: the controllers want the resource removed.
+    /// `version` is the delete's, where it is known: the output that deleted
+    /// a view's key, or a live delete in cache `desired`. A read of cache
+    /// `desired` that finds no entry knows none, and from a cache that is
+    /// behind it can say so of an entry that is there, so a [`Watch`] that
+    /// read it hands it out only after a second read, [`CONFIRM`] later,
+    /// still finds nothing. That narrows the window and does not close it
+    /// (docs/driver-workloads.md, "When the cache is behind").
+    Deleted { version: Option<u64> },
 }
 
 /// What a read of the key found.
@@ -113,16 +115,6 @@ pub enum Change {
 /// Reads a desired entry with its version.
 pub trait Source: Send + Sync {
     fn get(&self, key: &str) -> impl Future<Output = Result<Found>> + Send;
-
-    /// Whether the controller's own record still says `found` of `key`, read
-    /// just before a step that can't be undone. Every node of the namespace
-    /// can write cache `views`, and only the controller's holder its output
-    /// stream, so a view's entry is checked against the output it names. A
-    /// source with no such record has nothing to check against.
-    fn vouch(&self, key: &str, found: &Found) -> impl Future<Output = Result<bool>> + Send {
-        let _ = (key, found);
-        async { Ok(true) }
-    }
 }
 
 /// One resource's desired entry as the driver has acted on it so far.
@@ -190,7 +182,7 @@ impl Tracker {
                 value: None,
             } if offset > self.last => {
                 self.last = offset;
-                Ok(self.delete())
+                Ok(self.delete(Some(offset)))
             }
             // Older than what was read when the watch opened. A delete too:
             // the entry has been set again since.
@@ -220,13 +212,13 @@ impl Tracker {
                 Some(self.set(version, value))
             }
             Found::Set { .. } | Found::NotYet => None,
-            Found::Absent => self.delete(),
+            Found::Absent => self.delete(None),
             // A delete older than what was handed out: the key was set again
             // since, by an output this read is behind.
             Found::Deleted { version } if version < self.last => None,
             Found::Deleted { version } => {
                 self.last = version;
-                self.delete()
+                self.delete(Some(version))
             }
         }
     }
@@ -237,10 +229,10 @@ impl Tracker {
         Desired::Set { version, value }
     }
 
-    fn delete(&mut self) -> Option<Desired> {
+    fn delete(&mut self, version: Option<u64>) -> Option<Desired> {
         let news = self.given != Given::Gone;
         self.given = Given::Gone;
-        news.then_some(Desired::Deleted)
+        news.then_some(Desired::Deleted { version })
     }
 }
 
@@ -255,47 +247,21 @@ pub struct Felix {
 }
 
 impl Felix {
-    /// What a watch on the place delivered live as a change of `key` at
-    /// cache offset `offset`. A view's entry carries its own version; one
-    /// that does not decode, or names a payload kept on the stream, is read
-    /// again.
+    /// What a watch on the place delivered live as a change at cache offset
+    /// `offset`. A view's entry is read again whatever it says, since only
+    /// the output it names counts ([`Felix::get`]).
     fn change(&self, offset: u64, value: Option<Vec<u8>>) -> Change {
         match &self.place {
             Place::Cache => Change::Live { offset, value },
-            Place::View { .. } => match value.as_deref().map(views::Entry::decode) {
-                Some(Ok(views::Entry {
-                    at,
-                    value: views::Value::Payload(payload),
-                })) => Change::Live {
-                    offset: at,
-                    value: Some(payload),
-                },
-                Some(Ok(views::Entry {
-                    at,
-                    value: views::Value::Deleted,
-                })) => Change::Live {
-                    offset: at,
-                    value: None,
-                },
-                // Too large for the cache, not an entry this build reads, or
-                // the cache dropped the key: a read says which.
-                _ => Change::Held,
-            },
+            Place::View { .. } => Change::Held,
         }
     }
 
-    /// The payload of `controller`'s output named `view` under `key` at
-    /// offset `at` of its output stream: `None` if the record there is not
-    /// one. An error if the stream no longer holds it.
-    async fn output(
-        &self,
-        controller: &str,
-        view: &str,
-        key: &str,
-        at: u64,
-    ) -> Result<Option<Vec<u8>>> {
+    /// What `controller`'s output stream holds at offset `at`, for its
+    /// output named `view` under `key`.
+    async fn output(&self, controller: &str, view: &str, key: &str, at: u64) -> Result<Output> {
         let stream = felixd_core::names::output_stream(controller);
-        let page = self
+        let page = match self
             .client
             .read(
                 &self.tenant,
@@ -303,23 +269,43 @@ impl Felix {
                 &stream,
                 0,
                 at,
-                Some(at + 1),
+                at.checked_add(1),
                 1,
             )
             .await
-            .with_context(|| format!("reading {stream} at {at}"))?;
+        {
+            Ok(page) => page,
+            // An offset past the tail, as a forged entry can name.
+            Err(error)
+                if error
+                    .downcast_ref::<felix_client::SubscribeCursorError>()
+                    .is_some() =>
+            {
+                return Ok(Output::Gone);
+            }
+            Err(error) => return Err(error).with_context(|| format!("reading {stream} at {at}")),
+        };
         let Some(record) = page.records.into_iter().find(|r| r.offset == at) else {
-            bail!("{stream} no longer holds the output at {at} that {key}'s entry names");
+            return Ok(Output::Gone);
         };
         Ok(output::decode(&record.payload)
             .ok()
             .and_then(|r| r.output())
             .filter(|(_, out)| out.name == view && out.key == Some(key.as_bytes()))
-            .map(|(_, out)| out.payload.to_vec()))
+            .map_or(Output::Other, |(_, out)| {
+                Output::Found(out.payload.to_vec())
+            }))
     }
 }
 
 impl Source for Felix {
+    /// In a view, the entry says only where to look: any node of the
+    /// namespace can write cache `views`, and only the controller's holder
+    /// its output stream. So the entry's `at` is read on the stream, and what
+    /// is found there is the answer. An entry whose offset holds no output of
+    /// the controller's for the key, or one the stream no longer has, is
+    /// [`Found::NotYet`], and the driver waits: a forged entry, or one that
+    /// names a record trimmed away, is never acted on.
     async fn get(&self, key: &str) -> Result<Found> {
         let found = self
             .client
@@ -339,38 +325,46 @@ impl Source for Felix {
         let Some(found) = found else {
             return Ok(Found::NotYet);
         };
-        let entry = views::Entry::decode(&found.value)
-            .map_err(|e| anyhow::anyhow!("{key}'s entry in {controller}'s view: {e}"))?;
-        Ok(match entry.value {
-            views::Value::Payload(value) => Found::Set {
-                version: entry.at,
-                value,
-            },
-            views::Value::Deleted => Found::Deleted { version: entry.at },
-            views::Value::Elsewhere => match self.output(controller, view, key, entry.at).await? {
-                Some(value) => Found::Set {
-                    version: entry.at,
-                    value,
-                },
-                None => bail!(
-                    "{key}'s entry in {controller}'s view names offset {}, which holds no such output",
-                    entry.at
-                ),
-            },
+        let Ok(entry) = views::Entry::decode(&found.value) else {
+            tracing::warn!(resource = %key, %controller, "an entry in the controller's view does not decode; waiting");
+            return Ok(Found::NotYet);
+        };
+        let at = entry.at;
+        let output = match self.output(controller, view, key, at).await? {
+            Output::Found(payload) => payload,
+            Output::Other | Output::Gone => {
+                tracing::warn!(resource = %key, %controller, at, "the controller's view names a record that is not its output for this resource; waiting");
+                return Ok(Found::NotYet);
+            }
+        };
+        let agrees = match &entry.value {
+            views::Value::Payload(payload) => *payload == output,
+            views::Value::Deleted => output.is_empty(),
+            views::Value::Elsewhere => !output.is_empty(),
+        };
+        if !agrees {
+            tracing::warn!(resource = %key, %controller, at, "an entry in the controller's view is not what its output says; waiting");
+            return Ok(Found::NotYet);
+        }
+        Ok(if output.is_empty() {
+            Found::Deleted { version: at }
+        } else {
+            Found::Set {
+                version: at,
+                value: output,
+            }
         })
     }
+}
 
-    async fn vouch(&self, key: &str, found: &Found) -> Result<bool> {
-        let Place::View { controller, view } = &self.place else {
-            return Ok(true);
-        };
-        let (at, wanted): (u64, &[u8]) = match found {
-            Found::Set { version, value } => (*version, value),
-            Found::Deleted { version } => (*version, &[]),
-            Found::Absent | Found::NotYet => return Ok(false),
-        };
-        Ok(self.output(controller, view, key, at).await?.as_deref() == Some(wanted))
-    }
+/// What a controller's output stream holds at an offset.
+enum Output {
+    /// The controller's output for the key, with this payload.
+    Found(Vec<u8>),
+    /// A record that is not that output.
+    Other,
+    /// No record: trimmed, or never written.
+    Gone,
 }
 
 /// A resource's desired entry followed with a cache watch.
@@ -427,7 +421,7 @@ impl Watch {
                 let found = self.tracker.resync(&self.source).await?;
                 self.confirm = false;
                 self.reread = false;
-                return Ok(found.unwrap_or(Desired::Deleted));
+                return Ok(found.unwrap_or(Desired::Deleted { version: None }));
             }
             if self.reread {
                 let found = read(&self.source, self.tracker.key()).await?;
@@ -437,7 +431,7 @@ impl Watch {
                 let found = self.tracker.found(found);
                 self.reread = false;
                 match found {
-                    Some(Desired::Deleted) if absent => {
+                    Some(Desired::Deleted { .. }) if absent => {
                         self.confirm = true;
                         continue;
                     }

@@ -322,12 +322,13 @@ where
                 return Ok(Round::Waited(None));
             }
         }
-        let version = match &self.desired {
-            Some(Desired::Set { version, .. }) => *version,
-            // A step for a deleted or unread entry acts on what was last
-            // acted on.
-            _ => self.acted_on,
-        };
+        // A step for an unread entry, or a delete with no version, acts on
+        // what was last acted on.
+        let version = self
+            .desired
+            .as_ref()
+            .and_then(version_of)
+            .unwrap_or(self.acted_on);
         let behind = version < self.acted_on;
         let step = match next {
             // A cache that is behind. What is no longer placed here is
@@ -409,40 +410,27 @@ where
 
     /// Reads the desired entry again, for a destructive step. False, with
     /// nothing changed, when the read is older than the entry already
-    /// handed out, a view has no entry for the resource, or the controller's
-    /// own record does not say what the read found ([`desired::Source::vouch`]):
-    /// nothing destructive is taken on a cache that is behind or was written
-    /// by someone else.
+    /// handed out or acted on, a delete included, or a view has no entry for
+    /// the resource that its controller's output bears out: nothing
+    /// destructive is taken on a cache that is behind.
     async fn read_again(&mut self) -> Result<bool> {
         let found = self
             .source
             .get(self.key())
             .await
             .with_context(|| format!("reading {} again", self.key()))?;
-        let fresh = match &found {
-            Found::Set { version, value } => Desired::Set {
-                version: *version,
-                value: value.clone(),
+        let fresh = match found {
+            Found::Set { version, value } => Desired::Set { version, value },
+            Found::Absent => Desired::Deleted { version: None },
+            Found::Deleted { version } => Desired::Deleted {
+                version: Some(version),
             },
-            Found::Absent | Found::Deleted { .. } => Desired::Deleted,
             Found::NotYet => return Ok(false),
         };
-        let had = match &self.desired {
-            Some(Desired::Set { version, .. }) => *version,
-            _ => 0,
-        };
-        if let Desired::Set { version, .. } = &fresh
-            && *version < had.max(self.acted_on)
+        let had = self.desired.as_ref().and_then(version_of).unwrap_or(0);
+        if let Some(version) = version_of(&fresh)
+            && version < had.max(self.acted_on)
         {
-            return Ok(false);
-        }
-        if !self
-            .source
-            .vouch(self.key(), &found)
-            .await
-            .with_context(|| format!("checking {} against its controller's record", self.key()))?
-        {
-            tracing::warn!(resource = %self.key(), "the desired entry is not what its controller wrote; no step that can't be undone is taken on it");
             return Ok(false);
         }
         self.confirmed = self.desired.as_ref() == Some(&fresh);
@@ -565,6 +553,14 @@ where
                 _ = stop.wait_for(|stop| *stop) => return Ok(false),
             }
         }
+    }
+}
+
+/// The version of `desired`, where it has one.
+fn version_of(desired: &Desired) -> Option<u64> {
+    match desired {
+        Desired::Set { version, .. } => Some(*version),
+        Desired::Deleted { version } => *version,
     }
 }
 

@@ -238,13 +238,29 @@ three things against cache `desired`:
   entry means the view is behind, was recreated, or the controller has said
   nothing of the resource yet: the driver waits. A cache that comes back
   empty no longer reads as every resource being unwanted.
-- **An entry can be checked against its output.** Every node of the
+- **Every entry is checked against its output.** Every node of the
   namespace may write cache `views`; only the controller's holder writes its
-  output stream. Before a step that can't be taken back, the loop reads the
-  record the entry names and takes the step only if it says the same
-  (`Source::vouch`), so a forged or stale entry stops it. That holds while
-  the stream keeps the record. A payload too large for a cache value is read
-  from the record too.
+  output stream. So the driver takes only the offset from an entry, reads
+  the record there, and acts on what the record says. An entry whose offset
+  holds no output of the controller's for that resource, or a record the
+  stream no longer has, is no entry: the driver waits. A forged entry, a
+  forged index, or one naming an offset past the stream's end is never acted
+  on, and never moves the version the driver has reached. It costs one read
+  of the stream for each change.
+- **A delete has a version too**, so a view that is behind and names a
+  delete older than what was handed out or acted on is refused before a step
+  that can't be taken back, like an older entry.
+
+What this doesn't stop: a node that writes an entry naming an older output
+of the controller's for the same resource, which the record bears out. Each
+such entry is a decision the controller did make, and a driver never acts
+below the version it has reached, but a driver that starts afresh could take
+one an output later than its floor overtook.
+
+The controller's output stream must not be trimmed past what its view
+names. The fold keeps the stream from its cursor onward, not every record an
+entry points at; a driver whose entry's record was trimmed waits until the
+controller writes the resource again.
 
 Cache `desired` stays for a controller that is not a workload, with the
 second read below.

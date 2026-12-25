@@ -107,7 +107,7 @@ async fn a_delete_is_handed_out_once_and_a_new_entry_after_it() {
     };
     assert_eq!(
         tracker.on(&source, gone.clone()).await.unwrap(),
-        Some(Desired::Deleted)
+        Some(Desired::Deleted { version: Some(5) })
     );
     assert_eq!(tracker.on(&source, gone).await.unwrap(), None);
     assert_eq!(
@@ -125,7 +125,7 @@ async fn reading_again_sees_a_delete_the_cache_no_longer_holds() {
     source.set(None);
     assert_eq!(
         tracker.resync(&source).await.unwrap(),
-        Some(Desired::Deleted)
+        Some(Desired::Deleted { version: None })
     );
     assert_eq!(tracker.resync(&source).await.unwrap(), None);
 }
@@ -146,7 +146,7 @@ async fn a_tracker_from_the_observed_floor_never_hands_out_below_it() {
     source.set(None);
     assert_eq!(
         tracker.resync(&source).await.unwrap(),
-        Some(Desired::Deleted)
+        Some(Desired::Deleted { version: None })
     );
 }
 
@@ -173,7 +173,7 @@ async fn an_entry_a_stale_read_missed_is_handed_out_again() {
     source.set(None);
     assert_eq!(
         tracker.resync(&source).await.unwrap(),
-        Some(Desired::Deleted)
+        Some(Desired::Deleted { version: None })
     );
     source.set(Some((4, b"a")));
     assert_eq!(tracker.resync(&source).await.unwrap(), set(4, b"a"));
@@ -185,7 +185,7 @@ async fn an_entry_a_stale_read_missed_is_handed_out_again() {
     };
     assert_eq!(
         tracker.on(&source, gone).await.unwrap(),
-        Some(Desired::Deleted)
+        Some(Desired::Deleted { version: Some(6) })
     );
     assert_eq!(tracker.resync(&source).await.unwrap(), None);
 }
@@ -219,7 +219,7 @@ async fn a_views_missing_entry_is_no_delete_and_its_deleted_entry_is_one() {
     *source.0.lock().unwrap() = Found::Deleted { version: 9 };
     assert_eq!(
         tracker.resync(&source).await.unwrap(),
-        Some(Desired::Deleted)
+        Some(Desired::Deleted { version: Some(9) })
     );
     assert_eq!(tracker.last(), 9);
     assert_eq!(tracker.resync(&source).await.unwrap(), None);
