@@ -180,6 +180,18 @@ enum Command {
             value_parser = clap::value_parser!(u64).range(1..)
         )]
         executor_service_limit_ms: u64,
+        /// How long, in milliseconds, the executor waits for a service's reply
+        /// past a call's start deadline: 30000 to 600000. Above 30000, for a
+        /// service whose calls take minutes, each call tells the service so,
+        /// and only a service built with `felixd-service` from this release on
+        /// reads it.
+        #[arg(
+            long,
+            env = "FELIXD_EXECUTOR_SERVICE_FINISH_MS",
+            default_value_t = 30_000,
+            value_parser = clap::value_parser!(u64).range(30_000..=600_000)
+        )]
+        executor_service_finish_ms: u64,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -882,6 +894,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             workers,
             executor_services,
             executor_service_limit_ms,
+            executor_service_finish_ms,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -934,6 +947,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     configure_services(
                         executor_services,
                         executor_service_limit_ms,
+                        executor_service_finish_ms,
                         &settings.tenant,
                     )?;
                     felixd_agent::agent::run(&settings, config, shutdown).await
@@ -2001,6 +2015,7 @@ fn parse_service(arg: &str) -> Result<(String, PathBuf), String> {
 fn configure_services(
     services: Vec<(String, PathBuf)>,
     limit_ms: u64,
+    finish_ms: u64,
     tenant: &str,
 ) -> anyhow::Result<()> {
     if services.is_empty() {
@@ -2013,9 +2028,12 @@ fn configure_services(
             "--executor-service names {kind} twice"
         );
     }
-    felixd_agent::executor::services::configure(felixd_agent::executor::services::Services::new(
-        sockets,
-        Duration::from_millis(limit_ms),
-        tenant,
-    )?)
+    felixd_agent::executor::services::configure(
+        felixd_agent::executor::services::Services::new(
+            sockets,
+            Duration::from_millis(limit_ms),
+            tenant,
+        )?
+        .with_finish(Duration::from_millis(finish_ms))?,
+    )
 }

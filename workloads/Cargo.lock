@@ -35,6 +35,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "alert"
+version = "0.0.0"
+dependencies = [
+ "felixd-core",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"

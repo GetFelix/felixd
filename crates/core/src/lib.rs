@@ -28,6 +28,7 @@
 //! - [`workload`]: what a step produces, and why a workload or a module
 //!   fails.
 //! - [`worker`]: the frames between the agent and a worker process.
+//! - [`web`]: the kinds that call the web, and their requests and answers.
 
 pub mod admission;
 pub mod check;
@@ -59,6 +60,7 @@ pub mod spec;
 pub mod status;
 pub mod trim;
 pub mod views;
+pub mod web;
 pub mod whatif;
 pub mod worker;
 pub mod workload;
