@@ -1,0 +1,1 @@
+`felixd gc --modules` deletes what the `modules` cache holds that no workload's spec names, nor any request still waiting in `sys.intake`, once it has been found unnamed and unchanged for `--grace-secs` (an hour by default); `--dry-run` writes nothing (#77).
