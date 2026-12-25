@@ -821,6 +821,7 @@ without one is level 0.
 | 10 | Addressed requests (kinds 13 and 14) on output streams, from a module on workload contract 0.4 |
 | 11 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` with its stamp records (kind 4) |
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
+| 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
 nodes, so a node never meets such a spec until it is upgraded. A spec needs level 12 when it or an

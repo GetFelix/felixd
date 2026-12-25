@@ -7,6 +7,7 @@ use felixd_core::grants::{self, Extras, Grouping, Policy};
 use felixd_core::names;
 use serde_json::{Value, json};
 
+use crate::felix::Felix;
 use crate::settings::Settings;
 
 /// How a stream or cache is replicated.
@@ -87,6 +88,43 @@ pub async fn ensure_cache(settings: &Settings, cache: &str, kind: StreamKind) ->
         body,
     )
     .await
+}
+
+/// Makes the namespace's chunk secret, once (#77): 32 random bytes in the
+/// `secrets` cache, which only the node and submitter roles read, and the
+/// `chunks` cache its addresses key. A secret already there is kept, so
+/// `init` again changes no address. Returns whether it made one.
+pub async fn ensure_chunk_secret(
+    settings: &Settings,
+    felix: &Felix,
+    kind: StreamKind,
+) -> Result<bool> {
+    ensure_cache(settings, names::CHUNKS, kind).await?;
+    ensure_cache(settings, names::SECRETS, kind).await?;
+    // Waits until the cache is served, so the write below is not refused
+    // for a cache the broker has not loaded.
+    if felix
+        .cache_get(names::SECRETS, names::CHUNK_SECRET)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let mut bytes = [0u8; felixd_core::keyed::SECRET_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("no random bytes for the chunk secret: {e}"))?;
+    let secret = felixd_core::keyed::Secret::new(bytes);
+    let written = felix
+        .cache_put_if(
+            names::SECRETS,
+            names::CHUNK_SECRET,
+            bytes::Bytes::copy_from_slice(secret.stored()),
+            None,
+            felix_client::CacheCondition::Absent,
+        )
+        .await?;
+    // Another `init` made one first: that one stands.
+    Ok(written.applied)
 }
 
 /// Whether the namespace has `cache`, asked of the control plane, which
