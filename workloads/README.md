@@ -26,6 +26,10 @@ record and keeps state by key. They are tested in `crates/runtime/tests/library_
 | [`latest`](latest/README.md) | Keeps the newest record of each key where one lookup finds it. |
 | [`route`](route/README.md) | Sends each record to an output named for the value of one field, and drops the rest. |
 
+`accounts` is written with [`felixd-sdk`](../crates/sdk) (#458), on 0.5: an account per key, each
+with its own balance, that takes deposits and withdrawals one call at a time. It is the SDK's
+example, tested in the SDK's harness and on a broker in `crates/felixd/tests/sdk.rs`.
+
 `scheduler` is the placement scheduler, which felixd runs as an ordinary workload. It reads spec
 records and node facts and writes assignments; see [scheduler/README.md](scheduler/README.md).
 
