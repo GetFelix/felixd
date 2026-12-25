@@ -142,6 +142,7 @@ The agent's own flags, all optional:
 | `--workers` (`FELIXD_WORKERS`) | `off` | Where Wasm runs. `on` runs it in worker processes, `felixd worker`, which the agent starts from its own binary with an empty environment and which hold no token, key or connection to Felix; each sandboxes itself as far as the platform allows ([Worker processes](#worker-processes)). Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. `required` does the same and refuses to start, and refuses any worker, unless the worker applies `no_new_privs`, seccomp and Landlock |
 | `--executor-service KIND=SOCKET` | none | An effect kind this node performs through a local executor service listening on the Unix socket. Repeat for several. The node then says it performs the kind. Run each service under its own user with only its kinds' credentials; it answers only the agent's user ([executor services](design.md#effects)) |
 | `--executor-service-limit-ms` (`FELIXD_EXECUTOR_SERVICE_LIMIT_MS`) | `30000` | How long an executor service may wait before it starts a call. Past it, the service does not start the call and the request is answered `timeout` |
+| `--executor-service-finish-ms` (`FELIXD_EXECUTOR_SERVICE_FINISH_MS`) | `30000` | How long the executor waits for a service's reply past the call's start deadline, 30000 to 600000, for a service whose calls take minutes, such as `felixd-http` with `slow` targets. Above 30000 each call tells the service when the agent stops waiting, which a service built with an older `felixd-service` refuses, so the request is lost with it: upgrade the node's services first |
 | `--worker-ns-per-fuel` (`FELIXD_WORKER_NS_PER_FUEL`) | `25` | With workers on, the bound on nanoseconds per unit of fuel a call's deadline assumes. A call that may spend F fuel (`fuel_per_call` for a step, `snapshot_fuel` for a snapshot or restore) is given 4 × F × this, and at least 5 s; a compile gets 120 s. A call that waits behind others in the same worker is given the time they may take as well. A worker that misses a deadline is killed. Raise it on a slow or overloaded machine whose workloads are released for hanging |
 
 `felixd <command> --help` lists everything, including the limits `run` stores in a spec.
@@ -206,6 +207,111 @@ A call has a deadline of 4 × its fuel × `--worker-ns-per-fuel`, and at least 5
 workloads resume in place; a step that takes its worker down twice in a row is handled as a host
 trap, three missed deadlines in a row release the workload as `degraded`, and a broken protocol
 stops it for an operator ([When a workload needs you](#when-a-workload-needs-you)).
+
+### Web calls
+
+`felixd-http` performs `felixd:http/get@0.1.0` (`GET`, `HEAD`) and `felixd:http/fetch@0.1.0`
+(`POST`, `PUT`, `PATCH`, `DELETE`) for the agent on its node
+([#455](proposals/455-web-calls.md)). Run it under a user of its own, the only one that can read
+the credentials' files, and point the agent at it:
+
+```sh
+felixd-http --config /etc/felixd-http.json --socket /run/felixd-http/http.sock --agent-uid 990
+felixd agent ... \
+  --executor-service felixd:http/get@0.1.0=/run/felixd-http/http.sock \
+  --executor-service felixd:http/fetch@0.1.0=/run/felixd-http/http.sock
+```
+
+A workload may call only what a name in its spec is bound to ([#454](proposals/454-names-in-a-spec.md)).
+The configuration is JSON; every field may be left out:
+
+```json
+{
+  "limits": {"call_ms": 60000, "request_bytes": 8388608, "answer_bytes": 4194304,
+             "calls": 32, "per_target": 8},
+  "credential": {
+    "model-key": {"file": "/run/credentials/felixd-http/model-key", "header": "authorization",
+                  "prefix": "Bearer ", "targets": ["https://models.example/v1/"],
+                  "tenants": ["default"]}
+  },
+  "private": ["https://nas.home.example/"],
+  "plain": ["http://printer.home.example/"],
+  "cluster": ["10.0.0.0/24"],
+  "ca_file": "/etc/felixd-http/home-ca.pem"
+}
+```
+
+- **Credentials.** A credential is sent to its `targets` and for its `tenants`, whatever a spec
+  binds, and only over TLS. A target counts as one of them as a name's binding does: the same, or
+  below one that ends in `/` with no dot segment or encoded separator on the way; `private` and
+  `plain` are read the same way. A refusal says the same whatever its reason. Its file is read at each call, so a rotated secret needs no restart;
+  a trailing line end is dropped. An answer that holds the secret's bytes is answered `error` 23
+  and nothing of it is recorded; the secret in another encoding isn't caught.
+- **Addresses.** The service resolves a host itself and connects only to an address it checked.
+  It refuses loopback, link-local (the cloud metadata address among them), private, unique-local,
+  multicast, unspecified and reserved addresses, IPv4 written as IPv6, and `cluster`. A host with
+  one refused address is refused, since a name that answers with a public and a private address
+  is one a stranger can point inside. Azure's host agent (`168.63.129.16`) and the IPv6 metadata
+  address are refused too. `private` allows private and unique-local addresses for the
+  targets it lists. Each address gets its share of the time to connect. Proxy variables are ignored and redirects are answers, with their `location`.
+- **TLS.** `https` unless `plain` lists the target. An answer read to the connection's close is
+  whole only with TLS's close_notify; without it, it is lost. Roots are the system's and `ca_file`'s; no
+  switch turns verification off.
+- **Bounds.** A request may lower `call_ms` (`within_ms`) and `answer_bytes` (`max_bytes`) and
+  never raise them. `slow` gives some targets a longer ceiling, up to ten minutes, such as a model
+  that answers at length: `"slow": {"https://models.example/v1/": 600000}`. Those calls end when
+  the agent stops waiting too, so run the agent with `--executor-service-finish-ms` as long. A workload's
+  calls go one at a time, so its other calls wait behind a slow one: give slow targets a workload of
+  their own. `answer_bytes` is at most what a response record holds. A call also ends
+  5 s before the agent stops waiting for it, its start deadline and 30 s, so a slow server is
+  answered rather than asked again. A call waits for a place among `calls` and `per_target` until its start
+  deadline (`--executor-service-limit-ms`), and is answered `timeout` if none frees.
+- **Logs.** Host, method, status, bytes sent and time. No path, query, header or body.
+
+What a request is answered:
+
+| What happened | `get` | `fetch` |
+|---|---|---|
+| The server answered, any status | `ok`: a head with the status and the kept headers, then the body | the same |
+| Refused before anything was sent | `error` 16 to 20 or 24 | the same |
+| Time ran out before anything was sent | `timeout` | `timeout` |
+| Connection lost or time up after the request was sent | `error` 21 | `unknown` |
+| The answer is over the bound | `error` 22 | `error` 22, whose detail has the status |
+| The answer holds the credential | `error` 23 | `error` 23 |
+| The service was lost with the call | performed again, and `error` 21 the third time in a row | `unknown` |
+
+Codes: 16 not allowed (target, method, header, or a `get` with a body), 17 credential, 18
+address, 19 no connection, 20 TLS, 21 incomplete, 22 too large, 23 credential in the answer, 24 a
+body that is not a head and bytes. The service sends `Idempotency-Key`, the SHA-256 of the tenant
+and the request's key in hex; a workload that wants `unknown` to be safe names its own key, asks
+again, and relies on the server honouring the header.
+
+#### Posting an alert
+
+The [`alert`](../workloads/alert/README.md) example posts each record it reads to a webhook, such
+as the alerts of a `threshold` workload, and writes down what came of each post. Bind its `hook`
+to the webhook with a credential `felixd-http` holds for that address:
+
+```sh
+cat > /etc/felixd-http.json <<'JSON'
+{"credential": {"ops-hook": {"file": "/run/credentials/felixd-http/ops-hook",
+                             "header": "authorization", "prefix": "Bearer ",
+                             "targets": ["https://alerts.example/hooks/ops"]}}}
+JSON
+cat > names.json <<'JSON'
+{"in":   {"read": "wl.cpu-alarm.out"},
+ "hook": {"ask": {"kind": "felixd:http/fetch@0.1.0",
+                  "target": "https://alerts.example/hooks/ops",
+                  "credential": "ops-hook"}}}
+JSON
+felixd run --id cpu-alert --names names.json alert.wasm
+```
+
+Each post is `{"text": "<the record>"}` (`--set field=NAME` for another field) with a key from the
+input's place, so the same alert asked again is the same post to a webhook that honours
+`Idempotency-Key`. A 2xx answer is written under `sent`, anything else under `failed` with what
+happened, and `unknown` under `unknown`: the webhook may have taken it. A replay reads the recorded
+answers and needs no service.
 
 ## Who may do what
 
