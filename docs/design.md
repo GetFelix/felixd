@@ -41,7 +41,7 @@ Kubernetes.
 2. **Placement.** Resource-aware scheduling, node labels, spreading and
    draining, all decided through records on the log.
 3. **Services.** Workloads that answer requests, with request and reply over
-   Felix and name-based discovery. Proposed:
+   Felix and name-based discovery. Designed, not built:
    [requests with answers](proposals/457-requests-with-answers.md) and
    [an SDK for programs that wait](proposals/458-sdk.md).
 4. **Effects.** Controlled access to the outside world (HTTP, files, clocks),
@@ -3177,7 +3177,7 @@ settle #27 and are tracked in #71:
   typed backpressure outcome. Queue depth is a metric per workload and per
   executor. Barrelfish found its performance anomalies in queue lengths.
 
-Proposed: calling the web
+Designed, not built: calling the web
 ([proposals/455-web-calls.md](proposals/455-web-calls.md)) and one alarm per
 workload ([proposals/456-alarm.md](proposals/456-alarm.md)).
 
@@ -3382,7 +3382,7 @@ does not expose to clients yet (#133), and dropping `output` from the spec.
 
 [proposals/454-names-in-a-spec.md](proposals/454-names-in-a-spec.md) goes one
 step further: a workload's streams, effects, targets and credentials become one
-list of local names, and the guest sees no others.
+list of local names, and the guest sees no others. Accepted, not built.
 
 Plan 9 resolved a name at every `open`, so a rebind silently changed what a
 program read. Felix fixed the same class of bug for forwards in #1324.
@@ -3707,10 +3707,15 @@ reader treats as a spec, and a projector resumes after the newest decision any
 verified record names, so an acceptance passed over stays passed over. A record whose decision Felix no longer
 holds needs an operator; no admitted workload may read admission's streams,
 so no trim record marks a decision trimmable, and `felixd init` sets no
-`keep_snapshots` on admission. System workloads (`admission`, `scheduler`)
+`keep_snapshots` on admission. System workloads (`admission`, `scheduler`,
+and `names`, a NineLives namespace's name service, #465)
 are refused through intake: an operator writes their specs directly, and the
 gate lets those through by id alone, so whoever can write `sys.specs` can run
-any module with any inputs as the scheduler, as before admission. Only records
+any module with any inputs as the scheduler, as before admission. Admission and
+the scheduler read the system streams; `names` reads only its own requests,
+`sys.names.in`, which `felixd run` creates in the system namespace and the
+submitter role may publish to, and no other workload reads that stream. Its
+output is trimmed as a user workload's is. Only records
 whose decision accepted exactly their spec count as later decisions, so a
 forged record naming a huge or absent decision blocks nothing. The gate and
 the projector read `sys.specs` from its first record, so it must never be
@@ -3788,6 +3793,10 @@ The first native goal is running an unmodified existing program, such as a
 database, from an OCI image through an OCI runtime (runc or crun, for example).
 Images are referenced by digest and their signatures are checked before they
 run.
+
+NineLives runs existing software in small VMs first ([its decision
+0028](https://github.com/GetFelix/ninelives/blob/main/docs/decisions/0028-small-vms-before-the-native-tier.md)).
+This tier starts when their measured cost calls for it.
 
 Some things are not felixd workloads, because felixd depends on them: the Felix
 brokers and control plane, felixd itself, each node's credentials and the base
