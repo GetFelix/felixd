@@ -1,0 +1,1 @@
+- Four workloads that are used as they are, with settings: `threshold` (an alert when a number stays past a limit, and when it is back), `summary` (count, mean, least and most per key and stretch of time), `latest` (the newest record of each key) and `route` (each record to an output named for one field's value).

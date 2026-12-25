@@ -1,0 +1,1 @@
+- A workload that reads `wl.<id>.in`, its own input stream, gets it made with its other streams, by `felixd run` or by admission's projector. No other input is made, so a request reaches no other owner's.

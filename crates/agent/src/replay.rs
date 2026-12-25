@@ -10,6 +10,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use felixd_core::check::Produced;
+use felixd_core::guest_settings::{Change, GuestSettings};
 use felixd_core::module::{self, ModuleInfo, SectionError, Unreadable};
 use felixd_core::names;
 use felixd_core::output;
@@ -33,7 +34,7 @@ use crate::input::{self, Feed};
 use crate::settings::Settings;
 use crate::snapshots::{self, Snapshot};
 use crate::specs;
-use crate::upgrade::Upgrades;
+use crate::upgrade::{Instead, Upgrades};
 
 /// Where a replay stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +45,27 @@ pub enum Target {
     /// microseconds since the Unix epoch. For a workload with several
     /// inputs, after every merge entry appended to the merge log before it.
     Time(u64),
+}
+
+/// What a replay runs over the recorded inputs in place of what the workload
+/// ran. By default nothing: it runs the modules and settings the workload did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Trial<'a> {
+    /// The hash of a module in the `modules` cache or the path of a component
+    /// file, run over every input under the settings recorded for each.
+    pub module: Option<&'a str>,
+    /// The settings, all of them, for every input ([`settings_after`]).
+    pub settings: Option<&'a GuestSettings>,
+}
+
+/// The settings workload `id` ends on after `change`, for a [`Trial`].
+pub async fn settings_after(
+    settings: &Settings,
+    id: &str,
+    change: &Change,
+) -> Result<GuestSettings> {
+    let (_, spec) = open(settings, id).await?;
+    Ok(spec.settings_at(u64::MAX).changed(change)?)
 }
 
 /// The state a replay rebuilt and how it got there.
@@ -97,10 +119,9 @@ pub fn other_abi_note(range: &Range<u64>, abi: &str) -> String {
 mod tests;
 
 /// Rebuilds workload `id` as of `to` on a fresh instance under the limits in
-/// its spec. With `module`, the hash of another module in the `modules`
-/// cache or the path of a component file, that module runs instead. It
-/// starts from the recorded module's nearest snapshot when it declares it can
-/// read it, and from the initial state when it does not. With `from_start` no
+/// its spec. With a `trial`, that runs instead. Another module starts from
+/// the recorded module's nearest snapshot when it declares it can read it,
+/// and from the initial state when it does not. With `from_start` no
 /// snapshot is restored.
 ///
 /// It reads the input and snapshot streams' tails, which Felix only reports to
@@ -110,7 +131,7 @@ pub async fn replay(
     settings: &Settings,
     id: &str,
     to: Target,
-    module: Option<&str>,
+    trial: Trial<'_>,
     from_start: bool,
 ) -> Result<Replayed> {
     let (felix, spec) = open(settings, id).await?;
@@ -118,7 +139,7 @@ pub async fn replay(
     let input_tail = felix.tail(feed.stream()).await?;
     let end = end_of(&felix, feed.stream(), Some(to), input_tail).await?;
     let (mut workload, start, kept, mut upgrades) =
-        start(&felix, id, &spec, module, end, from_start).await?;
+        start(&felix, id, &spec, trial, end, from_start).await?;
     let mut steps = 0;
     let other_abis = spec.other_abis(replay::first_input(start.snapshot()), end, &faults::abi());
     run_inputs(
@@ -149,7 +170,7 @@ pub async fn replay(
 /// compares each output it produces with the one recorded on the output
 /// stream, by header and payload digest. It stops at the first divergence,
 /// and at the last input with a recorded output, which the workload may not
-/// have got past yet. `module` and `from_start` are as for [`replay`]. With
+/// have got past yet. `trial` and `from_start` are as for [`replay`]. With
 /// `all` it carries on past divergences and reports each, which says
 /// something for a workload whose outputs depend on their input alone, such
 /// as admission: with another module, which recorded requests it decides
@@ -159,7 +180,7 @@ pub async fn diff(
     id: &str,
     from: Target,
     to: Option<Target>,
-    module: Option<&str>,
+    trial: Trial<'_>,
     all: bool,
     from_start: bool,
 ) -> Result<Diffed> {
@@ -197,7 +218,7 @@ pub async fn diff(
     // cached spec's. `start` takes them from the spec it is given.
     let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
     let (mut workload, start, kept, mut upgrades) =
-        start(&felix, id, &judged_spec, module, from, from_start).await?;
+        start(&felix, id, &judged_spec, trial, from, from_start).await?;
     let other_abis =
         judged_spec.other_abis(replay::first_input(start.snapshot()), end, &faults::abi());
     let mut matched = 0;
@@ -238,28 +259,23 @@ pub async fn diff(
     })
 }
 
-/// Runs `module`, a component file or the hash of one in the `modules`
-/// cache, over the last `window` inputs workload `id` has run, as a shadow of
-/// an upgrade to it (#102): from the nearest snapshot before them, which the
+/// Runs `trial` over the last `window` inputs workload `id` has run, as a
+/// shadow of an upgrade to it (#102): from the nearest snapshot before them, which the
 /// module must declare it can read, and comparing every output with the
 /// recorded one. An input that fails the module is an error. Outputs that
 /// differ are reported, not refused, since an upgrade may mean to change
 /// them. Writes nothing.
-pub async fn shadow(settings: &Settings, id: &str, module: &str, window: u64) -> Result<Diffed> {
+pub async fn shadow(
+    settings: &Settings,
+    id: &str,
+    trial: Trial<'_>,
+    window: u64,
+) -> Result<Diffed> {
     let (felix, spec) = open(settings, id).await?;
     let feed = Feed::new(&felix, id, &spec);
     let tail = felix.tail(feed.stream()).await?;
     let from = tail.saturating_sub(window);
-    diff(
-        settings,
-        id,
-        Target::Offset(from),
-        None,
-        Some(module),
-        true,
-        false,
-    )
-    .await
+    diff(settings, id, Target::Offset(from), None, trial, true, false).await
 }
 
 /// Where a live shadow of workload `id` starts ([`shadow_live`]): the next
@@ -272,14 +288,13 @@ pub async fn live_from(settings: &Settings, id: &str) -> Result<u64> {
 
 /// Waits, up to `within`, until workload `id` has recorded what it made of
 /// `window` live inputs from `from`, as [`live_from`] gave it, then runs
-/// `module`, a component file or the hash of one in the `modules` cache,
-/// over them as [`shadow`] does over recorded ones (#102). An input that
+/// `trial` over them as [`shadow`] does over recorded ones (#102). An input that
 /// fails the module is an error, as is a workload that does not get through
 /// the window in time. Writes nothing.
 pub async fn shadow_live(
     settings: &Settings,
     id: &str,
-    module: &str,
+    trial: Trial<'_>,
     from: u64,
     window: u64,
     within: std::time::Duration,
@@ -309,7 +324,7 @@ pub async fn shadow_live(
         id,
         Target::Offset(from),
         Some(Target::Offset(end - 1)),
-        Some(module),
+        trial,
         true,
         false,
     )
@@ -387,7 +402,7 @@ pub async fn lowered(
     let end = felix.tail(feed.stream()).await?;
     let from = end.saturating_sub(window);
     let (mut workload, start, _, mut upgrades) =
-        start(&felix, id, &spec, None, from, false).await?;
+        start(&felix, id, &spec, Trial::default(), from, false).await?;
     let fails = match run_inputs(
         &mut feed,
         (&mut workload, &mut upgrades),
@@ -495,8 +510,18 @@ pub async fn placements(
         }
     }
     let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
-    let (mut workload, start, kept, mut upgrades) =
-        start(&felix, id, &judged_spec, module, from, false).await?;
+    let (mut workload, start, kept, mut upgrades) = start(
+        &felix,
+        id,
+        &judged_spec,
+        Trial {
+            module,
+            settings: None,
+        },
+        from,
+        false,
+    )
+    .await?;
     let mut candidate = base;
     let mut rejected = 0;
     run_inputs(
@@ -538,8 +563,8 @@ pub async fn placements(
     })
 }
 
-/// Runs `module`, a component file or the hash of one in the `modules`
-/// cache, or the workload's own modules when `None`, over workload `id`'s
+/// Runs `trial`, or the workload's own modules and settings where it names
+/// none, over workload `id`'s
 /// recorded inputs from `from` up to `to` or the last input with a recorded
 /// output, and lists every input whose decisions differ from the recorded
 /// ones, decoded. Effects are record-only ([`felixd_core::whatif`]): a
@@ -550,7 +575,7 @@ pub async fn what_if(
     id: &str,
     from: Target,
     to: Option<Target>,
-    module: Option<&str>,
+    trial: Trial<'_>,
 ) -> Result<(WhatIf, Start)> {
     let (felix, spec) = open(settings, id).await?;
     let from = first_of(&felix, id, &spec, from).await?;
@@ -576,7 +601,7 @@ pub async fn what_if(
     let end = end_of(&felix, feed.stream(), to, input_tail).await?;
     let (judged_spec, limits) = judged(&felix, id, &spec, &records, cut).await?;
     let (mut workload, start, kept, mut upgrades) =
-        start(&felix, id, &judged_spec, module, from, false).await?;
+        start(&felix, id, &judged_spec, trial, from, false).await?;
     let first = replay::first_input(start.snapshot());
     // Every decision from the restored state on: requests asked before `from`
     // decide which responses after it the module steps.
@@ -636,24 +661,24 @@ pub enum Outcome {
     /// It failed the module again, for this reason.
     Fails(String),
     /// An earlier input, which the workload ran, failed the module first, at
-    /// this offset and for this reason. Only another module can do this.
+    /// this offset and for this reason. Only another module or other settings can do this.
     FailsEarlier(u64, String),
 }
 
 /// Runs each input workload `id` skipped (#101), the poison inputs an operator
 /// passed over with `felixd run --skip`, again on the state the workload had
-/// just before it, and says whether it still fails. With `module`, as for
-/// [`replay`], that module runs instead, so the skipped inputs are a
+/// just before it, and says whether it still fails. With a `trial`, as for
+/// [`replay`], that runs instead, so the skipped inputs are a
 /// regression corpus for a fix: every one should run. Each starts from the
 /// nearest snapshot before it, or the initial state, and runs the inputs
 /// between under the workload's other skips. Writes nothing.
-pub async fn skipped(settings: &Settings, id: &str, module: Option<&str>) -> Result<Vec<Rerun>> {
+pub async fn skipped(settings: &Settings, id: &str, trial: Trial<'_>) -> Result<Vec<Rerun>> {
     let (felix, spec) = open(settings, id).await?;
     let mut feed = Feed::new(&felix, id, &spec);
     let mut reruns = Vec::new();
     for &at in &spec.skips {
         let (mut workload, start, kept, mut upgrades) =
-            start(&felix, id, &spec, module, at, false).await?;
+            start(&felix, id, &spec, trial, at, false).await?;
         let ran = run_inputs(
             &mut feed,
             (&mut workload, &mut upgrades),
@@ -667,7 +692,7 @@ pub async fn skipped(settings: &Settings, id: &str, module: Option<&str>) -> Res
         if let Err(error) = ran {
             // An input the workload ran that fails this module, rather than
             // one that cannot be read.
-            if module.is_some()
+            if (trial.module.is_some() || trial.settings.is_some())
                 && let Some(&StepFailed(failed)) = error.downcast_ref::<StepFailed>()
             {
                 let reason = format!("{:#}", error.root_cause());
@@ -745,40 +770,53 @@ async fn first_of(felix: &Felix, id: &str, spec: &WorkloadSpec, from: Target) ->
     }
 }
 
-/// A fresh instance of the workload's module, or of `module`, under the
-/// spec's limits. The nearest snapshot of inputs below `before` is restored
-/// into it, unless `from_start` asks for the initial state. Another module
-/// restores the recorded module's snapshot only when it declares it can
+/// A fresh instance of the workload's module and settings, or of `trial`,
+/// under the spec's limits. The nearest snapshot of inputs below `before` is
+/// restored into it, unless `from_start` asks for the initial state. Another
+/// module restores the recorded module's snapshot only when it declares it can
 /// ([`module::can_restore`]). Where the state began is returned, and the
 /// input offsets of the snapshots Felix holds.
 async fn start<'a>(
     felix: &'a Felix,
     id: &str,
     spec: &WorkloadSpec,
-    module: Option<&str>,
+    trial: Trial<'_>,
     before: u64,
     from_start: bool,
 ) -> Result<(Instance, Start, Vec<u64>, Upgrades<'a>)> {
     let engine = Engine::for_command()?;
-    // Another module runs every input, so the spec's upgrades do not apply.
-    let engine = &engine;
+    let instead = Instead {
+        module: match trial.module {
+            Some(module) => {
+                let (hash, bytes) = candidate(felix, module).await?;
+                Some((hash, bytes.into()))
+            }
+            None => None,
+        },
+        settings: trial.settings.cloned(),
+    };
+    let (engine, instead) = (&engine, &instead);
     let upgrades = |taken: Option<u64>| async move {
-        match module {
-            Some(_) => Ok(Upgrades::none(engine)),
-            None => Upgrades::after(engine, felix, id, spec, taken).await,
-        }
+        Upgrades::instead(engine, felix, id, spec, taken, instead).await
     };
     // The module that runs from the state at `taken`: the one that wrote
     // the snapshot, unless another was asked for.
     let load = |taken: Option<u64>| async move {
-        let recorded = spec.module_at(taken.unwrap_or(0)).to_owned();
-        let (hash, bytes) = match module {
-            Some(module) => candidate(felix, module).await?,
-            None => (recorded.clone(), module_bytes(felix, &recorded).await?),
+        let from = taken.unwrap_or(0);
+        let recorded = spec.module_at(from).to_owned();
+        let (hash, bytes) = match &instead.module {
+            Some(module) => module.clone(),
+            None => {
+                let bytes = Bytes::from(module_bytes(felix, &recorded).await?);
+                (recorded.clone(), bytes)
+            }
         };
-        let bytes = Bytes::from(bytes);
+        let settings = instead.settings.as_ref();
+        let settings = settings.unwrap_or_else(|| spec.settings_at(from));
         let key = Key::of(id, spec, &hash);
-        let workload = engine.load(&key, bytes.clone(), spec.runs_under()).await?;
+        let workload = engine
+            .load(&key, bytes.clone(), spec.runs_under(), settings)
+            .await?;
         Ok::<_, anyhow::Error>((workload, hash, bytes, recorded))
     };
     if from_start {

@@ -81,6 +81,7 @@ fn compiled(driver: &mut Driver, name: &str) -> String {
 
 fn instance(driver: &mut Driver, module: &str, id: u64) {
     let answer = driver.call(Call::Instantiate {
+        settings: Default::default(),
         instance: id,
         module: module.to_owned(),
         under: RunsUnder::default(),
@@ -215,11 +216,59 @@ fn failures_and_refused_modules_come_back_as_answers() {
     });
     assert!(matches!(answer, Answer::NotLoaded(_)), "{answer:?}");
     let answer = driver.call(Call::Instantiate {
+        settings: Default::default(),
         instance: 2,
         module: "0".repeat(64),
         under: RunsUnder::default(),
     });
     assert!(matches!(answer, Answer::NotLoaded(_)), "{answer:?}");
+    driver.close().unwrap();
+}
+
+#[test]
+fn a_worker_gives_an_instance_its_settings_or_says_why_not() {
+    let given = |pairs: &[(&str, &str)]| -> felixd_core::guest_settings::GuestSettings {
+        let map: std::collections::BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        map.try_into().unwrap()
+    };
+    let mut driver = Driver::start();
+    let threshold = compiled(&mut driver, "threshold");
+    let counter = compiled(&mut driver, "counter");
+    let mut instantiate = |instance, module: &str, settings| {
+        driver.call(Call::Instantiate {
+            instance,
+            module: module.to_owned(),
+            under: RunsUnder::default(),
+            settings,
+        })
+    };
+    assert_eq!(
+        instantiate(1, &threshold, given(&[("above", "80")])),
+        Answer::Instantiated
+    );
+    let refused = instantiate(2, &threshold, given(&[("above", "warm")]));
+    assert!(
+        matches!(&refused, Answer::NotLoaded(felixd_core::workload::LoadError::Settings(why)) if why.contains("above")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        instantiate(3, &counter, given(&[("above", "80")])),
+        Answer::NotLoaded(felixd_core::workload::LoadError::TakesNoSettings(
+            "0.2.0".to_owned()
+        ))
+    );
+    // The refused instances are not there, and the first runs under its own.
+    let Answer::Stepped(quiet) = step(&mut driver, 1, 0, br#"{"value":80}"#) else {
+        panic!("a step");
+    };
+    assert!(matches!(quiet.stepped, Stepped::Outputs(o) if o.is_empty()));
+    let Answer::Stepped(alert) = step(&mut driver, 1, 1, br#"{"value":81}"#) else {
+        panic!("a step");
+    };
+    assert!(matches!(alert.stepped, Stepped::Outputs(o) if o.len() == 1));
     driver.close().unwrap();
 }
 
@@ -334,6 +383,7 @@ fn an_instantiate_dropped_before_its_answer_leaves_no_instance() {
     for id in 1..=50 {
         let answers = driver.all_at_once(vec![
             Call::Instantiate {
+                settings: Default::default(),
                 instance: id,
                 module: module.clone(),
                 under: RunsUnder::default(),

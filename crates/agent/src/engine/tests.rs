@@ -46,6 +46,7 @@ async fn counter_on(engine: Engine) -> Instance {
             &key("operator", b"counter"),
             bytes.into(),
             RunsUnder::default(),
+            &GuestSettings::default(),
         )
         .await
         .unwrap()
@@ -186,7 +187,11 @@ async fn load_as(engine: &Engine, owner: &str, bytes: Vec<u8>, under: RunsUnder)
         .await
         .unwrap()
         .unwrap();
-    engine.instantiate(&compiled, under).await.unwrap().unwrap()
+    engine
+        .instantiate(&compiled, under, &GuestSettings::default())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn under(max_outstanding: Option<u32>) -> RunsUnder {

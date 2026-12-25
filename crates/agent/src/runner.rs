@@ -803,7 +803,11 @@ async fn run(
         .await?;
     let mut workload = runtime
         .engine
-        .instantiate(&compiled, spec.runs_under())
+        .instantiate(
+            &compiled,
+            spec.runs_under(),
+            spec.settings_at(taken.unwrap_or(0)),
+        )
         .await?
         .map_err(poison)?;
     // A step lost with others in its worker is stepped again with the
@@ -1541,8 +1545,8 @@ impl Steps<'_> {
     /// Hands the state to the module of the latest upgrade at or below
     /// `offset`, if one is due, through a snapshot and a restore. Every node
     /// does the same at the same input, so a failure is poison.
-    /// Switches to the module of each upgrade at or below `offset` not
-    /// reached yet, in order: restoring the state of the module before it,
+    /// Switches to the module and settings of each upgrade at or below
+    /// `offset` not reached yet, in order: restoring the state of the module before it,
     /// or, for an upgrade from the start, building the state over every step
     /// before it (#380).
     async fn reach_upgrades(&mut self, offset: u64) -> Result<()> {
@@ -1558,7 +1562,11 @@ impl Steps<'_> {
             let mut next = self
                 .modules
                 .engine
-                .instantiate(&compiled, self.spec.runs_under())
+                .instantiate(
+                    &compiled,
+                    self.spec.runs_under(),
+                    self.spec.settings_at(upgrade.at),
+                )
                 .await?
                 .map_err(poison)?;
             if upgrade.from_start {
@@ -1574,6 +1582,7 @@ impl Steps<'_> {
                 input = offset,
                 module = upgrade.module,
                 from_start = upgrade.from_start,
+                settings = upgrade.settings.is_some(),
                 "switched modules"
             );
             self.workload = next;
@@ -1974,7 +1983,11 @@ impl Steps<'_> {
         let mut fresh = match self
             .modules
             .engine
-            .instantiate(&compiled, self.spec.runs_under())
+            .instantiate(
+                &compiled,
+                self.spec.runs_under(),
+                self.spec.settings_at(input_offset),
+            )
             .await?
         {
             Ok(fresh) => fresh,

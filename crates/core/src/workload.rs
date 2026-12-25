@@ -134,24 +134,35 @@ pub enum LoadError {
     Imports(Vec<String>),
     /// The component is a workload of the 0.1 contract, which this build
     /// does not run. It needs a rebuild, not a retry.
-    #[error("the component is built against felixd:workload@0.1.0, rebuild it against 0.4")]
+    #[error("the component is built against felixd:workload@0.1.0, rebuild it against 0.5")]
     Contract01,
     /// A workload of a contract version newer than this build knows. Another
     /// node may run it, so it needs a newer felixd, not a rebuild.
     #[error(
         "the component is built against a workload contract this build does not know ({}); \
-         upgrade felixd, which runs 0.4, 0.3 and 0.2",
+         upgrade felixd, which runs 0.5, 0.4, 0.3 and 0.2",
         .0.join(", ")
     )]
     UnknownContract(Vec<String>),
     #[error(
-        "the component does not export the step and state interfaces of felixd:workload@0.4.0, \
-         0.3.0 or 0.2.0; it exports {}",
+        "the component does not export the step and state interfaces of felixd:workload@0.5.0, \
+         0.4.0, 0.3.0 or 0.2.0; it exports {}",
         found(.0)
     )]
     NotAWorkload(Vec<String>),
     #[error("the component does not implement the workload world: {0}")]
     Instantiate(String),
+    /// The guest refused the settings its spec gives it, for this reason.
+    /// Every node gives it the same ones, so every node is refused.
+    #[error("the workload does not take its settings: {0}")]
+    Settings(String),
+    /// The spec gives settings to a module whose contract has none, so they
+    /// would be ignored.
+    #[error(
+        "the spec has settings, and the module is on workload contract {0}, which takes none; \
+         rebuild it against 0.5"
+    )]
+    TakesNoSettings(String),
 }
 
 fn found(exports: &[String]) -> String {

@@ -1,7 +1,7 @@
 # felixd-runtime
 
 The wasmtime host that runs one workload component. It loads a component of
-[workload contract 0.3 or 0.2](../../docs/contract.md), chosen by the interfaces it exports, steps it one input at a time, and takes and
+[workload contract 0.5, 0.4, 0.3 or 0.2](../../docs/contract.md), chosen by the interfaces it exports, steps it one input at a time, and takes and
 restores its snapshots. It does no I/O and does not know about Felix.
 
 It depends on `felixd-core` (for `Limits`) and wasmtime. `felixd-agent` and the `felixd` binary

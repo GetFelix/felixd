@@ -17,6 +17,7 @@ use crate::spec::Limits;
 
 fn spec(id: &str) -> WorkloadSpec {
     WorkloadSpec {
+        settings: Default::default(),
         owner: None,
         on: Default::default(),
         labels: Default::default(),
@@ -372,6 +373,7 @@ fn a_module_larger_than_one_write_is_accepted_up_to_the_limit() {
 fn a_request_cannot_name_module_upgrades() {
     let mut asked = request("wl");
     asked.spec.upgrades = vec![crate::spec::Upgrade {
+        settings: None,
         at: 5,
         module: "cd".repeat(32),
         abi: None,
@@ -518,6 +520,7 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
     let decision = decided(&request("wl"));
     let mut admission = spec(names::ADMISSION);
     admission.upgrades.push(crate::spec::Upgrade {
+        settings: None,
         at: 7,
         module: "cd".repeat(32),
         abi: None,
@@ -527,6 +530,7 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
     // Decided at the upgrade's own input, by the new module.
     assert_eq!(decision.module_reads(&admission), Some(node::READS));
     admission.upgrades.push(crate::spec::Upgrade {
+        settings: None,
         at: 8,
         module: "ef".repeat(32),
         abi: None,
@@ -1334,4 +1338,42 @@ fn a_split_revocation_counts_once_whole() {
     assert!(at(&mut owners, 4, 20, COPIER, &second.encode()).is_empty());
     assert!(at(&mut owners, 5, 20, COPIER, &first.encode()).is_empty());
     assert_eq!(at(&mut owners, 6, 20, COPIER, &second.encode()).len(), 1);
+}
+
+#[test]
+fn settings_are_accepted_as_asked_at_the_level_they_need() {
+    let mut asked = request("wl");
+    asked.spec.settings = std::collections::BTreeMap::from([("above".to_owned(), "80".to_owned())])
+        .try_into()
+        .unwrap();
+    let decision = decided(&asked);
+    let accepted = decision.accepted().unwrap();
+    assert_eq!(accepted, &owned(asked.spec.clone(), ALICE));
+    assert_eq!(accepted.reads, crate::spec::SETTINGS_READS);
+    assert_eq!(Decision::decode(&decision.encode()).unwrap(), decision);
+}
+
+/// Admission makes the input stream a workload names only when it is the
+/// workload's own, and that one belongs to the workload's owner like its
+/// other streams: nobody else's workload reads it, made or not.
+#[test]
+fn only_a_workloads_owner_may_name_its_own_input_stream() {
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[
+            (ALICE, &reading("a", &["wl.a.in"])),
+            (BOB, &reading("b", &["wl.a.in"])),
+            (BOB, &reading("c", &["wl.c.in", "wl.ghost.in"])),
+            // Bob cannot take the workload to get its stream either.
+            (BOB, &reading("a", &["wl.a.in"])),
+            (ALICE, &reading("d", &["wl.a.in"])),
+        ],
+    );
+    assert!(decisions[0].accepted().is_some());
+    assert_eq!(rejected(&decisions[1]), Reason::NotReader);
+    assert_eq!(rejected(&decisions[2]), Reason::NotReader);
+    assert_eq!(rejected(&decisions[3]), Reason::NotOwner);
+    assert!(decisions[4].accepted().is_some());
 }

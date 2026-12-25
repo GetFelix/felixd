@@ -593,6 +593,12 @@ impl Projector {
             record.skipped = true;
         } else {
             let kind = StreamKind { replication_factor };
+            // The only input stream made here is the workload's own, which
+            // its id names, so a request reaches no other owner's.
+            let own = names::input_stream(&id);
+            if spec.inputs.contains(&own) {
+                admin::ensure_stream(settings, &own, kind).await?;
+            }
             admin::ensure_stream(settings, &spec.output, kind).await?;
             admin::ensure_stream(settings, &names::snapshot_stream(&id), kind).await?;
             admin::ensure_stream(settings, &names::placed_stream(&id), kind).await?;
@@ -828,18 +834,9 @@ pub async fn request(
     // Admission records the owner (#380); a change built from the current
     // spec carries it, and a request may not.
     spec.owner = None;
-    // Only a module that binds effects can need more than its spec says, so
-    // only that one is compiled for its contract.
-    let contract = if spec.effects.is_empty() {
-        String::new()
-    } else {
-        felixd_runtime::Runtime::new()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .compile(&module)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .contract()
-            .to_owned()
-    };
+    // Admission does not run the module, so whether it takes its settings is
+    // found here, before anything is asked.
+    let contract = crate::submit::configured(&module, spec.limits, &spec.settings)?;
     let needs = crate::submit::needs_for(&spec, &contract);
     spec.reads = needs.map_or(0, |(level, _)| level);
     let decisions = names::output_stream(names::ADMISSION);
@@ -1020,6 +1017,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         module: module.to_owned(),
         inputs,
         output: names::output_stream(id),
+        settings: Default::default(),
         snapshot_every: felixd_core::spec::DEFAULT_SNAPSHOT_EVERY,
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
