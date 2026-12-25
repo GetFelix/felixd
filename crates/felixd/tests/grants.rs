@@ -122,7 +122,7 @@ impl Roles {
     }
 }
 
-const ROLES: [&str; 3] = ["node", "admission", "submitter"];
+const ROLES: [&str; 4] = ["node", "admission", "submitter", "viewer"];
 
 /// Runs `felixd init` in [`GRANTED`] twice as the operator, checks the second
 /// writes no grant again, then refreshes each role's tokens so they carry
@@ -309,6 +309,76 @@ async fn with_only_its_role_each_principal_runs_a_submitted_workload() {
         (t.outputs(&names::output_stream(&id)).await.len() >= 3).then_some(())
     })
     .await;
+    assert!(agent.alive());
+}
+
+/// A viewer, with only the role `init` writes for it (#452), runs `ps`,
+/// `check` and `replay`, and is refused a publish, a cache write, a lease and
+/// the chunk secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_runs_ps_check_and_replay_and_writes_nothing() {
+    let Some((t, roles)) = roles().await else {
+        return;
+    };
+    let (id, input, mut agent) = submitted(&t, roles, &["--lease-ttl-ms", "3000"]).await;
+    t.publish_all(&input, (0..3u64).map(|i| i.to_be_bytes().to_vec()))
+        .await;
+    eventually("the outputs", Duration::from_secs(60), || async {
+        (t.outputs(&names::output_stream(&id)).await.len() >= 3).then_some(())
+    })
+    .await;
+    let as_viewer = |args: &[&str]| {
+        let out = t
+            .felixd(args)
+            .env("FELIX_AUTH_TOKEN_FILE", roles.token_file("viewer", false))
+            .env_remove("FELIX_CONTROLPLANE_TOKEN_FILE")
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "the viewer's felixd {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let ps = as_viewer(&["ps"]);
+    assert!(ps.contains(&id), "{ps}");
+    as_viewer(&["check", "--id", &id]);
+    let replayed = as_viewer(&["replay", "--id", &id, "--diff"]);
+    assert!(replayed.contains("outputs match"), "{replayed}");
+
+    let viewer = Felix::connect(&roles.settings(&t, "viewer")).await.unwrap();
+    let refused = |what: &str, result: anyhow::Result<()>| match result {
+        Err(error) => assert!(forbidden(&error), "{what}: {error:#}"),
+        Ok(()) => panic!("the viewer could {what}"),
+    };
+    refused(
+        "publish",
+        viewer.publish(&input, b"x".to_vec()).await.map(|_| ()),
+    );
+    refused(
+        "write a spec",
+        viewer
+            .cache_put(names::WORKLOADS, &id, bytes::Bytes::from_static(b"x"))
+            .await,
+    );
+    refused(
+        "take a lease",
+        viewer
+            .cache_put_if(
+                names::LEASES,
+                &id,
+                bytes::Bytes::from_static(b"x"),
+                Some(3000),
+                felix_client::CacheCondition::Absent,
+            )
+            .await
+            .map(|_| ()),
+    );
+    refused(
+        "read the chunk secret",
+        viewer
+            .cache_lookup(names::SECRETS, names::CHUNK_SECRET)
+            .await
+            .map(|_| ()),
+    );
     assert!(agent.alive());
 }
 

@@ -5,9 +5,11 @@
 //!
 //! What is live is found by marking, not counted: every spec in `workloads`,
 //! and in each request still waiting in `sys.intake`, names its module and
-//! the module of each upgrade, and a chunk is live when its module is. A
-//! Felix cache cannot update a count in the same step as a write to another
-//! key, and a mark is wrong only by keeping too much.
+//! the module of each upgrade, a chunk in `modules` is live when its module
+//! is, and a chunk in `chunks` when the manifest of a live module names its
+//! address (#77, piece 2). A Felix cache cannot update a count in the same
+//! step as a write to another key, and a mark is wrong only by keeping too
+//! much.
 //!
 //! A key is deleted only once it has been found unnamed, at the same
 //! version, for the grace period. Cache entries carry no time, so each run
@@ -23,8 +25,9 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use felix_client::{CacheCondition, CacheConditionResult};
 use felixd_core::admission::{Decision, Request};
+use felixd_core::module::{self, Head};
 use felixd_core::spec::{SpecRecord, WorkloadSpec};
-use felixd_core::{names, output};
+use felixd_core::{keyed, names, output};
 use serde::{Deserialize, Serialize};
 
 use crate::felix::{Felix, Lookup};
@@ -32,6 +35,8 @@ use crate::felix::{Felix, Lookup};
 /// The key the candidates are recorded under. Not a module's key, which is
 /// lowercase hex, so no module is ever stored there.
 pub const RECORD: &str = "gc.modules";
+/// The same, in the `chunks` cache, whose keys are addresses.
+pub const CHUNK_RECORD: &str = "gc.chunks";
 
 /// How long a key waits, unnamed and unchanged, before it is deleted: longer
 /// than a put and the admission of the module it put take.
@@ -128,9 +133,10 @@ pub fn plan(
     plan
 }
 
-/// Runs a collection of the `modules` cache: marks what the specs in
-/// `workloads` name, deletes what has waited out `grace_ms` unnamed and
-/// unchanged, and records the rest. With `dry_run` it reads only.
+/// Runs a collection of the `modules` cache and the `chunks` cache: marks
+/// what the specs in `workloads` name, deletes what has waited out
+/// `grace_ms` unnamed and unchanged, and records the rest. With `dry_run` it
+/// reads only. A chunk in `chunks` is reported as `chunks:<address>`.
 pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Report> {
     let mut specs = Vec::new();
     // Requests wait in `sys.intake` only where admission runs. Where they
@@ -158,12 +164,24 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
     let named = named(&specs);
     let mut report = Report::default();
     let mut unnamed = BTreeMap::new();
-    for (key, _) in felix.entries(names::MODULES).await? {
+    let mut addresses = BTreeSet::new();
+    for (key, value) in felix.entries(names::MODULES).await? {
         let Some(module) = module_of(&key) else {
             continue;
         };
         if named.contains(module) {
             report.live += 1;
+            if module == key {
+                match module::read_head(&key, &value) {
+                    Ok(Head::Chunked(manifest)) => {
+                        addresses.extend(manifest.addresses().iter().cloned());
+                    }
+                    Ok(Head::Whole) => {}
+                    // Which chunks it names cannot be told, so none is
+                    // collected.
+                    Err(corrupt) => bail!("{corrupt}, so nothing is collected"),
+                }
+            }
             continue;
         }
         // The version, read after the specs: a spec written since that names
@@ -172,53 +190,106 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
             unnamed.insert(key, found.version);
         }
     }
-    let record = felix.cache_get_versioned(names::MODULES, RECORD).await?;
-    let recorded: Recorded = match &record {
-        Some(found) => serde_json::from_slice(&found.value)
-            .with_context(|| format!("{RECORD} in {} does not read", names::MODULES))?,
-        None => Recorded::default(),
-    };
-    let now_ms = now_ms();
-    let plan = plan(&unnamed, &recorded, now_ms, grace_ms);
-    for (key, seen) in &plan.record.keys {
-        let left = (seen.since_ms + grace_ms)
-            .saturating_sub(now_ms)
-            .div_ceil(1000);
-        report.waiting.push((key.clone(), left));
-    }
-    if dry_run {
-        report.deleted = plan.delete.iter().map(|(key, _)| key.clone()).collect();
-        return Ok(report);
-    }
-    // Recorded first, so a run that stops part way leaves the waiting keys'
-    // times, and a key it did not get to delete is found again next time.
-    let condition = match &record {
-        Some(found) => CacheCondition::Version(found.version),
-        None => CacheCondition::Absent,
-    };
-    let value = Bytes::from(serde_json::to_vec(&plan.record)?);
-    match felix
-        .cache_put_if(names::MODULES, RECORD, value, None, condition)
-        .await?
-    {
-        CacheConditionResult { applied: true, .. } => {}
-        _ => bail!(
-            "another collection of {} ran at the same time; run it again",
-            names::MODULES
-        ),
-    }
-    for (key, version) in plan.delete {
-        let deleted = felix
-            .cache_delete_if(names::MODULES, &key, version)
-            .await
-            .with_context(|| format!("deleting {key} from {}", names::MODULES))?;
-        if deleted.applied {
-            report.deleted.push(key);
-        } else {
-            report.changed.push(key);
+    let mut chunks = BTreeMap::new();
+    for (key, _) in felix.entries(names::CHUNKS).await? {
+        if !keyed::is_address(&key) {
+            continue;
+        }
+        if addresses.contains(&key) {
+            report.live += 1;
+            continue;
+        }
+        if let Some(found) = felix.cache_get_versioned(names::CHUNKS, &key).await? {
+            chunks.insert(key, found.version);
         }
     }
+    let run = Run {
+        felix,
+        grace_ms,
+        dry_run,
+    };
+    run.collect(names::MODULES, RECORD, &unnamed, "", &mut report)
+        .await?;
+    // A namespace without the cache has nothing in it to collect.
+    if !chunks.is_empty()
+        || felix
+            .cache_lookup(names::CHUNKS, CHUNK_RECORD)
+            .await
+            .is_ok_and(|found| matches!(found, crate::felix::Lookup::Value(Some(_))))
+    {
+        run.collect(names::CHUNKS, CHUNK_RECORD, &chunks, "chunks:", &mut report)
+            .await?;
+    }
     Ok(report)
+}
+
+struct Run<'a> {
+    felix: &'a Felix,
+    grace_ms: u64,
+    dry_run: bool,
+}
+
+impl Run<'_> {
+    /// Deletes from `cache` those of `unnamed` that waited out the grace
+    /// period, as recorded under `record_key`, and records the rest.
+    /// Reports each key with `prefix` before it.
+    async fn collect(
+        &self,
+        cache: &str,
+        record_key: &str,
+        unnamed: &BTreeMap<String, u64>,
+        prefix: &str,
+        report: &mut Report,
+    ) -> Result<()> {
+        let felix = self.felix;
+        let record = felix.cache_get_versioned(cache, record_key).await?;
+        let recorded: Recorded = match &record {
+            Some(found) => serde_json::from_slice(&found.value)
+                .with_context(|| format!("{record_key} in {cache} does not read"))?,
+            None => Recorded::default(),
+        };
+        let now_ms = now_ms();
+        let plan = plan(unnamed, &recorded, now_ms, self.grace_ms);
+        for (key, seen) in &plan.record.keys {
+            let left = (seen.since_ms + self.grace_ms)
+                .saturating_sub(now_ms)
+                .div_ceil(1000);
+            report.waiting.push((format!("{prefix}{key}"), left));
+        }
+        if self.dry_run {
+            report
+                .deleted
+                .extend(plan.delete.iter().map(|(key, _)| format!("{prefix}{key}")));
+            return Ok(());
+        }
+        // Recorded first, so a run that stops part way leaves the waiting
+        // keys' times, and a key it did not get to delete is found again
+        // next time.
+        let condition = match &record {
+            Some(found) => CacheCondition::Version(found.version),
+            None => CacheCondition::Absent,
+        };
+        let value = Bytes::from(serde_json::to_vec(&plan.record)?);
+        match felix
+            .cache_put_if(cache, record_key, value, None, condition)
+            .await?
+        {
+            CacheConditionResult { applied: true, .. } => {}
+            _ => bail!("another collection of {cache} ran at the same time; run it again"),
+        }
+        for (key, version) in plan.delete {
+            let deleted = felix
+                .cache_delete_if(cache, &key, version)
+                .await
+                .with_context(|| format!("deleting {key} from {cache}"))?;
+            if deleted.applied {
+                report.deleted.push(format!("{prefix}{key}"));
+            } else {
+                report.changed.push(format!("{prefix}{key}"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How far back each read of `sys.specs` looks for the projector's latest

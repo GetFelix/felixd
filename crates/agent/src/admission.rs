@@ -775,7 +775,7 @@ async fn owned_inputs_refused(
 async fn module_matches(felix: &Felix, hash: &str, bytes: u64) -> Result<Result<(), String>> {
     let found = match module_store::fetch(felix, hash).await? {
         Fetched::Found(found) => found,
-        Fetched::Missing(what) => return Ok(Err(format!("{what} is not in {}", names::MODULES))),
+        Fetched::Missing(what) => return Ok(Err(format!("{what} is missing"))),
         Fetched::Corrupt(corrupt) => return Ok(Err(corrupt.to_string())),
     };
     if found.len() as u64 != bytes {
@@ -837,7 +837,16 @@ pub async fn request(
     // Admission does not run the module, so whether it takes its settings is
     // found here, before anything is asked.
     let contract = crate::submit::configured(&module, spec.limits, &spec.settings)?;
-    let needs = crate::submit::needs_for(&spec, &contract);
+    let secret = module_store::secret_for(felix, &module).await?;
+    // A spec stays at the level once a module stored with keyed chunks has
+    // run under it, as in `felixd run`.
+    let before = felix
+        .cache_get(names::WORKLOADS, id)
+        .await?
+        .and_then(|found| WorkloadSpec::decode(&found).ok());
+    let keyed =
+        secret.is_some() || before.is_some_and(|b| b.reads >= felixd_core::module::KEYED_READS);
+    let needs = crate::submit::needs_for(&spec, &contract, keyed);
     spec.reads = needs.map_or(0, |(level, _)| level);
     let decisions = names::output_stream(names::ADMISSION);
     // Read before the request is published, so its decision and record are
@@ -857,7 +866,7 @@ pub async fn request(
         );
     }
     let request = Request::new(id, spec, module.len() as u64, replication_factor);
-    module_store::put(felix, &module).await?;
+    module_store::put_with(felix, &module, secret.as_ref()).await?;
     let payload = request.encode();
     let mut tail = felix.tail(names::INTAKE).await?;
     let started = Instant::now();
@@ -907,7 +916,8 @@ pub async fn request(
             // the spec it accepts (#380); the rest is as asked.
             let mut asked = spec.clone();
             asked.owner = None;
-            asked.reads = crate::submit::needs_for(&asked, &contract).map_or(0, |(level, _)| level);
+            asked.reads =
+                crate::submit::needs_for(&asked, &contract, keyed).map_or(0, |(level, _)| level);
             if asked != request.spec {
                 bail!(
                     "admission accepted the request at {decisions}:{decision_at} as a spec that \

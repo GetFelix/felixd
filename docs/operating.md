@@ -219,10 +219,10 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 |---|---|---|
 | Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to `sys.facts`, and to a workload's streams with the lease token of a workload it holds ([Lease tokens](#lease-tokens)); write `leases`, `epochs`, `nodes` and `views`, the outputs of a held workload whose spec has a view |
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, and the tenant's rules to `sys.grants` when they change, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
-| Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
+| Submitter | `felixd run` through admission | Put modules, and a large module's chunks in `chunks` under addresses keyed with the namespace's secret, which it reads in `secrets`; publish requests on `sys.intake`, read decisions and specs |
 | Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log and events, or that resource's entry in `observed`. One principal per host and plugin, holding no other felixd role |
-| Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
-| Operator | `felixd init`, `drain`, `gc`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache. `gc --modules` reads `workloads`, `sys.specs`, `sys.intake` and `wl.admission.out`, and reads, writes and deletes in `modules` |
+| Viewer | `felixd ps`, `check`, `replay`, `at`, and tools that only look | Read every stream and every cache but `secrets`, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read. `init` writes the role. It reads every workload's inputs, outputs and snapshots, so give it only to someone who may see all of them, never as a status-only role |
+| Operator | `felixd init`, `drain`, `gc`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache. `gc --modules` reads `workloads`, `sys.specs`, `sys.intake` and `wl.admission.out`, and reads, writes and deletes in `modules` and `chunks` |
 
 [design.md](design.md#grants) has the exact rules. To set them up:
 
@@ -234,13 +234,14 @@ submit anything:
    build it from `workloads/admission` as the Dockerfile does.
 2. Run `felixd init admission.wasm` once per namespace, as an operator. It creates the namespace
    and its system namespace (`<namespace>.sys`, where `sys.specs`, `sys.intake` and `sys.facts`
-   live, out of reach of a node's grant on the workload streams), writes the policies of three
-   roles, `role:felixd.<namespace>.node`, `.admission` and `.submitter`, and writes admission's
-   spec. Running it again changes nothing. Name admission's principal with `--copier p:admission`:
-   admission takes the tenant's rules and revocations on `sys.intake` only from it, and without
-   them refuses every typed request and stops nothing when a grant is revoked. Without
-   `--copier`, `init` names the principals already assigned to admission's role, and says when
-   there are none.
+   live, out of reach of a node's grant on the workload streams), writes the policies of four
+   roles, `role:felixd.<namespace>.node`, `.admission`, `.submitter` and `.viewer`, makes the
+   namespace's chunk secret, and writes admission's spec. Running it again adds what an earlier
+   `init` did not write, and changes nothing else. Name admission's principal with
+   `--copier p:admission`: admission takes the tenant's rules and revocations on `sys.intake`
+   only from it, and without them refuses every typed request and stops nothing when a grant is
+   revoked. Without `--copier`, `init` names the principals already assigned to admission's role,
+   and says when there are none.
 3. Assign each principal to its role with `felixctl`, using a control plane token with
    `rbac.policy.manage`. Every principal gets one role; the admission principal must not also be a
    node. `felixctl` is Felix's command line and takes its connection settings the same way.
@@ -251,6 +252,7 @@ submit anything:
    felixctl rbac grouping add p:node-1 role:felixd.default.node
    felixctl rbac grouping add p:admission role:felixd.default.admission
    felixctl rbac grouping add p:ci role:felixd.default.submitter
+   felixctl rbac grouping add p:oncall role:felixd.default.viewer
    ```
 
 4. Start one agent with admission's credential, so a node runs the admission workload:
@@ -407,6 +409,17 @@ nothing. Run it as an operator who reads `workloads`, `sys.specs`, `sys.intake` 
 `wl.admission.out` and writes `modules`. It reads every module
 whole, so run it when the cache is quiet. A replay or `check` of a deleted workload needs its
 module put again.
+
+A module over 8 MiB is cut into chunks. Once `felixd init` has made the namespace's chunk
+secret (run it again on a namespace from before), the chunks go to the `chunks` cache under
+HMAC-SHA256 addresses keyed with that secret (#77), so two namespaces storing the same module get
+different addresses, and someone who can read the cache but not the secret cannot find whether it
+holds a known file. A spec whose module is stored so needs record level 13, and keeps it for its
+later changes, so a node of an older build leaves it. An admission module of an older build cannot
+read such a module, so upgrade admission before you run one. Without the secret, chunks go to
+`modules` as before. So do those of a module that a spec below level 13 names already, since a module
+has one manifest for all who run it, and a node of an older build could not read the new kind. Deleting a namespace's data means deleting `secrets` and `chunks` with it:
+with the secret gone, nothing can compute an address to ask for what is left.
 
 **Request size.** Felix refuses a frame over 16 MiB by default. A cache value is sent as base64, so
 one over about 12 MiB does not fit, and neither does a conditional publish that big. felixd checks
@@ -652,7 +665,7 @@ build; upgrade admission too, or it drops the labels and `felixd run` exits with
 the accepted spec differs.
 
 `felixd agent --claims system` keeps a node for the control plane (#395): it claims only
-admission and the scheduler, whatever an assignment says and with or without a scheduler, and the
+the system workloads, admission, the scheduler and a NineLives name service (`names`, #465), whatever an assignment says and with or without a scheduler, and the
 scheduler gives it no other workload and does not count its room for them. `felixd ps` shows
 `(system)` after its id, and says so of a user workload when every node that is up claims system
 workloads only; such a workload waits until a node that claims all comes up. The default is

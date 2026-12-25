@@ -117,10 +117,14 @@ async fn a_limit_changes_at_the_input_the_spec_names() {
     // What the new limit would have made of the inputs so far.
     let (ok, report) = t.replay(&["--id", ID, "--what-if", "--set", "above=85"]);
     assert!(ok, "{report}");
-    assert!(
-        report.contains("8 inputs, 5 with a changed decision"),
-        "{report}"
-    );
+    // The first alert comes one input later and the second not at all. The
+    // first's end is another one too where that input came a millisecond
+    // later, since it says since when, so it isn't asked for here.
+    assert!(report.contains("8 inputs, "), "{report}");
+    for (at, how) in [(1, "removed"), (2, "added"), (5, "removed"), (7, "removed")] {
+        let line = format!("input {} output 0: {how}", offset(at));
+        assert!(report.contains(&line), "{line}: {report}");
+    }
 
     // A new limit from input 10 on, with no module file given. The setting
     // not named stays.

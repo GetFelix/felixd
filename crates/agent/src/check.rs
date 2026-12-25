@@ -482,7 +482,7 @@ async fn inputs_of(felix: &Felix, id: &str) -> Result<Vec<String>> {
 pub(crate) async fn module_bytes(felix: &Felix, hash: &str) -> Result<Vec<u8>> {
     match module_store::fetch(felix, hash).await? {
         Fetched::Found(bytes) => Ok(bytes.to_vec()),
-        Fetched::Missing(what) => bail!("{what} is not in the modules cache"),
+        Fetched::Missing(what) => bail!("{what} is missing"),
         Fetched::Corrupt(corrupt) => bail!("{corrupt}"),
     }
 }

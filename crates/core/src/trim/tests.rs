@@ -396,4 +396,7 @@ fn the_output_of_a_system_workload_is_never_cut() {
     };
     assert!(!trim.cuts_output(names::ADMISSION));
     assert!(!trim.cuts_output(names::SCHEDULER));
+    // The name service is a system workload whose output is cut as any
+    // other's (#465).
+    assert!(trim.cuts_output(names::NAME_SERVICE));
 }

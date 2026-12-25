@@ -143,15 +143,15 @@ fn operator_labels_named_on_an_upgrade_replace_the_whole_set_and_place_nothing()
 #[test]
 fn a_contract_04_module_that_binds_effects_needs_level_10() {
     let mut spec = admission::running("wl", "abc", vec!["in".to_owned()]);
-    assert_eq!(super::needs_for(&spec, "0.4.0"), None);
+    assert_eq!(super::needs_for(&spec, "0.4.0", false), None);
     spec.effects
         .kinds
         .insert("felixd:http/fetch@0.1.0".to_owned());
     let bound = spec.reads_needed();
     assert!(bound.is_some_and(|(level, _)| level < 10));
-    assert_eq!(super::needs_for(&spec, "0.3.0"), bound);
+    assert_eq!(super::needs_for(&spec, "0.3.0", false), bound);
     assert_eq!(
-        super::needs_for(&spec, "0.4.0").map(|(level, _)| level),
+        super::needs_for(&spec, "0.4.0", false).map(|(level, _)| level),
         Some(10)
     );
 }
@@ -163,7 +163,8 @@ fn a_contract_04_module_that_binds_effects_needs_level_10() {
 fn a_contract_05_module_or_settings_need_the_settings_level() {
     use felixd_core::spec::SETTINGS_READS;
     let mut spec = admission::running("wl", "abc", vec!["in".to_owned()]);
-    let level = |spec: &_, contract| super::needs_for(spec, contract).map(|(level, _)| level);
+    let level =
+        |spec: &_, contract| super::needs_for(spec, contract, false).map(|(level, _)| level);
     assert_eq!(level(&spec, "0.5.0"), Some(SETTINGS_READS));
     spec.settings = std::collections::BTreeMap::from([("above".to_owned(), "80".to_owned())])
         .try_into()

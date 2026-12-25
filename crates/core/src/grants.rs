@@ -24,16 +24,22 @@ pub enum Role {
     Admission,
     /// `felixd run` through admission.
     Submitter,
+    /// `felixd ps`, `check`, `replay` and `at`, and tools that only look,
+    /// such as `fx why` (#452): reads every stream and cache but the chunk
+    /// secret, writes nothing. It reads every workload's inputs, outputs and
+    /// snapshots, so it is no status-only role.
+    Viewer,
 }
 
 impl Role {
-    pub const ALL: [Role; 3] = [Role::Node, Role::Admission, Role::Submitter];
+    pub const ALL: [Role; 4] = [Role::Node, Role::Admission, Role::Submitter, Role::Viewer];
 
     fn name(self) -> &'static str {
         match self {
             Role::Node => "node",
             Role::Admission => "admission",
             Role::Submitter => "submitter",
+            Role::Viewer => "viewer",
         }
     }
 
@@ -107,6 +113,8 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("stream.publish", stream(&sys, names::INTAKE)),
             ("rbac.view", format!("tenant:{tenant}")),
             ("cache.read", cache(names::MODULES)),
+            // The chunks of a module stored with keyed addresses (#77).
+            ("cache.read", cache(names::CHUNKS)),
             ("cache.read", cache(names::WORKLOADS)),
             ("cache.write", cache(names::WORKLOADS)),
             // Creating an accepted workload's streams, never a system one. Felix has
@@ -115,12 +123,37 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
         ],
         Role::Submitter => vec![
             ("stream.publish", stream(&sys, names::INTAKE)),
+            // Requests to the namespace's name service, as `fx bind` sends
+            // them (#465). One rule per stream: a rule on `sys.*` would reach
+            // `sys.specs`.
+            (
+                "stream.publish",
+                stream(&sys, &names::system_input(names::NAME_SERVICE)),
+            ),
             ("stream.subscribe", stream(&sys, names::SPECS)),
             ("stream.subscribe", stream(namespace, &decisions)),
             ("cache.write", cache(names::MODULES)),
+            // A large module's chunks, under addresses keyed with the
+            // namespace's chunk secret (#77).
+            ("cache.write", cache(names::CHUNKS)),
+            ("cache.read", cache(names::SECRETS)),
             // Whether admission runs.
             ("cache.read", cache(names::WORKLOADS)),
         ],
+        // Felix grants only allow, so the caches are named one by one to
+        // leave out the chunk secret, which a wildcard would reach.
+        Role::Viewer => [
+            ("stream.subscribe", stream(namespace, "*")),
+            ("stream.subscribe", stream(&sys, "*")),
+        ]
+        .into_iter()
+        .chain(
+            names::CACHES
+                .into_iter()
+                .filter(|name| *name != names::SECRETS)
+                .map(|name| ("cache.read", cache(name))),
+        )
+        .collect(),
     };
     let subject = role.subject(namespace);
     rules

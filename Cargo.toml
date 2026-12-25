@@ -4,7 +4,7 @@ members = ["crates/core", "crates/runtime", "crates/agent", "crates/felixd", "cr
 exclude = ["workloads"]
 
 [workspace.package]
-version = "0.2.0-preview.3"
+version = "0.2.0-preview.4"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -31,6 +31,8 @@ quinn = { version = "=0.11.12", default-features = false, features = ["rustls-aw
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-platform-verifier = "=0.7.1"
 sha2 = "=0.10.9"
+# The namespace's chunk secret (#77). The version the lock already has.
+getrandom = "=0.3.4"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "=0.1.44"
 libc = "=0.2.191"

@@ -718,17 +718,26 @@ async fn a_chunked_module_with_a_missing_or_wrong_chunk_is_skipped() {
 
     for (id, size, damage) in [("lost", 9 << 20, "delete"), ("wrong", 10 << 20, "flip")] {
         let module = felixd_testkit::padded(&counter, size);
-        let key = module_store::put(&t.felix, &module).await.unwrap();
-        let chunk = module::chunk_key(&key, 1);
+        let key = module_store::put(&t.felix, &module).await.unwrap().key;
+        // `init` made the chunk secret, so the chunks are in `chunks` under
+        // keyed addresses (#77).
+        let head = t
+            .felix
+            .cache_get(names::MODULES, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        let Ok(module::Head::Chunked(manifest)) = module::read_head(&key, &head) else {
+            panic!("not a manifest");
+        };
+        assert!(manifest.keyed());
+        let (cache, chunk) = manifest.chunk_at(&key, 1);
         if damage == "delete" {
-            t.felix.cache_delete(names::MODULES, &chunk).await.unwrap();
+            t.felix.cache_delete(cache, &chunk).await.unwrap();
         } else {
             let mut bad = module[module::CHUNK_BYTES..2 * module::CHUNK_BYTES].to_vec();
             bad[3] ^= 1;
-            t.felix
-                .cache_put(names::MODULES, &chunk, bad.into())
-                .await
-                .unwrap();
+            t.felix.cache_put(cache, &chunk, bad.into()).await.unwrap();
         }
         let spec = admission::running(id, &key, vec![INPUT.to_owned()]);
         let request = Request::new(id, spec, module.len() as u64, replication_factor());
@@ -1357,4 +1366,45 @@ async fn a_typed_request_is_decided_by_the_rules_the_copier_hands_admission() {
     // Removing a grant is not tried here: it would revoke the operator's
     // credential this test and its agent use. The copier's test covers a
     // removal reaching the copy.
+}
+
+/// The name service is a system workload an operator runs: it reads its own
+/// requests on `sys.names.in` beside a running admission, and a workload
+/// submitted through admission can't read that stream (#465).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_service_reads_its_own_requests_and_nothing_else_may() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let _a = t.start_agent();
+    let counter = felixd_testkit::workload("counter");
+    let requests = names::system_input(names::NAME_SERVICE);
+    assert!(
+        t.run(names::NAME_SERVICE, &counter, &requests, &[])
+            .success(),
+        "an operator's felixd run of the name service failed"
+    );
+    t.publish_all(&requests, (0..3).map(count)).await;
+    let out = names::output_stream(names::NAME_SERVICE);
+    eventually(
+        "the name service's answers",
+        Duration::from_secs(60),
+        || async { (t.outputs(&out).await.len() >= 3).then_some(()) },
+    )
+    .await;
+    assert!(
+        decisions_for(&t, names::NAME_SERVICE).await.is_empty(),
+        "the name service went through admission"
+    );
+
+    // Nothing else reads its requests.
+    assert!(
+        !t.run("eavesdrop", &counter, &requests, &[]).success(),
+        "a workload was run on the name service's requests"
+    );
+    assert!(
+        decisions_for(&t, "eavesdrop")
+            .await
+            .iter()
+            .all(|(_, d)| !matches!(d.outcome, Outcome::Accepted { .. }))
+    );
 }

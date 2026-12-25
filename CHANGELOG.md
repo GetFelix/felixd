@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+## 0.2.0-preview.4 - 2026-12-25
+
+A preview on Felix 0.8.1, with workload settings and four library workloads that use them,
+shipped in each release with their hashes in the signed `SHA256SUMS`; a workload's own input
+stream; the name service reading its own requests as a system workload; keyed chunk addresses
+for large modules and `felixd gc --modules`; snapshots archived past `--keep-snapshots`; and a
+viewer role. Upgrade every node first, then admission's module, as workloads/admission/README.md
+says. This build reads records up to level 13: upgrade every node before a spec uses settings,
+archives snapshots, or names a module stored with keyed chunks. Run `felixd init` again on each
+namespace, for the archive in lease tokens, the chunk secret, the viewer role and
+`sys.names.in`.
+
+### Added
+- `felixd init` writes a viewer role, `role:felixd.<namespace>.viewer`, that reads every stream and every cache but the chunk secret and writes nothing, for `ps`, `check`, `replay` and `at`; `init` binds no principal to it (#452).
+- `names`, a NineLives namespace's name service, is a system workload: an operator runs it with `felixd run`, it may read its own requests on `sys.names.in` (created by `felixd run`, published to by the submitter role) and no other system stream, nothing else may read that stream, and nodes with `--claims system` claim it. Rerun `felixd init` to give submitters the publish grant (#465).
+  A workload of your own named `names` can't be changed through admission after this, since the id is now a system one: run it under another id first.
+- `felixd at --to` a time whose inputs Felix has deleted reads the latest archived snapshot whose last input was appended before it, by the time the archive records beside each snapshot, and says that later inputs may be missing (#76).
+- `felixd at` reads the newer of the latest snapshot on the snapshot stream and the latest on the archive, so a past state stays readable after `--keep-snapshots` has trimmed it, and says which stream it read (#76).
+- `felixd replay` restores the nearest snapshot on the snapshot stream or the archive, so a replay to a past input can start from an archived snapshot after `--keep-snapshots` has trimmed the snapshot stream (#76).
+- `felixd run --archive-every N` copies every Nth snapshot whole to the workload's archive stream, `wl.<id>.arch`, where it outlives `--keep-snapshots` for reading past states; `--keep-archive K` keeps the archived snapshots of the newest K inputs. Each archived snapshot records when its last input was appended. Best effort: a copy that fails is a warning. Needs record level 11 on every node, and `felixd init` again so lease tokens cover the archive (#76).
+- `felixd gc --modules` deletes what the `modules` cache holds that no workload's spec names, nor any request still waiting in `sys.intake`, once it has been found unnamed and unchanged for `--grace-secs` (an hour by default); `--dry-run` writes nothing (#77).
+- With the chunk secret `felixd init` now makes, a module over 8 MiB keeps its chunks in the `chunks` cache under HMAC-SHA256 addresses keyed per namespace, and its spec needs record level 13; `felixd gc --modules` collects that cache too (#77). Run `felixd init` again to make the secret on a namespace from before, and upgrade admission before running such a module.
+- `felixd_driver::reconcile::settle_others` settles the open intents on a host's action log for resources the host runs no loop for, such as a VM that moved away, by the plugin's probe, so a checkpoint can pass them.
+- Releases ship the library workloads as `threshold.wasm`, `summary.wasm`, `latest.wasm` and
+  `route.wasm`, built reproducibly and listed in the signed `SHA256SUMS`, so each can be named
+  by its sha256.
+- Four workloads that are used as they are, with settings: `threshold` (an alert when a number stays past a limit, and when it is back), `summary` (count, mean, least and most per key and stretch of time), `latest` (the newest record of each key) and `route` (each record to an output named for one field's value).
+- A workload that reads `wl.<id>.in`, its own input stream, gets it made with its other streams, by `felixd run` or by admission's projector. No other input is made, so a request reaches no other owner's.
+- A workload can take settings: `felixd run --set name=value` puts them in its spec, and a module on the new workload contract 0.5 is given them once per instance, before anything else, so one module serves many workloads. `felixd run` refuses settings the module refuses, with its reason, before it writes anything. They change at an input like a module does, on every node and in every replay: `--upgrade-at N --set name=value`, with no module file needed, `--unset name`, and `--rollback-at` returns to the ones before. `felixd replay --set` runs the recorded inputs under other settings, so `--what-if --set above=85` lists what another limit would have done. Needs record level 12 on every node and in admission's module.
+
+### Changed
+- A module on workload contract 0.4 that binds effects is recorded at record level 10 through admission too: the CLI asks for the level in the request, and admission keeps a requested level above what the spec's fields need. Needs admission's module from this build (#382).
+- felixd-driver asks for `felix-client` 0.8.0, not 0.8.0-preview.4, like the rest of the workspace.
+- `felixd run --upgrade-at` with the module already running now says it runs it "with these settings"; `felixd_agent::submit::rollback_module` is `rolled_back` and returns the settings too.
+
+### Fixed
+- An effect whose result is too large for one response record, as a misbehaving service can return, is answered `error` 3 instead, so the workload's effects no longer stop at it (#446).
+- felixd-driver keeps an intent open when its probe, or its step, gets no answer from the target, and takes no other step for that resource until a later probe answers, so an action is not taken twice under a new key after a restart (#448).
+
+### Documentation
+- The accepted design for the content-addressed chunk store of #77: collecting module chunks no manifest names by marking from live specs, keyed addresses per tenant in a `chunks` cache, archived snapshots naming their chunks there, and runtimes per ABI after that ([docs/design.md](docs/design.md#content-addressed-storage)).
+
 ## 0.2.0-preview.3 - 2026-12-24
 
 A preview on Felix 0.8.1, with admission checking what a workload may read and taking

@@ -54,7 +54,13 @@ fn a_submitter_publishes_only_requests() {
         .filter(|p| p.action == "stream.publish")
         .map(|p| p.object)
         .collect();
-    assert_eq!(publishes, ["stream:t/prod.sys/sys.intake"]);
+    assert_eq!(
+        publishes,
+        [
+            "stream:t/prod.sys/sys.intake",
+            "stream:t/prod.sys/sys.names.in"
+        ]
+    );
     assert!(holds(
         Role::Submitter,
         "cache.write",
@@ -472,4 +478,54 @@ fn a_plugins_drivers_hold_its_keys_and_templates_only_when_asked() {
     );
     let both = [group("p:host-a", Role::Node), driver_group("p:host-a")];
     assert!(audit("t", "prod", &held, &both, asked).is_err());
+}
+
+/// The chunk secret is read only by the roles that store chunks or may run
+/// a module: nodes, which read every cache, and submitters (#77). Admission
+/// reads the chunks it checks, never the secret.
+#[test]
+fn only_nodes_and_submitters_read_the_chunk_secret() {
+    let reads = |role| {
+        holds(role, "cache.read", "cache:t/prod/secrets")
+            || holds(role, "cache.read", "cache:t/prod/*")
+    };
+    assert!(reads(Role::Node));
+    assert!(reads(Role::Submitter));
+    assert!(!reads(Role::Admission));
+    assert!(holds(Role::Submitter, "cache.write", "cache:t/prod/chunks"));
+    assert!(holds(Role::Admission, "cache.read", "cache:t/prod/chunks"));
+    assert!(!holds(
+        Role::Admission,
+        "cache.write",
+        "cache:t/prod/chunks"
+    ));
+}
+
+/// A viewer reads every stream and every cache but the chunk secret, and
+/// writes nothing: no publish, no cache write, no lease template, no control
+/// plane right (#452).
+#[test]
+fn a_viewer_reads_everything_but_the_secret_and_writes_nothing() {
+    let rules = role_policies(Role::Viewer, "t", "prod");
+    assert!(
+        rules
+            .iter()
+            .all(|p| p.action == "stream.subscribe" || p.action == "cache.read"),
+        "{rules:?}"
+    );
+    assert!(holds(Role::Viewer, "stream.subscribe", "stream:t/prod/*"));
+    assert!(holds(
+        Role::Viewer,
+        "stream.subscribe",
+        "stream:t/prod.sys/*"
+    ));
+    for cache in names::CACHES {
+        assert_eq!(
+            holds(Role::Viewer, "cache.read", &format!("cache:t/prod/{cache}")),
+            cache != names::SECRETS,
+            "{cache}"
+        );
+    }
+    assert!(!holds(Role::Viewer, "cache.read", "cache:t/prod/*"));
+    assert_eq!(Role::Viewer.subject("prod"), "role:felixd.prod.viewer");
 }
