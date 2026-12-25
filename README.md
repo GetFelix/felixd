@@ -48,10 +48,10 @@ A node agent that runs programs across a cluster with
 ## Install
 
 Each `v*` release has builds for Linux x86_64, Linux aarch64 and macOS aarch64
-(Apple silicon), the four [library workloads](workloads/README.md) as
-`threshold.wasm`, `summary.wasm`, `latest.wasm` and `route.wasm`, a
-`SHA256SUMS` file covering all of these and its Sigstore signature. Download the
-archive for your platform with those two files from the
+(Apple silicon), the nine [library workloads](workloads/README.md) as
+`threshold.wasm`, `summary.wasm` and so on, a `SHA256SUMS` file covering all of
+these and its Sigstore signature. Download the archive for your platform with
+those two files from the
 [releases page](https://github.com/GetFelix/felixd/releases), then check the
 signature, which proves the checksums came from this repository's release
 workflow, and the archive:
