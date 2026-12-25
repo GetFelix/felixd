@@ -59,22 +59,16 @@ impl Settings {
     }
 
     fn mask(&self, record: Value) -> Option<Value> {
-        let kept = match self.keep.is_empty() {
-            true => record,
-            false => {
-                let kept: Vec<&[String]> =
-                    self.keep.iter().chain(&self.hash).map(|p| &p[..]).collect();
-                at(record, &kept, false, &Some)?
-            }
+        let keep = match self.keep.is_empty() {
+            true => vec![&[][..]],
+            false => slices(&self.keep),
         };
-        let left = at(kept, &slices(&self.remove), true, &|_| None)?;
-        at(left, &slices(&self.hash), true, &|value| {
-            let text = match value {
-                Value::String(text) => text.into_bytes(),
-                other => write(&other),
-            };
-            Some(Value::String(keyed_digest(self.salt.as_bytes(), &text)))
-        })
+        let below = Below {
+            keep,
+            remove: slices(&self.remove),
+            hash: slices(&self.hash),
+        };
+        below.of(record, self.salt.as_bytes())
     }
 }
 
@@ -97,45 +91,78 @@ fn paths(name: &str, text: &str) -> Result<Vec<Path>, String> {
         .collect()
 }
 
-/// `value` with what is at the end of each path replaced by what `end` makes
-/// of it, or left out for `None`. `others` says whether what no path leads
-/// to stays. All paths are walked at once, so that taking out one element of
-/// a list does not move another one under a path.
-fn at(
-    value: Value,
-    paths: &[&[String]],
-    others: bool,
-    end: &dyn Fn(Value) -> Option<Value>,
-) -> Option<Value> {
-    if paths.iter().any(|path| path.is_empty()) {
-        return end(value);
-    }
-    let below = |name: &str, value: Value| {
-        let paths: Vec<&[String]> = paths
-            .iter()
-            .filter(|path| path[0] == "*" || path[0] == name)
-            .map(|path| &path[1..])
-            .collect();
-        match paths.is_empty() {
-            true => others.then_some(value),
-            false => at(value, &paths, others, end),
+/// The paths that lead on from one place in the record. All are walked in one
+/// pass over the record as it came: in a second pass an element of a list that
+/// was left out would have moved the others under one another's paths, and a
+/// field that was to be hidden would go on.
+struct Below<'a> {
+    keep: Vec<&'a [String]>,
+    remove: Vec<&'a [String]>,
+    hash: Vec<&'a [String]>,
+}
+
+impl Below<'_> {
+    /// What is left of `value` here, if anything.
+    fn of(&self, value: Value, salt: &[u8]) -> Option<Value> {
+        let ends = |paths: &[&[String]]| paths.iter().any(|path| path.is_empty());
+        if ends(&self.remove) {
+            return None;
         }
-    };
-    match value {
-        Value::Object(fields) => Some(Value::Object(
-            fields
-                .into_iter()
-                .filter_map(|(name, value)| below(&name, value).map(|value| (name, value)))
-                .collect(),
-        )),
-        Value::Array(list) => Some(Value::Array(
-            list.into_iter()
-                .enumerate()
-                .filter_map(|(n, value)| below(&n.to_string(), value))
-                .collect(),
-        )),
-        plain => others.then_some(plain),
+        if ends(&self.hash) {
+            // What was to be removed is not in the digest either.
+            let left = Below {
+                keep: vec![&[]],
+                remove: self.remove.clone(),
+                hash: Vec::new(),
+            };
+            let text = match left.of(value, salt)? {
+                Value::String(text) => text.into_bytes(),
+                other => write(&other),
+            };
+            return Some(Value::String(keyed_digest(salt, &text)));
+        }
+        let all = ends(&self.keep);
+        let next = |name: &str, value: Value| {
+            let below = Below {
+                keep: match all {
+                    true => vec![&[][..]],
+                    false => through(&self.keep, name),
+                },
+                remove: through(&self.remove, name),
+                hash: through(&self.hash, name),
+            };
+            match below.keep.is_empty() && below.hash.is_empty() {
+                true => None,
+                false => below.of(value, salt),
+            }
+        };
+        match value {
+            Value::Object(fields) => Some(Value::Object(
+                fields
+                    .into_iter()
+                    .filter_map(|(name, value)| next(&name, value).map(|value| (name, value)))
+                    .collect(),
+            )),
+            Value::Array(list) => Some(Value::Array(
+                list.into_iter()
+                    .enumerate()
+                    .filter_map(|(n, value)| next(&n.to_string(), value))
+                    .collect(),
+            )),
+            plain => all.then_some(plain),
+        }
     }
+}
+
+/// Those of `paths` that lead through `name`, from there on.
+fn through<'a>(paths: &[&'a [String]], name: &str) -> Vec<&'a [String]> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let (first, rest) = path.split_first()?;
+            (first == "*" || first == name).then_some(rest)
+        })
+        .collect()
 }
 
 thread_local! {

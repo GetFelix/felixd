@@ -575,6 +575,25 @@ fn mask_keeps_only_the_fields_it_is_given() {
     assert_eq!(rejected(at(&mut wl, 0, r#""Ada""#)), 2);
 }
 
+/// A path counts the elements of a list as they came. Leaving one out must not
+/// move the next one out from under a path that hides something in it.
+#[test]
+fn a_mask_s_places_are_the_record_s_own() {
+    let salt = ("salt", "not a real salt!");
+    let trips = r#"{"trips":[{"to":"Rome","card":1},{"to":"Oslo","card":2}]}"#;
+    let gone = |pairs: &[(&str, &str)]| {
+        let out = masked(pairs, trips);
+        assert!(!out.contains(r#""card":2"#), "{pairs:?}: {out}");
+        out
+    };
+    gone(&[("remove", "/trips/0"), ("hash", "/trips/1/card"), salt]);
+    gone(&[("keep", "/trips/1/to"), ("hash", "/trips/1/card"), salt]);
+    assert_eq!(
+        gone(&[("keep", "/trips/1"), ("remove", "/trips/1/card")]),
+        r#"out - {"trips":[{"to":"Oslo"}]}"#
+    );
+}
+
 /// The digests are HMAC-SHA-256 under the salt, first 128 bits: worked out
 /// with Python's `hmac`, so that others can tell a masked value from its own.
 #[test]
