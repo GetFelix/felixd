@@ -3971,7 +3971,8 @@ Proposed (#77), one pull request each:
    stay readable where they are.
 3. **Snapshot chunks in the store.** Archived snapshots (#76) first, whose chunks are written
    whole and kept longest: an archived manifest names keyed addresses instead of offsets, so the
-   archive stream holds manifests only and the collector marks through them. `.snap` keeps its
+   archive stream holds only manifests, renderings and stamps, and the collector marks through
+   them. `.snap` keeps its
    chunks on the stream, which resume reads in one pass.
 4. **Runtimes per ABI** (#76, piece 3) are the store's next user, once a runtime can be loaded
    from bytes.
