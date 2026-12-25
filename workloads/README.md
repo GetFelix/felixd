@@ -31,6 +31,9 @@ record and keeps state by key. They are tested in `crates/runtime/tests/library_
 its own names for both, which the spec binds (`felixd run --names`). It is tested in
 `crates/runtime/tests/names.rs` and on a broker in `crates/felixd/tests/names.rs`.
 
+[`alert`](alert/README.md) posts each record it reads to a webhook through `felixd-http` (#455),
+and writes down what came of each post. It is tested on a broker in `crates/felixd/tests/alert.rs`.
+
 `scheduler` is the placement scheduler, which felixd runs as an ordinary workload. It reads spec
 records and node facts and writes assignments; see [scheduler/README.md](scheduler/README.md).
 

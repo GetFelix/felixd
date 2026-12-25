@@ -177,7 +177,7 @@ request; `felixd replay` runs with the network off.
 
 ## As built
 
-Steps 1 to 3, in the `felixd-http` crate, with the formats and codes in
+Steps 1 to 4, in the `felixd-http` crate and the `alert` example, with the formats and codes in
 `felixd_core::web`. Where it differs from the text above:
 
 - **The configuration is JSON**, as felixd's other files are, and the

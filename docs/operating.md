@@ -281,6 +281,33 @@ body that is not a head and bytes. The service sends `Idempotency-Key`, the SHA-
 and the request's key in hex; a workload that wants `unknown` to be safe names its own key, asks
 again, and relies on the server honouring the header.
 
+#### Posting an alert
+
+The [`alert`](../workloads/alert/README.md) example posts each record it reads to a webhook, such
+as the alerts of a `threshold` workload, and writes down what came of each post. Bind its `hook`
+to the webhook with a credential `felixd-http` holds for that address:
+
+```sh
+cat > /etc/felixd-http.json <<'JSON'
+{"credential": {"ops-hook": {"file": "/run/credentials/felixd-http/ops-hook",
+                             "header": "authorization", "prefix": "Bearer ",
+                             "targets": ["https://alerts.example/hooks/ops"]}}}
+JSON
+cat > names.json <<'JSON'
+{"in":   {"read": "wl.cpu-alarm.out"},
+ "hook": {"ask": {"kind": "felixd:http/fetch@0.1.0",
+                  "target": "https://alerts.example/hooks/ops",
+                  "credential": "ops-hook"}}}
+JSON
+felixd run --id cpu-alert --names names.json alert.wasm
+```
+
+Each post is `{"text": "<the record>"}` (`--set field=NAME` for another field) with a key from the
+input's place, so the same alert asked again is the same post to a webhook that honours
+`Idempotency-Key`. A 2xx answer is written under `sent`, anything else under `failed` with what
+happened, and `unknown` under `unknown`: the webhook may have taken it. A replay reads the recorded
+answers and needs no service.
+
 ## Who may do what
 
 Felix decides, with RBAC policies on each token. felixd needs a different set for each job, so use
