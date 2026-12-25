@@ -1,8 +1,8 @@
 # Proposal: calling the web (#455)
 
-Status: proposed. Nothing here is built. It needs names in a spec
-([#454](454-names-in-a-spec.md)): a workload may call
-only what a name in its spec is bound to.
+Status: accepted, 2026-12-25. Nothing here is built yet. It needs names in a
+spec ([#454](454-names-in-a-spec.md)): a workload may call only what a name in
+its spec is bound to.
 
 ## The problem
 
