@@ -1,12 +1,13 @@
-//! Generated from `wit/0.2` to `wit/0.5`, one module per contract version.
-//! `step` and `state` differ between them only in `record-in` and
+//! Generated from `wit/0.2` to `wit/0.6`, one module per contract version.
+//! `step` and `state` differ between them only in `input` and
 //! `effect-request`, so everything else is written once and expanded in
-//! each. 0.5 adds `settings`, which [`Guest::configure`] calls.
+//! each. 0.5 adds `settings`, which [`Guest::configure`] calls, and 0.6 puts
+//! names in it, in `record-in` and in `effect-request`.
 
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker};
 
-use felixd_core::guest_settings::GuestSettings;
+use felixd_core::guest_names::{Bound, Given};
 use felixd_core::response::{Outcome, Response};
 
 use crate::Input;
@@ -14,7 +15,7 @@ use crate::limiter::HostLimits;
 use crate::workload::{Emitted, Refused};
 
 macro_rules! contract {
-    ($version:ident, $dir:literal, $record_in:expr, $addressed:expr) => {
+    ($version:ident, $dir:literal, $input:expr, $request:expr) => {
         mod $version {
             use super::*;
 
@@ -37,20 +38,10 @@ macro_rules! contract {
                 guest: &Workload,
                 store: &mut Store<HostLimits>,
                 input: &Input<'_>,
+                name: &str,
             ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
-                let record_in: fn(&Input<'_>) -> wit::RecordIn = $record_in;
-                let input = wit::Input {
-                    source: wit::Source {
-                        stream: input.stream.to_owned(),
-                        incarnation: input.incarnation,
-                    },
-                    offset: input.offset,
-                    timestamp_micros: input.timestamp_micros,
-                    body: match input.response {
-                        Some(response) => wit::InputBody::Response(effect_response(response)),
-                        None => wit::InputBody::Record(record_in(input)),
-                    },
-                };
+                let place: fn(&Input<'_>, &str, Option<wit::EffectResponse>) -> wit::Input = $input;
+                let input = place(input, name, input.response.map(effect_response));
                 let stepped = guest.felixd_workload_step().call_step(store, &input)?;
                 Ok(stepped
                     .map(|outputs| outputs.into_iter().map(output).collect())
@@ -81,35 +72,27 @@ macro_rules! contract {
                 }
             }
 
-            fn output(output: wit::Output) -> crate::workload::Emitted {
+            fn output(output: wit::Output) -> Emitted {
                 match output {
-                    wit::Output::Record(addressed) => crate::workload::Emitted::Record {
+                    wit::Output::Record(addressed) => Emitted::Record {
                         name: addressed.name,
                         key: addressed.key,
                         payload: addressed.payload,
                     },
                     wit::Output::Request(request) => {
-                        let addressed: fn(&wit::EffectRequest) -> (Option<String>, Option<String>) =
-                            $addressed;
-                        let (target, key) = addressed(&request);
-                        crate::workload::Emitted::Request {
-                            kind: request.kind,
-                            credential: request.credential,
-                            body: request.body,
-                            target,
-                            key,
-                        }
+                        let asked: fn(wit::EffectRequest) -> Emitted = $request;
+                        asked(request)
                     }
                 }
             }
 
-            fn step_error(error: wit::StepError) -> crate::workload::Refused {
+            fn step_error(error: wit::StepError) -> Refused {
                 match error {
-                    wit::StepError::Reject(error) => crate::workload::Refused::Reject {
+                    wit::StepError::Reject(error) => Refused::Reject {
                         code: error.code,
                         detail: error.detail,
                     },
-                    wit::StepError::Poison(reason) => crate::workload::Refused::Poison(reason),
+                    wit::StepError::Poison(reason) => Refused::Poison(reason),
                 }
             }
 
@@ -157,47 +140,109 @@ macro_rules! contract {
     };
 }
 
+/// The input of a contract that names the stream it came from.
+macro_rules! from_stream {
+    ($record_in:expr) => {
+        |input, _, response| wit::Input {
+            source: wit::Source {
+                stream: input.stream.to_owned(),
+                incarnation: input.incarnation,
+            },
+            offset: input.offset,
+            timestamp_micros: input.timestamp_micros,
+            body: match response {
+                Some(response) => wit::InputBody::Response(response),
+                None => wit::InputBody::Record($record_in(input)),
+            },
+        }
+    };
+}
+
+/// A record with the principal that published it.
+macro_rules! published {
+    () => {
+        |input: &Input<'_>| wit::RecordIn {
+            key: input.key.map(<[u8]>::to_vec),
+            payload: input.payload.to_vec(),
+            publisher: input.publisher.map(str::to_owned),
+        }
+    };
+}
+
+/// A request that names its kind and nothing it acts on.
+macro_rules! by_kind {
+    () => {
+        |request| Emitted::Request {
+            kind: request.kind,
+            credential: request.credential,
+            body: request.body,
+            target: None,
+            key: None,
+        }
+    };
+}
+
+/// A request that names its kind, its target and its key.
+macro_rules! addressed {
+    () => {
+        |request| Emitted::Request {
+            kind: request.kind,
+            credential: request.credential,
+            body: request.body,
+            target: request.target,
+            key: request.key,
+        }
+    };
+}
+
 contract!(
     v02,
     "../../wit/0.2",
-    |input| wit::RecordIn {
+    from_stream!(|input: &Input<'_>| wit::RecordIn {
         key: input.key.map(<[u8]>::to_vec),
         payload: input.payload.to_vec(),
-    },
-    |_| (None, None)
+    }),
+    by_kind!()
 );
 
-contract!(
-    v03,
-    "../../wit/0.3",
-    |input| wit::RecordIn {
-        key: input.key.map(<[u8]>::to_vec),
-        payload: input.payload.to_vec(),
-        publisher: input.publisher.map(str::to_owned),
-    },
-    |_| (None, None)
-);
+contract!(v03, "../../wit/0.3", from_stream!(published!()), by_kind!());
 
 contract!(
     v04,
     "../../wit/0.4",
-    |input| wit::RecordIn {
-        key: input.key.map(<[u8]>::to_vec),
-        payload: input.payload.to_vec(),
-        publisher: input.publisher.map(str::to_owned),
-    },
-    |request| (request.target.clone(), request.key.clone())
+    from_stream!(published!()),
+    addressed!()
 );
 
 contract!(
     v05,
     "../../wit/0.5",
-    |input| wit::RecordIn {
-        key: input.key.map(<[u8]>::to_vec),
-        payload: input.payload.to_vec(),
-        publisher: input.publisher.map(str::to_owned),
+    from_stream!(published!()),
+    addressed!()
+);
+
+contract!(
+    v06,
+    "../../wit/0.6",
+    |input, name, response| wit::Input {
+        offset: input.offset,
+        timestamp_micros: input.timestamp_micros,
+        body: match response {
+            Some(response) => wit::InputBody::Response(response),
+            None => wit::InputBody::Record(wit::RecordIn {
+                name: name.to_owned(),
+                key: input.key.map(<[u8]>::to_vec),
+                payload: input.payload.to_vec(),
+                publisher: input.publisher.map(str::to_owned),
+            }),
+        },
     },
-    |request| (request.target.clone(), request.key.clone())
+    |request| Emitted::Asked {
+        name: request.name,
+        path: request.path,
+        body: request.body,
+        key: request.key,
+    }
 );
 
 /// The contract version a component implements.
@@ -207,6 +252,7 @@ pub(crate) enum Version {
     V03,
     V04,
     V05,
+    V06,
 }
 
 impl Version {
@@ -217,6 +263,7 @@ impl Version {
             Version::V03 => "0.3.0",
             Version::V04 => "0.4.0",
             Version::V05 => "0.5.0",
+            Version::V06 => "0.6.0",
         }
     }
 
@@ -227,6 +274,7 @@ impl Version {
             Version::V03 => ("felixd:workload/step@0.3.0", "felixd:workload/state@0.3.0"),
             Version::V04 => ("felixd:workload/step@0.4.0", "felixd:workload/state@0.4.0"),
             Version::V05 => ("felixd:workload/step@0.5.0", "felixd:workload/state@0.5.0"),
+            Version::V06 => ("felixd:workload/step@0.6.0", "felixd:workload/state@0.6.0"),
         }
     }
 
@@ -236,7 +284,14 @@ impl Version {
         match self {
             Version::V02 | Version::V03 | Version::V04 => None,
             Version::V05 => Some("felixd:workload/settings@0.5.0"),
+            Version::V06 => Some("felixd:workload/settings@0.6.0"),
         }
+    }
+
+    /// Whether a workload of this version reads its streams and asks for
+    /// effects by name (#454).
+    pub(crate) const fn by_name(self) -> bool {
+        matches!(self, Version::V06)
     }
 }
 
@@ -246,6 +301,7 @@ pub(crate) enum Guest {
     V03(v03::Workload),
     V04(v04::Workload),
     V05(v05::Workload),
+    V06(v06::Workload),
 }
 
 impl Guest {
@@ -260,46 +316,73 @@ impl Guest {
             Version::V03 => Guest::V03(v03::instantiate(store, component, linker)?),
             Version::V04 => Guest::V04(v04::instantiate(store, component, linker)?),
             Version::V05 => Guest::V05(v05::instantiate(store, component, linker)?),
+            Version::V06 => Guest::V06(v06::instantiate(store, component, linker)?),
         })
     }
 
-    /// Gives the guest its settings. The inner error is the guest's own, that
-    /// it cannot use them. A guest of a contract without settings is given
-    /// none, which the runtime checks before it comes here.
+    /// Gives the guest its settings and names. The inner error is the guest's
+    /// own, that it cannot use them. A guest of a contract without them is
+    /// given none, which the runtime checks before it comes here.
     pub(crate) fn configure(
         &self,
         store: &mut Store<HostLimits>,
-        settings: &GuestSettings,
+        given: &Given,
     ) -> wasmtime::Result<Result<(), String>> {
+        let settings = given.settings.iter();
         match self {
             Guest::V02(_) | Guest::V03(_) | Guest::V04(_) => Ok(Ok(())),
             Guest::V05(guest) => {
+                use v05::exports::felixd::workload::settings as wit;
                 let settings: Vec<_> = settings
-                    .iter()
-                    .map(
-                        |(name, value)| v05::exports::felixd::workload::settings::Setting {
-                            name: name.to_owned(),
-                            value: value.to_owned(),
-                        },
-                    )
+                    .map(|(name, value)| wit::Setting {
+                        name: name.to_owned(),
+                        value: value.to_owned(),
+                    })
                     .collect();
                 guest
                     .felixd_workload_settings()
                     .call_configure(store, &settings)
             }
+            Guest::V06(guest) => {
+                use v06::exports::felixd::workload::settings as wit;
+                let settings: Vec<_> = settings
+                    .map(|(name, value)| wit::Setting {
+                        name: name.to_owned(),
+                        value: value.to_owned(),
+                    })
+                    .collect();
+                let names: Vec<_> = given
+                    .names
+                    .iter()
+                    .map(|(name, binding)| wit::Name {
+                        name: name.to_owned(),
+                        use_: match binding.to {
+                            Bound::Read(_) => wit::Binding::Read,
+                            Bound::Ask(_) => wit::Binding::Ask,
+                        },
+                    })
+                    .collect();
+                guest
+                    .felixd_workload_settings()
+                    .call_configure(store, &names, &settings)
+            }
         }
     }
 
+    /// `name` is the workload's own for the stream `input` came from, and
+    /// empty for an answer and for a contract without names.
     pub(crate) fn step(
         &self,
         store: &mut Store<HostLimits>,
         input: &Input<'_>,
+        name: &str,
     ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
         match self {
-            Guest::V02(guest) => v02::step(guest, store, input),
-            Guest::V03(guest) => v03::step(guest, store, input),
-            Guest::V04(guest) => v04::step(guest, store, input),
-            Guest::V05(guest) => v05::step(guest, store, input),
+            Guest::V02(guest) => v02::step(guest, store, input, name),
+            Guest::V03(guest) => v03::step(guest, store, input, name),
+            Guest::V04(guest) => v04::step(guest, store, input, name),
+            Guest::V05(guest) => v05::step(guest, store, input, name),
+            Guest::V06(guest) => v06::step(guest, store, input, name),
         }
     }
 
@@ -309,6 +392,7 @@ impl Guest {
             Guest::V03(guest) => v03::snapshot(guest, store),
             Guest::V04(guest) => v04::snapshot(guest, store),
             Guest::V05(guest) => v05::snapshot(guest, store),
+            Guest::V06(guest) => v06::snapshot(guest, store),
         }
     }
 
@@ -322,6 +406,7 @@ impl Guest {
             Guest::V03(guest) => v03::snapshot_chunk(guest, store, index),
             Guest::V04(guest) => v04::snapshot_chunk(guest, store, index),
             Guest::V05(guest) => v05::snapshot_chunk(guest, store, index),
+            Guest::V06(guest) => v06::snapshot_chunk(guest, store, index),
         }
     }
 
@@ -335,6 +420,7 @@ impl Guest {
             Guest::V03(guest) => v03::restore(guest, store, chunks),
             Guest::V04(guest) => v04::restore(guest, store, chunks),
             Guest::V05(guest) => v05::restore(guest, store, chunks),
+            Guest::V06(guest) => v06::restore(guest, store, chunks),
         }
     }
 
@@ -349,6 +435,7 @@ impl Guest {
             Guest::V03(guest) => v03::restore_chunk(guest, store, index, chunk),
             Guest::V04(guest) => v04::restore_chunk(guest, store, index, chunk),
             Guest::V05(guest) => v05::restore_chunk(guest, store, index, chunk),
+            Guest::V06(guest) => v06::restore_chunk(guest, store, index, chunk),
         }
     }
 
@@ -358,6 +445,7 @@ impl Guest {
             Guest::V03(guest) => v03::inspect(guest, store),
             Guest::V04(guest) => v04::inspect(guest, store),
             Guest::V05(guest) => v05::inspect(guest, store),
+            Guest::V06(guest) => v06::inspect(guest, store),
         }
     }
 }

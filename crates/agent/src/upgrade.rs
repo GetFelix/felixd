@@ -1,10 +1,11 @@
-//! Upgrades for replays: the instance changes modules, settings or both at
+//! Upgrades for replays: the instance changes modules, settings, names or several at
 //! the input a spec says, carrying its state across with a snapshot and a restore, or,
 //! for an upgrade from the start, building the new module's state over every
 //! step before it.
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use felixd_core::guest_names::{Given, GuestNames};
 use felixd_core::guest_settings::GuestSettings;
 use felixd_core::spec::{RunsUnder, WorkloadSpec};
 use felixd_core::worker::Key;
@@ -28,8 +29,8 @@ struct Pending {
     /// The module's key, its sha256 in hex.
     module: String,
     bytes: Bytes,
-    /// All the settings in force from `at` on.
-    settings: GuestSettings,
+    /// All the settings and names in force from `at` on.
+    given: Given,
     from_start: bool,
 }
 
@@ -40,6 +41,19 @@ pub(crate) struct Instead {
     pub(crate) module: Option<(String, Bytes)>,
     /// Other settings, all of them, for every input.
     pub(crate) settings: Option<GuestSettings>,
+    /// Other names, all of them, for every input.
+    pub(crate) names: Option<GuestNames>,
+}
+
+impl Instead {
+    /// What an instance that runs input `at` of `spec` is given.
+    pub(crate) fn given(&self, spec: &WorkloadSpec, at: u64) -> Given {
+        let recorded = || spec.given_at(at);
+        Given {
+            settings: self.settings.clone().unwrap_or_else(|| recorded().settings),
+            names: self.names.clone().unwrap_or_else(|| recorded().names),
+        }
+    }
 }
 
 /// A workload's steps, for an upgrade from the start to run again.
@@ -65,7 +79,7 @@ impl<'a> Upgrades<'a> {
 
     /// As [`Upgrades::after`], for a replay that runs `instead`. Another
     /// module runs every input, so of the upgrades only the changes of
-    /// settings are left, unless those are replaced too.
+    /// settings and names are left, unless those are replaced too.
     pub(crate) async fn instead(
         engine: &Engine,
         felix: &'a Felix,
@@ -76,13 +90,11 @@ impl<'a> Upgrades<'a> {
     ) -> Result<Upgrades<'a>> {
         let mut pending = Vec::new();
         for upgrade in spec.upgrades_after(taken) {
-            let settings = instead
-                .settings
-                .as_ref()
-                .unwrap_or_else(|| spec.settings_at(upgrade.at))
-                .clone();
+            let given = instead.given(spec, upgrade.at);
+            let changes = upgrade.settings.is_some() && instead.settings.is_none()
+                || upgrade.names.is_some() && instead.names.is_none();
             let (module, bytes, from_start) = match &instead.module {
-                Some(_) if instead.settings.is_some() || upgrade.settings.is_none() => continue,
+                Some(_) if !changes => continue,
                 Some((module, bytes)) => (module.clone(), bytes.clone(), false),
                 None => (
                     upgrade.module.clone(),
@@ -94,7 +106,7 @@ impl<'a> Upgrades<'a> {
                 at: upgrade.at,
                 module,
                 bytes,
-                settings,
+                given,
                 from_start,
             });
         }
@@ -121,12 +133,13 @@ impl<'a> Upgrades<'a> {
                 module: module.to_owned(),
                 kinds: Default::default(),
                 credentials: Default::default(),
+                asks: Default::default(),
                 inputs: Vec::new(),
             },
         }
     }
 
-    /// Switches `workload` to the module and settings of each upgrade at or below input
+    /// Switches `workload` to the module, settings and names of each upgrade at or below input
     /// `at` it has not reached yet, in order.
     pub(crate) async fn reach(&mut self, workload: &mut Instance, at: u64) -> Result<()> {
         while self.pending.last().is_some_and(|p| p.at <= at) {
@@ -142,7 +155,7 @@ impl<'a> Upgrades<'a> {
             let under = RunsUnder { limits, effects };
             let mut next = self
                 .engine
-                .load(&key, upgrade.bytes, under, &upgrade.settings)
+                .load(&key, upgrade.bytes, under, &upgrade.given)
                 .await?;
             if upgrade.from_start {
                 let history =

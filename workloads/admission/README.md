@@ -22,7 +22,10 @@ it: `felixd init` writes it.
   one (`Policy::requesters`, empty by default, so any recorded requester; another is rejected as
   `not_permitted`). A spec binds only the effect kinds and credentials the policy lists
   (`Policy::effect_kinds` and `Policy::credentials`, both empty by default, so a spec that binds
-  any is rejected as `effect_not_allowed`). The id is valid and not a system workload's (`admission`, `scheduler`), whose specs
+  any is rejected as `effect_not_allowed`). A spec with names binds only what `Policy::asks` lists,
+  empty by default: a kind, a target and a credential together, where a target that ends in `/`
+  covers what lies below it. A kind the list does not have is `effect_not_allowed`, and any other
+  pairing `name_not_allowed`. The id is valid and not a system workload's (`admission`, `scheduler`), whose specs
   only an operator writes; the inputs are 1 to 64 different streams, none of them a `sys.` stream
   or one of admission's own; the output stream is `wl.<id>.out`; the
   state is `running` or `stopped`; snapshot settings are at least 1; fuel per call is at most ten

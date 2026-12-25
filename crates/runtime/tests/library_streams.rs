@@ -37,7 +37,7 @@ fn compiled(name: &str) -> (Runtime, Compiled) {
 
 fn try_load(name: &str, pairs: &[(&str, &str)]) -> Result<Workload, LoadError> {
     let (runtime, compiled) = compiled(name);
-    runtime.instantiate(&compiled, Limits::default(), &settings(pairs))
+    runtime.instantiate(&compiled, Limits::default(), &settings(pairs).into())
 }
 
 fn load(name: &str, pairs: &[(&str, &str)]) -> Workload {
@@ -250,6 +250,24 @@ fn settings_that_make_no_sense_are_refused_with_the_reason() {
             &[("field", "/level"), ("routes", "a=x,a=y")],
             "two routes",
         ),
+        ("dedupe", &[("within", "0s")], "at least 1s"),
+        ("changes", &[("by", "0")], "more than 0"),
+        ("mask", &[], "set keep, remove or hash"),
+        ("mask", &[("remove", "email")], "/user/email"),
+        ("mask", &[("hash", "/email")], "salt of at least 16"),
+        ("validate", &[], "set schema"),
+        ("validate", &[("schema", "{")], "not JSON"),
+        ("validate", &[("schema", "7")], "is not a schema"),
+        (
+            "validate",
+            &[("schema", r#"{"properties":{"id":{"pattern":"^[a-z]+$"}}}"#)],
+            "/properties/id/pattern is not a keyword",
+        ),
+        (
+            "validate",
+            &[("schema", r#"{"type":"text"}"#)],
+            "/type is a JSON type",
+        ),
     ] {
         let said = refusal(name, pairs);
         assert!(said.contains(why), "{name} {pairs:?}: {said}");
@@ -410,4 +428,270 @@ fn route_sends_each_record_to_the_output_of_its_value() {
         &[&pairs[..], &[("other", "rest"), ("key", "/n")]].concat(),
     );
     assert_eq!(said(at(&mut wl, 4, r#"{"n":1}"#)), [r#"rest 1 {"n":1}"#]);
+}
+
+#[test]
+fn dedupe_passes_a_record_on_once_until_the_time_is_over() {
+    let pairs = &[("same", "/id"), ("key", "/id"), ("within", "1m")];
+    let mut wl = load("dedupe", pairs);
+    let first = r#"{"id":7, "try":1}"#;
+    assert_eq!(said(at(&mut wl, 0, first)), [format!("out 7 {first}")]);
+    assert!(said(at(&mut wl, 1, r#"{"id":7,"try":2}"#)).is_empty());
+    assert_eq!(said(at(&mut wl, 2, r#"{"id":8}"#)).len(), 1);
+    // The time runs from the record that went on, not from its duplicates.
+    assert!(said(at(&mut wl, 59, r#"{"id":7}"#)).is_empty());
+    assert_eq!(said(at(&mut wl, 60, r#"{"id":7}"#)).len(), 1);
+    assert_eq!(
+        wl.inspect().unwrap(),
+        r#"{"dropped":2,"forgotten-early":0,"passed":3,"remembered":2}"#
+    );
+    // A clock that stepped back makes nothing new.
+    assert!(said(at(&mut wl, 30, r#"{"id":7}"#)).is_empty());
+    assert_eq!(rejected(at(&mut wl, 61, r#"{"try":1}"#)), 2);
+}
+
+#[test]
+fn dedupe_compares_whole_records_without_a_field() {
+    let mut wl = load("dedupe", &[]);
+    assert_eq!(said(at(&mut wl, 0, r#"{"a":1}"#)), [r#"out - {"a":1}"#]);
+    assert!(said(at(&mut wl, 1, r#"{"a":1}"#)).is_empty());
+    assert_eq!(said(at(&mut wl, 2, r#"{"a":2}"#)).len(), 1);
+}
+
+#[test]
+fn a_full_dedupe_forgets_the_oldest_and_says_so() {
+    let mut wl = load("dedupe", &[("max-keys", "2")]);
+    for (seconds, record) in [(0, "1"), (1, "2"), (2, "3")] {
+        assert_eq!(said(at(&mut wl, seconds, record)).len(), 1);
+    }
+    assert!(said(at(&mut wl, 3, "2")).is_empty());
+    assert_eq!(said(at(&mut wl, 4, "1")).len(), 1);
+    assert_eq!(
+        wl.inspect().unwrap(),
+        r#"{"dropped":1,"forgotten-early":2,"passed":4,"remembered":2}"#
+    );
+}
+
+/// Restored halfway, with old records being forgotten all along: the same
+/// outputs and the same snapshot as the one that never stopped.
+#[test]
+fn a_restored_dedupe_forgets_as_the_one_it_was_taken_from() {
+    let pairs = &[("within", "20s"), ("max-keys", "30")];
+    let mut wl = load("dedupe", pairs);
+    let record = |n: u64| format!("{}", n * n % 57);
+    for n in 0..200 {
+        said(at(&mut wl, n, &record(n)));
+    }
+    let mut other = resumed("dedupe", pairs, &mut wl);
+    for n in 200..400 {
+        assert_eq!(at(&mut wl, n, &record(n)), at(&mut other, n, &record(n)));
+    }
+    assert_eq!(other.snapshot().unwrap(), wl.snapshot().unwrap());
+}
+
+/// As many records as the settings allow fit the default fuel and memory: in
+/// a snapshot, a restore, the first step after one, and after a long silence.
+#[test]
+fn a_full_dedupe_fits_the_default_limits() {
+    let pairs = &[("max-keys", "20000")];
+    let mut wl = load("dedupe", pairs);
+    for n in 0..20_000u64 {
+        said(at(&mut wl, 1, &n.to_string()));
+    }
+    let mut other = resumed("dedupe", pairs, &mut wl);
+    assert!(said(at(&mut other, 2, "1")).is_empty());
+    assert_eq!(said(at(&mut other, 86_400, "1")).len(), 1);
+}
+
+#[test]
+fn changes_passes_a_record_on_when_its_value_differs() {
+    let pairs = &[("key", "/door"), ("value", "/state")];
+    let mut wl = load("changes", pairs);
+    let door = |door: &str, state: &str| format!(r#"{{"door":"{door}","state":{state}}}"#);
+    let open = door("front", r#"{"open":true,"by":"a"}"#);
+    assert_eq!(said(at(&mut wl, 0, &open)), [format!("out front {open}")]);
+    // The same value, written another way.
+    let again = door("front", r#"{ "by": "a", "open": true }"#);
+    assert!(said(at(&mut wl, 1, &again)).is_empty());
+    assert_eq!(said(at(&mut wl, 2, &door("back", "1"))).len(), 1);
+    let mut wl = resumed("changes", pairs, &mut wl);
+    assert!(said(at(&mut wl, 3, &open)).is_empty());
+    assert_eq!(said(at(&mut wl, 4, &door("front", "null"))).len(), 1);
+    assert_eq!(rejected(at(&mut wl, 5, r#"{"door":"front"}"#)), 2);
+    assert_eq!(
+        wl.inspect().unwrap(),
+        r#"{"dropped":2,"keys":2,"passed":3}"#
+    );
+}
+
+#[test]
+fn a_small_move_is_no_change_until_it_adds_up() {
+    let pairs = &[("key", "/pump"), ("value", "/temp"), ("by", "0.5")];
+    let mut wl = load("changes", pairs);
+    let passed: Vec<bool> = [20.0, 20.25, 20.45, 20.5, 20.25, 20.0, 19.5]
+        .iter()
+        .map(|t| !said(at(&mut wl, 0, &temp("a", *t))).is_empty())
+        .collect();
+    assert_eq!(passed, [true, false, false, true, false, true, true]);
+    assert_eq!(rejected(at(&mut wl, 1, r#"{"pump":"a","temp":"hot"}"#)), 2);
+    // Another way to compare starts over.
+    let mut wl = resumed("changes", &pairs[..2], &mut wl);
+    assert_eq!(said(at(&mut wl, 2, &temp("a", 19.5))).len(), 1);
+    assert!(said(at(&mut wl, 3, &temp("a", 19.5))).is_empty());
+}
+
+const PERSON: &str = r#"{"id":4,"name":"Ada","mail":["a@x.org","b@x.org"],"trips":[{"to":"Rome","card":"1"},{"to":"Oslo","card":"2"}]}"#;
+
+fn masked(pairs: &[(&str, &str)], record: &str) -> String {
+    let mut wl = load("mask", pairs);
+    said(at(&mut wl, 0, record)).remove(0)
+}
+
+#[test]
+fn mask_takes_out_the_fields_it_is_given() {
+    assert_eq!(
+        masked(&[("remove", "/name, /mail,/trips/*/card,/none")], PERSON),
+        r#"out - {"id":4,"trips":[{"to":"Rome"},{"to":"Oslo"}]}"#
+    );
+    // Both elements, though the first one's going moves the second.
+    assert_eq!(masked(&[("remove", "/0,/1")], "[1,2,3]"), "out - [3]");
+    assert_eq!(
+        masked(&[("remove", "/a~1b/m~0n")], r#"{"a/b":{"m~n":1,"k":2}}"#),
+        r#"out - {"a/b":{"k":2}}"#
+    );
+}
+
+#[test]
+fn mask_keeps_only_the_fields_it_is_given() {
+    assert_eq!(
+        masked(&[("keep", "/id,/trips/*/to"), ("key", "/id")], PERSON),
+        r#"out 4 {"id":4,"trips":[{"to":"Rome"},{"to":"Oslo"}]}"#
+    );
+    assert_eq!(
+        masked(&[("keep", "/trips"), ("remove", "/trips/*/card")], PERSON),
+        r#"out - {"trips":[{"to":"Rome"},{"to":"Oslo"}]}"#
+    );
+    let mut wl = load("mask", &[("keep", "/id")]);
+    assert_eq!(rejected(at(&mut wl, 0, r#""Ada""#)), 2);
+}
+
+/// A path counts the elements of a list as they came. Leaving one out must not
+/// move the next one out from under a path that hides something in it.
+#[test]
+fn a_mask_s_places_are_the_record_s_own() {
+    let salt = ("salt", "not a real salt!");
+    let trips = r#"{"trips":[{"to":"Rome","card":1},{"to":"Oslo","card":2}]}"#;
+    let gone = |pairs: &[(&str, &str)]| {
+        let out = masked(pairs, trips);
+        assert!(!out.contains(r#""card":2"#), "{pairs:?}: {out}");
+        out
+    };
+    gone(&[("remove", "/trips/0"), ("hash", "/trips/1/card"), salt]);
+    gone(&[("keep", "/trips/1/to"), ("hash", "/trips/1/card"), salt]);
+    assert_eq!(
+        gone(&[("keep", "/trips/1"), ("remove", "/trips/1/card")]),
+        r#"out - {"trips":[{"to":"Oslo"}]}"#
+    );
+}
+
+/// The digests are HMAC-SHA-256 under the salt, first 128 bits: worked out
+/// with Python's `hmac`, so that others can tell a masked value from its own.
+#[test]
+fn mask_puts_a_digest_in_a_field_s_place() {
+    let salt = ("salt", "not a real salt!");
+    assert_eq!(
+        masked(&[("keep", "/id"), ("hash", "/name,/id"), salt], PERSON),
+        r#"out - {"id":"3b6e5538f3d49f30f4024e0dca2a0f88","name":"37ab6773b215075ddf2bbf7bf890a896"}"#
+    );
+    let long = "x".repeat(100);
+    assert_eq!(
+        masked(&[("hash", "/*"), ("salt", &long)], r#"["Ada"]"#),
+        r#"out - ["b6ed3db417d496b0855a119f230fcab3"]"#
+    );
+}
+
+#[test]
+fn a_masked_field_is_not_written_as_the_key() {
+    let salt = ("salt", "not a real salt!");
+    let out = masked(&[("hash", "/name"), ("key", "/name"), salt], PERSON);
+    assert!(
+        out.starts_with("out 37ab6773b215075ddf2bbf7bf890a896 "),
+        "{out}"
+    );
+    let mut wl = load("mask", &[("remove", "/name"), ("key", "/name")]);
+    assert_eq!(rejected(at(&mut wl, 0, PERSON)), 2);
+}
+
+const ORDER: &str = r#"{
+    "title": "Order",
+    "type": "object",
+    "required": ["id", "lines"],
+    "additionalProperties": false,
+    "properties": {
+        "id": {"type": ["string", "integer"], "maxLength": 4},
+        "state": {"enum": ["new", "paid", 3]},
+        "lines": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "required": ["sku"],
+                "properties": {
+                    "sku": {"type": "string"},
+                    "price": {"type": "number", "exclusiveMinimum": 0, "maximum": 100}
+                }
+            }
+        }
+    }
+}"#;
+
+#[test]
+fn validate_passes_on_what_fits_as_it_came() {
+    let mut wl = load("validate", &[("schema", ORDER), ("key", "/id")]);
+    for record in [
+        r#"{"id":"a1", "lines":[{"sku":"x","price":100}], "state":"new"}"#,
+        r#"{"id":2.0,"lines":[{"sku":"x","more":1}],"state":3.0}"#,
+    ] {
+        let out = said(at(&mut wl, 0, record));
+        assert!(out[0].ends_with(record), "{out:?}");
+    }
+}
+
+#[test]
+fn validate_rejects_the_rest_and_says_where_it_differs() {
+    let mut wl = load("validate", &[("schema", ORDER)]);
+    for (record, why) in [
+        ("7", "the record is not of type object"),
+        (r#"{"id":"a"}"#, r#"the record has no "lines""#),
+        (r#"{"id":"a","lines":[]}"#, "/lines has under 1 elements"),
+        (
+            r#"{"id":"abcde","lines":[{"sku":"x"}]}"#,
+            "/id has over 4 characters",
+        ),
+        (
+            r#"{"id":1.5,"lines":[{"sku":"x"}]}"#,
+            "/id is not of type string or integer",
+        ),
+        (
+            r#"{"id":"a","lines":[{"sku":"x"},{"sku":"y","price":0}]}"#,
+            "/lines/1/price is not above 0",
+        ),
+        (
+            r#"{"id":"a","lines":[{"sku":"x","price":100.5}]}"#,
+            "/lines/0/price is above 100",
+        ),
+        (
+            r#"{"id":"a","lines":[{"sku":"x"}],"state":"lost"}"#,
+            "/state is not one of the values allowed",
+        ),
+        (
+            r#"{"id":"a","lines":[{"sku":"x"}],"who":1}"#,
+            "/who is not allowed",
+        ),
+    ] {
+        match at(&mut wl, 0, record) {
+            Stepped::Rejected { code, detail } => assert_eq!((code, &detail[..]), (4, why)),
+            other => panic!("{record}: {other:?}"),
+        }
+    }
+    assert_eq!(rejected(at(&mut wl, 1, "{")), 1);
 }

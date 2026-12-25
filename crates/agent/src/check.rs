@@ -172,7 +172,7 @@ async fn check_one(
             &key,
             bytes.into(),
             spec.runs_under(),
-            spec.settings_at(trim.as_ref().map_or(0, |t| t.step)),
+            &spec.given_at(trim.as_ref().map_or(0, |t| t.step)),
         )
         .await?;
     // From the trim's floor, or from the oldest snapshot Felix holds: the

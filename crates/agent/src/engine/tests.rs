@@ -46,7 +46,7 @@ async fn counter_on(engine: Engine) -> Instance {
             &key("operator", b"counter"),
             bytes.into(),
             RunsUnder::default(),
-            &GuestSettings::default(),
+            &Given::default(),
         )
         .await
         .unwrap()
@@ -180,6 +180,7 @@ fn key(owner: &str, module: &[u8]) -> Key {
         module: felixd_core::module::hash(module),
         kinds: Default::default(),
         credentials: Default::default(),
+        asks: Default::default(),
         inputs: vec!["in".to_owned()],
     }
 }
@@ -192,7 +193,7 @@ async fn load_as(engine: &Engine, owner: &str, bytes: Vec<u8>, under: RunsUnder)
         .unwrap()
         .unwrap();
     engine
-        .instantiate(&compiled, under, &GuestSettings::default())
+        .instantiate(&compiled, under, &Given::default())
         .await
         .unwrap()
         .unwrap()

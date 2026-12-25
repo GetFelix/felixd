@@ -687,6 +687,11 @@ async fn run(
     let spec_version = spec_version(felix, id, spec).await?;
     let spec_record = spec.record.context("the spec names no spec record")?;
     let workload_metrics = metrics::workload(id).map(|(w, _)| w);
+    // `felixd run` and admission write no such spec. One written past them is
+    // refused before a claim, the same on every node.
+    if let Some(why) = spec.bindings_problem() {
+        return Err(poison(format!("the spec does not hold together: {why}")));
+    }
     let positions = workload_metrics
         .as_ref()
         .map(|w| w.inputs())
@@ -733,7 +738,7 @@ async fn run(
     // Answers the workload's effect requests while this holder runs (#71),
     // and fires its alarm once the holder has resumed (#456).
     let (alarms, alarms_read) = tokio::sync::watch::channel(executor::Watched::default());
-    let _executor = (!spec.effects.is_empty()).then(|| {
+    let _executor = spec.asks().then(|| {
         executor::start(
             felix.clone(),
             id.to_owned(),
@@ -809,7 +814,7 @@ async fn run(
         .instantiate(
             &compiled,
             spec.runs_under(),
-            spec.settings_at(taken.unwrap_or(0)),
+            &spec.given_at(taken.unwrap_or(0)),
         )
         .await?
         .map_err(poison)?;
@@ -1575,7 +1580,7 @@ impl Steps<'_> {
     /// Hands the state to the module of the latest upgrade at or below
     /// `offset`, if one is due, through a snapshot and a restore. Every node
     /// does the same at the same input, so a failure is poison.
-    /// Switches to the module and settings of each upgrade at or below
+    /// Switches to the module, settings and names of each upgrade at or below
     /// `offset` not reached yet, in order: restoring the state of the module before it,
     /// or, for an upgrade from the start, building the state over every step
     /// before it (#380).
@@ -1595,7 +1600,7 @@ impl Steps<'_> {
                 .instantiate(
                     &compiled,
                     self.spec.runs_under(),
-                    self.spec.settings_at(upgrade.at),
+                    &self.spec.given_at(upgrade.at),
                 )
                 .await?
                 .map_err(poison)?;
@@ -1617,6 +1622,7 @@ impl Steps<'_> {
                 module = upgrade.module,
                 from_start = upgrade.from_start,
                 settings = upgrade.settings.is_some(),
+                names = upgrade.names.is_some(),
                 "switched modules"
             );
             self.workload = next;
@@ -2021,7 +2027,7 @@ impl Steps<'_> {
             .instantiate(
                 &compiled,
                 self.spec.runs_under(),
-                self.spec.settings_at(input_offset),
+                &self.spec.given_at(input_offset),
             )
             .await?
         {

@@ -23,7 +23,7 @@ pub const KIND: &str = "felixd:time/alarm@0.1.0";
 
 /// The record level a build reads a firing ([`Outcome::Fired`]) and a
 /// manifest that names an alarm at. A spec that binds [`KIND`] needs it.
-pub const READS: u32 = 15;
+pub const READS: u32 = 16;
 
 /// The alarm in force: when it is due, and the request that set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

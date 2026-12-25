@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use bytes::Bytes;
 use felixd_core::alarm::{self, Alarm};
-use felixd_core::guest_settings::GuestSettings;
+use felixd_core::guest_names::{Given, GuestNames};
 use felixd_core::worker::{Answer, Call, Key, SnapshotPull, StepAnswer, StepCheck};
 use felixd_runtime::{LoadError, RunsUnder, Runtime, Stepped, Workload, WorkloadError};
 use tokio::sync::Semaphore;
@@ -254,17 +254,17 @@ impl Engine {
         }
     }
 
-    /// An instance of `compiled` given `settings`, in its initial state, whose
-    /// calls run under `under`.
+    /// An instance of `compiled`, given its settings and names, in its initial
+    /// state, whose calls run under `under`.
     pub(crate) async fn instantiate(
         &self,
         compiled: &Compiled,
         under: RunsUnder,
-        settings: &GuestSettings,
+        given: &Given,
     ) -> Result<Result<Instance, LoadError>> {
         match (&self.backend, compiled) {
             (Backend::Local { runtime, permits }, Compiled::Local(compiled)) => Ok(runtime
-                .instantiate(compiled, under.limits, settings)
+                .instantiate(compiled, under.limits, given)
                 .map(|mut workload| {
                     workload.set_effects(under.effects);
                     Instance {
@@ -282,7 +282,7 @@ impl Engine {
                     instance: id,
                     module: module.clone(),
                     under: under.clone(),
-                    settings: settings.clone(),
+                    given: given.clone(),
                 };
                 let answer = worker.sent_call(instantiate, fuel).await?;
                 // The worker has the call: if this is dropped before the
@@ -291,6 +291,7 @@ impl Engine {
                     worker: worker.clone(),
                     id,
                     under,
+                    names: given.names.clone(),
                     outstanding: 0,
                     step_fuel: 0,
                     injected: None,
@@ -324,13 +325,13 @@ impl Engine {
         key: &Key,
         bytes: Bytes,
         under: RunsUnder,
-        settings: &GuestSettings,
+        given: &Given,
     ) -> Result<Instance> {
         let compiled = self
             .compile_for(key, bytes)
             .await?
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.instantiate(&compiled, under, settings)
+        self.instantiate(&compiled, under, given)
             .await?
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
@@ -364,6 +365,8 @@ struct Remote {
     worker: Arc<Worker>,
     id: u64,
     under: RunsUnder,
+    /// The names it was given, for as long as it lives (#454).
+    names: GuestNames,
     outstanding: u64,
     step_fuel: u64,
     /// A fault to inject at the next step.
@@ -383,6 +386,7 @@ impl Remote {
     async fn step(&mut self, input: &StepInput) -> Result<Result<Stepped, WorkloadError>> {
         let check = StepCheck {
             under: &self.under,
+            names: &self.names,
             outstanding: self.outstanding,
             answers_outstanding: input.answers_outstanding(),
         };

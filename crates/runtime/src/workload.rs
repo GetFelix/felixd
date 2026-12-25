@@ -1,4 +1,4 @@
-use felixd_core::guest_settings::GuestSettings;
+use felixd_core::guest_names::{Given, GuestNames};
 use felixd_core::output::{Requested, validate_name, validate_request};
 use felixd_core::response::Response;
 use felixd_core::snapshot::{MAX_CHUNK_BYTES, MAX_CHUNKS};
@@ -17,6 +17,8 @@ pub struct Workload {
     guest: Guest,
     limits: Limits,
     effects: Effects,
+    /// What it reads and asks for by name (#454), for as long as it lives.
+    names: GuestNames,
     /// Effect requests asked for, not held, and not yet answered by a
     /// response this workload has stepped (#71).
     outstanding: u64,
@@ -67,21 +69,21 @@ impl Workload {
             guest,
             limits,
             effects: Effects::default(),
+            names: GuestNames::default(),
             outstanding: 0,
             step_fuel: 0,
             failure: None,
         }
     }
 
-    /// Gives the guest its settings, under one call's fuel. Called once, on a
+    /// Gives the guest its settings and names, under one call's fuel. Called once, on a
     /// fresh instance, before anything else is. A trap in it fails the
     /// workload as one in a step does, so the next call returns the failure
     /// with its kind, which says whether another node could get past it.
-    pub(crate) fn configure(&mut self, settings: &GuestSettings) -> Result<(), LoadError> {
+    pub(crate) fn configure(&mut self, given: &Given) -> Result<(), LoadError> {
+        self.names = given.names.clone();
         let fuel = self.limits.fuel_per_call;
-        match self.attempt(fuel, |guest, store| {
-            Ok(Ok(guest.configure(store, settings)?))
-        }) {
+        match self.attempt(fuel, |guest, store| Ok(Ok(guest.configure(store, given)?))) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(refused)) => Err(LoadError::Settings(refused)),
             Err(failure) => {
@@ -92,7 +94,9 @@ impl Workload {
     }
 
     /// Binds the effect kinds and credentials later steps may ask for, as
-    /// the spec they run under records them.
+    /// the spec they run under records them. A workload with names asks for
+    /// what they are bound to, and only the bound on outstanding requests is
+    /// read here.
     pub fn set_effects(&mut self, effects: Effects) {
         self.effects = effects;
     }
@@ -158,11 +162,27 @@ impl Workload {
         let fuel = self.limits.fuel_per_call;
         // Taken for the call, which borrows the workload, and put back.
         let effects = std::mem::take(&mut self.effects);
+        let names = std::mem::take(&mut self.names);
         let result = self.attempt(fuel, |guest, store| {
-            Ok(stepped_from(guest.step(store, &input)?, &effects))
+            let name = match names.reading(input.stream) {
+                Some(name) => name,
+                None if names.is_empty() || input.response.is_some() => "",
+                None => {
+                    return Ok(Err(broke(format!(
+                        "an input comes from {}, which no name of the workload reads",
+                        input.stream
+                    ))));
+                }
+            };
+            Ok(stepped_from(
+                guest.step(store, &input, name)?,
+                &effects,
+                &names,
+            ))
         });
         let bound = effects.max_outstanding;
         self.effects = effects;
+        self.names = names;
         let mut stepped = result.map_err(|failure| self.fail(failure))?;
         self.step_fuel = fuel - self.store.get_fuel().expect("fuel is enabled");
         if input
@@ -292,6 +312,13 @@ pub(crate) enum Emitted {
         target: Option<String>,
         key: Option<String>,
     },
+    /// A request by one of the workload's names (#454).
+    Asked {
+        name: String,
+        path: Option<String>,
+        body: Vec<u8>,
+        key: Option<String>,
+    },
 }
 
 pub(crate) enum Refused {
@@ -302,6 +329,7 @@ pub(crate) enum Refused {
 pub(crate) fn stepped_from(
     stepped: Result<Vec<Emitted>, Refused>,
     effects: &Effects,
+    names: &GuestNames,
 ) -> Called<Stepped> {
     let outputs = match stepped {
         Ok(outputs) => outputs,
@@ -324,6 +352,26 @@ pub(crate) fn stepped_from(
                 }
                 checked.push(Emit::Record(Output { name, key, payload }));
             }
+            Emitted::Asked {
+                name,
+                path,
+                body,
+                key,
+            } => {
+                let asked = names
+                    .resolve(&name, path.as_deref())
+                    .map_err(|e| broke(format!("output {index} is an effect request: {e}")))?;
+                let request = Request {
+                    kind: asked.kind,
+                    credential: asked.credential,
+                    body,
+                    held: false,
+                    target: asked.target,
+                    key,
+                };
+                valid(index, &request)?;
+                checked.push(Emit::Request(request));
+            }
             Emitted::Request {
                 kind,
                 credential,
@@ -331,31 +379,6 @@ pub(crate) fn stepped_from(
                 target,
                 key,
             } => {
-                let requested = Requested {
-                    kind: &kind,
-                    credential: credential.as_deref(),
-                    body: &body,
-                    held: false,
-                    target: target.as_deref(),
-                    key: key.as_deref(),
-                };
-                if let Err(invalid) = validate_request(&requested) {
-                    return Err(broke(format!(
-                        "output {index} is an effect request: {invalid}"
-                    )));
-                }
-                if !effects.kinds.contains(&kind) {
-                    return Err(broke(format!(
-                        "output {index} requests a {kind} effect, which the spec does not bind"
-                    )));
-                }
-                if let Some(credential) = credential.as_deref()
-                    && !effects.credentials.contains(credential)
-                {
-                    return Err(broke(format!(
-                        "output {index} names the credential {credential}, which the spec does not bind"
-                    )));
-                }
                 let request = Request {
                     kind,
                     credential,
@@ -364,11 +387,18 @@ pub(crate) fn stepped_from(
                     target,
                     key,
                 };
-                if request.kind == felixd_core::alarm::KIND
-                    && let Err(invalid) = felixd_core::alarm::due_of(&request)
+                valid(index, &request)?;
+                if !effects.kinds.contains(&request.kind) {
+                    return Err(broke(format!(
+                        "output {index} requests a {} effect, which the spec does not bind",
+                        request.kind
+                    )));
+                }
+                if let Some(credential) = request.credential.as_deref()
+                    && !effects.credentials.contains(credential)
                 {
                     return Err(broke(format!(
-                        "output {index} asks for an alarm: {invalid}"
+                        "output {index} names the credential {credential}, which the spec does not bind"
                     )));
                 }
                 checked.push(Emit::Request(request));
@@ -376,4 +406,26 @@ pub(crate) fn stepped_from(
         }
     }
     Ok(Stepped::Outputs(checked))
+}
+
+/// Whether output `index` is a request that follows the rules, whoever filled
+/// it in.
+fn valid(index: usize, request: &Request) -> Called<()> {
+    validate_request(&Requested {
+        kind: &request.kind,
+        credential: request.credential.as_deref(),
+        body: &request.body,
+        held: request.held,
+        target: request.target.as_deref(),
+        key: request.key.as_deref(),
+    })
+    .map_err(|invalid| broke(format!("output {index} is an effect request: {invalid}")))?;
+    if request.kind == felixd_core::alarm::KIND
+        && let Err(invalid) = felixd_core::alarm::due_of(request)
+    {
+        return Err(broke(format!(
+            "output {index} asks for an alarm: {invalid}"
+        )));
+    }
+    Ok(())
 }

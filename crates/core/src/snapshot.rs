@@ -57,7 +57,7 @@ const ALARM_KEYED_MANIFEST: u8 = 7;
 
 /// The record level that reads a manifest whose chunks are in the `chunks`
 /// cache (kind 5, #77), written only on the archive.
-pub const KEYED_MANIFEST_READS: u32 = 14;
+pub const KEYED_MANIFEST_READS: u32 = 15;
 
 /// The most chunks a snapshot may have.
 pub const MAX_CHUNKS: u32 = 65_536;

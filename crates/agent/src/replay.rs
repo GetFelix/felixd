@@ -10,6 +10,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use felixd_core::check::Produced;
+use felixd_core::guest_names::GuestNames;
 use felixd_core::guest_settings::{Change, GuestSettings};
 use felixd_core::module::{self, ModuleInfo, SectionError, Unreadable};
 use felixd_core::names;
@@ -48,7 +49,7 @@ pub enum Target {
 }
 
 /// What a replay runs over the recorded inputs in place of what the workload
-/// ran. By default nothing: it runs the modules and settings the workload did.
+/// ran. By default nothing: it runs the modules, settings and names the workload did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Trial<'a> {
     /// The hash of a module in the `modules` cache or the path of a component
@@ -56,6 +57,8 @@ pub struct Trial<'a> {
     pub module: Option<&'a str>,
     /// The settings, all of them, for every input ([`settings_after`]).
     pub settings: Option<&'a GuestSettings>,
+    /// The names, all of them, for every input (#454).
+    pub names: Option<&'a GuestNames>,
 }
 
 /// The settings workload `id` ends on after `change`, for a [`Trial`].
@@ -516,7 +519,7 @@ pub async fn placements(
         &judged_spec,
         Trial {
             module,
-            settings: None,
+            ..Trial::default()
         },
         from,
         false,
@@ -692,7 +695,7 @@ pub async fn skipped(settings: &Settings, id: &str, trial: Trial<'_>) -> Result<
         if let Err(error) = ran {
             // An input the workload ran that fails this module, rather than
             // one that cannot be read.
-            if (trial.module.is_some() || trial.settings.is_some())
+            if (trial.module.is_some() || trial.settings.is_some() || trial.names.is_some())
                 && let Some(&StepFailed(failed)) = error.downcast_ref::<StepFailed>()
             {
                 let reason = format!("{:#}", error.root_cause());
@@ -794,6 +797,7 @@ async fn start<'a>(
             None => None,
         },
         settings: trial.settings.cloned(),
+        names: trial.names.cloned(),
     };
     let (engine, instead) = (&engine, &instead);
     let upgrades = |taken: Option<u64>| async move {
@@ -811,11 +815,14 @@ async fn start<'a>(
                 (recorded.clone(), bytes)
             }
         };
-        let settings = instead.settings.as_ref();
-        let settings = settings.unwrap_or_else(|| spec.settings_at(from));
         let key = Key::of(id, spec, &hash);
         let workload = engine
-            .load(&key, bytes.clone(), spec.runs_under(), settings)
+            .load(
+                &key,
+                bytes.clone(),
+                spec.runs_under(),
+                &instead.given(spec, from),
+            )
             .await?;
         Ok::<_, anyhow::Error>((workload, hash, bytes, recorded))
     };

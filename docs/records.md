@@ -424,7 +424,7 @@ not on the stream but in the namespace's `chunks` cache, each under its HMAC-SHA
 with the namespace's chunk secret, so the archive holds only manifests, renderings and stamps, and a
 chunk two archived snapshots share is stored once. A reader fetches each chunk by its address and
 checks it against the sha256 the manifest names. The holder writes one only when the namespace has
-a chunk secret and every node that is up reads record level 14; otherwise it copies the chunks onto
+a chunk secret and every node that is up reads record level 15; otherwise it copies the chunks onto
 the archive as before. `felixd gc --modules` keeps a chunk while a manifest on a workload's archive
 names it.
 
@@ -509,7 +509,7 @@ request that set the workload's alarm (#456) once it came due, with the time it 
 since the Unix epoch, and is given to the workload as `ok` with that time as 8 bytes big endian. An
 alarm is never outstanding, so `fired` frees no place either. A step at a firing whose request is not
 the one that set the alarm in force is no step: the firing crossed a step that replaced or cleared
-the alarm. A build below level 15 does not read `fired`. A reader refuses another version or kind, and an agent that
+the alarm. A build below level 16 does not read `fired`. A reader refuses another version or kind, and an agent that
 finds one records the workload as needing an operator (reason 7); an unknown outcome or detail that
 is not UTF-8 is poison.
 
@@ -562,7 +562,7 @@ which is logged and counted but not written to the output stream. So is a record
 older than one an earlier record of the same workload names, and one whose decision Felix no
 longer holds. A record older than one a later record of the workload names is not run either, and
 is retried, since `workloads` may lag a record just appended. Records of the system workloads,
-`admission` and `scheduler`, need no decision. Only records whose own decision verifies count. A
+`admission`, `scheduler` and `names` (#465), need no decision. Only records whose own decision verifies count. A
 record naming a decision past the tail is read again on the next check, since the decision may yet
 be written.
 
@@ -600,8 +600,10 @@ is left out when there are none, and by a module from before it:
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
   `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list),
   `not_owner` (11, the workload is owned by another principal and the requester is not an
-  operator the policy lists) and `not_reader` (12, the spec reads a stream its owner may not have
-  it read: another principal's workload stream, or one the policy does not list as shared).
+  operator the policy lists), `not_reader` (12, the spec reads a stream its owner may not have
+  it read: another principal's workload stream, or one the policy does not list as shared) and
+  `name_not_allowed` (13, a name of the spec is bound to a target or a credential the policy does not
+  list with that kind).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
 Every request gets exactly one decision. A reader refuses another format.
@@ -656,7 +658,7 @@ spec's group may name a node label key in `spread`, and the scheduler then place
 nodes whose value for that label no other member's node has, then off the machines the others use;
 a node without the label shares no value. `spread` is left out when the group has none, and needs
 no record level: a scheduler that does not read it spreads over machines alone. A fact with
-`claims` `"system"` is given only admission and the scheduler, and its room is not counted for any
+`claims` `"system"` is given only the system workloads, and its room is not counted for any
 other workload (#395), and one with `"labelled"` only a workload whose spec lists every label of
 the node's, `arch` aside (ninelives#348); `claims` is left out when it is `"all"`. It needs no record level: the node
 claims nothing else whatever it is assigned, and a scheduler that does not read it only assigns
@@ -760,6 +762,11 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   each one's name to its value, both text, in force from the first input on ([contract.md](contract.md#settings));
   absent when it gives none. An upgrade in `upgrades` that changes them has `settings`, all of the
   ones in force from `at` on, and may name the module already running; absent, the ones before stay.
+  A spec whose module goes by names has `names`, an object from each name to what it is bound to:
+  `{"read": stream}`, or `{"ask": {"kind", "target", "credential"}}`, the last two left out when there
+  is none, and either with a `from`, a path for people that nothing reads (#454,
+  [contract.md](contract.md#names)). Each input then has exactly one `read` name and `effects` lists no kind
+  and no credential. An upgrade that changes them has `names`, all of the ones in force from `at` on.
   A spec admission created has `owner`, the principal whose request for
   it admission first accepted, which admission sets and a request may not (#380); absent for a
   workload admission did not create or created before it recorded owners. A spec with a view has
@@ -786,7 +793,7 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   and where the kernel says none, and needs no record level: only `felixd ps` and the agent's
   warning read it.
   `claims` is as in its facts (#395), left out when `"all"`; a node waits on no assignee whose
-  entry says `"system"` for a workload other than admission and the scheduler, nor on one that
+  entry says `"system"` for a workload other than a system one, nor on one that
   says `"labelled"` for a workload not placed on all its labels.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
@@ -837,12 +844,12 @@ without one is level 0.
 | 11 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` with its stamp records (kind 4) |
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 | 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
-| 14 | Manifests whose chunks are in the `chunks` cache (kind 5) on the archive `wl.<id>.arch` (#77). A holder writes one only while every node that is up reads this level |
-| 15 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
+| 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
+| 15 | Manifests whose chunks are in the `chunks` cache (kind 5) on the archive `wl.<id>.arch` (#77). A holder writes one only while every node that is up reads this level |
+| 16 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 15 when it binds
-the alarm's kind, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

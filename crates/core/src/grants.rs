@@ -121,6 +121,13 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
         ],
         Role::Submitter => vec![
             ("stream.publish", stream(&sys, names::INTAKE)),
+            // Requests to the namespace's name service, as `fx bind` sends
+            // them (#465). One rule per stream: a rule on `sys.*` would reach
+            // `sys.specs`.
+            (
+                "stream.publish",
+                stream(&sys, &names::system_input(names::NAME_SERVICE)),
+            ),
             ("stream.subscribe", stream(&sys, names::SPECS)),
             ("stream.subscribe", stream(namespace, &decisions)),
             ("cache.write", cache(names::MODULES)),

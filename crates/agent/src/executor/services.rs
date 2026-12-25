@@ -36,7 +36,7 @@ use super::fencing::{FENCED, Fenced, TEST_ACTUATE, Token};
 /// How long past a call's deadline the executor waits for its reply before
 /// it answers `unknown`: the service may start a call up to its deadline,
 /// and this is the time it has to finish one.
-pub const FINISH: Duration = Duration::from_secs(30);
+pub use felixd_core::service::FINISH;
 
 /// How long the executor waits to connect, or for a fence's reply.
 const FENCE_WAIT: Duration = Duration::from_secs(10);
@@ -46,6 +46,8 @@ const FENCE_WAIT: Duration = Duration::from_secs(10);
 pub struct Services {
     sockets: BTreeMap<String, PathBuf>,
     limit: Duration,
+    /// How long past a call's deadline the executor waits for its reply.
+    finish: Duration,
     tenant: String,
 }
 
@@ -83,8 +85,25 @@ impl Services {
         Ok(Services {
             sockets,
             limit,
+            finish: FINISH,
             tenant: tenant.to_owned(),
         })
+    }
+
+    /// These services, with the executor waiting `finish` past a call's
+    /// deadline for its reply, [`FINISH`] to [`service::MOST_FINISH`]. Longer
+    /// than [`FINISH`], each perform says so, which only a service built
+    /// with this build's `felixd-service` reads: an older one refuses the
+    /// call, and the request is lost with it.
+    pub fn with_finish(mut self, finish: Duration) -> Result<Self> {
+        anyhow::ensure!(
+            (FINISH..=service::MOST_FINISH).contains(&finish),
+            "an executor service's finish is {} to {} s",
+            FINISH.as_secs(),
+            service::MOST_FINISH.as_secs()
+        );
+        self.finish = finish;
+        Ok(self)
     }
 
     /// Reads `KIND=SOCKET`, as `felixd agent --executor-service` takes it.
@@ -169,7 +188,11 @@ impl Services {
     }
 
     /// Performs `requested`, the request `id`, over `stream`, under
-    /// `token`, and returns how it ended.
+    /// `token`, and returns how it ended. Once the call is sent, a lost
+    /// connection or no reply is `unknown`, since the service may have acted,
+    /// except for a kind safe to perform again: that is an error, and the
+    /// executor starts again and performs it again, as it would after a
+    /// holder was lost (#455).
     pub async fn perform(
         &self,
         mut stream: UnixStream,
@@ -177,22 +200,26 @@ impl Services {
         token: &Token,
         id: &EffectId,
         deadline: u64,
-    ) -> Outcome {
+    ) -> io::Result<Outcome> {
         let call = self.call(requested, token, id, deadline);
-        match tokio::time::timeout(self.limit + FINISH, exchange(&mut stream, &call)).await {
-            Ok(Ok(reply)) => outcome(reply, token),
-            Ok(Err(error)) => {
-                tracing::warn!(%error, kind = requested.kind, "an executor service call was lost");
-                Outcome::Unknown
-            }
-            Err(_) => {
-                tracing::warn!(
-                    kind = requested.kind,
-                    "an executor service did not answer in time"
-                );
-                Outcome::Unknown
-            }
+        let lost = match tokio::time::timeout(
+            self.limit + self.finish,
+            exchange(&mut stream, &call),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => return Ok(outcome(reply, token)),
+            Ok(Err(error)) => error,
+            Err(_) => io::Error::new(io::ErrorKind::TimedOut, "no reply in time"),
+        };
+        if super::retry_safe(requested.kind) {
+            return Err(io::Error::new(
+                lost.kind(),
+                format!("the service for {} was lost: {lost}", requested.kind),
+            ));
         }
+        tracing::warn!(error = %lost, kind = requested.kind, "an executor service call was lost");
+        Ok(Outcome::Unknown)
     }
 
     /// What came of request `id`, a call to the service for `kind` that a
@@ -261,6 +288,8 @@ impl Services {
             target: requested.target.map(str::to_owned),
             deadline,
             body: requested.body.to_vec(),
+            answer_by: (self.finish > FINISH)
+                .then(|| deadline.saturating_add(self.finish.as_micros() as u64)),
         })
     }
 }
