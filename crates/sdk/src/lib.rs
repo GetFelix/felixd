@@ -6,9 +6,12 @@
 //! `key` names the thing and its body is the call as JSON. The answer is an
 //! output under `answer`, keyed by the caller the broker recorded and the
 //! call's id, which the workload's holder keeps for its caller to read. The
-//! SDK keeps each id it took up until the call's `by`, so the same call sent
-//! again starts nothing and the same id with other contents is refused as
-//! `id_reused`; a call that comes after its `by` is answered `expired`.
+//! SDK keeps each id it took up until the call has ended and its `by` is a
+//! minute past ([`KEEP_AFTER_BY`]), so the same call sent again starts
+//! nothing, late or not, and the same id with other contents is refused as
+//! `id_reused`; a new call that comes after its `by` is answered `expired`.
+//! Times are the latest append time taken, since a workload with two inputs
+//! reads records whose own times can go back.
 //!
 //! A record without a head is a call too, as before #457: its key names the
 //! thing and its payload is the call as JSON, or, with no key, it names the
@@ -310,6 +313,21 @@ struct Waiter {
     index: u32,
 }
 
+/// What is kept of a call id taken up.
+#[derive(Serialize, Deserialize)]
+struct KeptId {
+    /// The record's digest: the same call again is this.
+    digest: [u8; 32],
+    by: u64,
+    /// The thing the call is for, to tell whether it has ended.
+    thing: String,
+}
+
+/// How long after its `by` a call id is kept once its call has ended, in
+/// microseconds: a copy of the call sent just before `by` can be appended
+/// after it, and is the same call, not a late one.
+pub const KEEP_AFTER_BY: u64 = 60_000_000;
+
 /// A workload of things of type `S`: what the host's `step`, `snapshot`,
 /// `restore` and `inspect` call.
 pub struct Workload<S: Service> {
@@ -317,6 +335,11 @@ pub struct Workload<S: Service> {
     waiting: VecDeque<Waiter>,
     /// The group whose expired call ids the next record clears.
     sweep: u16,
+    /// The latest append time of any record taken, in microseconds. A
+    /// workload with two inputs reads them merged, and each record carries
+    /// its own stream's time, so the times can go back; calls are judged by
+    /// this, so an id is forgotten only once every later copy is late.
+    clock: u64,
     service: PhantomData<fn() -> S>,
 }
 
@@ -326,6 +349,7 @@ impl<S: Service> Default for Workload<S> {
             things: Keyed::default(),
             waiting: VecDeque::new(),
             sweep: 0,
+            clock: 0,
             service: PhantomData,
         }
     }
@@ -345,9 +369,11 @@ impl<S: Service> Workload<S> {
                 publisher,
                 appended,
             } => {
-                self.sweep_ids(appended);
+                self.clock = self.clock.max(appended);
+                let now = self.clock;
+                self.sweep_ids(now);
                 if let Ok((head, body)) = calls::Call::decode(payload) {
-                    return self.called(&head, body, payload, publisher, appended);
+                    return self.called(&head, body, payload, publisher, now);
                 }
                 match read_call::<S>(key, payload) {
                     Ok((name, call)) => self.take(&name, call, Reply::Out, &mut outs),
@@ -363,14 +389,15 @@ impl<S: Service> Workload<S> {
         }
     }
 
-    /// A call with a head (#457), from `publisher`, appended at `appended`.
+    /// A call with a head (#457), from `publisher`, judged at `now`, the
+    /// latest append time taken.
     fn called(
         &mut self,
         head: &calls::Call,
         body: &[u8],
         record: &[u8],
         publisher: Option<&str>,
-        appended: u64,
+        now: u64,
     ) -> Stepped {
         let Some(publisher) = publisher.filter(|p| !p.is_empty()) else {
             return Stepped::Rejected(Refused::new(
@@ -386,20 +413,18 @@ impl<S: Service> Workload<S> {
         let answer = |answer: calls::Answer| {
             Stepped::Outputs(vec![answer_out(&reply, "", answer.encode(b""))])
         };
-        if let Err(late) = head.take_up(appended, S::KEEP_S) {
-            return answer(late);
-        }
-        // The id is kept until `by`: the same call again starts nothing, and
-        // the same id with other contents is another call.
+        // The id first: a call already taken up is answered once, whatever
+        // a copy of it that comes late says, and the same id with other
+        // contents is another call. Ids are kept until their call has ended
+        // and `by` plus [`KEEP_AFTER_BY`] has passed ([`Self::sweep_ids`]).
         let digest: [u8; 32] = sha2::Sha256::digest(record).into();
         let id_key = id_key(&calls::answer_key(&caller, &head.id));
-        if let Some((seen, by)) = self
+        if let Some(kept) = self
             .things
             .get(&id_key)
-            .and_then(|bytes| postcard::from_bytes::<([u8; 32], u64)>(bytes).ok())
-            && by >= appended
+            .and_then(|bytes| postcard::from_bytes::<KeptId>(bytes).ok())
         {
-            if seen == digest {
+            if kept.digest == digest {
                 return Stepped::Outputs(Vec::new());
             }
             return answer(calls::Answer::Refused {
@@ -407,16 +432,24 @@ impl<S: Service> Workload<S> {
                 detail: format!("call {} came before with other contents", head.id),
             });
         }
-        self.things.put(
-            &id_key,
-            postcard::to_stdvec(&(digest, head.by)).expect("an id encodes"),
-        );
+        if let Err(late) = head.take_up(now, S::KEEP_S) {
+            return answer(late);
+        }
         let Some(name) = head.key.as_deref().filter(|name| !reserved(name)) else {
             return answer(calls::Answer::Refused {
                 code: code::NO_KEY,
                 detail: "a call's key names its thing".to_owned(),
             });
         };
+        self.things.put(
+            &id_key,
+            postcard::to_stdvec(&KeptId {
+                digest,
+                by: head.by,
+                thing: name.to_owned(),
+            })
+            .expect("an id encodes"),
+        );
         if let Err(e) = serde_json::from_slice::<S::Call>(body) {
             return answer(calls::Answer::Refused {
                 code: code::NOT_A_CALL,
@@ -434,25 +467,43 @@ impl<S: Service> Workload<S> {
         }
     }
 
-    /// Forgets the call ids of one group whose `by` is before `appended`,
-    /// a group per record in turn, so each is looked at once every
-    /// [`GROUPS`] records.
-    fn sweep_ids(&mut self, appended: u64) {
+    /// Forgets the call ids of one group, a group per record in turn, so each
+    /// is looked at once every [`GROUPS`] records: an id whose call has
+    /// ended and whose `by` was [`KEEP_AFTER_BY`] or more before `now`.
+    fn sweep_ids(&mut self, now: u64) {
         let group = self.sweep;
         self.sweep = (self.sweep + 1) % GROUPS;
         for key in self.things.keys_in(group) {
             if !key.starts_with(ID_PREFIX) {
                 continue;
             }
-            let expired = self
+            let Some(kept) = self
                 .things
                 .get(&key)
-                .and_then(|bytes| postcard::from_bytes::<([u8; 32], u64)>(bytes).ok())
-                .is_none_or(|(_, by)| by < appended);
-            if expired {
+                .and_then(|bytes| postcard::from_bytes::<KeptId>(bytes).ok())
+            else {
+                self.things.remove(&key);
+                continue;
+            };
+            let past = kept.by.saturating_add(KEEP_AFTER_BY) < now;
+            if past && !self.in_progress(&kept.thing, &key) {
                 self.things.remove(&key);
             }
         }
+    }
+
+    /// Whether the call whose id is kept under `id_key` is still with
+    /// `thing`: in progress, or waiting its turn.
+    fn in_progress(&self, thing: &str, id_key: &str) -> bool {
+        let Ok(entry) = self.entry(thing) else {
+            return false;
+        };
+        let is_it = |reply: &Reply| match reply {
+            Reply::Answer { caller, id } => self::id_key(&calls::answer_key(caller, id)) == id_key,
+            Reply::Out => false,
+        };
+        entry.call.as_ref().is_some_and(|call| is_it(&call.reply))
+            || entry.queue.iter().any(|queued| is_it(&queued.reply))
     }
 
     /// A call for `name`: begun now, or kept for its turn.
@@ -601,7 +652,8 @@ impl<S: Service> Workload<S> {
     pub fn snapshot(&mut self) -> Vec<Vec<u8>> {
         let mut meta = vec![META_VERSION];
         meta.extend(
-            postcard::to_stdvec(&(&self.waiting, self.sweep)).expect("the requests waiting encode"),
+            postcard::to_stdvec(&(&self.waiting, self.sweep, self.clock))
+                .expect("the requests waiting encode"),
         );
         let mut chunks = vec![meta];
         chunks.extend(self.things.snapshot());
@@ -615,12 +667,12 @@ impl<S: Service> Workload<S> {
         chunks: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Workload<S>, RestoreError> {
         let mut chunks = chunks.into_iter();
-        let (waiting, sweep) = match chunks.next() {
-            None => (VecDeque::new(), 0),
+        let (waiting, sweep, clock) = match chunks.next() {
+            None => (VecDeque::new(), 0, 0),
             Some([META_VERSION, rest @ ..]) => {
-                postcard::from_bytes::<(VecDeque<Waiter>, u16)>(rest)
+                postcard::from_bytes::<(VecDeque<Waiter>, u16, u64)>(rest)
                     .ok()
-                    .filter(|(_, sweep)| *sweep < GROUPS)
+                    .filter(|(_, sweep, _)| *sweep < GROUPS)
                     .ok_or(RestoreError::Head(0))?
             }
             Some(_) => return Err(RestoreError::Head(0)),
@@ -630,6 +682,7 @@ impl<S: Service> Workload<S> {
             things,
             waiting,
             sweep,
+            clock,
             service: PhantomData,
         };
         for (key, _) in workload.things.iter().filter(|(key, _)| !reserved(key)) {
