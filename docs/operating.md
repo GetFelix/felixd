@@ -222,7 +222,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
 | Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log and events, or that resource's entry in `observed`. One principal per host and plugin, holding no other felixd role |
 | Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
-| Operator | `felixd init`, `drain`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache |
+| Operator | `felixd init`, `drain`, `gc`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache. `gc --modules` reads `workloads` and reads, writes and deletes in `modules` |
 
 [design.md](design.md#grants) has the exact rules. To set them up:
 
