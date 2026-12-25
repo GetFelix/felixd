@@ -181,6 +181,7 @@ pub(crate) fn start(
     let answered = Answered::default();
     let reached = answered.clone();
     let serving = tokio::spawn(async move {
+        let lost = std::sync::Mutex::default();
         loop {
             let serving = Serving {
                 felix: &felix,
@@ -189,6 +190,7 @@ pub(crate) fn start(
                 targets: &targets,
                 services: services::configured(),
                 token: &token,
+                lost: &lost,
             };
             match serve(&serving, workload.as_deref(), &reached).await {
                 Ok(()) => return,
@@ -240,6 +242,9 @@ struct Serving<'a> {
     /// The node's executor services, if it has any.
     services: Option<&'a services::Services>,
     token: &'a Token,
+    /// How many times in a row each request safe to perform again was lost
+    /// with its service, which was reachable each time.
+    lost: &'a std::sync::Mutex<HashMap<EffectId, u32>>,
 }
 
 async fn serve(
@@ -358,10 +363,13 @@ async fn serve(
         }
         let began = Instant::now();
         let outcome = match connection {
-            Some((services, stream, deadline)) => services
+            Some((services, stream, deadline)) => match services
                 .perform(stream, &requested, serving.token, &request, deadline)
                 .await
-                .with_context(|| format!("performing {}", requested.kind))?,
+            {
+                Ok(outcome) => outcome,
+                Err(error) => lost_again(serving.lost, &request, requested.kind, error)?,
+            },
             None => perform(&requested, serving.token, serving.targets, &request),
         };
         faults::after_effect_performed();
@@ -370,6 +378,38 @@ async fn serve(
         metrics::effect(requested.kind, &response.outcome, Some(began.elapsed()));
         reach();
     }
+}
+
+/// How many times in a row a request safe to perform again may be lost with
+/// its service before it is answered `error` [`LOST_AGAIN`] instead of asked
+/// again: a service that fails on one call each time would otherwise stop the
+/// workload's effects for good.
+pub const LOSSES: u32 = 3;
+
+/// The `error` code for a request safe to perform again whose service was
+/// lost with it [`LOSSES`] times in a row (#455); the same as a web call's
+/// `incomplete`.
+pub const LOST_AGAIN: u32 = felixd_core::web::INCOMPLETE;
+
+/// Counts a loss of request `id` with its service: an error, so the executor
+/// starts again and asks again, until the [`LOSSES`]th, which is answered.
+fn lost_again(
+    lost: &std::sync::Mutex<HashMap<EffectId, u32>>,
+    id: &EffectId,
+    kind: &str,
+    error: std::io::Error,
+) -> Result<Outcome> {
+    let mut lost = lost.lock().unwrap_or_else(|e| e.into_inner());
+    let times = lost.entry(*id).or_default();
+    *times += 1;
+    if *times < LOSSES {
+        return Err(anyhow::Error::new(error).context(format!("performing {kind}")));
+    }
+    lost.remove(id);
+    Ok(Outcome::Error {
+        code: LOST_AGAIN,
+        detail: format!("the service for {kind} was lost with this call {LOSSES} times: {error}"),
+    })
 }
 
 /// Performs `requested`, the request `id`, under `token`, and returns how

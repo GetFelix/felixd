@@ -36,7 +36,7 @@ use super::fencing::{FENCED, Fenced, TEST_ACTUATE, Token};
 /// How long past a call's deadline the executor waits for its reply before
 /// it answers `unknown`: the service may start a call up to its deadline,
 /// and this is the time it has to finish one.
-pub const FINISH: Duration = Duration::from_secs(30);
+pub use felixd_core::service::FINISH;
 
 /// How long the executor waits to connect, or for a fence's reply.
 const FENCE_WAIT: Duration = Duration::from_secs(10);

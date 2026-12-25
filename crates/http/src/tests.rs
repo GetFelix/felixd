@@ -111,6 +111,12 @@ fn server(answer: Option<Vec<u8>>, hang: Duration) -> (String, mpsc::Receiver<Se
 
 /// A TLS server with the test CA's certificate for 127.0.0.1.
 fn tls_server(answer: Vec<u8>) -> (String, mpsc::Receiver<Seen>) {
+    tls_server_ending(answer, true)
+}
+
+/// As [`tls_server`], ending with close_notify or with the connection simply
+/// closed.
+fn tls_server_ending(answer: Vec<u8>, notify: bool) -> (String, mpsc::Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!(
         "https://127.0.0.1:{}/",
@@ -135,7 +141,9 @@ fn tls_server(answer: Vec<u8>) -> (String, mpsc::Receiver<Seen>) {
         if let Some(request) = read_request(&mut stream) {
             let _ = send.send(request);
             let _ = stream.write_all(&answer);
-            stream.conn.send_close_notify();
+            if notify {
+                stream.conn.send_close_notify();
+            }
             let _ = stream.flush();
         }
     });
@@ -300,6 +308,9 @@ fn a_request_is_refused_for_its_method_its_headers_or_a_body_on_a_get() {
         "idempotency-key",
         "transfer-encoding",
         "authorization",
+        "X-HTTP-Method-Override",
+        "x-http-method",
+        "x-method-override",
     ] {
         let mut head = post();
         head.headers.push((header.into(), "value".into()));
@@ -590,4 +601,144 @@ fn the_service_serves_the_agent_over_its_socket() {
     });
     assert_eq!(answered(reply).1, b"hello");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_credential_never_reaches_a_path_out_of_its_targets() {
+    let (base, _) = tls_server(OK.to_vec());
+    let h = http(with_credential(&format!("{base}v1/"), "s3cr3t-token"));
+    for escape in [
+        "v1/../admin",
+        "v1/%2e%2e/admin",
+        "v1/..;/admin",
+        "v1/..%2fadmin",
+        "v1/%2E%2E/admin",
+    ] {
+        let mut c = call(web::FETCH, &format!("{base}{escape}"), post(), b"{}");
+        c.credential = Some("model-key".into());
+        let (code, detail) = code(h.call(&c));
+        assert_eq!(code, web::CREDENTIAL, "{escape}: {detail}");
+    }
+    // The same rule decides `plain` and `private`.
+    let mut config = config();
+    plain(&mut config, "http://127.0.0.1/v1/");
+    let h = http(config);
+    for escape in ["v1/../x", "v1/..;/x", "v1/%2e%2e/x"] {
+        let reply = h.call(&call(
+            web::GET,
+            &format!("http://127.0.0.1/{escape}"),
+            get(),
+            b"",
+        ));
+        assert_eq!(code(reply).0, web::NOT_ALLOWED, "{escape}");
+    }
+}
+
+#[test]
+fn a_refused_credential_says_the_same_whatever_the_reason() {
+    let (base, _) = tls_server(OK.to_vec());
+    let h = http(with_credential(&base, "s3cr3t-token"));
+    let mut unknown = call(web::GET, &base, get(), b"");
+    unknown.credential = Some("nope".into());
+    let mut other_tenant = unknown.clone();
+    other_tenant.credential = Some("model-key".into());
+    other_tenant.tenant = "globex".into();
+    let a = code(h.call(&unknown)).1.replace("nope", "X");
+    let b = code(h.call(&other_tenant)).1.replace("model-key", "X");
+    assert_eq!(a, b);
+}
+
+#[test]
+fn a_slow_server_is_given_up_on_before_the_agent_stops_waiting() {
+    let (base, _) = server(None, Duration::from_secs(10));
+    let mut c = call(web::GET, &base, get(), b"");
+    // The agent waits until the deadline and FINISH; put that a second and
+    // the margin from now.
+    let finish = felixd_core::service::FINISH.as_micros() as u64;
+    let margin = REPLY_MARGIN.as_micros() as u64;
+    c.deadline = felixd_service::now_micros() + 1_000_000 + margin - finish;
+    let began = Instant::now();
+    let reply = call_plain(config(), &c);
+    assert_eq!(code(reply).0, web::INCOMPLETE);
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+#[test]
+fn a_chunk_size_a_server_makes_up_loses_the_call_and_panics_nothing() {
+    for size in ["ffffffffffffffff", "fffffffffffffffe", "+3", "0x3", ""] {
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n{size}\r\nx\r\n0\r\n\r\n"
+        );
+        let (base, _) = server(Some(answer.into_bytes()), Duration::ZERO);
+        let reply = call_plain(config(), &call(web::GET, &base, get(), b""));
+        let (code, detail) = code(reply);
+        assert!(
+            code == web::INCOMPLETE || code == web::TOO_LARGE,
+            "{size:?}: {code} {detail}"
+        );
+    }
+}
+
+#[test]
+fn two_content_lengths_that_differ_lose_the_call() {
+    let (base, _) = server(
+        Some(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-length: 5\r\n\r\nhello".to_vec()),
+        Duration::ZERO,
+    );
+    assert_eq!(
+        code(call_plain(config(), &call(web::GET, &base, get(), b""))).0,
+        web::INCOMPLETE
+    );
+}
+
+#[test]
+fn an_answer_cut_without_close_notify_is_not_whole() {
+    let (base, _) = tls_server_ending(b"HTTP/1.1 200 OK\r\n\r\npart of it".to_vec(), false);
+    let reply = http(config()).call(&call(web::GET, &base, get(), b""));
+    assert_eq!(code(reply).0, web::INCOMPLETE);
+    let (base, _) = tls_server_ending(b"HTTP/1.1 200 OK\r\n\r\nall of it".to_vec(), true);
+    let (_, body) = answered(http(config()).call(&call(web::GET, &base, get(), b"")));
+    assert_eq!(body, b"all of it");
+}
+
+#[test]
+fn kept_headers_stop_short_of_a_head_the_guest_cannot_read() {
+    let big = "v".repeat(8000);
+    let mut answer = String::from("HTTP/1.1 200 OK\r\n");
+    let mut want = Vec::new();
+    // Under the 64 KiB an answer's head may take, over what a kept head may.
+    for i in 0..7 {
+        answer.push_str(&format!("x-big-{i}: {big}\r\n"));
+        want.push(format!("x-big-{i}"));
+    }
+    answer.push_str("content-length: 0\r\n\r\n");
+    let (base, _) = server(Some(answer.into_bytes()), Duration::ZERO);
+    let mut head = get();
+    head.want = want;
+    let reply = call_plain(config(), &call(web::GET, &base, head, b""));
+    let Reply::Ok(body) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(body.len() <= web::MAX_HEAD + 4, "{}", body.len());
+    let (answer, _) = web::decode::<Answered>(&body).unwrap();
+    assert!(!answer.headers.is_empty() && answer.headers.len() < 7);
+}
+
+#[test]
+fn a_configuration_cannot_take_answers_larger_than_a_response_holds() {
+    let mut config = config();
+    config.limits.answer_bytes = config::MAX_ANSWER_BYTES + 1;
+    assert!(
+        config
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("answer_bytes")
+    );
+    config.limits.answer_bytes = config::MAX_ANSWER_BYTES;
+    config.check().unwrap();
 }

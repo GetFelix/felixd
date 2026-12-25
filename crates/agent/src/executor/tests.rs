@@ -114,3 +114,23 @@ fn a_result_too_large_for_one_record_is_answered_as_an_error() {
     }
     assert_eq!(record, response::encode(3, &answered));
 }
+
+/// A get lost with its service is asked again, but not for ever: the third
+/// loss in a row is answered, so one call a service always fails on can't
+/// stop the workload's effects (#455).
+#[test]
+fn a_request_lost_with_its_service_is_answered_on_the_third_loss() {
+    let lost = std::sync::Mutex::default();
+    let lose = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "gone");
+    let kind = felixd_core::web::GET;
+    assert!(lost_again(&lost, &id(), kind, lose()).is_err());
+    assert!(lost_again(&lost, &id(), kind, lose()).is_err());
+    let Ok(Outcome::Error { code, detail }) = lost_again(&lost, &id(), kind, lose()) else {
+        panic!("the third loss was not answered")
+    };
+    assert_eq!(code, LOST_AGAIN);
+    assert!(detail.contains("3 times"), "{detail}");
+    // The count starts again for the next call, and is kept per request.
+    assert!(lost_again(&lost, &id(), kind, lose()).is_err());
+    assert_eq!(lost.lock().unwrap().len(), 1);
+}

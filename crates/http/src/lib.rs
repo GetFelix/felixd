@@ -21,6 +21,10 @@ use rustls::pki_types::pem::PemObject;
 use crate::client::{Client, Ended};
 use crate::config::Config;
 
+/// How long before the agent stops waiting a call's reply must be on its
+/// way.
+const REPLY_MARGIN: Duration = Duration::from_secs(5);
+
 /// Performs `felixd:http/get` and `felixd:http/fetch` for the agent on its
 /// node.
 pub struct Http {
@@ -77,18 +81,28 @@ impl Http {
                 };
             }
         };
-        let until = started + Duration::from_millis(prepared.within_ms);
+        // The agent stops waiting at the call's deadline and FINISH; the
+        // service answers before that, with a margin for the reply, or a
+        // slow get would be lost and asked again for ever.
+        let heard = felixd_core::service::FINISH.saturating_sub(REPLY_MARGIN);
+        let heard_until = Instant::now()
+            + Duration::from_micros(
+                call.deadline
+                    .saturating_add(heard.as_micros() as u64)
+                    .saturating_sub(felixd_service::now_micros()),
+            );
+        let until = (started + Duration::from_millis(prepared.within_ms)).min(heard_until);
         // Waiting for a place counts against the call's start deadline: past
         // it, the call never started.
         let start_by = Instant::now()
             + Duration::from_micros(call.deadline.saturating_sub(felixd_service::now_micros()));
-        let Some(_slot) = self
+        let Some(slot) = self
             .slots
             .take(&prepared.target.place(), start_by.min(until))
         else {
             return Reply::NotStarted;
         };
-        let ended = self.client.exchange(&prepared, until);
+        let ended = self.client.exchange(&prepared, until, Arc::new(slot));
         let reply = self.reply(call, &prepared, ended);
         let status = match &reply {
             Reply::Ok(body) => web::decode::<Answered>(body)
@@ -136,11 +150,23 @@ impl Http {
                 headers,
                 body,
             } => {
+                // Kept headers stop short of a head the guest can't decode.
+                let mut room = web::MAX_HEAD - 1024;
                 let kept: Vec<(String, String)> = headers
                     .into_iter()
                     .filter(|(name, _)| {
                         name != "set-cookie"
                             && (web::KEPT.contains(&name.as_str()) || prepared.want.contains(name))
+                    })
+                    .filter(|(name, value)| {
+                        // JSON can double a value's length, and quotes and
+                        // commas add a few bytes.
+                        let takes = name.len() + 2 * value.len() + 8;
+                        let fits = takes <= room;
+                        if fits {
+                            room -= takes;
+                        }
+                        fits
                     })
                     .collect();
                 if let Some(secret) = &prepared.secret

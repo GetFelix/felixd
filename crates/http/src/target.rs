@@ -124,12 +124,6 @@ impl Target {
     }
 }
 
-/// Whether `prefix` covers `target`: it is the same, or it ends in `/` and
-/// `target` lies below it, as a name's binding does (#454).
-pub fn covers(prefix: &str, target: &str) -> bool {
-    prefix == target || (prefix.ends_with('/') && target.starts_with(prefix))
-}
-
 /// Whether `name` is a header name: an HTTP token.
 pub fn is_token(name: &str) -> bool {
     !name.is_empty()
@@ -181,11 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prefix_covers_itself_and_what_lies_below_a_slash() {
-        assert!(covers("https://a/v1/", "https://a/v1/x"));
-        assert!(covers("https://a/v1", "https://a/v1"));
-        assert!(!covers("https://a/v1", "https://a/v1x"));
-        assert!(!covers("https://a/v1/", "https://a/v2/x"));
+    fn a_configured_target_names_a_path() {
         assert!(Target::parse_prefix("https://a").is_err());
         assert!(Target::parse_prefix("https://a/").is_ok());
     }
