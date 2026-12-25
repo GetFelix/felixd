@@ -352,7 +352,9 @@ async fn serve(
                 writer
                     .append(response::encode(fence.epoch(), &response), request)
                     .await?;
-                metrics::effect(alarm::KIND, &response.outcome, None);
+                // For an alarm, the time it took is how late it fired.
+                let late = Duration::from_micros(at.saturating_sub(ringing.due));
+                metrics::effect(alarm::KIND, &response.outcome, Some(late));
                 continue;
             }
         };

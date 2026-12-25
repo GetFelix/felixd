@@ -55,7 +55,7 @@ scrape_configs:
 | `felixd_token_refreshes_total{result}` | counter | node token refreshes: `ok` or `failed`. Stays 0 without `--refresh-token-file` |
 | `felixd_token_expiry_seconds` | gauge | seconds until the node token expires, negative once it has. Only with `--refresh-token-file` and a token that says when it expires |
 | `felixd_effects_total{kind,outcome}` | counter | responses the node's executors appended to effect requests (#71), by outcome (`ok`, `error`, `timeout`, `unknown`, `backpressure`, `held`: a request held at the spec's bound, answered without being performed, `fired`: a workload's alarm, #456) and kind: each kind this build serves by name, such as `felixd:time/now@0.1.0`, and every other kind together as `other`. An `unknown` for a request a lost executor started is counted when the executor reads the request again |
-| `felixd_effect_duration_seconds{kind}` | histogram | from when the executor began an effect, after its start on the response stream for a kind that writes one, to its response, 1 ms to 2 min: performing it and writing the answer. An `unknown` is not timed |
+| `felixd_effect_duration_seconds{kind}` | histogram | from when the executor began an effect, after its start on the response stream for a kind that writes one, to its response, 1 ms to 2 min: performing it and writing the answer. An `unknown` is not timed. For `felixd:time/alarm@0.1.0` it is how late the alarm fired, from the time it asked for to its firing (#456) |
 
 ## Per workload
 
