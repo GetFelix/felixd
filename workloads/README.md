@@ -7,7 +7,8 @@ described in [`../docs/contract.md`](../docs/contract.md). Both write every outp
 on purpose: felixd runs both contract versions, and these never need the publisher. `admission` and
 the `faulty` fixture are built against 0.3 ([`../wit/0.3/workload.wit`](../wit/0.3/workload.wit)),
 which adds the publisher of each input record. `threshold`, `summary`, `latest` and `route` are on
-0.5 ([`../wit/0.5/workload.wit`](../wit/0.5/workload.wit)), which gives a workload settings.
+0.5 ([`../wit/0.5/workload.wit`](../wit/0.5/workload.wit)), which gives a workload settings, and
+`relay` is on 0.6 ([`../wit/0.6/workload.wit`](../wit/0.6/workload.wit)), which has it go by names.
 
 | Workload | What it does |
 |---|---|
@@ -25,6 +26,10 @@ record and keeps state by key. They are tested in `crates/runtime/tests/library_
 | [`summary`](summary/README.md) | The count, mean, least and most of a number for each key and stretch of time. |
 | [`latest`](latest/README.md) | Keeps the newest record of each key where one lookup finds it. |
 | [`route`](route/README.md) | Sends each record to an output named for the value of one field, and drops the rest. |
+
+[`relay`](relay/README.md) passes records on to a service and writes down what it answers, going by
+its own names for both, which the spec binds (`felixd run --names`). It is tested in
+`crates/runtime/tests/names.rs` and on a broker in `crates/felixd/tests/names.rs`.
 
 `scheduler` is the placement scheduler, which felixd runs as an ordinary workload. It reads spec
 records and node facts and writes assignments; see [scheduler/README.md](scheduler/README.md).

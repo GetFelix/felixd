@@ -596,7 +596,7 @@ enum Command {
         view: Option<String>,
         /// A setting the module is given, as `name=value`; repeatable. The
         /// name is 1 to 64 characters of a-z, 0-9 and '-', the value any text
-        /// up to 4 KiB. The module must be on workload contract 0.5, and one
+        /// up to 4 KiB. The module must be on workload contract 0.5 or later, and one
         /// that refuses its settings is refused before anything is written.
         /// Settings are fixed for the inputs already run, so on a workload
         /// that has run any they change with `--upgrade-at`, where the ones

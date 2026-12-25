@@ -292,6 +292,38 @@ This writes the spec directly, as every `--upgrade-at` does. Where admission run
 workload only under a spec it accepted and a request cannot name an upgrade, so there the settings
 of a workload that has run are changed by submitting it under a new id.
 
+### Names
+
+A module on workload contract 0.6 reads and asks by names of its own, and the spec says what each is
+([contract.md](contract.md#names)). They come from a JSON file, in place of `--input`, `--effect` and
+`--credential`:
+
+```
+cat > names.json <<'JSON'
+{
+  "in": {"read": "orders"},
+  "service": {"ask": {"kind": "felixd:http/fetch@0.1.0",
+                      "target": "https://orders.example/v1/",
+                      "credential": "orders-key"}}
+}
+JSON
+felixd run --id relay --names names.json relay.wasm
+```
+
+`felixd ps` lists them. A target that ends in `/` covers what lies below it, so bind the narrowest one
+that will do. To bind a name to something else, look at what it would have changed, then name the
+input it starts at:
+
+```
+felixd replay --id relay --what-if --names new.json
+felixd run --id relay --upgrade-at 150000 --names new.json
+```
+
+For a workload that asks for effects, that input is an offset on its merge log. Where admission runs,
+its policy has to list what a name asks for: the kind, the target and the credential together
+(`Policy::asks`). It refuses a kind it does not have as `effect_not_allowed` and any other pairing as
+`name_not_allowed`.
+
 ### Lease tokens
 
 When the brokers mint lease tokens, a node that claims a workload writes that workload's streams
@@ -589,7 +621,8 @@ new spec.
 
 Upgrade every node, and admission's module, before you run a workload with `--set` or a module on
 contract 0.5. Both need record level 12, so an older node leaves the workload and `felixd run`
-refuses it while such a node is up or admission's module reads below that.
+refuses it while such a node is up or admission's module reads below that. `--names` and a module on
+contract 0.6 need level 13, the same way.
 
 Upgrade every node, and admission's module, before you run a workload with `--effect` or
 `--credential` (#97). An older node reads the spec without its binding, so the workload's first

@@ -1169,7 +1169,7 @@ fn bindings_that_do_not_hold_together_are_told() {
     assert_eq!(problem(&|_| {}), "");
     assert!(problem(&|s| s.inputs.push("more".into())).contains("no name reads"));
     assert!(problem(&|s| s.inputs = vec!["other".into()]).contains("no name reads its input"));
-    assert!(problem(&|s| drop(s.effects.kinds.insert(FETCH.into()))).contains("beside its names"));
+    assert!(problem(&|s| s.effects.kinds = [FETCH.to_owned()].into()).contains("beside its names"));
     assert!(problem(&|s| s.upgrades[0].names = Some(names(&[]))).contains("ask for no effect"));
     let moved = r#"{"in":{"read":"elsewhere"},"api":{"ask":{"kind":"felixd:time/now@0.1.0"}}}"#;
     let moved: GuestNames = serde_json::from_str(moved).unwrap();

@@ -171,3 +171,23 @@ fn a_contract_05_module_or_settings_need_the_settings_level() {
     assert_eq!(level(&spec, "0.5.0"), Some(SETTINGS_READS));
     assert_eq!(spec.reads_needed(), Some((SETTINGS_READS, "settings")));
 }
+
+/// `--max-outstanding` alone changes the bound and nothing else, so a workload
+/// that went over to names keeps what its earlier inputs could ask for.
+#[test]
+fn a_bound_named_alone_keeps_the_effects() {
+    let mut kept = crate::admission::running("wl", &"ab".repeat(32), vec!["in".to_owned()]);
+    kept.effects
+        .kinds
+        .insert("felixd:time/now@0.1.0".to_owned());
+    let named = Named {
+        effects: Some(Effects {
+            max_outstanding: Some(3),
+            ..Effects::default()
+        }),
+        ..Named::default()
+    };
+    let resolved = named.over(Some(&kept)).effects;
+    assert_eq!(resolved.kinds, kept.effects.kinds);
+    assert_eq!(resolved.max_outstanding, Some(3));
+}
