@@ -41,7 +41,9 @@ Kubernetes.
 2. **Placement.** Resource-aware scheduling, node labels, spreading and
    draining, all decided through records on the log.
 3. **Services.** Workloads that answer requests, with request and reply over
-   Felix and name-based discovery.
+   Felix and name-based discovery. Proposed:
+   [requests with answers](proposals/457-requests-with-answers.md) and
+   [an SDK for programs that wait](proposals/458-sdk.md).
 4. **Effects.** Controlled access to the outside world (HTTP, files, clocks),
    with every response recorded as an input so replay stays exact.
 5. **Native processes.** Programs that can't be made deterministic, run with
@@ -3175,6 +3177,10 @@ settle #27 and are tracked in #71:
   typed backpressure outcome. Queue depth is a metric per workload and per
   executor. Barrelfish found its performance anomalies in queue lengths.
 
+Proposed: calling the web
+([proposals/455-web-calls.md](proposals/455-web-calls.md)) and one alarm per
+workload ([proposals/456-alarm.md](proposals/456-alarm.md)).
+
 Built (#71, first part): the request record. A request is an output of kind
 10 on `.out` ([records.md](records.md)), matched, skipped, reconciled and
 compared like any output by `felixd check`, `replay --diff` and a new owner,
@@ -3373,6 +3379,10 @@ where its owner's claim lands, not one the submitter states, except for a module
 upgrade, which states its input ([Switching to the new
 module](#switching-to-the-new-module)). Not built: incarnations, which Felix
 does not expose to clients yet (#133), and dropping `output` from the spec.
+
+[proposals/454-names-in-a-spec.md](proposals/454-names-in-a-spec.md) goes one
+step further: a workload's streams, effects, targets and credentials become one
+list of local names, and the guest sees no others.
 
 Plan 9 resolved a name at every `open`, so a rebind silently changed what a
 program read. Felix fixed the same class of bug for forwards in #1324.
