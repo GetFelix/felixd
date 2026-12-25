@@ -221,7 +221,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
 | Submitter | `felixd run` through admission | Put modules, and a large module's chunks in `chunks` under addresses keyed with the namespace's secret, which it reads in `secrets`; publish requests on `sys.intake`, read decisions and specs |
 | Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log and events, or that resource's entry in `observed`. One principal per host and plugin, holding no other felixd role |
-| Viewer | `felixd ps`, `check`, `replay` | Read everything but the `secrets` cache, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read. A rule on every cache covers `secrets` too, so grant the others by name if a viewer must not be able to test the store for a known file |
+| Viewer | `felixd ps`, `check`, `replay`, `at`, and tools that only look | Read every stream and every cache but `secrets`, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read. `init` writes the role. It reads every workload's inputs, outputs and snapshots, so give it only to someone who may see all of them, never as a status-only role |
 | Operator | `felixd init`, `drain`, `gc`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache. `gc --modules` reads `workloads`, `sys.specs`, `sys.intake` and `wl.admission.out`, and reads, writes and deletes in `modules` and `chunks` |
 
 [design.md](design.md#grants) has the exact rules. To set them up:
@@ -234,9 +234,10 @@ submit anything:
    build it from `workloads/admission` as the Dockerfile does.
 2. Run `felixd init admission.wasm` once per namespace, as an operator. It creates the namespace
    and its system namespace (`<namespace>.sys`, where `sys.specs`, `sys.intake` and `sys.facts`
-   live, out of reach of a node's grant on the workload streams), writes the policies of three
-   roles, `role:felixd.<namespace>.node`, `.admission` and `.submitter`, and writes admission's
-   spec. Running it again changes nothing.
+   live, out of reach of a node's grant on the workload streams), writes the policies of four
+   roles, `role:felixd.<namespace>.node`, `.admission`, `.submitter` and `.viewer`, makes the
+   namespace's chunk secret, and writes admission's spec. Running it again adds what an earlier
+   `init` did not write, and changes nothing else.
 3. Assign each principal to its role with `felixctl`, using a control plane token with
    `rbac.policy.manage`. Every principal gets one role; the admission principal must not also be a
    node. `felixctl` is Felix's command line and takes its connection settings the same way.
@@ -247,6 +248,7 @@ submit anything:
    felixctl rbac grouping add p:node-1 role:felixd.default.node
    felixctl rbac grouping add p:admission role:felixd.default.admission
    felixctl rbac grouping add p:ci role:felixd.default.submitter
+   felixctl rbac grouping add p:oncall role:felixd.default.viewer
    ```
 
 4. Start one agent with admission's credential, so a node runs the admission workload:
