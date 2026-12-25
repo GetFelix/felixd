@@ -451,3 +451,40 @@ async fn a_large_module_is_stored_under_keyed_addresses_once_there_is_a_secret()
         other => panic!("{other:?}"),
     }
 }
+
+/// A module a workload has run since before the secret keeps its chunks where
+/// they are when another workload runs it, and neither spec needs the level: a
+/// keyed manifest in its place would fail the first on a node of an older
+/// build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_an_older_spec_names_stays_as_it_was_stored() {
+    let Some(t) = test_felix().await else { return };
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    ensure_stream(&t.settings, INPUT, kind).await.unwrap();
+    let module = counter_of(9 * MIB + 23);
+    assert!(t.run(ID, &module, INPUT, &[]).success());
+    assert!(
+        felixd_agent::admin::ensure_chunk_secret(&t.settings, &t.felix, kind)
+            .await
+            .unwrap()
+    );
+    assert!(t.run("second", &module, INPUT, &[]).success());
+    let key = module::hash(&module);
+    let head = t.felix.cache_get(names::MODULES, &key).await;
+    let Ok(module::Head::Chunked(manifest)) = module::read_head(&key, &head.unwrap().unwrap())
+    else {
+        panic!("not a manifest");
+    };
+    assert!(!manifest.keyed());
+    for id in [ID, "second"] {
+        let spec = t.felix.cache_get(names::WORKLOADS, id).await.unwrap();
+        let spec = WorkloadSpec::decode(&spec.unwrap()).unwrap();
+        assert!(spec.reads < module::KEYED_READS, "{id}: {}", spec.reads);
+    }
+    // One nothing named is stored under keyed addresses.
+    let other = counter_of(9 * MIB + 29);
+    let stored = module_store::put(&t.felix, &other).await.unwrap();
+    assert!(stored.keyed);
+}
