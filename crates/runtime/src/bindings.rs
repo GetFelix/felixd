@@ -1,11 +1,12 @@
-//! Generated from `wit/0.2`, `wit/0.3` and `wit/0.4`, one module per
-//! contract version. `step` and `state` differ between them only in
-//! `record-in` and `effect-request`, so everything else is written once and
-//! expanded in each.
+//! Generated from `wit/0.2` to `wit/0.5`, one module per contract version.
+//! `step` and `state` differ between them only in `record-in` and
+//! `effect-request`, so everything else is written once and expanded in
+//! each. 0.5 adds `settings`, which [`Guest::configure`] calls.
 
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker};
 
+use felixd_core::guest_settings::GuestSettings;
 use felixd_core::response::{Outcome, Response};
 
 use crate::Input;
@@ -186,12 +187,24 @@ contract!(
     |request| (request.target.clone(), request.key.clone())
 );
 
+contract!(
+    v05,
+    "../../wit/0.5",
+    |input| wit::RecordIn {
+        key: input.key.map(<[u8]>::to_vec),
+        payload: input.payload.to_vec(),
+        publisher: input.publisher.map(str::to_owned),
+    },
+    |request| (request.target.clone(), request.key.clone())
+);
+
 /// The contract version a component implements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Version {
     V02,
     V03,
     V04,
+    V05,
 }
 
 impl Version {
@@ -201,6 +214,7 @@ impl Version {
             Version::V02 => "0.2.0",
             Version::V03 => "0.3.0",
             Version::V04 => "0.4.0",
+            Version::V05 => "0.5.0",
         }
     }
 
@@ -210,15 +224,26 @@ impl Version {
             Version::V02 => ("felixd:workload/step@0.2.0", "felixd:workload/state@0.2.0"),
             Version::V03 => ("felixd:workload/step@0.3.0", "felixd:workload/state@0.3.0"),
             Version::V04 => ("felixd:workload/step@0.4.0", "felixd:workload/state@0.4.0"),
+            Version::V05 => ("felixd:workload/step@0.5.0", "felixd:workload/state@0.5.0"),
+        }
+    }
+
+    /// The interface a workload of this version takes its settings through,
+    /// when it takes any.
+    pub(crate) const fn settings(self) -> Option<&'static str> {
+        match self {
+            Version::V02 | Version::V03 | Version::V04 => None,
+            Version::V05 => Some("felixd:workload/settings@0.5.0"),
         }
     }
 }
 
-/// An instantiated workload of either version.
+/// An instantiated workload of any version.
 pub(crate) enum Guest {
     V02(v02::Workload),
     V03(v03::Workload),
     V04(v04::Workload),
+    V05(v05::Workload),
 }
 
 impl Guest {
@@ -232,7 +257,35 @@ impl Guest {
             Version::V02 => Guest::V02(v02::instantiate(store, component, linker)?),
             Version::V03 => Guest::V03(v03::instantiate(store, component, linker)?),
             Version::V04 => Guest::V04(v04::instantiate(store, component, linker)?),
+            Version::V05 => Guest::V05(v05::instantiate(store, component, linker)?),
         })
+    }
+
+    /// Gives the guest its settings. The inner error is the guest's own, that
+    /// it cannot use them. A guest of a contract without settings is given
+    /// none, which the runtime checks before it comes here.
+    pub(crate) fn configure(
+        &self,
+        store: &mut Store<HostLimits>,
+        settings: &GuestSettings,
+    ) -> wasmtime::Result<Result<(), String>> {
+        match self {
+            Guest::V02(_) | Guest::V03(_) | Guest::V04(_) => Ok(Ok(())),
+            Guest::V05(guest) => {
+                let settings: Vec<_> = settings
+                    .iter()
+                    .map(
+                        |(name, value)| v05::exports::felixd::workload::settings::Setting {
+                            name: name.to_owned(),
+                            value: value.to_owned(),
+                        },
+                    )
+                    .collect();
+                guest
+                    .felixd_workload_settings()
+                    .call_configure(store, &settings)
+            }
+        }
     }
 
     pub(crate) fn step(
@@ -244,6 +297,7 @@ impl Guest {
             Guest::V02(guest) => v02::step(guest, store, input),
             Guest::V03(guest) => v03::step(guest, store, input),
             Guest::V04(guest) => v04::step(guest, store, input),
+            Guest::V05(guest) => v05::step(guest, store, input),
         }
     }
 
@@ -252,6 +306,7 @@ impl Guest {
             Guest::V02(guest) => v02::snapshot(guest, store),
             Guest::V03(guest) => v03::snapshot(guest, store),
             Guest::V04(guest) => v04::snapshot(guest, store),
+            Guest::V05(guest) => v05::snapshot(guest, store),
         }
     }
 
@@ -264,6 +319,7 @@ impl Guest {
             Guest::V02(guest) => v02::snapshot_chunk(guest, store, index),
             Guest::V03(guest) => v03::snapshot_chunk(guest, store, index),
             Guest::V04(guest) => v04::snapshot_chunk(guest, store, index),
+            Guest::V05(guest) => v05::snapshot_chunk(guest, store, index),
         }
     }
 
@@ -276,6 +332,7 @@ impl Guest {
             Guest::V02(guest) => v02::restore(guest, store, chunks),
             Guest::V03(guest) => v03::restore(guest, store, chunks),
             Guest::V04(guest) => v04::restore(guest, store, chunks),
+            Guest::V05(guest) => v05::restore(guest, store, chunks),
         }
     }
 
@@ -289,6 +346,7 @@ impl Guest {
             Guest::V02(guest) => v02::restore_chunk(guest, store, index, chunk),
             Guest::V03(guest) => v03::restore_chunk(guest, store, index, chunk),
             Guest::V04(guest) => v04::restore_chunk(guest, store, index, chunk),
+            Guest::V05(guest) => v05::restore_chunk(guest, store, index, chunk),
         }
     }
 
@@ -297,6 +355,7 @@ impl Guest {
             Guest::V02(guest) => v02::inspect(guest, store),
             Guest::V03(guest) => v03::inspect(guest, store),
             Guest::V04(guest) => v04::inspect(guest, store),
+            Guest::V05(guest) => v05::inspect(guest, store),
         }
     }
 }

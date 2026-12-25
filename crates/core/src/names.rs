@@ -149,6 +149,13 @@ pub fn output_of(stream: &str) -> Option<&str> {
         .filter(|id| validate_id(id).is_ok())
 }
 
+/// The input stream made with a workload that reads it: the workload's own,
+/// under its id, so whoever owns the workload owns the stream, and no request
+/// can name one that is another's.
+pub fn input_stream(id: &str) -> String {
+    format!("wl.{id}.in")
+}
+
 /// The stream a workload with several inputs records their merge order on.
 pub fn merge_stream(id: &str) -> String {
     format!("wl.{id}.merge")

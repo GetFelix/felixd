@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail};
 use felix_client::ConditionalWrite;
+use felixd_core::guest_settings::{Change, GuestSettings};
 use felixd_core::labels::Labels;
 use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
-    DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SpecRecord, Upgrade,
-    WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
+    DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SETTINGS_READS, SpecRecord,
+    Upgrade, WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
 };
 use felixd_core::{module, names, node, output};
 use felixd_runtime::Runtime;
@@ -57,6 +58,34 @@ pub struct Submission {
     /// over every step before it, instead of restoring the old module's
     /// (#380).
     pub from_start: bool,
+    /// What the run asks of the settings the module is given.
+    pub settings: Wanted,
+}
+
+/// The settings a run asks for. Like the module they are fixed for the inputs
+/// already run, so on a workload that has run any they change only with
+/// `upgrade_at`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    /// The ones in force, or none for a new workload, after this change.
+    Changed(Change),
+    /// Exactly these, as a rollback asks for.
+    Exactly(GuestSettings),
+}
+
+impl Default for Wanted {
+    fn default() -> Self {
+        Wanted::Changed(Change::default())
+    }
+}
+
+impl Wanted {
+    fn from(&self, running: &GuestSettings) -> Result<GuestSettings> {
+        Ok(match self {
+            Wanted::Changed(change) => running.changed(change)?,
+            Wanted::Exactly(settings) => settings.clone(),
+        })
+    }
 }
 
 /// What a run does with a workload's provisional upgrade (#102).
@@ -82,6 +111,7 @@ impl Submission {
             settle: None,
             expected_record: None,
             from_start: false,
+            settings: Wanted::default(),
         }
     }
 }
@@ -258,11 +288,6 @@ async fn write_or_plan(
     {
         bail!(why);
     }
-    let contract = Runtime::new()
-        .map_err(|e| anyhow!("{e}"))?
-        .compile(&submission.module)
-        .map_err(|e| anyhow!("{e}"))?
-        .contract();
     let named = &submission.named;
     if named.snapshot_every == Some(0) {
         bail!("snapshot_every must be at least 1");
@@ -303,25 +328,35 @@ async fn write_or_plan(
     let kind = StreamKind {
         replication_factor: submission.replication_factor,
     };
-    if write == Write::Yes {
-        ensure_streams(settings, &submission, kind).await?;
-    }
     let output = names::output_stream(&submission.id);
-
     let felix = Felix::connect(settings).await?;
     let hash = module::hash(&submission.module);
     let snap_stream = names::snapshot_stream(&submission.id);
+    // A namespace no run has written to has no `workloads` cache.
+    let previous = if admin::cache_exists(settings, names::WORKLOADS).await? {
+        previous_spec(&felix, &submission.id).await?
+    } else {
+        None
+    };
+    let running = previous
+        .as_ref()
+        .map(|p| p.settings_at(u64::MAX).clone())
+        .unwrap_or_default();
+    let wanted = submission.settings.from(&running)?;
+    // Before anything is written, so a module that cannot use its settings
+    // is never on record with them.
+    let limits = named
+        .over(
+            previous
+                .as_ref()
+                .filter(|_| submission.upgrade_at.is_some()),
+        )
+        .limits;
+    let contract = configured(&submission.module, limits, &wanted)?;
     if write == Write::Yes {
+        ensure_streams(settings, &submission, kind).await?;
         module_store::put(&felix, &submission.module).await?;
     }
-    // A namespace no run has written to has no `workloads` cache, and a
-    // dry run creates none to read.
-    let previous = if write == Write::No && !admin::cache_exists(settings, names::WORKLOADS).await?
-    {
-        None
-    } else {
-        previous_spec(&felix, &submission.id).await?
-    };
     if let Some(expected) = submission.expected_record {
         let current = previous.as_ref().and_then(|p| p.record);
         if current != Some(expected) {
@@ -335,7 +370,19 @@ async fn write_or_plan(
         }
     }
     let (module, upgrades, checked) =
-        modules_for(&felix, &submission, &hash, previous.as_ref()).await?;
+        modules_for(&felix, &submission, &hash, previous.as_ref(), &wanted).await?;
+    let settings_from_start = match &previous {
+        // An upgrade's settings are in `upgrades`, from its input on.
+        Some(previous) if submission.upgrade_at.is_some() || wanted == running => {
+            previous.settings.clone()
+        }
+        Some(_) if !upgrades.is_empty() => bail!(
+            "workload {} has run inputs under other settings; give the input the new ones start \
+             at with --upgrade-at",
+            submission.id
+        ),
+        _ => wanted,
+    };
     let (skips, letters) =
         skip::skips_for(&felix, &submission.id, previous.as_ref(), &submission.skips).await?;
     // `modules_for` refuses an upgrade, and `skips_for` a skip, with no
@@ -356,6 +403,7 @@ async fn write_or_plan(
         module,
         inputs: submission.inputs,
         output,
+        settings: settings_from_start,
         snapshot_every: resolved.snapshot_every,
         snapshot_every_ms: resolved.snapshot_every_ms,
         snapshot_every_fuel: resolved.snapshot_every_fuel,
@@ -386,7 +434,7 @@ async fn write_or_plan(
     spec.say_reads();
     // A step on contract 0.4 can name a request's target and key, which only
     // a build at level 10 reads on the output stream.
-    let needs = needs_for(&spec, contract);
+    let needs = needs_for(&spec, &contract);
     spec.reads = needs.map_or(0, |(level, _)| level);
     ready_for(&felix, &submission.id, needs).await?;
     // A new workload has nothing to conflict with, and its streams, just
@@ -464,6 +512,10 @@ async fn ensure_streams(
     admin::ensure_stream(settings, names::INTAKE, kind).await?;
     // Felix's revocations, which admission's holder copies there (#394).
     admin::ensure_stream(settings, names::REVOCATIONS, kind).await?;
+    let own = names::input_stream(&submission.id);
+    if submission.inputs.contains(&own) {
+        admin::ensure_stream(settings, &own, kind).await?;
+    }
     admin::ensure_stream(settings, &names::output_stream(&submission.id), kind).await?;
     admin::ensure_stream(settings, &names::snapshot_stream(&submission.id), kind).await?;
     // An archive kept from the spec before was made when that one was.
@@ -477,12 +529,31 @@ async fn ensure_streams(
     Ok(())
 }
 
+/// Compiles `module`, gives it `settings` under `limits`, as every node will,
+/// and returns the workload contract version it implements. An error says why
+/// a node would refuse the module or the module its settings.
+pub fn configured(module: &[u8], limits: Limits, settings: &GuestSettings) -> Result<String> {
+    let runtime = Runtime::new().map_err(|e| anyhow!("{e}"))?;
+    let compiled = runtime.compile(module).map_err(|e| anyhow!("{e}"))?;
+    let workload = runtime
+        .instantiate(&compiled, limits, settings)
+        .map_err(|e| anyhow!("{e}"))?;
+    if let Some(failure) = workload.failure() {
+        bail!("the workload fails on its settings: {}", failure.message);
+    }
+    Ok(compiled.contract().to_owned())
+}
+
 /// The record level `spec` needs, with what needs it, when its module is on
 /// workload contract `contract` (#65): [`WorkloadSpec::reads_needed`], or
 /// level 10 for a module on 0.4 that binds effects, whose requests may name a
-/// target or key (#382).
+/// target or key (#382), or [`SETTINGS_READS`] for one on 0.5, which a build
+/// below it does not know.
 pub(crate) fn needs_for(spec: &WorkloadSpec, contract: &str) -> Option<(u32, &'static str)> {
     let needs = spec.reads_needed();
+    if contract == "0.5.0" && needs.is_none_or(|(level, _)| level < SETTINGS_READS) {
+        return Some((SETTINGS_READS, "a module on workload contract 0.5"));
+    }
     if contract == "0.4.0"
         && !spec.effects.is_empty()
         && needs.is_none_or(|(level, _)| level < output::ADDRESSED_REQUEST_READS)
@@ -539,6 +610,7 @@ async fn modules_for(
     submission: &Submission,
     hash: &str,
     previous: Option<&WorkloadSpec>,
+    wanted: &GuestSettings,
 ) -> Result<(String, Vec<Upgrade>, Option<Checked>)> {
     let id = &submission.id;
     if let Some(settle) = submission.settle {
@@ -576,8 +648,9 @@ async fn modules_for(
         .abi
         .clone()
         .filter(|abi| previous.abi_at(u64::MAX) != Some(abi.as_str()));
-    if running == hash && abi.is_none() {
-        bail!("workload {id} already runs module {hash}");
+    let changed = Some(wanted).filter(|w| *w != previous.settings_at(u64::MAX));
+    if running == hash && abi.is_none() && changed.is_none() {
+        bail!("workload {id} already runs module {hash} with these settings");
     }
     let snapshots = names::snapshot_stream(id);
     let snap_tail = felix.tail(&snapshots).await?;
@@ -589,13 +662,16 @@ async fn modules_for(
         abi,
         provisional: submission.provisional,
         from_start: submission.from_start,
+        settings: changed.cloned(),
     });
     let next = WorkloadSpec {
         upgrades,
         ..previous.clone()
     };
     if at == 0 {
-        bail!("a module cannot take over at input 0; submit the workload under a new id");
+        bail!(
+            "a module or settings cannot take over at input 0; submit the workload under a new id"
+        );
     }
     if let Some(last) = previous.upgrades.last()
         && at <= last.at
@@ -779,20 +855,36 @@ pub async fn provisional_module(settings: &Settings, id: &str) -> Result<(String
     Ok((hash, bytes))
 }
 
-/// The module a rollback of workload `id`'s latest upgrade returns to, as
-/// its hash and bytes from the `modules` cache (#102): the module before the
-/// one its spec ends on ([`WorkloadSpec::rollback_module`]).
-pub async fn rollback_module(settings: &Settings, id: &str) -> Result<(String, Vec<u8>)> {
+/// What a rollback of workload `id`'s latest upgrade returns to (#102): the
+/// module and settings before the ones its spec ends on
+/// ([`WorkloadSpec::rolled_back`]), the module as its hash and bytes from the
+/// `modules` cache.
+pub async fn rolled_back(
+    settings: &Settings,
+    id: &str,
+) -> Result<(String, Vec<u8>, GuestSettings)> {
     let felix = Felix::connect(settings).await?;
     let spec = previous_spec(&felix, id)
         .await?
         .ok_or_else(|| anyhow!("no workload {id} to roll back"))?;
-    let hash = spec
-        .rollback_module()
-        .ok_or_else(|| {
-            anyhow!("workload {id} has run one module only, so there is nothing to roll back to")
-        })?
-        .to_owned();
+    let (hash, settings) = spec.rolled_back().ok_or_else(|| {
+        anyhow!(
+            "workload {id} has run one module with one set of settings only, so there is nothing \
+             to roll back to"
+        )
+    })?;
+    let bytes = crate::check::module_bytes(&felix, hash).await?;
+    Ok((hash.to_owned(), bytes, settings.clone()))
+}
+
+/// The module workload `id`'s spec ends on, as its hash and bytes from the
+/// `modules` cache, for an upgrade that changes only its settings.
+pub async fn running_module(settings: &Settings, id: &str) -> Result<(String, Vec<u8>)> {
+    let felix = Felix::connect(settings).await?;
+    let spec = previous_spec(&felix, id)
+        .await?
+        .ok_or_else(|| anyhow!("no workload {id} to change; give its module to create it"))?;
+    let hash = spec.module_at(u64::MAX).to_owned();
     let bytes = crate::check::module_bytes(&felix, &hash).await?;
     Ok((hash, bytes))
 }

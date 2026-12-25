@@ -8,6 +8,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::class::{ErrorClass, Failure};
+use crate::guest_settings::GuestSettings;
 use crate::labels::Labels;
 use crate::merge::MAX_INPUTS;
 use crate::{DecodeError, codec, names};
@@ -70,6 +71,12 @@ pub struct WorkloadSpec {
         deserialize_with = "ascending_upgrades"
     )]
     pub upgrades: Vec<Upgrade>,
+    /// The settings the module is given from the first input on, until an
+    /// upgrade names others ([`Upgrade::settings`]). Fixed like the module:
+    /// inputs already run were run under them. Empty, as every spec was
+    /// before the field, gives it none.
+    #[serde(default, skip_serializing_if = "GuestSettings::is_empty")]
+    pub settings: GuestSettings,
     pub state: WorkloadState,
     /// The group this workload starts with: no member is claimed until the
     /// scheduler places the whole group, or the group bound passes
@@ -180,6 +187,11 @@ pub struct Upgrade {
     /// its predecessor's snapshots, over an input history that is all there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_start: bool,
+    /// The settings in force from `at` on, all of them, when the upgrade
+    /// changes them. `None` keeps the ones in force before. The module may be
+    /// the one already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<GuestSettings>,
 }
 
 /// The restart intensity limit: more than `max_takeovers` takeovers within
@@ -298,9 +310,15 @@ fn default_snapshot_every() -> u64 {
     DEFAULT_SNAPSHOT_EVERY
 }
 
+/// The record level a spec with settings needs, and so does one whose module
+/// is on workload contract 0.5, which takes them: a build below it knows
+/// neither.
+pub const SETTINGS_READS: u32 = 12;
+
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 12] = [
+pub const LEVELLED: [(u32, &str); 13] = [
+    (SETTINGS_READS, "settings"),
     (11, "an archive tier"),
     (8, "a view"),
     (7, "an owner"),
@@ -411,6 +429,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),
             self.view.is_some(),
             self.owner.is_some(),
@@ -471,6 +490,11 @@ impl WorkloadSpec {
             Some(format!("it runs module {}", self.module))
         } else if self.inputs != next.inputs {
             Some(format!("it reads {}", self.inputs.join(", ")))
+        } else if self.settings != next.settings {
+            Some(
+                "it began with other settings, which change at an input as a module does"
+                    .to_owned(),
+            )
         } else if self.effects.is_empty() != next.effects.is_empty() {
             // Responses are merged in, so binding the first effect or
             // dropping the last changes what numbers its steps.
@@ -506,16 +530,31 @@ impl WorkloadSpec {
             .map_or(&self.module, |u| &u.module)
     }
 
-    /// The module a rollback of the latest upgrade returns to (#102): the
-    /// last one before the module the spec ends on that is not that module.
-    /// An upgrade that only moves the ABI keeps the module, so it is passed
-    /// over. `None` when the spec has run one module only.
-    pub fn rollback_module(&self) -> Option<&str> {
-        let modules: Vec<&str> = std::iter::once(self.module.as_str())
-            .chain(self.upgrades.iter().map(|u| u.module.as_str()))
-            .collect();
-        let last = *modules.last()?;
-        modules.into_iter().rev().find(|m| *m != last)
+    /// The settings input `offset` runs under: those of the last upgrade at
+    /// or below it that names any, else the spec's own.
+    pub fn settings_at(&self, offset: u64) -> &GuestSettings {
+        self.upgrades
+            .iter()
+            .rev()
+            .filter(|u| u.at <= offset)
+            .find_map(|u| u.settings.as_ref())
+            .unwrap_or(&self.settings)
+    }
+
+    /// What a rollback of the latest upgrade returns to (#102): the module and
+    /// settings of the last stretch of inputs that ran under another pair
+    /// than the one the spec ends on. An upgrade that only moves the ABI
+    /// keeps both, so it is passed over. `None` when the spec has had one
+    /// pair only.
+    pub fn rolled_back(&self) -> Option<(&str, &GuestSettings)> {
+        let mut ran = vec![(self.module.as_str(), &self.settings)];
+        for upgrade in &self.upgrades {
+            let before = ran.last().expect("the first is there").1;
+            let settings = upgrade.settings.as_ref().unwrap_or(before);
+            ran.push((upgrade.module.as_str(), settings));
+        }
+        let last = ran.pop()?;
+        ran.into_iter().rev().find(|pair| *pair != last)
     }
 
     /// The upgrades still ahead of a workload whose state is after input

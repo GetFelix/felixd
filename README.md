@@ -33,7 +33,7 @@ A node agent that runs programs across a cluster with
 > and ends with `felixd check`. `felixd replay`
 > rebuilds a workload as of any input offset or time, and `--diff` checks a
 > replay, or a new module, against the recorded outputs. Workloads implement
-> [contract 0.3](docs/contract.md) (0.2 still runs): named and keyed outputs,
+> [contract 0.5](docs/contract.md) (0.2 to 0.4 still run): settings, named and keyed outputs,
 > rejections, chunked snapshots and the authenticated publisher of each input. Pipelines, where one workload reads another's output,
 > survive failover at every stage. Operations so far: `felixd ps`, `felixd
 > drain`, Prometheus metrics, and an optional scheduler, itself a felixd
@@ -285,6 +285,8 @@ keeps running; it restarts under the new spec like any spec change, and the old
 spec takes no snapshot after `felixd run` starts recording the upgrade. It writes the spec itself, so
 it needs the operator's token and does not go through admission
 ([Switching to the new module](docs/design.md#switching-to-the-new-module)).
+To change what a running module was set to with `--set`, give the input and the
+new value and no module: `felixd run --id boiler --input in --upgrade-at 20 --set above=85`.
 The new spec keeps the old one's settings (`--snapshot-every`, the limits,
 `--keep-snapshots` and the rest) unless this command names them, so an
 upgrade that names only the module changes only the module. A flag given here
@@ -363,8 +365,11 @@ snapshot-every` facts (each about 150 bytes plus the ids of the workloads its
 node holds, so 3,000 facts and roughly 1 MB at `--keep-snapshots 3` with the
 defaults). [Retention](docs/design.md#retention) has the details, including
 what `felixd check` and `felixd replay` do afterwards.
-A workload is a Wasm component of [workload contract 0.3](docs/contract.md)
-(`wit/0.3/workload.wit`); components of 0.2 (`wit/0.2/workload.wit`) run too.
+A workload is a Wasm component of [workload contract 0.5](docs/contract.md)
+(`wit/0.5/workload.wit`); components of 0.4, 0.3 and 0.2 run too. From 0.5 a
+module takes settings, given with `--set name=value`, so one module serves many
+workloads that differ in a limit or a field name; see `threshold`, `summary`,
+`latest` and `route` in [workloads](workloads/README.md).
 Each step gets the input's stream, offset, append time, key, payload and, from
 0.3, the publisher: the identity the broker authenticated the write from, which
 is `none` unless the broker records publishers (see below). A step returns outputs, each with a name and an optional key, or

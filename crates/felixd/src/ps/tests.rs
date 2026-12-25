@@ -676,7 +676,7 @@ fn a_node_up_on_an_older_record_level_is_named() {
     let mut last = node("last", true, false, 0);
     last.info.as_mut().unwrap().reads = 2;
     // Levels 9 and 10 add no spec field, so a node at 10 misses only what
-    // 11 adds.
+    // 11 and 12 add.
     let mut ten = node("ten", true, false, 0);
     ten.info.as_mut().unwrap().reads = 10;
     let report = Report {
@@ -688,8 +688,8 @@ fn a_node_up_on_an_older_record_level_is_named() {
     let printed = render(&report);
     assert!(
         printed.contains(&format!(
-            "old: reads records up to level 0, below this build's {}: a spec with an \
-             archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
+            "old: reads records up to level 0, below this build's {}: a spec with \
+             settings, an archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
              refused until it is upgraded\n",
             felixd_core::node::READS
         )),
@@ -697,8 +697,8 @@ fn a_node_up_on_an_older_record_level_is_named() {
     );
     assert!(
         printed.contains(&format!(
-            "last: reads records up to level 2, below this build's {}: a spec with an \
-             archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI \
+            "last: reads records up to level 2, below this build's {}: a spec with \
+             settings, an archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI \
              switch or rendered snapshots is refused until it is upgraded\n",
             felixd_core::node::READS
         )),
@@ -707,8 +707,8 @@ fn a_node_up_on_an_older_record_level_is_named() {
     assert!(!printed.contains("gone: reads"), "{printed}");
     assert!(
         printed.contains(&format!(
-            "ten: reads records up to level 10, below this build's {}: a spec with an \
-             archive tier is refused until it is upgraded\n",
+            "ten: reads records up to level 10, below this build's {}: a spec with \
+             settings or an archive tier is refused until it is upgraded\n",
             felixd_core::node::READS
         )),
         "{printed}"

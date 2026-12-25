@@ -10,6 +10,7 @@
 //!   `nodes` and `drains` caches.
 //! - [`class`]: error classes and what an operator has to fix.
 //! - [`placement`]: which free workloads a node claims.
+//! - [`guest_settings`]: the settings a spec gives its workload's module.
 //! - [`labels`]: node labels and the labels a spec asks for.
 //! - [`schedule`]: the scheduler workload's inputs, assignments and fold.
 //! - [`module`]: how a module is identified and which snapshot layouts it
@@ -31,6 +32,7 @@ pub mod check;
 pub mod class;
 pub mod dead;
 pub mod grants;
+pub mod guest_settings;
 pub mod intensity;
 pub mod labels;
 pub mod lease;

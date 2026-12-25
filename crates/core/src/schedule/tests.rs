@@ -32,6 +32,7 @@ fn bound_record(
         ..Default::default()
     };
     let spec = WorkloadSpec {
+        settings: Default::default(),
         owner: None,
         on: Default::default(),
         labels: Default::default(),
@@ -165,6 +166,7 @@ impl Feed {
             SpecRecord::decode(&pinned_record(id, WorkloadState::Running, None, Some(abi)))
                 .unwrap();
         record.spec.upgrades = vec![crate::spec::Upgrade {
+            settings: None,
             at: 10,
             module: record.spec.module.clone(),
             abi: Some(to.to_owned()),

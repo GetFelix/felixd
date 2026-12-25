@@ -3,6 +3,7 @@ use crate::class::{ErrorClass, Failure};
 
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
+        settings: Default::default(),
         owner: None,
         on: Default::default(),
         labels: Default::default(),
@@ -153,6 +154,7 @@ fn only_a_new_module_or_input_conflicts_with_written_history() {
 fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
     let mut old = spec();
     old.upgrades = vec![Upgrade {
+        settings: None,
         at: 20,
         module: "cd".repeat(32),
         abi: None,
@@ -161,6 +163,7 @@ fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
     }];
     let mut next = old.clone();
     next.upgrades.push(Upgrade {
+        settings: None,
         at: 40,
         module: "ef".repeat(32),
         abi: None,
@@ -337,6 +340,7 @@ fn upgraded(at: &[u64]) -> WorkloadSpec {
         upgrades: at
             .iter()
             .map(|&at| Upgrade {
+                settings: None,
                 at,
                 module: format!("{at:02x}").repeat(32),
                 abi: None,
@@ -745,6 +749,7 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
     switched.abi = Some(a.to_owned());
     switched.upgrades = vec![
         Upgrade {
+            settings: None,
             at: 10,
             module: switched.module.clone(),
             abi: Some(b.to_owned()),
@@ -753,6 +758,7 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
         },
         // A later module upgrade with no ABI keeps the one in force.
         Upgrade {
+            settings: None,
             at: 20,
             module: "cd".repeat(32),
             abi: None,
@@ -797,6 +803,7 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
     switched.abi = Some(a.to_owned());
     switched.upgrades = vec![
         Upgrade {
+            settings: None,
             at: 10,
             module: switched.module.clone(),
             abi: Some(b.to_owned()),
@@ -805,6 +812,7 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
         },
         // A module upgrade inside B's range does not split it.
         Upgrade {
+            settings: None,
             at: 20,
             module: "cd".repeat(32),
             abi: None,
@@ -812,6 +820,7 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
             from_start: false,
         },
         Upgrade {
+            settings: None,
             at: 30,
             module: "cd".repeat(32),
             abi: Some(c.to_owned()),
@@ -840,24 +849,35 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
 
 #[test]
 fn a_rollback_returns_to_the_module_before_the_last_one() {
-    assert_eq!(spec().rollback_module(), None);
+    assert_eq!(spec().rolled_back().map(|(module, _)| module), None);
     let one = upgraded(&[10]);
-    assert_eq!(one.rollback_module(), Some(spec().module.as_str()));
+    assert_eq!(
+        one.rolled_back().map(|(module, _)| module),
+        Some(spec().module.as_str())
+    );
     let two = upgraded(&[10, 20]);
-    assert_eq!(two.rollback_module(), Some(two.upgrades[0].module.as_str()));
+    assert_eq!(
+        two.rolled_back().map(|(module, _)| module),
+        Some(two.upgrades[0].module.as_str())
+    );
     // An upgrade that only moves the ABI keeps the module it follows.
     let mut abi_only = upgraded(&[10]);
     abi_only.upgrades.push(Upgrade {
+        settings: None,
         at: 20,
         module: abi_only.upgrades[0].module.clone(),
         abi: Some("2".to_owned()),
         provisional: false,
         from_start: false,
     });
-    assert_eq!(abi_only.rollback_module(), Some(spec().module.as_str()));
+    assert_eq!(
+        abi_only.rolled_back().map(|(module, _)| module),
+        Some(spec().module.as_str())
+    );
     // A rollback is itself an upgrade, so rolling it back goes forward again.
     let mut back = upgraded(&[10]);
     back.upgrades.push(Upgrade {
+        settings: None,
         at: 20,
         module: spec().module,
         abi: None,
@@ -865,7 +885,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
         from_start: false,
     });
     assert_eq!(
-        back.rollback_module(),
+        back.rolled_back().map(|(module, _)| module),
         Some(back.upgrades[0].module.as_str())
     );
 }
@@ -873,6 +893,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
 #[test]
 fn a_provisional_upgrade_may_be_confirmed_or_dropped_but_not_once_settled() {
     let upgrade = |at, provisional| Upgrade {
+        settings: None,
         at,
         module: "cd".repeat(32),
         abi: None,
@@ -923,6 +944,7 @@ fn only_the_last_upgrade_may_be_provisional() {
 fn an_upgrade_from_the_start_needs_level_6_and_is_written_only_when_set() {
     let mut written = spec();
     written.upgrades = vec![Upgrade {
+        settings: None,
         at: 10,
         module: "cd".repeat(32),
         abi: None,
@@ -976,4 +998,97 @@ fn a_view_needs_level_8_and_is_written_only_when_set() {
     assert!(json.contains(r#""view":"entry""#), "{json}");
     assert_eq!(WorkloadSpec::decode(json.as_bytes()).unwrap(), view);
     assert!(!serde_json::to_string(&spec()).unwrap().contains("view"));
+}
+
+fn given(pairs: &[(&str, &str)]) -> GuestSettings {
+    let map: std::collections::BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    map.try_into().unwrap()
+}
+
+/// Settings `a` from the start, `b` from input 10 with the same module, and
+/// another module from 20 that names none.
+fn resettled() -> WorkloadSpec {
+    let mut spec = upgraded(&[10, 20]);
+    spec.settings = given(&[("limit", "30")]);
+    spec.upgrades[0].module = spec.module.clone();
+    spec.upgrades[0].settings = Some(given(&[("limit", "40")]));
+    spec
+}
+
+#[test]
+fn settings_hold_from_their_input_until_others_are_named() {
+    let spec = resettled();
+    for (at, limit) in [(0, "30"), (9, "30"), (10, "40"), (19, "40"), (20, "40")] {
+        assert_eq!(spec.settings_at(at).get("limit"), Some(limit), "input {at}");
+    }
+    // An upgrade can also drop every setting.
+    let mut dropped = spec;
+    dropped.upgrades[1].settings = Some(GuestSettings::default());
+    assert!(dropped.settings_at(20).is_empty());
+}
+
+#[test]
+fn a_rollback_returns_the_settings_too() {
+    let mut spec = resettled();
+    // The last upgrade changed the module and kept the settings.
+    assert_eq!(
+        spec.rolled_back(),
+        Some((spec.module.as_str(), &given(&[("limit", "40")])))
+    );
+    // One that changed the settings alone goes back to the ones before.
+    spec.upgrades.pop();
+    assert_eq!(
+        spec.rolled_back(),
+        Some((spec.module.as_str(), &given(&[("limit", "30")])))
+    );
+}
+
+#[test]
+fn settings_already_run_under_are_history() {
+    let before = resettled();
+    let mut next = before.clone();
+    next.settings = given(&[("limit", "31")]);
+    assert!(
+        before
+            .conflicts_with_history(&next)
+            .unwrap()
+            .contains("settings")
+    );
+    let mut next = before.clone();
+    next.upgrades[0].settings = Some(given(&[("limit", "41")]));
+    assert!(
+        before
+            .conflicts_with_history(&next)
+            .unwrap()
+            .contains("upgrade")
+    );
+}
+
+#[test]
+fn settings_need_a_node_that_reads_them() {
+    let mut spec = spec();
+    assert_eq!(spec.reads_needed(), None);
+    spec.settings = given(&[("limit", "30")]);
+    assert_eq!(spec.reads_needed(), Some((SETTINGS_READS, "settings")));
+    assert_eq!(
+        upgraded(&[10]).reads_needed(),
+        None,
+        "an upgrade that names no settings is read as before"
+    );
+    assert_eq!(
+        resettled().reads_needed(),
+        Some((SETTINGS_READS, "settings"))
+    );
+    const { assert!(SETTINGS_READS <= crate::node::READS) };
+}
+
+#[test]
+fn a_spec_without_settings_is_written_as_before() {
+    let json = String::from_utf8(upgraded(&[10]).encode()).unwrap();
+    assert!(!json.contains("settings"), "{json}");
+    let back = WorkloadSpec::decode(&resettled().encode()).unwrap();
+    assert_eq!(back, resettled());
 }
