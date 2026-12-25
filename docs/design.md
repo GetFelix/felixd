@@ -3707,10 +3707,15 @@ reader treats as a spec, and a projector resumes after the newest decision any
 verified record names, so an acceptance passed over stays passed over. A record whose decision Felix no longer
 holds needs an operator; no admitted workload may read admission's streams,
 so no trim record marks a decision trimmable, and `felixd init` sets no
-`keep_snapshots` on admission. System workloads (`admission`, `scheduler`)
+`keep_snapshots` on admission. System workloads (`admission`, `scheduler`,
+and `names`, a NineLives namespace's name service, #465)
 are refused through intake: an operator writes their specs directly, and the
 gate lets those through by id alone, so whoever can write `sys.specs` can run
-any module with any inputs as the scheduler, as before admission. Only records
+any module with any inputs as the scheduler, as before admission. Admission and
+the scheduler read the system streams; `names` reads only its own requests,
+`sys.names.in`, which `felixd run` creates in the system namespace and the
+submitter role may publish to, and no other workload reads that stream. Its
+output is trimmed as a user workload's is. Only records
 whose decision accepted exactly their spec count as later decisions, so a
 forged record naming a huge or absent decision blocks nothing. The gate and
 the projector read `sys.specs` from its first record, so it must never be
