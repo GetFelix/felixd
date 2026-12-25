@@ -169,7 +169,11 @@ impl Services {
     }
 
     /// Performs `requested`, the request `id`, over `stream`, under
-    /// `token`, and returns how it ended.
+    /// `token`, and returns how it ended. Once the call is sent, a lost
+    /// connection or no reply is `unknown`, since the service may have acted,
+    /// except for a kind safe to perform again: that is an error, and the
+    /// executor starts again and performs it again, as it would after a
+    /// holder was lost (#455).
     pub async fn perform(
         &self,
         mut stream: UnixStream,
@@ -177,22 +181,22 @@ impl Services {
         token: &Token,
         id: &EffectId,
         deadline: u64,
-    ) -> Outcome {
+    ) -> io::Result<Outcome> {
         let call = self.call(requested, token, id, deadline);
-        match tokio::time::timeout(self.limit + FINISH, exchange(&mut stream, &call)).await {
-            Ok(Ok(reply)) => outcome(reply, token),
-            Ok(Err(error)) => {
-                tracing::warn!(%error, kind = requested.kind, "an executor service call was lost");
-                Outcome::Unknown
-            }
-            Err(_) => {
-                tracing::warn!(
-                    kind = requested.kind,
-                    "an executor service did not answer in time"
-                );
-                Outcome::Unknown
-            }
+        let lost =
+            match tokio::time::timeout(self.limit + FINISH, exchange(&mut stream, &call)).await {
+                Ok(Ok(reply)) => return Ok(outcome(reply, token)),
+                Ok(Err(error)) => error,
+                Err(_) => io::Error::new(io::ErrorKind::TimedOut, "no reply in time"),
+            };
+        if super::retry_safe(requested.kind) {
+            return Err(io::Error::new(
+                lost.kind(),
+                format!("the service for {} was lost: {lost}", requested.kind),
+            ));
         }
+        tracing::warn!(error = %lost, kind = requested.kind, "an executor service call was lost");
+        Ok(Outcome::Unknown)
     }
 
     /// What came of request `id`, a call to the service for `kind` that a

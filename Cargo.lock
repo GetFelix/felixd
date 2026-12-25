@@ -811,6 +811,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "felixd-http"
+version = "0.2.0-preview.3"
+dependencies = [
+ "anyhow",
+ "clap",
+ "felixd-core",
+ "felixd-service",
+ "httparse",
+ "rustix",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "felixd-runtime"
 version = "0.2.0-preview.3"
 dependencies = [

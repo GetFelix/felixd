@@ -74,8 +74,9 @@ pub const SERVED: [&str; 1] = [NOW];
 
 /// The kinds safe to perform again, which the executor performs with no
 /// start before them: one whose executor was lost before its answer was
-/// written is performed again by the next, never answered `unknown`.
-pub const RETRY_SAFE: [&str; 1] = [NOW];
+/// written is performed again by the next, never answered `unknown`. A web
+/// `get` reads and never writes (#455), wherever it is performed.
+pub const RETRY_SAFE: [&str; 2] = [NOW, felixd_core::web::GET];
 
 /// Whether a request of `kind` is performed with no start, and again when
 /// its executor was lost before it answered.
@@ -357,11 +358,10 @@ async fn serve(
         }
         let began = Instant::now();
         let outcome = match connection {
-            Some((services, stream, deadline)) => {
-                services
-                    .perform(stream, &requested, serving.token, &request, deadline)
-                    .await
-            }
+            Some((services, stream, deadline)) => services
+                .perform(stream, &requested, serving.token, &request, deadline)
+                .await
+                .with_context(|| format!("performing {}", requested.kind))?,
             None => perform(&requested, serving.token, serving.targets, &request),
         };
         faults::after_effect_performed();

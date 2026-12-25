@@ -207,6 +207,74 @@ workloads resume in place; a step that takes its worker down twice in a row is h
 trap, three missed deadlines in a row release the workload as `degraded`, and a broken protocol
 stops it for an operator ([When a workload needs you](#when-a-workload-needs-you)).
 
+### Web calls
+
+`felixd-http` performs `felixd:http/get@0.1.0` (`GET`, `HEAD`) and `felixd:http/fetch@0.1.0`
+(`POST`, `PUT`, `PATCH`, `DELETE`) for the agent on its node
+([#455](proposals/455-web-calls.md)). Run it under a user of its own, the only one that can read
+the credentials' files, and point the agent at it:
+
+```sh
+felixd-http --config /etc/felixd-http.json --socket /run/felixd-http/http.sock --agent-uid 990
+felixd agent ... \
+  --executor-service felixd:http/get@0.1.0=/run/felixd-http/http.sock \
+  --executor-service felixd:http/fetch@0.1.0=/run/felixd-http/http.sock
+```
+
+A workload may call only what a name in its spec is bound to ([#454](proposals/454-names-in-a-spec.md)).
+The configuration is JSON; every field may be left out:
+
+```json
+{
+  "limits": {"call_ms": 60000, "request_bytes": 8388608, "answer_bytes": 4194304,
+             "calls": 32, "per_target": 8},
+  "credential": {
+    "model-key": {"file": "/run/credentials/felixd-http/model-key", "header": "authorization",
+                  "prefix": "Bearer ", "targets": ["https://models.example/v1/"],
+                  "tenants": ["default"]}
+  },
+  "private": ["https://nas.home.example/"],
+  "plain": ["http://printer.home.example/"],
+  "cluster": ["10.0.0.0/24"],
+  "ca_file": "/etc/felixd-http/home-ca.pem"
+}
+```
+
+- **Credentials.** A credential is sent to its `targets` and for its `tenants`, whatever a spec
+  binds, and only over TLS. Its file is read at each call, so a rotated secret needs no restart;
+  a trailing line end is dropped. An answer that holds the secret's bytes is answered `error` 23
+  and nothing of it is recorded; the secret in another encoding isn't caught.
+- **Addresses.** The service resolves a host itself and connects only to an address it checked.
+  It refuses loopback, link-local (the cloud metadata address among them), private, unique-local,
+  multicast, unspecified and reserved addresses, IPv4 written as IPv6, and `cluster`. A host with
+  one refused address is refused, since a name that answers with a public and a private address
+  is one a stranger can point inside. `private` allows private and unique-local addresses for the
+  targets it lists. Proxy variables are ignored and redirects are answers, with their `location`.
+- **TLS.** `https` unless `plain` lists the target. Roots are the system's and `ca_file`'s; no
+  switch turns verification off.
+- **Bounds.** A request may lower `call_ms` (`within_ms`) and `answer_bytes` (`max_bytes`) and
+  never raise them. A call waits for a place among `calls` and `per_target` until its start
+  deadline (`--executor-service-limit-ms`), and is answered `timeout` if none frees.
+- **Logs.** Host, method, status, bytes sent and time. No path, query, header or body.
+
+What a request is answered:
+
+| What happened | `get` | `fetch` |
+|---|---|---|
+| The server answered, any status | `ok`: a head with the status and the kept headers, then the body | the same |
+| Refused before anything was sent | `error` 16 to 20 or 24 | the same |
+| Time ran out before anything was sent | `timeout` | `timeout` |
+| Connection lost or time up after the request was sent | `error` 21 | `unknown` |
+| The answer is over the bound | `error` 22 | `error` 22, whose detail has the status |
+| The answer holds the credential | `error` 23 | `error` 23 |
+| The service was lost with the call | performed again | `unknown` |
+
+Codes: 16 not allowed (target, method, header, or a `get` with a body), 17 credential, 18
+address, 19 no connection, 20 TLS, 21 incomplete, 22 too large, 23 credential in the answer, 24 a
+body that is not a head and bytes. The service sends `Idempotency-Key`, the SHA-256 of the tenant
+and the request's key in hex; a workload that wants `unknown` to be safe names its own key, asks
+again, and relies on the server honouring the header.
+
 ## Who may do what
 
 Felix decides, with RBAC policies on each token. felixd needs a different set for each job, so use

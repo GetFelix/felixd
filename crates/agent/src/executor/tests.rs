@@ -78,10 +78,11 @@ fn how_far_the_executor_has_answered_only_goes_up() {
 }
 
 #[test]
-fn now_is_safe_to_perform_again_and_nothing_else_is() {
+fn now_and_a_web_get_are_safe_to_perform_again_and_nothing_else_is() {
     assert!(retry_safe(NOW));
-    assert!(!retry_safe("felixd:http/fetch@0.1.0"));
-    assert!(RETRY_SAFE.iter().all(|kind| SERVED.contains(kind)));
+    assert!(retry_safe(felixd_core::web::GET));
+    assert!(!retry_safe(felixd_core::web::FETCH));
+    assert_eq!(RETRY_SAFE.len(), 2);
 }
 
 #[test]
