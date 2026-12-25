@@ -119,9 +119,14 @@ jobs:
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::'$sha' is not a commit"; exit 1; }
           echo "Felix commit: $sha" | tee -a results/runner.txt
-          sed -i -E "s|^felix-client = .*|felix-client = { git = \"https://github.com/GetFelix/felix\", rev = \"$sha\" }|" Cargo.toml
-          grep -q "rev = \"$sha\"" Cargo.toml || { echo "::error::Cargo.toml has no felix-client line to rewrite"; exit 1; }
+          # Every manifest that names a version, the workspace's and felixd-driver's
+          # range alike: one left on crates.io is a second client that can't
+          # resolve beside Felix main's.
+          mapfile -t manifests < <(git grep -lE '^felix-client = "' -- '*Cargo.toml')
+          [ ${#manifests[@]} -gt 0 ] || { echo "::error::no Cargo.toml has a felix-client version to rewrite"; exit 1; }
+          sed -i -E "s|^felix-client = \".*|felix-client = { git = \"https://github.com/GetFelix/felix\", rev = \"$sha\" }|" "${manifests[@]}"
           cargo update -p felix-client -p felix-wire -p felix-transport
+          [ "$(grep -c '^name = "felix-client"$' Cargo.lock)" = 1 ] || { echo "::error::the lockfile has more than one felix-client"; exit 1; }
           echo "LOCKED=" >> "$GITHUB_ENV"
       - name: Build the test
         run: cargo test -p felixd --test scale ${LOCKED---locked} --no-run

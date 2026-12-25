@@ -147,8 +147,15 @@ pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Res
     };
     let snapshots = names::snapshot_stream(id);
     let archive = names::archive_stream(id);
-    let on_snap = search(&felix, &snapshots, at).await?;
-    let on_archive = search(&felix, &archive, at).await?;
+    let on_snap = match felix.tail(&snapshots).await {
+        Ok(tail) => search(&felix, &snapshots, tail, at).await?,
+        Err(error) if crate::felix::not_found(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let on_archive = match felix.tail_if_served(&archive).await? {
+        Some(tail) => search(&felix, &archive, tail, at).await?,
+        None => None,
+    };
     let input = |found: &Option<Found>| match found {
         Some(Found::Rendered(r)) => Some(r.input),
         Some(Found::Unrendered { input, .. }) => Some(*input),
@@ -172,13 +179,15 @@ pub async fn rendering(settings: &Settings, id: &str, to: Option<Target>) -> Res
         // first one may be none of the workload's.
         (None, Some(_), Some(Target::Time(_))) => {
             bail!(
-                "{snapshots} holds no snapshot of an input appended before that time, nor does its archive"
+                "{snapshots} holds no snapshot of an input appended before that time, nor does an archive Felix serves"
             )
         }
         (None, Some(at), _) => {
-            bail!("{snapshots} holds no snapshot of input {at} or below, nor does its archive")
+            bail!(
+                "{snapshots} holds no snapshot of input {at} or below, nor does an archive Felix serves"
+            )
         }
-        (None, None, _) => bail!("{snapshots} holds no snapshot, nor does its archive"),
+        (None, None, _) => bail!("{snapshots} holds no snapshot, nor does an archive Felix serves"),
     }
 }
 
@@ -193,10 +202,8 @@ async fn by_archived_time(
     refused: anyhow::Error,
 ) -> Result<Rendered> {
     let stream = names::archive_stream(id);
-    let tail = match felix.tail(&stream).await {
-        Ok(tail) => tail,
-        Err(error) if crate::felix::not_found(&error) => return Err(refused),
-        Err(error) => return Err(error),
+    let Some(tail) = felix.tail_if_served(&stream).await? else {
+        return Err(refused);
     };
     let archived = archive::read_newest(felix, &stream, tail, usize::MAX)
         .await
@@ -211,7 +218,7 @@ async fn by_archived_time(
         )));
     };
     let input = best.kept.step;
-    match search(felix, &stream, Some(input)).await? {
+    match search(felix, &stream, tail, Some(input)).await? {
         Some(Found::Rendered(rendered)) if rendered.input == input => Ok(Rendered {
             stream,
             appended: best.micros,
@@ -226,15 +233,10 @@ async fn by_archived_time(
     }
 }
 
-/// The latest snapshot of input `at` or below on `stream`, or its latest
-/// when `at` is `None`. `None` when it holds none, or does not exist, as an
-/// archive does not for a workload that never archived.
-async fn search(felix: &Felix, stream: &str, at: Option<u64>) -> Result<Option<Found>> {
-    let mut end = match felix.tail(stream).await {
-        Ok(tail) => tail,
-        Err(error) if crate::felix::not_found(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+/// The latest snapshot of input `at` or below on `stream`, whose next offset
+/// is `tail`, or its latest when `at` is `None`. `None` when it holds none.
+async fn search(felix: &Felix, stream: &str, tail: u64, at: Option<u64>) -> Result<Option<Found>> {
+    let mut end = tail;
     let mut finder = Finder::new(at);
     let mut window = 16;
     while end > 0 {

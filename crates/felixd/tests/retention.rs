@@ -148,6 +148,15 @@ async fn check_reads_the_snapshots_that_are_left() {
     })
     .await;
     assert_uninterrupted(&t, &module, 30).await;
+    // So does `felixd at`, which looks on the archive too. The workload keeps
+    // none, which a cluster answers with a shard that has no owner.
+    let out = t
+        .felixd(&["at", ID])
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("has no rendering"), "{said}");
 }
 
 /// Whether a needs-operator record is on the output stream.

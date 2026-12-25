@@ -580,6 +580,21 @@ impl Felix {
         self.tail_in(&namespace, stream).await
     }
 
+    /// The next offset of a stream that may never have been made, such as the
+    /// archive of a workload that keeps none: `None` when no broker serves
+    /// it. A lone broker answers that it knows no such stream, and one of a
+    /// cluster that its shard has no owner, which it also answers for a
+    /// stream between owners, so `None` can mean either. Nothing is waited
+    /// out here beyond the client's own tries.
+    pub(crate) async fn tail_if_served(&self, stream: &str) -> Result<Option<u64>> {
+        let namespace = self.namespace_of(stream);
+        match self.read_tail_while(|_| false, &namespace, stream).await {
+            Ok(tail) => Ok(Some(tail)),
+            Err(error) if not_ready(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn tail_in(&self, namespace: &str, stream: &str) -> Result<Option<u64>> {
         match self.read_tail_while(unavailable, namespace, stream).await {
             Ok(tail) => Ok(Some(tail)),
