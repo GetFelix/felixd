@@ -55,7 +55,7 @@ use crate::{DecodeError, MAX_WRITE_BYTES};
 
 /// The version of this encoding. `hello` and `ready` carry it, and an agent
 /// refuses a worker of another.
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 2;
 
 /// `len (4) | call (8) | kind (1)`.
 pub const HEADER_BYTES: usize = 13;
@@ -849,6 +849,8 @@ pub fn check_stepped(answer: &StepAnswer, check: StepCheck<'_>) -> Result<u64, F
                         credential: request.credential.as_deref(),
                         body: &request.body,
                         held: request.held,
+                        target: request.target.as_deref(),
+                        key: request.key.as_deref(),
                     };
                     if validate_request(&requested).is_err()
                         || !effects.kinds.contains(&request.kind)
@@ -925,6 +927,8 @@ fn emit_bytes(emit: &Emit) -> u64 {
             REQUEST
                 + r.kind.len() as u64
                 + r.credential.as_ref().map_or(0, |c| c.len() as u64)
+                + r.target.as_ref().map_or(0, |t| t.len() as u64)
+                + r.key.as_ref().map_or(0, |k| k.len() as u64)
                 + r.body.len() as u64
         }
     }
@@ -1219,6 +1223,16 @@ fn get_emit(r: &mut Reader<'_>) -> Result<Emit, FrameError> {
                 len => Some(get_text(r, len)?),
             };
             let held = flag(r)?;
+            let len = r.u8()? as usize;
+            let target = match len {
+                0 => None,
+                len => Some(get_text(r, len)?),
+            };
+            let len = r.u8()? as usize;
+            let key = match len {
+                0 => None,
+                len => Some(get_text(r, len)?),
+            };
             let len = r.u32()? as usize;
             let body = r.bytes(len)?.to_vec();
             let requested = Requested {
@@ -1226,6 +1240,8 @@ fn get_emit(r: &mut Reader<'_>) -> Result<Emit, FrameError> {
                 credential: credential.as_deref(),
                 body: &body,
                 held,
+                target: target.as_deref(),
+                key: key.as_deref(),
             };
             if validate_request(&requested).is_err() {
                 return Err(invalid(
@@ -1237,6 +1253,8 @@ fn get_emit(r: &mut Reader<'_>) -> Result<Emit, FrameError> {
                 credential,
                 body,
                 held,
+                target,
+                key,
             }))
         }
         other => Err(invalid(format!("unknown output tag {other}"))),
@@ -1445,6 +1463,8 @@ impl Writer {
                     credential: r.credential.as_deref(),
                     body: &r.body,
                     held: r.held,
+                    target: r.target.as_deref(),
+                    key: r.key.as_deref(),
                 };
                 if validate_request(&requested).is_err() {
                     return Err(invalid(
@@ -1455,6 +1475,8 @@ impl Writer {
                 self.sized::<1>(r.kind.as_bytes())?;
                 self.sized::<1>(r.credential.as_deref().unwrap_or("").as_bytes())?;
                 self.flag(r.held);
+                self.sized::<1>(r.target.as_deref().unwrap_or("").as_bytes())?;
+                self.sized::<1>(r.key.as_deref().unwrap_or("").as_bytes())?;
                 self.sized::<4>(&r.body)
             }
         }

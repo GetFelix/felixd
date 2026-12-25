@@ -15,6 +15,7 @@ use crate::input::{self, Feed};
 use felix_client::StreamRecord;
 use felixd_core::names;
 use felixd_core::spec::{RunsUnder, WorkloadSpec};
+use felixd_core::worker::Key;
 
 use crate::engine::{CallLost, Engine, Instance};
 use crate::faults;
@@ -71,7 +72,7 @@ pub async fn check(
     origin: Origin,
 ) -> Result<Vec<Report>> {
     let felix = Felix::connect(settings).await?;
-    let engine = Engine::inline()?;
+    let engine = Engine::for_command()?;
     let mut ids = if ids.is_empty() {
         workload_ids(&felix).await?
     } else {
@@ -163,8 +164,10 @@ async fn check_one(
     let (spec, limits) = judged(felix, id, &cached, &records, cut).await?;
     let mut limits = limits.into_iter().peekable();
     // A check from a snapshot starts on the module that wrote it.
-    let bytes = module_bytes(felix, spec.module_at(trim.as_ref().map_or(0, |t| t.step))).await?;
-    let mut workload = engine.load(bytes.into(), spec.runs_under()).await?;
+    let module = spec.module_at(trim.as_ref().map_or(0, |t| t.step));
+    let bytes = module_bytes(felix, module).await?;
+    let key = Key::of(id, &spec, module);
+    let mut workload = engine.load(&key, bytes.into(), spec.runs_under()).await?;
     // From the trim's floor, or from the oldest snapshot Felix holds: the
     // snapshot stream's head is deleted below the last trim.
     let (snapshots, _) = felix

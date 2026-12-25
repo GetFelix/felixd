@@ -23,7 +23,7 @@
 A node agent that runs programs across a cluster with
 [Felix](https://github.com/GetFelix/felix) as its only backend.
 
-> **Status:** 0.2.0-preview.2, on Felix 0.8.0-preview.4. Milestones
+> **Status:** 0.2.0-preview.3, on Felix 0.8.1. Milestones
 > 0 to 3 are done and most of 4 and 5. Agents hold a lease per workload, spread
 > workloads across nodes, and take a dead node's workloads over within one
 > lease TTL. A new owner fences the output stream with a claim record, so a
@@ -188,7 +188,13 @@ A workload run with `--render` writes its state beside each snapshot, as its
 latest snapshot, `--to 41` the state after the latest snapshot of input 41 or
 an earlier one, and `--to 2026-10-29T14:02:00Z` that of the last input
 appended before that time. It reads the snapshot stream alone: no module, no
-runtime and no replay, so it reads state from before an upgrade as it was.
+runtime and no replay, so it reads state from before an upgrade as it was. A
+workload run with `--archive-every N` keeps every Nth snapshot on an archive
+too, and `at` reads the newer of the two, so a past state stays readable after
+`--keep-snapshots` has trimmed it from the snapshot stream. The archive also
+records when each snapshot's last input was appended, so once the inputs
+themselves are deleted, `--to` a time reads the latest archived state from
+before it, and says that inputs appended after that state may be missing.
 
 To check an upgrade before it goes live, run the new version of a module over
 the recorded inputs and compare its outputs with the recorded ones. This builds

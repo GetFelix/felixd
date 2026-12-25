@@ -139,6 +139,8 @@ pub enum Summary {
         sha256: String,
         /// Held at the spec's bound on outstanding requests.
         held: bool,
+        target: Option<String>,
+        key: Option<String>,
     },
 }
 
@@ -159,11 +161,15 @@ impl From<&Produced> for Summary {
                 credential,
                 body,
                 held,
+                target,
+                key,
             } => Summary::Request {
                 kind: kind.clone(),
                 credential: credential.clone(),
                 sha256: digest(body),
                 held: *held,
+                target: target.clone(),
+                key: key.clone(),
             },
         }
     }
@@ -322,12 +328,20 @@ impl fmt::Display for Summary {
                 credential,
                 sha256,
                 held,
+                target,
+                key,
             } => {
                 let held = if *held { "held " } else { "" };
                 write!(f, "a {held}{kind} request, ")?;
                 match credential {
                     Some(credential) => write!(f, "credential {credential}, ")?,
                     None => f.write_str("no credential, ")?,
+                }
+                if let Some(target) = target {
+                    write!(f, "target {target}, ")?;
+                }
+                if let Some(key) = key {
+                    write!(f, "key {key}, ")?;
                 }
                 write!(f, "body sha256 {sha256}")
             }

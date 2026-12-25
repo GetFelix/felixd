@@ -22,6 +22,7 @@ use felixd_core::schedule::{
 use felixd_core::snapshot::SnapshotHeader;
 use felixd_core::spec::{Limits, RunsUnder, WorkloadSpec};
 use felixd_core::whatif::{Decisions, Tracker, WhatIf};
+use felixd_core::worker::Key;
 
 use crate::as_of;
 use crate::check::{judged, module_bytes, read_held};
@@ -758,7 +759,7 @@ async fn start<'a>(
     before: u64,
     from_start: bool,
 ) -> Result<(Instance, Start, Vec<u64>, Upgrades<'a>)> {
-    let engine = Engine::inline()?;
+    let engine = Engine::for_command()?;
     // Another module runs every input, so the spec's upgrades do not apply.
     let engine = &engine;
     let upgrades = |taken: Option<u64>| async move {
@@ -776,7 +777,8 @@ async fn start<'a>(
             None => (recorded.clone(), module_bytes(felix, &recorded).await?),
         };
         let bytes = Bytes::from(bytes);
-        let workload = engine.load(bytes.clone(), spec.runs_under()).await?;
+        let key = Key::of(id, spec, &hash);
+        let workload = engine.load(&key, bytes.clone(), spec.runs_under()).await?;
         Ok::<_, anyhow::Error>((workload, hash, bytes, recorded))
     };
     if from_start {

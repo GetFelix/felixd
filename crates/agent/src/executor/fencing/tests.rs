@@ -27,6 +27,8 @@ fn requested(credential: Option<&str>) -> Requested<'_> {
         credential,
         body: b"",
         held: false,
+        target: None,
+        key: None,
     }
 }
 

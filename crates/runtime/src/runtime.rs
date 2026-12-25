@@ -115,7 +115,7 @@ impl Runtime {
     }
 
     /// Compiles `bytes` as a component and checks it imports nothing and
-    /// exports the interfaces of contract 0.3 or 0.2. This is the slow part of [`Runtime::load`].
+    /// exports the interfaces of contract 0.4, 0.3 or 0.2. This is the slow part of [`Runtime::load`].
     /// A module over the code bounds of [`check_code`] is refused before the
     /// compiler sees it.
     pub fn compile(&self, bytes: &[u8]) -> Result<Compiled, LoadError> {
@@ -139,12 +139,14 @@ impl Runtime {
             .map(|(name, _)| name.to_string())
             .collect();
         let has = |name: &str| exports.iter().any(|e| e == name);
-        let version = [Version::V03, Version::V02].into_iter().find(|version| {
-            let (step, state) = version.interfaces();
-            has(step) && has(state)
-        });
+        let version = [Version::V04, Version::V03, Version::V02]
+            .into_iter()
+            .find(|version| {
+                let (step, state) = version.interfaces();
+                has(step) && has(state)
+            });
         // Interfaces of this package at a version this build does not know.
-        let known = [Version::V03, Version::V02].map(Version::interfaces);
+        let known = [Version::V04, Version::V03, Version::V02].map(Version::interfaces);
         let newer: Vec<String> = exports
             .iter()
             .filter(|e| e.starts_with("felixd:workload/"))

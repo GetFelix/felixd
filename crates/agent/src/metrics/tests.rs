@@ -8,6 +8,8 @@ fn metrics(max_workloads: usize) -> Metrics {
         max_workloads,
         draining: AtomicBool::new(false),
         workers: AtomicU64::new(0),
+        worker_losses: Default::default(),
+        worker_bytes: Default::default(),
         revocations_followed: AtomicU64::new(UNKNOWN),
         node_degraded: AtomicBool::new(false),
         node_degraded_times: AtomicU64::new(0),

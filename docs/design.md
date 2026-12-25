@@ -358,6 +358,7 @@ stops no claim. `--replication-factor 1` is for a single development broker.
 | `modules` | cache | sha256 of the module; `<sha256>/<n>` for the chunks of a module over 8 MiB | the module bytes, or for a larger module a manifest and then its chunks ([Modules](#modules)) | submitters (`felixd run`) |
 | `wl.<id>.out` | stream, 1 shard, `Quorum` | | output records | the lease holder, with `publish_if` |
 | `wl.<id>.snap` | stream, 1 shard, `Quorum` | | snapshots | the lease holder |
+| `wl.<id>.arch` | stream, 1 shard, `Quorum`, only with `archive_every` | | every Nth snapshot, whole ([History without recomputation](#history-without-recomputation)) | the lease holder |
 | `wl.<id>.placed` | stream, 1 shard, `Quorum` ([Placement rules](#one-placement-authority-per-workload)) | | placement records, at least one per claim ([records.md](records.md#placement-records)) | the lease holder |
 
 A workload's input is any stream: one written by an outside producer, or
@@ -1430,11 +1431,12 @@ reaches none of them.
 
 | Principal | May |
 |---|---|
-| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs` and `nodes`. A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
+| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs`, `nodes` and `views` ([Views](#views)). A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
 | Admission | Read `wl.admission.out`, `sys.specs` and `modules`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`; read and publish `sys.revocations`, and `rbac.view` over the tenant, to copy Felix's revocations with the rules that reached each principal (#394). A node holds it with `--admission-token-file` and its control plane token |
-| Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all |
+| Submitter (`felixd run`) | Put on `modules`; publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request, or of a first request refused only for what it reads, owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all. A spec reads another workload's streams only if both have one owner or the policy lists the stream as shared, and other streams only if the policy allows them; otherwise `not_reader` |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
 | Operator (`felixd run` without admission, a system workload) | Read and write `workloads`, `sys.specs` and `modules`, and create streams and caches. Not written by `init` |
+| Driver of a plugin, `driver-<plugin>` (a driver process, [driver workloads](driver-workloads.md)) | Written only by `init --grant-driver <plugin>`, once per plugin. Read and write the plugin's keys, `<plugin>.*`, in `driver-leases` and `driver-epochs`, and no other plugin's; read `driver-hosts`, `observed`, and the plugin's keys in `desired`, where the controllers write what they want of each resource. Lease templates for publish and subscribe on `drv.{driver-hosts}.actions` and publish on `obs.{driver-hosts}`, so a host claim's token writes only that host's action log and events, and for write on `observed/{driver-leases}`, so a resource claim's token writes only that resource's entry. A host's key in `driver-hosts` and `driver-host-epochs`, `<host>.<plugin>`, is granted to that host's driver principal alone, by whoever makes it (`felixd_core::grants::driver_host_policies`). Nothing by wildcard but the plugin's key prefixes, and nothing in `<namespace>.sys` |
 | Viewer (`replay`, `check`, `ps`) | Read everything, including `sys.specs`, write nothing. Not written by `init`. `check` and `replay` ask a stream's tail with a read past its end, so the read grant is enough |
 | Operator (`felixd drain`, `felixd undrain`) | Write `drains`; create it through the control plane. Not written by `init` |
 
@@ -1759,7 +1761,7 @@ things. Its own need is the output tail of the oldest snapshot it keeps, where a
 resume of that snapshot and `felixd check --from-snapshot` read from. Everything
 the resume reads back stays above it, and so does the last trim record, which is
 written after a snapshot. The other is the lowest floor, on this `.out`, of the
-workloads that read it. Two rules guard it:
+workloads that read it, and of its own view ([Views](#views)). Two rules guard it:
 
 - The holder cuts the head only once its last trim record carries the first
   claim's spec ([Spec lineage](#spec-lineage)). A stream whose first claim
@@ -3225,8 +3227,85 @@ because an upgrade can bind another. `now` acts on nothing. The only fenced targ
 target, which the `test-target` fault turns on: kind `felixd:test/actuate@0.1.0`, kept in a
 directory the nodes of a namespace share, which records each fence, action and refusal. A real
 target keeps its epoch in its own store and does the compare-and-raise atomically with the action.
-The token is not yet signed, so a target trusts the caller's identity for it; the deadline and the
-idempotency key the contract also names are not on the request record yet.
+The token is not yet signed, so a target trusts the caller's identity for it.
+
+Built (executor services, #382, NineLives decisions 0013 and 0015): a node can perform a kind
+through a local service instead of in the agent, one service per kind or set of kinds, under its
+own user with only those kinds' credentials. `felixd agent --executor-service KIND=SOCKET` names
+the Unix socket of each; the node then says it performs the kind. The executor reaches a service
+with `felixd_core::service` calls, one per connection, a length-prefixed frame each way. To the
+executor a service is a fenced target: the holder raises a service to its epoch before the first
+request of its kinds under each claim, and on a claim that answers a lost request `unknown`, the
+services its start names (kind 3, at record level 9), or every service when a start does not name
+its kind. A service it cannot reach stops the
+executor, which starts again and answers nothing, so a service that is down holds only the requests
+that would reach it, and those after them on `.out`; a workload that binds none of its kinds, or
+asks for `now` before it, is answered as usual. A perform carries the token, the tenant, the credential's name
+(never a secret: the service resolves it), an idempotency key and a deadline. The key is the
+request's effect id, `namespace/id/<input offset>:<index>:<epoch>`, the same for every holder
+that performs it. The deadline is when the call was sent plus `--executor-service-limit-ms`;
+past it the service does not start and says so, which is answered `timeout`. The executor
+connects before it writes the start, so a service it cannot reach never gets the call and the
+request is not answered `unknown` for it; once the call is sent, a lost connection, or no reply by
+the deadline and 30 s more, is `unknown`. A service refusing a lower epoch is answered `error` 3,
+as for the test target. The server side is the `felixd-service` crate: it answers only
+connections from the agent's user (`SO_PEERCRED`), refuses a call past its deadline before the
+target sees it, and hands the rest to the service's `Target`, which compares and raises the epoch
+in one step with the action. Each node has its own service and a new holder fences the one on its
+node, so those epochs are kept with what is acted on, or in a store every node's service shares,
+never in the service alone: else a frozen holder that wakes on another node is not refused. Built too (#382, pieces 1 to 3 below): a start for a
+call to a service names its kind and deadline, once every node that is up reads it, and a claim
+settles such a lost call with its service once the deadline has passed, answering `timeout` when
+the service never started it and what came of it when it did; and a workload on contract 0.4 names
+what a request acts on and the key its target deduplicates on. Not yet: credentials are resolved by each service, not a credential
+agent (#97); and replies are not signed (#74).
+
+Proposed (#382, the rest, one pull request each, in this order):
+
+1. **A start that names its kind and deadline.** Built. A new record on `.resp`, kind 3, start with a
+   deadline: the request's id, the deadline (8, microseconds since the Unix epoch) and the kind, to
+   the end. The executor writes it in place of kind 2 for a kind a service performs, and only while
+   every node that is up reads the record level that adds it, as a holder writes a host trap only
+   while every node reads level 1. A claim that answers lost requests then fences only the services
+   of their kinds, and a lost request of a kind no service performs, such as the test target's,
+   fences none.
+2. **Settling a lost request instead of guessing.** Built. With the kind and deadline on the start, a new
+   holder asks that kind's service about the request once its deadline has passed: a new call,
+   `Settle`, with the tenant, the domain, the key and the deadline. Past the deadline a service never
+   starts the call, so it can say for certain that it never did, and the request is answered
+   `timeout`, which 0013 allows only on that word from the target; or it gives the outcome it
+   recorded, written as the response; or it cannot tell, and the request is answered `unknown` as
+   now. The service says that it never did only once its own clock is past the deadline, and its target
+   refuses the key from then on for any call due by that deadline, so a perform still on its way, or a
+   clock set back, starts nothing after the answer. A later request that names the same key (piece 3)
+   is due later, and is a call that may start: `timeout` said that nothing happened. A target keeps the keys it started, with their outcomes, for at least the limit;
+   it deduplicates on them already. The holder that was lost may have run on another node and called
+   that node's service, so the keys are kept where the epochs are: with what is acted on, or in a
+   store every node's service shares. A `Target` that keeps them in its own memory, or restarted
+   without them, cannot tell, and one that does not keep them at all settles nothing. A service that
+   cannot be reached, or does not answer, leaves the request `unknown` too, which is true of any lost
+   call; the claim has just fenced that service, so this is rare, and holding the claim for it would
+   hold every request of the workload.
+3. **The resource and the workload's key on the request.** Built. Workload contract 0.4 adds two optional
+   fields to `effect-request`: `target`, the stable id of what the call acts on (`vm/7f3c…`,
+   `bmc/rack3-u12`), and `key`, the bytes the target deduplicates on, which a workload derives from
+   the resource and its intent so a request reissued after `unknown` names the same key. Request
+   records carry them as new kinds, 13 and 14 (held), with the target and key before the body, at
+   record level 10, which a spec whose module is on contract 0.4 and binds effects needs: `felixd
+   run` refuses it while a node that is up reads below, and a node below leaves it. Both are 1 to
+   255 bytes of printable ASCII, so a log shows them as they are. The service call carries both,
+   the key as `namespace/workload/key:<key>`, scoped to the workload; with no key, the key is the
+   effect id, as now, which starts with a digit and never reads as a named one. A start at a service
+   carries the key too, so a later holder settles the call with it. A target answers a key it has
+   finished with the outcome it had, so a key names one attempt at one intent: a request that is
+   answered `unknown` or `timeout` is asked for again with its key, and one answered `error` is tried
+   again with a new one. A target checks that `target`
+   belongs to the tenant before it acts. A spec admitted through admission is not checked for the
+   level yet, as admission does not compile the module.
+4. **Signed replies.** A service signs the request's key and its outcome with its machine's
+   identity, and the executor writes the signature beside the outcome, so a holder that was broken
+   into cannot record an outcome the service did not give. It waits for machine keys to be issued
+   (NineLives #16) and is not built until then.
 
 Plan 9 made a remote file look like a local one, and most of its clients did
 not plan for a lost server: programs had to be restarted. Octopus replaced 9P
@@ -3714,6 +3793,52 @@ Sources: Pike, TUHS mailing list, 2023-01-31; Raymond, *The Art of Unix
 Programming*, ch. 20; Trickey, "APE: The ANSI/POSIX Environment"; the OCI
 runtime and image specifications.
 
+## Views
+
+A workload's state is read by replaying it or from a snapshot's rendering,
+and its outputs by reading the stream. A client that wants one key's current
+value, such as a name in NineLives' name service, should not have to do
+either. A spec's `view` names the outputs whose latest per key the holder
+keeps in cache `views` (`felixd run --view NAME`, record level 8).
+
+- **The holder folds.** Beside the work, for as long as it holds the
+  workload, the holder reads its output stream from the view's cursor and
+  writes each keyed output under that name as the entry for
+  `<id>/<name>/<key>`,
+  then moves the cursor. Only outputs that landed are folded, so a stale
+  holder's refused writes never reach the view.
+- **Folding again changes nothing.** An entry names the output offset it came
+  from and is written only over one from an earlier offset; the cursor only
+  moves forward. Both are conditional on the version read, so a new holder
+  that folds again from an older cursor, or two holders at once, end with the
+  same cache. An output with an empty payload deletes its key, and its entry
+  stays as a deletion, so an older output folded late cannot bring the key
+  back.
+- **The node's token writes it.** Felix's lease templates grant a lease token
+  single cache keys, and a cache grant names a cache whole, so a holder's
+  token cannot be limited to its own view's keys: the node role writes all of
+  `views`. A node could write another workload's entries, so an entry is a
+  claim the stream backs: it names the output record it came from, which only
+  the workload's holder writes, and a reader that must be sure reads that
+  record, for as long as `.out` keeps it. A payload too large for a cache
+  value is only there too, so a workload with such outputs keeps its `.out`
+  whole. What a view leaves out, an entry not yet folded, the stream shows
+  too.
+- **Another name is another view.** The name is in the keys, so a spec that
+  comes to name other outputs folds those from the start and mixes none into
+  the view before, whose entries stay as they were.
+- **Trims wait for it.** With `keep_snapshots`, the holder trims `.out` no
+  further than the view has folded, so a view that is behind loses nothing. A
+  view asked for after a trim starts at the oldest output still held: a key
+  whose last output was trimmed before is not in it.
+- **Readers.** Every key of a view starts with `<id>/<name>/`, so a grant on that
+  prefix of `views` lets a principal read one view and no other.
+- **What it is not.** It folds one workload's outputs of one name. It indexes
+  nothing else, joins nothing, and is not a record: the stream is, and the
+  view is rebuilt from it by removing the cursor. A workload that stops may
+  leave its last outputs unfolded until it runs again. Entries outlive the
+  workload until an operator removes them.
+
 ## History without recomputation
 
 Tracked in #76.
@@ -3755,6 +3880,52 @@ they run (#397). A snapshot can
 be older than the inputs it is read for, so `at` says which input the state is
 after; `replay --to` the same time runs the inputs in between. Not built: the
 two tiers and runtimes kept per ABI.
+
+Proposed (#76, the two tiers), one pull request each:
+
+1. **An archive stream.** Built. `wl.<id>.arch` beside `wl.<id>.snap`. `felixd run --archive-every N`
+   has the holder copy every Nth snapshot it writes to it whole: every chunk, not only the ones
+   that changed, then the manifest and the rendering if the spec has `render`. A whole snapshot
+   stands alone, so the archive is trimmed at its head like any stream and never needs a chunk an
+   earlier archived snapshot held. `--keep-archive N` keeps the archived snapshots of the newest N
+   inputs covered.
+   - *The time goes with it.* The copy also records the append time of the input the snapshot
+     covers, as a record of its own after the manifest and rendering. `at --to` a time works from
+     the inputs' append times today and refuses a time whose inputs Felix has deleted, which is
+     every time an archive is for.
+   - *The copy is made inline.* It is written after the snapshot is on `.snap`, from the state
+     already in memory, as a rendering is, so the holder holds the whole state for as long as it
+     takes to write, and steps wait for it. `keep_snapshots` alone never does that, so archive
+     only as often as a whole state's write can be afforded.
+   - *A copy that fails is left out* with a warning, as a rendering is: resume never reads the
+     archive, and the count starts again, so the next copy is a full round later. The holder
+     writes under its lease token with `publish_if` at the tail. A copy a superseded holder still
+     lands is a true one, so readers and `keep_archive` count the inputs covered, not the
+     manifests.
+   - *The first snapshot after a claim.* A new holder does not know how far the last one counted.
+     Its first snapshot is archived when the archive is empty, or its newest snapshot is N
+     snapshot intervals of inputs behind, or, with `snapshot_every_ms`, N intervals of time old
+     by the inputs' append times. So a holder that takes over neither archives on every claim nor
+     leaves a workload that moves often without an archive.
+   - *Its own retention.* The holder trims `.arch` below the lowest offset any kept archived
+     snapshot reads, with or without `keep_snapshots`. No record on `.out` names that floor, since
+     resume reads nothing there, and `keep_snapshots` goes on trimming what it does now.
+   - *Rights and upgrades.* `.arch` is one more stream the holder writes, so the node role needs its
+     lease template: run `felixd init` again before setting the field. Without it each copy is
+     refused, with the warning. Both fields need a new record level, 11, as an older node would
+     ignore them.
+2. **`at` and `replay` read both.** Built for `at`; `replay` is not yet. `felixd at --to` takes the latest snapshot at or below the
+   input from `.snap` or `.arch`, whichever is newer, so a past state stays readable after `.snap`
+   has been trimmed past it. A time whose inputs are deleted is answered from the archived
+   snapshots' own times: the latest one before it, and `at` says which input and time the state is
+   of, since later inputs before the time asked for may be missing from it. `replay --from` may
+   start from an archived snapshot when the inputs after it are still held; when they are not, it
+   says which input it would need. Inputs are not kept for the archive: it is for reading past
+   states, and a replay of old history needs a `keep_snapshots` high enough to hold its inputs.
+   Without `render` an archived state can be read only by replaying from it.
+3. **Runtimes kept per ABI.** Waits on the content-addressed store (#77): an archived snapshot
+   names its determinism ABI already, and a runtime is kept while a retained snapshot or input
+   needs it. The same goes for the module that wrote it.
 
 Plan 9's dump showed each past day as a directory that `cat` could read years
 later, without the file server that wrote it. Fossil kept frequent local

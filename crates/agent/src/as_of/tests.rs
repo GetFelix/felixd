@@ -118,6 +118,7 @@ fn a_time_before_the_history_held_is_refused() {
     };
     let error = ends(&stream, 15).unwrap_err();
     assert!(error.to_string().contains("no longer holds"), "{error}");
+    assert!(error.is::<InputsDeleted>(), "{error}");
     // A time after the oldest input held is fine.
     assert_eq!(ends(&stream, 65).unwrap(), 6);
 }

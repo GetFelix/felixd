@@ -14,6 +14,8 @@ fn spec() -> WorkloadSpec {
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
         keep_snapshots: None,
+        archive_every: None,
+        keep_archive: None,
         restart_intensity: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
@@ -29,6 +31,7 @@ fn spec() -> WorkloadSpec {
         reads: 0,
         abi: None,
         record: None,
+        view: None,
     }
 }
 
@@ -961,4 +964,16 @@ fn an_owner_needs_level_7_and_is_written_only_when_set() {
             .contains("\"owner\":\"p:alice\"")
     );
     assert_eq!(WorkloadSpec::decode(&written.encode()), Ok(written));
+}
+
+#[test]
+fn a_view_needs_level_8_and_is_written_only_when_set() {
+    let mut view = spec();
+    view.view = Some("entry".to_owned());
+    view.owner = Some("p:alice".to_owned());
+    assert_eq!(view.reads_needed(), Some((8, "a view")));
+    let json = serde_json::to_string(&view).unwrap();
+    assert!(json.contains(r#""view":"entry""#), "{json}");
+    assert_eq!(WorkloadSpec::decode(json.as_bytes()).unwrap(), view);
+    assert!(!serde_json::to_string(&spec()).unwrap().contains("view"));
 }

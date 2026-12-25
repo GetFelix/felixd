@@ -1,1 +1,0 @@
-- `felixd-core` declares its dependencies as version ranges, not exact pins, so another project can depend on it from git for felixd's record formats and resolve it with its own lock file; felixd's lock file still pins each one. CI builds it that way from a fresh lock file and checks that it pulls in no agent, runtime, async runtime or Felix client.

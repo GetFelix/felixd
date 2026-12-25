@@ -14,6 +14,8 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
         keep_snapshots: None,
+        archive_every: None,
+        keep_archive: None,
         restart_intensity: None,
         upgrades: Vec::new(),
         state,
@@ -25,6 +27,7 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         reads: 0,
         abi: None,
         record,
+        view: None,
     }
 }
 

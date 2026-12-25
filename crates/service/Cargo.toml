@@ -1,0 +1,24 @@
+[package]
+name = "felixd-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+readme = "README.md"
+
+# Ranges, as for felixd-core: an executor service is built in its own project
+# and resolves these with its own lock file. Keep them in step with the
+# workspace's pins.
+[dependencies]
+felixd-core = { version = "0.2.0-preview.2", path = "../core" }
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "time"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+rustix = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+
+[lints]
+workspace = true

@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-core"
-version = "0.2.0-preview.2"
+version = "0.2.0-preview.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -167,6 +167,13 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "keyed"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen",
+]
 
 [[package]]
 name = "leb128fmt"

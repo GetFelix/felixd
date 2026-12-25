@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use felixd_core::spec::{RunsUnder, WorkloadSpec};
+use felixd_core::worker::Key;
 
 use crate::check::module_bytes;
 use crate::engine::{Engine, Instance};
@@ -22,6 +23,8 @@ pub(crate) struct Upgrades<'a> {
 
 struct Pending {
     at: u64,
+    /// The module's key, its sha256 in hex.
+    module: String,
     bytes: Vec<u8>,
     from_start: bool,
 }
@@ -48,6 +51,7 @@ impl<'a> Upgrades<'a> {
         for upgrade in spec.upgrades_after(taken) {
             pending.push(Pending {
                 at: upgrade.at,
+                module: upgrade.module.clone(),
                 bytes: module_bytes(felix, &upgrade.module).await?,
                 from_start: upgrade.from_start,
             });
@@ -62,6 +66,22 @@ impl<'a> Upgrades<'a> {
                 spec: spec.clone(),
             }),
         })
+    }
+
+    /// The key `module` runs under for the workload these upgrades are
+    /// of. Upgrades made without it, as a test's are, run under a key of
+    /// their own.
+    fn key(&self, module: &str) -> Key {
+        match &self.history {
+            Some(history) => Key::of(&history.id, &history.spec, module),
+            None => Key {
+                principal: felixd_core::worker::Principal::Unowned(String::new()),
+                module: module.to_owned(),
+                kinds: Default::default(),
+                credentials: Default::default(),
+                inputs: Vec::new(),
+            },
+        }
     }
 
     /// No upgrades: one module runs every input.
@@ -82,13 +102,12 @@ impl<'a> Upgrades<'a> {
             };
             // An upgrade from the start runs under the spec's limits, as a
             // node's does, not under whatever an earlier input ran under.
+            let key = self.key(&upgrade.module);
             let history = self.history.as_ref().filter(|_| upgrade.from_start);
             let RunsUnder { limits, effects } = workload.runs_under()?;
             let limits = history.map_or(limits, |h| h.spec.limits);
-            let mut next = self
-                .engine
-                .load(upgrade.bytes.into(), RunsUnder { limits, effects })
-                .await?;
+            let under = RunsUnder { limits, effects };
+            let mut next = self.engine.load(&key, upgrade.bytes.into(), under).await?;
             if upgrade.from_start {
                 let history =
                     history.context("an upgrade from the start needs the workload's steps")?;

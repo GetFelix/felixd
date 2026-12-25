@@ -43,6 +43,8 @@ fn bound_record(
         snapshot_every_ms: None,
         snapshot_every_fuel: None,
         keep_snapshots: None,
+        archive_every: None,
+        keep_archive: None,
         restart_intensity: None,
         upgrades: Vec::new(),
         state,
@@ -54,6 +56,7 @@ fn bound_record(
         reads: 0,
         abi: abi.map(str::to_owned),
         record: None,
+        view: None,
     };
     SpecRecord::new(id, spec).encode()
 }
