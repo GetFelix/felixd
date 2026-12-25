@@ -1,1 +1,2 @@
 `names`, a NineLives namespace's name service, is a system workload: an operator runs it with `felixd run`, it may read its own requests on `sys.names.in` (created by `felixd run`, published to by the submitter role) and no other system stream, nothing else may read that stream, and nodes with `--claims system` claim it. Rerun `felixd init` to give submitters the publish grant (#465).
+A workload of your own named `names` can't be changed through admission after this, since the id is now a system one: run it under another id first.
