@@ -222,7 +222,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Submitter | `felixd run` through admission | Put modules, publish requests on `sys.intake`, read decisions and specs |
 | Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log and events, or that resource's entry in `observed`. One principal per host and plugin, holding no other felixd role |
 | Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
-| Operator | `felixd init`, `drain`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache |
+| Operator | `felixd init`, `drain`, `gc`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache. `gc --modules` reads `workloads`, `sys.specs`, `sys.intake` and `wl.admission.out`, and reads, writes and deletes in `modules` |
 
 [design.md](design.md#grants) has the exact rules. To set them up:
 
@@ -422,7 +422,19 @@ the same check. A plain run that leaves out `--fuel` or `--max-memory` lowers a 
 to the default, so it is checked too. `--lower-limits` runs it anyway (#101).
 
 **Modules.** A module can be up to 64 MiB; one over 8 MiB is stored in chunks
-([design.md](design.md#modules)).
+([design.md](design.md#modules)). Nothing deletes a module on its own: the chunks of a put that
+failed part way, a module admission refused and the module of a deleted workload stay in the
+`modules` cache. `felixd gc --modules` deletes what no workload's spec in `workloads` names, its
+own module or an upgrade's, nor any request that may still become a workload: where admission
+runs, every request in `sys.intake` from the one whose spec admission's projector recorded last.
+A key is deleted only once it has been found unnamed and unchanged for
+`--grace-secs` (an hour by default), so the first run records what it found, under `gc.modules`
+in the cache, and a run after the grace period deletes it. A module put again meanwhile, as every
+`felixd run` does, is written again and kept. `--dry-run` prints what would be deleted and writes
+nothing. Run it as an operator who reads `workloads`, `sys.specs`, `sys.intake` and
+`wl.admission.out` and writes `modules`. It reads every module
+whole, so run it when the cache is quiet. A replay or `check` of a deleted workload needs its
+module put again.
 
 **Request size.** Felix refuses a frame over 16 MiB by default. A cache value is sent as base64, so
 one over about 12 MiB does not fit, and neither does a conditional publish that big. felixd checks
