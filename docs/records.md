@@ -812,10 +812,11 @@ A workload whose spec has `answers` has its outputs named `answer` folded the sa
 `<id>/answer/<caller>/<call id>`, each entry written with a time to live of `keep_s` (the cursor
 has none), so answers leave the cache by themselves and a new holder that folds one again keeps it
 that long again (#457). A call is a record on the workload's input: a 4-byte big-endian length,
-that many bytes of JSON, `{"call": 1, "id", "what", "key"?, "by", "as"?}` (`by` in microseconds
-since the Unix epoch), then the body. An answer's payload has the same form, with
-`{"outcome": "answered"}`, `{"outcome": "refused", "code", "detail"}` or `{"outcome":
-"expired"}`. The caller is `p/` and the publisher the broker recorded, or `w/` and a workload's id,
+that many bytes of JSON, `{"call": 1, "id", "what", "key"?, "by", "as"?, "as_groups"?, "web"?}`
+(`by` in microseconds since the Unix epoch; `web` is `{"method", "path", "query"?, "headers"?}`,
+from a gateway), then the body. An answer's payload has the same form, with
+`{"outcome": "answered"}`, `{"outcome": "refused", "code", "detail"}`, `{"outcome": "expired"}`
+or `{"outcome": "unknown", "detail"}`. The caller is `p/` and the publisher the broker recorded, or `w/` and a workload's id,
 with `/` and `%` percent-encoded (`felixd_core::calls`).
 
 ## Record levels

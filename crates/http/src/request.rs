@@ -8,7 +8,9 @@ use felixd_core::web::{self, Head};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
-use crate::target::{Target, covers, is_token};
+use felixd_core::guest_names::within;
+
+use crate::target::{Target, is_token};
 
 /// A call ready to send.
 #[derive(Debug)]
@@ -46,7 +48,7 @@ fn refuse(code: u32, detail: impl Into<String>) -> Refusal {
 
 /// Headers a guest can't set: the service writes them, they belong to a hop,
 /// or they would carry what no record should.
-const FORBIDDEN: [&str; 14] = [
+const FORBIDDEN: [&str; 17] = [
     "host",
     "content-length",
     "connection",
@@ -61,6 +63,11 @@ const FORBIDDEN: [&str; 14] = [
     "authorization",
     "forwarded",
     "via",
+    // A binding for `get` alone mustn't write through a server that reads
+    // the method from these.
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
 ];
 
 /// The `Idempotency-Key` for `call`: the SHA-256 of its tenant and key, in
@@ -129,21 +136,19 @@ pub fn prepare(call: &Perform, config: &Config) -> Result<Prepared, Refusal> {
     let credential = match &call.credential {
         None => None,
         Some(name) => {
-            let credential = config
-                .credential
-                .get(name)
-                .ok_or_else(|| refuse(web::CREDENTIAL, format!("no credential {name}")))?;
-            if !credential.tenants.contains(&call.tenant) {
-                return Err(refuse(
+            // One text whatever the reason, so a tenant can't learn which
+            // names exist or whom they are for.
+            let unusable = || {
+                refuse(
                     web::CREDENTIAL,
-                    format!("credential {name} is not for this tenant"),
-                ));
-            }
-            if !credential.targets.iter().any(|t| covers(t, &url)) {
-                return Err(refuse(
-                    web::CREDENTIAL,
-                    format!("credential {name} is not for this target"),
-                ));
+                    format!("credential {name} can't be used for this call"),
+                )
+            };
+            let credential = config.credential.get(name).ok_or_else(unusable)?;
+            if !credential.tenants.contains(&call.tenant)
+                || !credential.targets.iter().any(|t| within(t, &url))
+            {
+                return Err(unusable());
             }
             if !target.tls {
                 return Err(refuse(

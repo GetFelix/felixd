@@ -56,9 +56,28 @@ async fn a_call_is_answered_and_the_answer_is_kept_for_its_caller() {
     assert_eq!(out, "HELLO");
     assert!(err.contains("call first: answered"), "{err}");
 
-    // The same id again starts nothing new and reads the same answer.
+    // The same id again reads the answer and sends nothing: a workload that
+    // keeps ids would refuse the same id with another `by`.
+    let sent = t.read_all(INPUT).await.len();
     let (code, out, _) = call(&t, &["--body", "hello", "--id", "first"]);
     assert_eq!((code, out.as_str()), (0, "HELLO"));
+    assert_eq!(
+        t.read_all(INPUT).await.len(),
+        sent,
+        "an answered call was sent again"
+    );
+
+    // Sent with its id and `by`, a call reads byte for byte the same each
+    // time, and says its `by` so it can be sent again.
+    let by = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
+        + 30_000_000)
+        .to_string();
+    let (code, out, err) = call(&t, &["--body", "b", "--id", "second", "--by", &by]);
+    assert_eq!((code, out.as_str()), (0, "B"), "{err}");
+    assert!(err.contains(&format!("call second, by {by}")), "{err}");
 
     // It is under the caller the broker recorded for this token, and nobody
     // else's.
@@ -85,6 +104,8 @@ async fn a_call_appended_after_its_by_is_answered_expired() {
         key: None,
         by: 1,
         on_behalf: None,
+        as_groups: None,
+        web: None,
     };
     t.publish_all(INPUT, [late.encode(b"too late")]).await;
     let caller = calls::publisher_caller("p:dev");

@@ -8,6 +8,8 @@ fn call() -> Call {
         key: Some("ana".into()),
         by: 1_798_190_400_000_000,
         on_behalf: None,
+        as_groups: None,
+        web: None,
     }
 }
 
@@ -72,6 +74,12 @@ fn answers_read_back_and_name_their_outcome() {
         (Answer::Answered, r#"{"outcome":"answered"}"#),
         (Answer::Expired, r#"{"outcome":"expired"}"#),
         (
+            Answer::Unknown {
+                detail: "the payment".into(),
+            },
+            r#"{"outcome":"unknown","detail":"the payment"}"#,
+        ),
+        (
             Answer::Refused {
                 code: refused::ID_REUSED,
                 detail: "x".into(),
@@ -118,5 +126,31 @@ fn answers_are_kept_a_second_to_a_day() {
         }
         .validate()
         .is_err()
+    );
+}
+
+#[test]
+fn a_gateways_call_reads_with_its_person_groups_and_web_request() {
+    let record = crate::web::encode(
+        &serde_json::json!({
+            "call": 1, "id": "01JG", "what": "receipts:desk/file@1", "key": "ana",
+            "by": 1798190400000000u64, "as": "p:okta|ana", "as_groups": ["accounting"],
+            "web": {"method": "POST", "path": "/api/receipts", "query": "draft=1",
+                    "headers": [["content-type", "application/json"]]}
+        }),
+        b"{}",
+    );
+    let (call, _) = Call::decode(&record).unwrap();
+    assert_eq!(call.on_behalf.as_deref(), Some("p:okta|ana"));
+    assert_eq!(call.as_groups, Some(vec!["accounting".to_owned()]));
+    let web = call.web.unwrap();
+    assert_eq!(
+        (web.method.as_str(), web.path.as_str()),
+        ("POST", "/api/receipts")
+    );
+    assert_eq!(web.query.as_deref(), Some("draft=1"));
+    assert_eq!(
+        web.headers,
+        [("content-type".to_owned(), "application/json".to_owned())]
     );
 }

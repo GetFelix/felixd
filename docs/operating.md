@@ -241,19 +241,25 @@ The configuration is JSON; every field may be left out:
 ```
 
 - **Credentials.** A credential is sent to its `targets` and for its `tenants`, whatever a spec
-  binds, and only over TLS. Its file is read at each call, so a rotated secret needs no restart;
+  binds, and only over TLS. A target counts as one of them as a name's binding does: the same, or
+  below one that ends in `/` with no dot segment or encoded separator on the way; `private` and
+  `plain` are read the same way. A refusal says the same whatever its reason. Its file is read at each call, so a rotated secret needs no restart;
   a trailing line end is dropped. An answer that holds the secret's bytes is answered `error` 23
   and nothing of it is recorded; the secret in another encoding isn't caught.
 - **Addresses.** The service resolves a host itself and connects only to an address it checked.
   It refuses loopback, link-local (the cloud metadata address among them), private, unique-local,
   multicast, unspecified and reserved addresses, IPv4 written as IPv6, and `cluster`. A host with
   one refused address is refused, since a name that answers with a public and a private address
-  is one a stranger can point inside. `private` allows private and unique-local addresses for the
-  targets it lists. Proxy variables are ignored and redirects are answers, with their `location`.
-- **TLS.** `https` unless `plain` lists the target. Roots are the system's and `ca_file`'s; no
+  is one a stranger can point inside. Azure's host agent (`168.63.129.16`) and the IPv6 metadata
+  address are refused too. `private` allows private and unique-local addresses for the
+  targets it lists. Each address gets its share of the time to connect. Proxy variables are ignored and redirects are answers, with their `location`.
+- **TLS.** `https` unless `plain` lists the target. An answer read to the connection's close is
+  whole only with TLS's close_notify; without it, it is lost. Roots are the system's and `ca_file`'s; no
   switch turns verification off.
 - **Bounds.** A request may lower `call_ms` (`within_ms`) and `answer_bytes` (`max_bytes`) and
-  never raise them. A call waits for a place among `calls` and `per_target` until its start
+  never raise them. `answer_bytes` is at most what a response record holds. A call also ends
+  5 s before the agent stops waiting for it, its start deadline and 30 s, so a slow server is
+  answered rather than asked again. A call waits for a place among `calls` and `per_target` until its start
   deadline (`--executor-service-limit-ms`), and is answered `timeout` if none frees.
 - **Logs.** Host, method, status, bytes sent and time. No path, query, header or body.
 
@@ -267,7 +273,7 @@ What a request is answered:
 | Connection lost or time up after the request was sent | `error` 21 | `unknown` |
 | The answer is over the bound | `error` 22 | `error` 22, whose detail has the status |
 | The answer holds the credential | `error` 23 | `error` 23 |
-| The service was lost with the call | performed again | `unknown` |
+| The service was lost with the call | performed again, and `error` 21 the third time in a row | `unknown` |
 
 Codes: 16 not allowed (target, method, header, or a `get` with a body), 17 credential, 18
 address, 19 no connection, 20 TLS, 21 incomplete, 22 too large, 23 credential in the answer, 24 a
@@ -286,11 +292,17 @@ felixd call desk receipts:desk/file@1 --key ana --body '{"amount": 12}'
 
 It publishes a call to the workload's first input, waits for the answer kept under its own
 principal, and sends the same call again every 5 s (`--again-secs`) until the call's time is up
-(`--within-secs`, 30 by default). The body goes to stdout. It exits 0 when the call was answered,
-2 when the workload refused it, 3 when it came after its time and nothing was done, and 1 when
-nothing came back: the workload may still have taken it, and `--id` with the same id asks for that
-call again. The caller is the principal the broker records for the token, so a client reads only
-answers to its own calls by key; a grant on `views` lets it read the rest of the cache too.
+(`--within-secs`, 30 by default). It prints the call's id and `by` first. The body goes to
+stdout. It exits 0 when the call was answered, 2 when the workload refused it, 3 when it came after
+its time and nothing was done, 4 when it was taken up and may or may not have happened, and 1 when
+nothing came back: the workload may still have taken it. `--id ID --by BY`, as printed, asks for
+that call again byte for byte; with `--id` alone an answered call is read and nothing is sent. A
+call with the same id and another `by` is another call, which a workload that keeps ids refuses.
+
+The caller is the principal the broker records for the token, so a client reads only answers to
+its own calls by key; a grant on `views` lets it read the rest of the cache too. An answer too
+large for a cache value is read from the workload's output stream, which needs `stream.subscribe`
+on it.
 
 ## Who may do what
 

@@ -24,6 +24,12 @@ use crate::codec::{DecodeError, Reader};
 /// The version of the messages this build reads and writes.
 pub const VERSION: u8 = 1;
 
+/// How long past a call's deadline the executor waits for its reply before
+/// it gives up on it: a service may start a call up to its deadline, and this
+/// is the time it has to finish one. A service that answers later is not
+/// heard, so it ends a call it started before then.
+pub const FINISH: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The largest message either side reads, so a broken peer cannot make the
 /// other allocate without bound.
 pub const MAX_FRAME: usize = 16 << 20;

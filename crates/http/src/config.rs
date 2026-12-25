@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::target::{Target, covers, is_token};
+use felixd_core::guest_names::within;
+
+use crate::target::{Target, is_token};
 
 /// What the service is set up with.
 #[derive(Clone, Debug, Deserialize)]
@@ -36,6 +38,11 @@ pub struct Config {
     #[serde(default)]
     pub credential: BTreeMap<String, Credential>,
 }
+
+/// The largest answer body a response record holds beside its head and the
+/// record's own fields.
+pub const MAX_ANSWER_BYTES: u64 =
+    (felixd_core::MAX_WRITE_BYTES - felixd_core::web::MAX_HEAD - 4096) as u64;
 
 /// The ceilings, which a request may lower and never raise.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -157,6 +164,10 @@ impl Config {
             l.call_ms > 0 && l.calls > 0 && l.per_target > 0 && l.answer_bytes > 0,
             "limits must be above 0"
         );
+        ensure!(
+            l.answer_bytes <= MAX_ANSWER_BYTES,
+            "answer_bytes is at most {MAX_ANSWER_BYTES}, what a response record holds with its head"
+        );
         for (list, targets) in [("private", &self.private), ("plain", &self.plain)] {
             for target in targets {
                 Target::parse_prefix(target)
@@ -207,12 +218,15 @@ impl Config {
         Ok(())
     }
 
+    /// Whether `private` lists `target`, as a name's binding is checked
+    /// (#454): the same, or below one that ends in `/`, with no dot segment
+    /// or encoded separator on the way.
     pub fn is_private(&self, target: &str) -> bool {
-        self.private.iter().any(|p| covers(p, target))
+        self.private.iter().any(|p| within(p, target))
     }
 
     pub fn is_plain(&self, target: &str) -> bool {
-        self.plain.iter().any(|p| covers(p, target))
+        self.plain.iter().any(|p| within(p, target))
     }
 
     pub fn cluster(&self) -> Vec<Range> {

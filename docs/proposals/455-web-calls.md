@@ -199,7 +199,24 @@ Steps 1 to 3, in the `felixd-http` crate, with the formats and codes in
   was sent, the executor starts again rather than answer `unknown`, so the call
   is performed again, as after a lost holder.
 - **Waiting for a place**: a call over `calls` or `per_target` waits until its
-  start deadline and is then answered `timeout`.
+  start deadline and is then answered `timeout`. A resolve that runs out of
+  time keeps its place until its thread ends.
+- **Targets are checked as names are**: a credential's `targets`, `private`
+  and `plain` cover a target by `guest_names::within`, so a dot segment, in
+  any encoding, never takes a credential out of its targets.
+- **The service answers before the agent stops waiting**: a call ends 5 s
+  before its start deadline plus `FINISH` (`felixd_core::service`, one number
+  for both), and a `get` lost with its service three times in a row is
+  answered `error` 21 rather than asked again for ever.
+- **Answers that can't be trusted whole are lost**: a body read to the close
+  over TLS without close_notify, a chunk size that isn't hex digits or
+  overflows, two content-lengths that differ. `answer_bytes` is at most what a
+  response record holds, and kept headers stop short of a head the guest can
+  decode.
+- **More refused**: `168.63.129.16` (Azure's host agent), IPv4-translated
+  addresses (`::ffff:0:a.b.c.d`), and `x-http-method-override`,
+  `x-http-method` and `x-method-override`, since a binding for `get` alone
+  mustn't write. A refused credential says the same whatever the reason.
 
 Step 4, an example that posts an alert, comes after names in a spec are merged,
 with the broker tests that kill a holder between a `fetch` and its answer.
