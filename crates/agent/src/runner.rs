@@ -225,7 +225,7 @@ pub(crate) struct ModuleMissing(pub(crate) String);
 
 impl fmt::Display for ModuleMissing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} is not in the modules cache", self.0)
+        write!(f, "{} is missing", self.0)
     }
 }
 

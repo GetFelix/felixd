@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{ID, LEASE_TTL, OUTPUT, TestFelix, eventually, replication_factor, test_felix};
+use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_core::output::{self, Record};
 use felixd_core::service::{Perform, Reply};
 use felixd_core::{module, names};
@@ -252,4 +253,56 @@ fn ps(t: &TestFelix) -> String {
     let out = command.stdout(Stdio::piped()).output().unwrap();
     assert!(out.status.success());
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The library's `join`: what the slower stream said before a holder died is
+/// still known to the one after it, and a replay joins the same pairs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_carries_on_with_what_it_knew() {
+    const PRODUCTS: &str = "products";
+    let Some(t) = test_felix().await else { return };
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    ensure_stream(&t.settings, PRODUCTS, kind).await.unwrap();
+    let names = dir(&t).join("join.json");
+    let both = serde_json::json!({"in": {"read": INPUT}, "reference": {"read": PRODUCTS}});
+    std::fs::write(&names, both.to_string()).unwrap();
+    let join = felixd_testkit::workload("join");
+    let args = [
+        &["--names", names.to_str().unwrap(), "--snapshot-every", "2"][..],
+        &["--set", "key=/sku", "--set", "missing=drop"],
+    ];
+    let (ok, said) = run(&t, Some(&join), &args.concat());
+    assert!(ok, "{said}");
+
+    let mut first = agent(&t, "join-one");
+    t.publish_all(PRODUCTS, payloads(&[r#"{"sku":"a","name":"tea"}"#]))
+        .await;
+    // The holder decides which of the two streams it reads first, so one of
+    // these may still come too early.
+    let joined = r#"out a {"reference":{"name":"tea","sku":"a"},"sku":"a"}"#;
+    eventually("a joined record", SOON, || async {
+        t.publish_all(INPUT, payloads(&[r#"{"sku":"a"}"#])).await;
+        let found = t.outputs(OUTPUT).await.iter().any(|(_, record)| {
+            matches!(output::decode(record), Ok(Record::Output(_, out)) if out.name == "out")
+        });
+        found.then_some(())
+    })
+    .await;
+    first.kill();
+    let _second = agent(&t, "join-two");
+    t.publish_all(INPUT, payloads(&[r#"{"sku":"a","last":true}"#]))
+        .await;
+    let last = r#"out a {"last":true,"reference":{"name":"tea","sku":"a"},"sku":"a"}"#;
+    let all = eventually("the last sale", SOON, || async {
+        let all = outputs(&t, 1).await;
+        all.iter().any(|said| said == last).then_some(all)
+    })
+    .await;
+    assert_eq!(all[0], joined);
+    let (ok, report) = t.check(&["--id", ID, "--complete"]);
+    assert!(ok, "felixd check found problems:\n{report}");
+    let (ok, report) = t.replay(&["--id", ID, "--diff"]);
+    assert!(ok && report.contains("match"), "{report}");
 }

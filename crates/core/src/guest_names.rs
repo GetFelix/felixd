@@ -233,28 +233,19 @@ impl GuestNames {
 
 /// Whether `path` names something below a target: printable ASCII without
 /// spaces, not from the root, and no segment that is empty, `.` or `..`,
-/// written plainly or percent-encoded, however many times. A `\`, and an
-/// encoded `/` or `\`, part segments too, since a server may take them for
-/// one, and `..;x` is `..`, since some servers cut a segment at its `;`.
+/// written plainly or percent-encoded. A segment counts up to its `;`, where
+/// some servers cut it. `?`, `#`, `\` and an encoded `/`, `\` or `%` are
+/// refused: a server that decodes once more would read other segments.
 fn is_below(path: &str) -> bool {
-    // A guest's path can be megabytes, and each pass below reads all of it.
+    // A guest's path can be megabytes.
     if path.len() > MAX_PATH_BYTES || !path.bytes().all(|b| b.is_ascii_graphic()) {
         return false;
     }
-    let mut once = path.to_owned();
-    while once.contains("%25") {
-        once = once.replace("%25", "%");
+    let path = path.to_ascii_lowercase();
+    if path.contains(['?', '#', '\\']) || ["%2f", "%5c", "%25"].iter().any(|c| path.contains(c)) {
+        return false;
     }
-    let plain = once
-        .replace("%2e", ".")
-        .replace("%2E", ".")
-        .replace("%2f", "/")
-        .replace("%2F", "/")
-        .replace("%5c", "/")
-        .replace("%5C", "/")
-        .replace("%3b", ";")
-        .replace("%3B", ";")
-        .replace('\\', "/");
+    let plain = path.replace("%2e", ".").replace("%3b", ";");
     plain
         .split('/')
         .all(|segment| !matches!(segment.split(';').next(), None | Some("" | "." | "..")))
@@ -394,7 +385,8 @@ pub enum NameError {
     NoPath(String),
     #[error(
         "it asks {0} with the path {1:?}, which is not a path below its target: printable ASCII \
-         without spaces, no empty, '.' or '..' segment, at most 255 bytes with the target"
+         without spaces, no '?', '#' or '\\', no encoded '/', '\\' or '%', no empty, '.' or '..' \
+         segment, at most 255 bytes with the target"
     )]
     Path(String, String),
 }

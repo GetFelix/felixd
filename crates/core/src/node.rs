@@ -31,10 +31,12 @@ const DRAIN_FORMAT: u32 = 1;
 /// key (kinds 13 and 14); level 11 adds a spec's `archive_every` and
 /// `keep_archive`, and the archive stream with its stamp records; level 12
 /// adds a spec's `settings` and an upgrade's, and modules on workload contract
-/// 0.5, which take them; level 13 adds a spec's `names` and an upgrade's, and
-/// modules on workload contract 0.6; level 14 adds a spec's `change` and
-/// change facts on `sys.facts` (records.md, Record levels).
-pub const READS: u32 = 14;
+/// 0.5, which take them; level 13 adds module manifests of format 2, whose
+/// chunks are in the `chunks` cache under keyed addresses; level 14 adds a
+/// spec's `names` and an upgrade's, and modules on workload contract 0.6;
+/// level 15 adds a spec's `change` and change facts on `sys.facts`
+/// (records.md, Record levels).
+pub const READS: u32 = 15;
 
 /// Which workloads a node claims (#395): every one it has room for; only
 /// the system workloads, [`names::SYSTEM`], as on a machine that runs the

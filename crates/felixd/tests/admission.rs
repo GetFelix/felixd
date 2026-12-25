@@ -720,17 +720,26 @@ async fn a_chunked_module_with_a_missing_or_wrong_chunk_is_skipped() {
 
     for (id, size, damage) in [("lost", 9 << 20, "delete"), ("wrong", 10 << 20, "flip")] {
         let module = felixd_testkit::padded(&counter, size);
-        let key = module_store::put(&t.felix, &module).await.unwrap();
-        let chunk = module::chunk_key(&key, 1);
+        let key = module_store::put(&t.felix, &module).await.unwrap().key;
+        // `init` made the chunk secret, so the chunks are in `chunks` under
+        // keyed addresses (#77).
+        let head = t
+            .felix
+            .cache_get(names::MODULES, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        let Ok(module::Head::Chunked(manifest)) = module::read_head(&key, &head) else {
+            panic!("not a manifest");
+        };
+        assert!(manifest.keyed());
+        let (cache, chunk) = manifest.chunk_at(&key, 1);
         if damage == "delete" {
-            t.felix.cache_delete(names::MODULES, &chunk).await.unwrap();
+            t.felix.cache_delete(cache, &chunk).await.unwrap();
         } else {
             let mut bad = module[module::CHUNK_BYTES..2 * module::CHUNK_BYTES].to_vec();
             bad[3] ^= 1;
-            t.felix
-                .cache_put(names::MODULES, &chunk, bad.into())
-                .await
-                .unwrap();
+            t.felix.cache_put(cache, &chunk, bad.into()).await.unwrap();
         }
         let spec = admission::running(id, &key, vec![INPUT.to_owned()]);
         let request = Request::new(id, spec, module.len() as u64, replication_factor());

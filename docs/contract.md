@@ -140,7 +140,8 @@ interface step {
     /// Which of the things below the name's target, when it is bound to all
     /// that lies below one (`https://models.example/v1/`, `vm/`), and `none`
     /// when it is bound to one thing. Printable ASCII without spaces, no
-    /// empty, `.` or `..` segment, and at most 255 bytes with the target.
+    /// empty, `.` or `..` segment, no `?`, `#` or `\`, and at most 255 bytes
+    /// with the target.
     path: option<string>,
     /// What the target deduplicates on. Derive it from the resource and the
     /// intent, so a request reissued after `unknown` names the same key.
@@ -342,10 +343,11 @@ are in the spec, and each is bound to one thing:
   `path` says which: `chat` under the name above is
   `https://models.example/v1/chat`. A path is printable ASCII without spaces,
   does not begin with `/`, and has no part that is empty, `.` or `..`, written
-  plainly or percent-encoded, once or more, nor behind a `\` or an encoded
-  slash, nor before a `;`. With its target it is at most 255 bytes. Any other
-  target is exact, and a request for it gives no path. A spec cannot bind `/`, or a scheme alone such as
-  `https://`, which would be everything.
+  plainly or percent-encoded, or before a `;`. It holds no `?`, `#` or `\` and
+  no percent-encoded `/`, `\` or `%`, which a server that decodes once more
+  would read as other parts. With its target it is at most 255 bytes. Any other
+  target is exact, and a request for it gives no path. A spec cannot bind `/`,
+  or a scheme alone such as `https://`, which would be everything.
 - **Anything else breaks the contract.** A name the spec does not have, one
   bound to a stream, a path that is not below its target, or a missing one fails the
   workload as poison, with the name in the reason, at the same input on every
@@ -620,7 +622,7 @@ A running workload moves over with an upgrade that has both the module and the
 names: `felixd run --upgrade-at N --names names.json new.wasm`. Its `read` names
 are the streams it already reads. What its spec said it may ask for before stays
 on record for the inputs already run. A node or an admission that reads below
-record level 13 ([records.md](records.md#record-levels)) knows neither, so upgrade
+record level 14 ([records.md](records.md#record-levels)) knows neither, so upgrade
 every node, admission and the `felixd` CLI first.
 
 ## Upgrading from 0.4
@@ -691,7 +693,7 @@ running the 0.3 admission. A felixd from this release on that meets a contract
 version it does not know leaves the module to an operator, as for a 0.1 module,
 and does not fail the workload; earlier builds fail it as poison. The examples show every version: the `faulty` fixture is built
 against 0.4, `admission` against 0.3, `counter`, `window` and `scheduler`
-against 0.2, and `threshold`, `summary`, `latest` and `route` against 0.5.
+against 0.2, and `threshold` and the others that take settings against 0.5.
 
 ## 0.1 workloads
 

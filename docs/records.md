@@ -836,11 +836,12 @@ without one is level 0.
 | 10 | Addressed requests (kinds 13 and 14) on output streams, from a module on workload contract 0.4 |
 | 11 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` with its stamp records (kind 4) |
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
-| 13 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
-| 14 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
+| 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
+| 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
+| 15 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 14 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 13 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 15 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

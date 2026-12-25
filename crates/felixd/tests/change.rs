@@ -281,7 +281,7 @@ async fn a_change_nobody_settles_waits_until_it_is_taken_back() {
                 settings: None,
                 names: None,
             },
-            "is not in the modules cache",
+            "is missing",
         ),
     ] {
         let mut spec = settled.clone();

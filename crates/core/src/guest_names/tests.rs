@@ -86,9 +86,7 @@ fn what_the_names_do_not_cover_is_a_breach() {
 #[test]
 fn a_path_stays_below_its_target() {
     let names = desk();
-    for good in [
-        "chat", "a/b", "a?b=c", "a..b", "...", "%2ea", "a%20b", "a%25b", "a;b",
-    ] {
+    for good in ["chat", "a/b", "a..b", "...", "%2ea", "a%20b", "a;b"] {
         assert!(names.resolve("model", Some(good)).is_ok(), "{good:?}");
     }
     let long = "x".repeat(255);
@@ -110,6 +108,12 @@ fn a_path_stays_below_its_target() {
         "a%2f..%2fb",
         "a\\..\\b",
         "..%5cadmin",
+        "a?b=c",
+        "a#b",
+        "a\\b",
+        "a%2fb",
+        "a%5Cb",
+        "a%25b",
         "%252e%252e/admin",
         "%25252e./admin",
         "a%252f../b",

@@ -395,11 +395,11 @@ pub const SETTINGS_READS: u32 = 12;
 
 /// The record level a spec with names needs, and so does one whose module is
 /// on workload contract 0.6, which takes them (#454).
-pub const NAMES_READS: u32 = 13;
+pub const NAMES_READS: u32 = 14;
 
 /// The record level a spec with a change at the next input needs
 /// ([`WorkloadSpec::change`]).
-pub const CHANGE_READS: u32 = 14;
+pub const CHANGE_READS: u32 = 15;
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.

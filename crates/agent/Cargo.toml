@@ -20,6 +20,7 @@ felix-client = { workspace = true }
 felix-wire = { workspace = true }
 felixd-core = { workspace = true }
 felixd-runtime = { workspace = true }
+getrandom = { workspace = true }
 libc = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }

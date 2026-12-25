@@ -37,6 +37,7 @@ pub mod grants;
 pub mod guest_names;
 pub mod guest_settings;
 pub mod intensity;
+pub mod keyed;
 pub mod labels;
 pub mod lease;
 pub mod merge;

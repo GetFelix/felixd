@@ -101,6 +101,8 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("stream.publish", stream(&sys, names::REVOCATIONS)),
             ("rbac.view", format!("tenant:{tenant}")),
             ("cache.read", cache(names::MODULES)),
+            // The chunks of a module stored with keyed addresses (#77).
+            ("cache.read", cache(names::CHUNKS)),
             ("cache.read", cache(names::WORKLOADS)),
             ("cache.write", cache(names::WORKLOADS)),
             // Creating an accepted workload's streams, never a system one. Felix has
@@ -112,6 +114,10 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("stream.subscribe", stream(&sys, names::SPECS)),
             ("stream.subscribe", stream(namespace, &decisions)),
             ("cache.write", cache(names::MODULES)),
+            // A large module's chunks, under addresses keyed with the
+            // namespace's chunk secret (#77).
+            ("cache.write", cache(names::CHUNKS)),
+            ("cache.read", cache(names::SECRETS)),
             // Whether admission runs.
             ("cache.read", cache(names::WORKLOADS)),
         ],

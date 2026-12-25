@@ -470,9 +470,12 @@ async fn write_or_plan(
         .over(previous.as_ref().filter(|_| submission.replaces()))
         .limits;
     let contract = configured(&submission.module, limits, &wanted)?;
+    // Read before the put, so the level the spec asks for is the one the
+    // module is stored for.
+    let secret = module_store::secret_for(&felix, &submission.module).await?;
     if write == Write::Yes {
         ensure_streams(settings, &submission, kind).await?;
-        module_store::put(&felix, &submission.module).await?;
+        module_store::put_with(&felix, &submission.module, secret.as_ref()).await?;
     }
     if let Some(expected) = submission.expected_record {
         let current = previous.as_ref().and_then(|p| p.record);
@@ -577,7 +580,13 @@ async fn write_or_plan(
     spec.say_reads();
     // A step on contract 0.4 can name a request's target and key, which only
     // a build at level 10 reads on the output stream.
-    let needs = needs_for(&spec, &contract);
+    // A spec stays at the level once a module stored with keyed chunks has
+    // run under it: a node resuming before an upgrade reads that module.
+    let keyed = secret.is_some()
+        || previous
+            .as_ref()
+            .is_some_and(|p| p.reads >= module::KEYED_READS);
+    let needs = needs_for(&spec, &contract, keyed);
     spec.reads = needs.map_or(0, |(level, _)| level);
     ready_for(&felix, &submission.id, needs).await?;
     // A new workload has nothing to conflict with, and its streams, just
@@ -641,6 +650,7 @@ async fn ensure_streams(
     for cache in [
         names::WORKLOADS,
         names::MODULES,
+        names::CHUNKS,
         names::LEASES,
         names::EPOCHS,
         names::NODES,
@@ -695,19 +705,30 @@ pub fn configured(module: &[u8], limits: Limits, given: &Given) -> Result<String
 /// workload contract `contract` (#65): [`WorkloadSpec::reads_needed`], or
 /// level 10 for a module on 0.4 that binds effects, whose requests may name a
 /// target or key (#382), or [`SETTINGS_READS`] for one on 0.5, which a build
-/// below it does not know.
-pub(crate) fn needs_for(spec: &WorkloadSpec, contract: &str) -> Option<(u32, &'static str)> {
-    let needs = spec.reads_needed();
+/// below it does not know, or [`module::KEYED_READS`] when `keyed`, for a
+/// module stored in chunks under keyed addresses (#77).
+pub(crate) fn needs_for(
+    spec: &WorkloadSpec,
+    contract: &str,
+    keyed: bool,
+) -> Option<(u32, &'static str)> {
+    let mut needs = spec.reads_needed();
     if contract == "0.5.0" && needs.is_none_or(|(level, _)| level < SETTINGS_READS) {
-        return Some((SETTINGS_READS, "a module on workload contract 0.5"));
+        needs = Some((SETTINGS_READS, "a module on workload contract 0.5"));
     }
     if contract == "0.4.0"
         && !spec.effects.is_empty()
         && needs.is_none_or(|(level, _)| level < output::ADDRESSED_REQUEST_READS)
     {
-        return Some((
+        needs = Some((
             output::ADDRESSED_REQUEST_READS,
             "a module on workload contract 0.4 that binds effects",
+        ));
+    }
+    if keyed && needs.is_none_or(|(level, _)| level < module::KEYED_READS) {
+        needs = Some((
+            module::KEYED_READS,
+            "a module stored in chunks under keyed addresses",
         ));
     }
     needs

@@ -60,7 +60,8 @@ interface step {
     /// Which of the things below the name's target, when it is bound to all
     /// that lies below one (`https://models.example/v1/`, `vm/`), and `none`
     /// when it is bound to one thing. Printable ASCII without spaces, no
-    /// empty, `.` or `..` segment, and at most 255 bytes with the target.
+    /// empty, `.` or `..` segment, no `?`, `#` or `\`, and at most 255 bytes
+    /// with the target.
     path: option<string>,
     /// What the target deduplicates on. Derive it from the resource and the
     /// intent, so a request reissued after `unknown` names the same key.
