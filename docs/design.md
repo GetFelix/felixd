@@ -3345,6 +3345,10 @@ upgrade, which states its input ([Switching to the new
 module](#switching-to-the-new-module)). Not built: incarnations, which Felix
 does not expose to clients yet (#133), and dropping `output` from the spec.
 
+[proposals/454-names-in-a-spec.md](proposals/454-names-in-a-spec.md) goes one
+step further: a workload's streams, effects, targets and credentials become one
+list of local names, and the guest sees no others.
+
 Plan 9 resolved a name at every `open`, so a rebind silently changed what a
 program read. Felix fixed the same class of bug for forwards in #1324.
 
