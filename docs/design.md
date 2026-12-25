@@ -3944,20 +3944,20 @@ Sources: Quinlan, McKie and Cox, "Fossil, an Archival File Server"; Plan 9
 Modules, snapshot chunks and archived runtimes live in one content-addressed
 chunk store (#77):
 
-- **Retention is by reference count.** A chunk is kept while a module, a
-  snapshot manifest or a runtime still in retention refers to it, so trimming
-  and redaction actually free data.
+- **Retention is by marking.** A chunk is kept while a module, a snapshot
+  manifest or a runtime still in retention refers to it, so trimming and
+  redaction actually free data. What is live is found by marking from the
+  specs, not by a count (see below).
 - **Addresses are keyed per tenant**: a keyed hash of the contents with a
   per-tenant secret. Two tenants storing the same bytes get different
   addresses, so the store leaks no equality across tenants, and deleting a
   tenant's key and chunks removes its data.
 - Modules over 8 MiB are already cut into hashed chunks in the `modules` cache
-  ([Modules](#modules), #21). This store would share those chunks across
-  modules and free them by reference count.
+  ([Modules](#modules), #21). This store shares those chunks across
+  modules and frees what nothing names.
 
-Status of the rest of this section: proposed (#77), not accepted. None of it is built, and
-nothing that builds on it merges before it is accepted. It would change the first point above:
-chunks would be found unused by marking, not by a reference count. Four pieces, one pull
+Status of the rest of this section: accepted (#77), not built yet. It changes the first point
+above: chunks are found unused by marking, not by a reference count. Four pieces, one pull
 request each:
 
 1. **Collecting unreferenced module chunks.** Before any new store, free what the `modules` cache
