@@ -120,6 +120,11 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("stream.subscribe", stream(&sys, names::SPECS)),
             ("stream.subscribe", stream(namespace, &decisions)),
             ("cache.write", cache(names::MODULES)),
+            // Whether a module is in the cluster already, and its length, for
+            // a start that names a module it doesn't upload (#468). A key is
+            // the hash of its content, so this shows a module to whoever
+            // knows its hash, as a write of it would.
+            ("cache.read", cache(names::MODULES)),
             // A large module's chunks, under addresses keyed with the
             // namespace's chunk secret (#77).
             ("cache.write", cache(names::CHUNKS)),
