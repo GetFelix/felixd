@@ -153,6 +153,7 @@ fn pinned_snapshot(abi: Option<&str>) -> Snapshot {
         },
         chunks: Vec::new(),
         abi: abi.map(str::to_owned),
+        addresses: Vec::new(),
     })
 }
 

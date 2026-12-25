@@ -3985,7 +3985,7 @@ chunk store (#77):
   ([Modules](#modules), #21). This store shares those chunks across
   modules and frees what nothing names.
 
-Status of the rest of this section: accepted (#77); pieces 1 and 2 are built. It changes the first point
+Status of the rest of this section: accepted (#77); pieces 1, 2 and 3 are built. It changes the first point
 above: chunks are found unused by marking, not by a reference count. Four pieces, one pull
 request each:
 
