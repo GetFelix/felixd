@@ -56,9 +56,9 @@ fn decided(request: &Request) -> Decision {
 }
 
 fn rejected(decision: &Decision) -> Reason {
-    match decision.outcome {
-        Outcome::Rejected { reason, .. } => reason,
-        Outcome::Accepted { .. } | Outcome::Granted { .. } => panic!("accepted {decision:?}"),
+    match &decision.outcome {
+        Outcome::Rejected { reason, .. } => *reason,
+        other => panic!("not rejected: {other:?}"),
     }
 }
 
@@ -667,7 +667,7 @@ fn reading(id: &str, inputs: &[&str]) -> Request {
 fn detail(decision: &Decision) -> &str {
     match &decision.outcome {
         Outcome::Rejected { detail, .. } => detail,
-        Outcome::Accepted { .. } | Outcome::Granted { .. } => panic!("accepted {decision:?}"),
+        other => panic!("not rejected: {other:?}"),
     }
 }
 
@@ -966,15 +966,17 @@ fn copy() -> Rules {
 fn ask(owners: &mut Owners, offset: u64, who: &str, kind: &str, key: &str) -> Decision {
     let request = TypedRequest::new(kind, key, serde_json::json!({"vcpus": 2}));
     let copiers = [COPIER.to_owned()];
-    step(
+    let mut decided = step(
         &typed_policy(),
         owners,
         offset,
+        0,
         Some(who),
         &request.encode(),
         &copiers,
-    )
-    .expect("a request gets a decision")
+    );
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    decided.remove(0)
 }
 
 /// A copy of the rules from a copier gets no decision and is kept; the same
@@ -987,10 +989,12 @@ fn rules_are_taken_from_copiers_only() {
         &typed_policy(),
         &mut owners,
         1,
+        0,
         Some(ALICE),
         &copy().encode(),
         &copiers,
     )
+    .pop()
     .expect("a forged copy is answered");
     assert_eq!(rejected(&forged), Reason::Unreadable);
     assert_eq!(owners.rules, None);
@@ -999,11 +1003,12 @@ fn rules_are_taken_from_copiers_only() {
             &typed_policy(),
             &mut owners,
             2,
+            0,
             Some(COPIER),
             &copy().encode(),
             &copiers
         ),
-        None
+        Vec::new()
     );
     assert_eq!(owners.rules, Some(copy()));
 }
@@ -1021,6 +1026,7 @@ fn a_typed_request_needs_its_types_grant_on_its_object() {
         &typed_policy(),
         &mut owners,
         2,
+        0,
         Some(COPIER),
         &copy().encode(),
         &copiers,
@@ -1116,4 +1122,216 @@ fn owners_from_before_typed_requests_read() {
     let owners = Owners::decode(old).unwrap();
     assert_eq!(owners.workloads["w"], ALICE);
     assert_eq!(owners.encode(), old.to_vec());
+}
+
+/// The tenant's rules where Alice may read `in`, Bob `prices`, and the
+/// group `ops` `ops`.
+fn tenant_rules(alice_reads_in: bool) -> Rules {
+    use crate::revocations::Grant;
+    let mut grants = vec![
+        Grant {
+            subject: "p:bob".to_owned(),
+            object: "stream:t/ns/prices".to_owned(),
+            action: "stream.subscribe".to_owned(),
+        },
+        Grant {
+            subject: "group:ops".to_owned(),
+            object: "stream:t/ns/ops".to_owned(),
+            action: "stream.subscribe".to_owned(),
+        },
+    ];
+    if alice_reads_in {
+        grants.push(Grant {
+            subject: ALICE.to_owned(),
+            object: "stream:t/ns/in".to_owned(),
+            action: "stream.subscribe".to_owned(),
+        });
+    }
+    Rules::of("t", "ns", &grants, &[])
+}
+
+fn revocation(seq: u64, principal: &str, revoked_at: i64) -> Revocation {
+    Revocation::of(seq, principal, revoked_at, &[], &[])
+}
+
+/// Steps `payload` from `who` at `offset`, appended at second `at`.
+fn at(owners: &mut Owners, offset: u64, at: u64, who: &str, payload: &[u8]) -> Vec<Decision> {
+    let copiers = [COPIER.to_owned()];
+    step(
+        &Policy::default(),
+        owners,
+        offset,
+        at * 1_000_000,
+        Some(who),
+        payload,
+        &copiers,
+    )
+}
+
+fn reads(id: &str, input: &str) -> Vec<u8> {
+    let mut request = request(id);
+    request.spec.inputs = vec![input.to_owned()];
+    request.encode()
+}
+
+/// A revocation stops each running workload of the principal whose owner
+/// may no longer read an input, and nothing else.
+#[test]
+fn a_revocation_stops_the_workloads_that_lost_an_input() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    for (offset, (who, id, input)) in [
+        (ALICE, "a-in", "in"),
+        (ALICE, "a-own", "wl.a-in.out"),
+        ("p:bob", "b-prices", "prices"),
+        (ALICE, "a-ops", "ops"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let decided = at(&mut owners, 2 + offset as u64, 10, who, &reads(id, input));
+        assert!(decided[0].accepted().is_some(), "{decided:?}");
+    }
+    // Alice loses `in`: her workload reading it stops, the one reading her
+    // own output and the one reading through a group do not, nor Bob's.
+    at(&mut owners, 10, 20, COPIER, &tenant_rules(false).encode());
+    let stopped = at(
+        &mut owners,
+        11,
+        20,
+        COPIER,
+        &revocation(7, ALICE, 20).encode(),
+    );
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].id, "a-in");
+    assert_eq!(
+        (stopped[0].request, stopped[0].requester.as_deref()),
+        (11, Some(COPIER))
+    );
+    match &stopped[0].outcome {
+        Outcome::Stopped {
+            principal,
+            seq,
+            detail,
+        } => {
+            assert_eq!((principal.as_str(), *seq), (ALICE, 7));
+            assert!(detail.contains("in"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(Decision::decode(&stopped[0].encode()).unwrap(), stopped[0]);
+    // A stopped workload is not stopped again.
+    assert!(
+        at(
+            &mut owners,
+            12,
+            21,
+            COPIER,
+            &revocation(8, "*", 21).encode()
+        )
+        .is_empty()
+    );
+    // The stop admits a stopped spec record of the workload, and nothing else.
+    let output = output_of(&stopped[0]);
+    let mut stopped_spec = spec("a-in");
+    stopped_spec.state = WorkloadState::Stopped;
+    assert_eq!(admits(&output, "a-in", &stopped_spec), Ok(()));
+    assert!(admits(&output, "a-in", &spec("a-in")).is_err());
+    assert!(admits(&output, "b-prices", &stopped_spec).is_err());
+}
+
+fn output_of(decision: &Decision) -> Vec<u8> {
+    let payload = decision.encode();
+    output::encode_addressed(
+        OutputHeader {
+            input_offset: decision.request,
+            index: 0,
+        },
+        1,
+        Addressed {
+            name: "out",
+            key: Some(decision.id.as_bytes()),
+            payload: &payload,
+        },
+    )
+    .unwrap()
+}
+
+/// A revocation of everyone re-checks every owner; one from anyone but a
+/// copier is a request that does not read.
+#[test]
+fn a_revocation_of_everyone_rechecks_every_owner_and_only_copiers_revoke() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    at(&mut owners, 2, 10, ALICE, &reads("a-in", "in"));
+    at(&mut owners, 3, 10, "p:bob", &reads("b-prices", "prices"));
+    at(&mut owners, 4, 20, COPIER, &tenant_rules(false).encode());
+    let forged = at(&mut owners, 5, 20, ALICE, &revocation(7, "*", 20).encode());
+    assert_eq!(rejected(&forged[0]), Reason::Unreadable);
+    let stopped = at(&mut owners, 6, 20, COPIER, &revocation(7, "*", 20).encode());
+    let ids: Vec<&str> = stopped.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["a-in"]);
+}
+
+/// A request appended before its requester's revocation and decided after it
+/// gets the same check; one appended after the cutoff does not.
+#[test]
+fn a_request_from_before_its_requesters_revocation_is_checked() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(false).encode());
+    at(
+        &mut owners,
+        2,
+        30,
+        COPIER,
+        &revocation(7, ALICE, 20).encode(),
+    );
+    let late = at(&mut owners, 3, 15, ALICE, &reads("a-in", "in"));
+    assert_eq!(rejected(&late[0]), Reason::NotReader);
+    assert!(!owners.inputs.contains_key("a-in"));
+    // Her token now is from after the cutoff, with the grants she has.
+    let after = at(&mut owners, 4, 25, ALICE, &reads("a-in", "in"));
+    assert!(after[0].accepted().is_some(), "{after:?}");
+    // A stop is never refused for what it reads.
+    let mut stop = request("a-in");
+    stop.spec.state = WorkloadState::Stopped;
+    let stopped = at(&mut owners, 5, 15, ALICE, &stop.encode());
+    assert!(stopped[0].accepted().is_some(), "{stopped:?}");
+    assert!(!owners.inputs.contains_key("a-in"));
+}
+
+/// Without a copy of the tenant's rules nothing shows a grant was taken
+/// away, so a revocation stops nothing.
+#[test]
+fn without_a_copy_of_the_rules_a_revocation_stops_nothing() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, ALICE, &reads("a-in", "in"));
+    assert!(
+        at(
+            &mut owners,
+            2,
+            20,
+            COPIER,
+            &revocation(7, ALICE, 20).encode()
+        )
+        .is_empty()
+    );
+    assert_eq!(owners.cutoffs[ALICE], 20);
+}
+
+/// A revocation split over records counts once its last part is in, and a
+/// part out of order starts over.
+#[test]
+fn a_split_revocation_counts_once_whole() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    at(&mut owners, 2, 10, ALICE, &reads("a-in", "in"));
+    at(&mut owners, 3, 20, COPIER, &tenant_rules(false).encode());
+    let mut first = revocation(7, ALICE, 20);
+    (first.part, first.parts) = (1, 2);
+    let mut second = first.clone();
+    second.part = 2;
+    assert!(at(&mut owners, 4, 20, COPIER, &second.encode()).is_empty());
+    assert!(at(&mut owners, 5, 20, COPIER, &first.encode()).is_empty());
+    assert_eq!(at(&mut owners, 6, 20, COPIER, &second.encode()).len(), 1);
 }

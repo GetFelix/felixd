@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::revocations::{ALL, Revocation};
 use crate::rules::{Assembler, Rules};
 use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
 use crate::{DecodeError, module, names, node};
@@ -236,6 +237,17 @@ pub enum Outcome {
         /// For people. Programs compare `reason`.
         detail: String,
     },
+    /// A running workload stopped because a revocation took away a grant
+    /// its owner needs to read one of its inputs (#394). The projector
+    /// records the workload's spec with state `stopped`.
+    Stopped {
+        /// The principal revoked, or `*` for every principal.
+        principal: String,
+        /// The revocation's position in Felix's feed.
+        seq: u64,
+        /// For people: the input it may no longer read.
+        detail: String,
+    },
     /// A typed request accepted, with what it asked.
     Granted {
         #[serde(rename = "type")]
@@ -369,7 +381,7 @@ impl Decision {
     pub fn accepted(&self) -> Option<&WorkloadSpec> {
         match &self.outcome {
             Outcome::Accepted { spec, .. } => Some(spec),
-            Outcome::Rejected { .. } | Outcome::Granted { .. } => None,
+            Outcome::Rejected { .. } | Outcome::Granted { .. } | Outcome::Stopped { .. } => None,
         }
     }
 
@@ -462,6 +474,18 @@ pub struct Owners {
     /// What admission has accepted of each kind of typed resource.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resources: Resources,
+    /// The inputs of each running workload admission accepted, which a
+    /// revocation re-checks (#394). Absent for a workload accepted before
+    /// admission kept them, which is checked from its next request on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, Vec<String>>,
+    /// The latest cutoff, in seconds since the epoch, of each principal a
+    /// copier's revocation named, `*` among them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cutoffs: BTreeMap<String, i64>,
+    /// The parts of a revocation still arriving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoking: Option<Revocation>,
 }
 
 fn assembler_empty(assembler: &Assembler) -> bool {
@@ -535,6 +559,13 @@ pub fn decide(
                     spec.say_reads();
                     spec.reads = spec.reads.max(asked);
                     owners.workloads.insert(request.id.clone(), owner);
+                    if spec.state == WorkloadState::Running {
+                        owners
+                            .inputs
+                            .insert(request.id.clone(), spec.inputs.clone());
+                    } else {
+                        owners.inputs.remove(&request.id);
+                    }
                     Outcome::Accepted {
                         spec,
                         module_bytes: request.module_bytes,
@@ -561,36 +592,191 @@ pub fn decide(
         reads: Some(node::READS),
         owned_inputs: match outcome {
             Outcome::Accepted { .. } => owned_inputs,
-            Outcome::Rejected { .. } | Outcome::Granted { .. } => Vec::new(),
+            Outcome::Rejected { .. } | Outcome::Granted { .. } | Outcome::Stopped { .. } => {
+                Vec::new()
+            }
         },
         outcome,
     }
 }
 
-/// Takes the record at `sys.intake` offset `offset`, published by
-/// `publisher`. A part of a copy of the tenant's rules from one of
-/// `copiers` is kept, and the whole copy, once every part is in, replaces
-/// the one before; it gets no decision. Anything else is a request, which
-/// [`decide`] answers. A copy from anyone else is a request that does not
-/// decode, and is rejected as one.
+/// Takes the record at `sys.intake` offset `offset`, appended at
+/// `timestamp_micros` and published by `publisher`, and returns the
+/// decisions it causes.
+///
+/// From one of `copiers`, a part of a copy of the tenant's rules is kept,
+/// and the whole copy, once every part is in, replaces the one before. A
+/// revocation, once whole, stops each running workload of the principal
+/// revoked (every owner for `*`) whose owner may no longer read one of its
+/// inputs by that copy ([`Outcome::Stopped`], #394). Neither is a request.
+/// From anyone else they are requests that do not decode, and are rejected.
+///
+/// Anything else is a request, which [`decide`] answers. A request accepted
+/// for a running workload whose requester's revocation came at or after it
+/// was appended, and so is decided after the revocation though its token was
+/// issued before, gets the same check, and is rejected as [`Reason::NotReader`]
+/// if it fails.
 pub fn step(
     policy: &Policy,
     owners: &mut Owners,
     offset: u64,
+    timestamp_micros: u64,
     publisher: Option<&str>,
     payload: &[u8],
     copiers: &[String],
-) -> Option<Decision> {
+) -> Vec<Decision> {
     if let Some(publisher) = publisher
         && copiers.iter().any(|copier| copier == publisher)
-        && let Ok(part) = Rules::decode(payload)
     {
-        if let Some(whole) = owners.assembling.push(part) {
-            owners.rules = Some(whole);
+        if let Ok(part) = Rules::decode(payload) {
+            if let Some(whole) = owners.assembling.push(part) {
+                owners.rules = Some(whole);
+            }
+            return Vec::new();
         }
+        if let Ok(part) = Revocation::decode(payload) {
+            let Some(revocation) = assemble_revocation(owners, part) else {
+                return Vec::new();
+            };
+            let cutoff = owners
+                .cutoffs
+                .entry(revocation.principal.clone())
+                .or_insert(i64::MIN);
+            *cutoff = (*cutoff).max(revocation.revoked_at);
+            return recheck(policy, owners, offset, publisher, &revocation);
+        }
+    }
+    // The inputs the workload ran with before, kept if the check below
+    // refuses the change.
+    let before = Request::decode(payload)
+        .ok()
+        .and_then(|request| owners.inputs.get(&request.id).cloned());
+    let mut decision = decide(policy, owners, offset, publisher, payload);
+    if let (Some(requester), Outcome::Accepted { spec, .. }) = (publisher, &decision.outcome)
+        && spec.state == WorkloadState::Running
+        && !policy.operators.contains(&requester)
+    {
+        let stamped = i64::try_from(timestamp_micros / 1_000_000).unwrap_or(i64::MAX);
+        let revoked = [requester, ALL]
+            .iter()
+            .filter_map(|p| owners.cutoffs.get(*p))
+            .any(|cutoff| stamped <= *cutoff);
+        if revoked && let Some(input) = unreadable_input(policy, owners, requester, &spec.inputs) {
+            let id = decision.id.clone();
+            // Undo what accepting it did: the owner a creation set stays, as
+            // for any creation refused for what it reads.
+            match before {
+                Some(inputs) => owners.inputs.insert(id, inputs),
+                None => owners.inputs.remove(&id),
+            };
+            decision.outcome = Outcome::Rejected {
+                reason: Reason::NotReader,
+                detail: format!(
+                    "{requester} was revoked after asking, and may no longer read {input}"
+                ),
+            };
+            decision.owned_inputs = Vec::new();
+        }
+    }
+    vec![decision]
+}
+
+/// Takes the next part of a revocation: the whole revocation when it is the
+/// last. A part out of order, or of another row, starts over, as a copier
+/// that stopped part way writes the row again whole.
+fn assemble_revocation(owners: &mut Owners, part: Revocation) -> Option<Revocation> {
+    let follows = owners
+        .revoking
+        .as_ref()
+        .is_some_and(|had| had.seq == part.seq && had.part + 1 == part.part);
+    let mut whole = if part.part == 1 {
+        part
+    } else if follows {
+        let mut had = owners.revoking.take()?;
+        had.grants.extend(part.grants);
+        had.assignments.extend(part.assignments);
+        (had.part, had.parts) = (part.part, part.parts);
+        had
+    } else {
+        owners.revoking = None;
+        return None;
+    };
+    if !whole.is_last() {
+        owners.revoking = Some(whole);
         return None;
     }
-    Some(decide(policy, owners, offset, publisher, payload))
+    owners.revoking = None;
+    (whole.part, whole.parts) = (1, 1);
+    Some(whole)
+}
+
+/// The stop decisions revocation `revocation`, whole at `sys.intake` offset
+/// `offset`, causes.
+fn recheck(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    publisher: &str,
+    revocation: &Revocation,
+) -> Vec<Decision> {
+    let stopped: Vec<(String, String)> = owners
+        .inputs
+        .iter()
+        .filter_map(|(id, inputs)| {
+            let owner = owners.workloads.get(id)?;
+            if revocation.principal != ALL && *owner != revocation.principal {
+                return None;
+            }
+            if policy.operators.contains(&owner.as_str()) {
+                return None;
+            }
+            let input = unreadable_input(policy, owners, owner, inputs)?;
+            Some((id.clone(), format!("{owner} may no longer read {input}")))
+        })
+        .collect();
+    stopped
+        .into_iter()
+        .map(|(id, detail)| {
+            owners.inputs.remove(&id);
+            Decision {
+                format: DECISION_FORMAT,
+                request: offset,
+                id,
+                requester: Some(publisher.to_owned()),
+                reads: Some(node::READS),
+                owned_inputs: Vec::new(),
+                outcome: Outcome::Stopped {
+                    principal: revocation.principal.clone(),
+                    seq: revocation.seq,
+                    detail,
+                },
+            }
+        })
+        .collect()
+}
+
+/// The first of `inputs` that `owner` may not read by admission's copy of
+/// the tenant's rules: one that is no workload's stream, that the policy
+/// does not share, and on which `owner` holds no `stream.subscribe`. A
+/// workload's stream is ruled by its owner, as when the spec was decided.
+/// `None` without a copy, since nothing then shows a grant was taken away.
+fn unreadable_input<'a>(
+    policy: &Policy,
+    owners: &Owners,
+    owner: &str,
+    inputs: &'a [String],
+) -> Option<&'a str> {
+    let rules = owners.rules.as_ref()?;
+    inputs
+        .iter()
+        .filter(|input| workload_of_stream(input).is_none())
+        .filter(|input| !policy.shared_inputs.contains(&input.as_str()))
+        .find(|input| {
+            let namespace = names::namespace_of(&rules.namespace, input);
+            let object = format!("stream:{}/{namespace}/{input}", rules.tenant);
+            !rules.allows(owner, "stream.subscribe", &object)
+        })
+        .map(String::as_str)
 }
 
 /// Decides typed request `payload` ([`decide`]).
@@ -1005,6 +1191,10 @@ pub fn admits(output: &[u8], id: &str, spec: &WorkloadSpec) -> Result<(), String
         Outcome::Accepted { .. } => Err("it accepted another spec".to_owned()),
         Outcome::Rejected { reason, .. } => Err(format!("it rejected the request: {reason}")),
         Outcome::Granted { .. } => Err("it decided a typed request".to_owned()),
+        // A stop decision names the workload, not a spec: the projector
+        // records the spec it found with state `stopped`.
+        Outcome::Stopped { .. } if spec.state == WorkloadState::Stopped => Ok(()),
+        Outcome::Stopped { .. } => Err("it stopped the workload".to_owned()),
     }
 }
 

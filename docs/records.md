@@ -571,8 +571,8 @@ from, which a broker stores only when it is set to (`FELIX_RECORD_PUBLISHERS=tru
 A typed request is JSON too: `format` (2), `type`, `publisher:resource/action@major` such as
 `ninelives:vm/create@1`, `key`, the resource it is about, and `body`, which the type's rule in the
 admission module reads ([typed requests](proposals/typed-requests.md)). A copy of the tenant's
-rules ([The tenant's rules](#the-tenants-rules)) may be on `sys.intake` too; admission takes it
-only from a copier it is told to trust, and answers it with nothing.
+rules ([The tenant's rules](#the-tenants-rules)) or a revocation ([Revocations](#revocations))
+may be on `sys.intake` too; admission takes them only from a copier it is told to trust.
 
 Admission's outputs on `wl.admission.out` are ordinary output records under the name `out`, keyed
 by the workload id (no key for a request that did not decode). Each payload is JSON: `format` (1),
@@ -587,6 +587,13 @@ is left out when there are none, and by a module from before it:
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
   `<resource>/<key>`, and the output is keyed by it.
+- `stopped`, a running workload stopped because a revocation took away a grant its owner needs
+  to read an input (#394), with `principal`, the principal revoked or `*`, `seq`, the
+  revocation's position in Felix's feed, and `detail`, for people. `request` is the `sys.intake`
+  offset of the revocation's last record, and `requester` the copier that put it there. One
+  revocation can stop several workloads, one decision each. The projector records the
+  workload's spec in force with state `stopped`, naming the decision, which admits only a
+  stopped spec of that workload.
 - `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
@@ -600,9 +607,10 @@ is left out when there are none, and by a module from before it:
   tenant's rules, or admission has no copy) and `refused` (15, the type's rule refused it).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
-Every request gets exactly one decision. A reader refuses another format. A felixd before typed
-requests cannot read a `granted` decision, and its projector stops at one, so nodes are upgraded
-before admission's module.
+Every request gets exactly one decision. A copy of the rules or a revocation from a copier gets
+none, or a `stopped` decision for each workload it stops. A reader refuses another format. A
+felixd before typed requests cannot read a `granted` or `stopped` decision, and its projector stops
+at one, so nodes are upgraded before admission's module.
 
 ## Revocations
 

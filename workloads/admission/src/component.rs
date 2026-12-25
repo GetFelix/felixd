@@ -37,7 +37,8 @@ struct Component;
 impl step::Guest for Component {
     /// One decision per request, a rejection included, so every request is
     /// answered on the output stream. A copy of the tenant's rules from one
-    /// of admission's copiers is kept and gets none.
+    /// of admission's copiers is kept and gets none, and a revocation from
+    /// one gets a stop decision for each workload it stops.
     fn step(input: Input) -> Result<Vec<Output>, StepError> {
         let InputBody::Record(record) = input.body else {
             return Err(StepError::Poison(
@@ -50,28 +51,30 @@ impl step::Guest for Component {
         // then no copy is taken, and every typed request is refused as
         // holding no grant.
         let copiers: [String; 0] = [];
-        let decision = OWNERS.with_borrow_mut(|owners| {
+        let decisions = OWNERS.with_borrow_mut(|owners| {
             step(
                 &policy(),
                 owners,
                 input.offset,
+                input.timestamp_micros,
                 record.publisher.as_deref(),
                 &record.payload,
                 &copiers,
             )
         });
-        let Some(decision) = decision else {
-            return Ok(Vec::new());
-        };
-        let key = (!decision.id.is_empty()).then(|| decision.id.as_bytes().to_vec());
-        Ok(vec![Output::Record(Addressed {
-            name: "out".to_string(),
-            key,
-            payload: decision.encode(),
-        })])
+        Ok(decisions
+            .into_iter()
+            .map(|decision| {
+                let key = (!decision.id.is_empty()).then(|| decision.id.as_bytes().to_vec());
+                Output::Record(Addressed {
+                    name: "out".to_string(),
+                    key,
+                    payload: decision.encode(),
+                })
+            })
+            .collect())
     }
 }
-
 impl state::Guest for Component {
     fn snapshot() -> u32 {
         let encoded = OWNERS.with_borrow(Owners::encode);
