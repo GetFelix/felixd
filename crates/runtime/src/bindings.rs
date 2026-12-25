@@ -75,6 +75,8 @@ macro_rules! contract {
                         Outcome::Unknown => wit::Outcome::Unknown,
                         // A held request is the workload's own backpressure.
                         Outcome::Backpressure | Outcome::Held => wit::Outcome::Backpressure,
+                        // An alarm's firing reads as `now` answers: the time.
+                        Outcome::Fired { at } => wit::Outcome::Ok(at.to_be_bytes().to_vec()),
                     },
                 }
             }

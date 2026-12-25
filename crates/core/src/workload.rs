@@ -175,13 +175,17 @@ fn found(exports: &[String]) -> String {
 
 /// Marks the requests in `stepped` asked for while `outstanding` requests
 /// were outstanding and `bound` reached as held, in order, and returns how
-/// many are outstanding after it.
+/// many are outstanding after it. A request for the workload's alarm is
+/// never held and is not outstanding ([`crate::alarm`]).
 pub fn hold(stepped: &mut Stepped, mut outstanding: u64, bound: Option<u32>) -> u64 {
     let Stepped::Outputs(outputs) = stepped else {
         return outstanding;
     };
     for output in outputs {
         if let Emit::Request(request) = output {
+            if request.kind == crate::alarm::KIND {
+                continue;
+            }
             if bound.is_some_and(|bound| outstanding >= u64::from(bound)) {
                 request.held = true;
             } else {

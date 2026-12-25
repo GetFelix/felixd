@@ -31,6 +31,14 @@
 //! its epoch for the workload ([`fencing::Targets::fence`]). A stale holder's request then
 //! reaches a target that refuses it.
 //!
+//! The workload's alarm (#456) is not performed from `.out`: the holder
+//! hands the executor the alarm in force, as the fold has it, once it has
+//! resumed, and the executor answers the request that set it with a firing
+//! once it is due ([`alarm::fires`]), unless the response stream answers it
+//! already. A firing that crosses a step that replaced the alarm is passed
+//! over by the step, so the executor needs no lock with the holder, and a
+//! request for an alarm on `.out` counts as answered as soon as it is read.
+//!
 //! The holder deletes the head of `.out` no further than the executor has
 //! answered ([`Answered`]): a request deleted before it is answered would
 //! never be answered, by this holder or the next. It deletes the head of the
@@ -46,9 +54,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use felix_client::ConditionalWrite;
+use felixd_core::alarm::{self, Alarm};
 use felixd_core::names;
-use felixd_core::output::{self, EffectId, Record, Requested};
+use felixd_core::output::{self, EffectId, OutputHeader, Record, Requested};
 use felixd_core::response::{self, Outcome, Response};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::faults;
@@ -70,7 +80,7 @@ pub const NOW: &str = "felixd:time/now@0.1.0";
 
 /// The kinds this build's executor performs. A node with a fenced test
 /// target also performs [`fencing::TEST_ACTUATE`].
-pub const SERVED: [&str; 1] = [NOW];
+pub const SERVED: [&str; 2] = [NOW, alarm::KIND];
 
 /// The kinds safe to perform again, which the executor performs with no
 /// start before them: one whose executor was lost before its answer was
@@ -114,6 +124,18 @@ fn bounded(epoch: u64, response: Response) -> (Vec<u8>, Response) {
         },
     };
     (response::encode(epoch, &response), response)
+}
+
+/// What the holder tells its executor of the workload's alarm (#456).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Watched {
+    /// The alarm in force after the last step, once the holder has resumed:
+    /// none before, so an alarm a step it has yet to run again replaced is
+    /// not fired.
+    pub(crate) alarm: Option<Alarm>,
+    /// The latest append time the holder has read on the workload's
+    /// streams, in microseconds since the Unix epoch.
+    pub(crate) newest: u64,
 }
 
 /// How long the executor waits before it starts again after an error.
@@ -168,6 +190,7 @@ pub(crate) fn start(
     id: String,
     fence: Fence,
     workload: Option<Arc<WorkloadMetrics>>,
+    alarms: watch::Receiver<Watched>,
 ) -> Executor {
     let targets = faults::targets(felix.namespace());
     let token = Token {
@@ -188,6 +211,7 @@ pub(crate) fn start(
                 targets: &targets,
                 services: services::configured(),
                 token: &token,
+                alarms: alarms.clone(),
             };
             match serve(&serving, workload.as_deref(), &reached).await {
                 Ok(()) => return,
@@ -239,6 +263,39 @@ struct Serving<'a> {
     /// The node's executor services, if it has any.
     services: Option<&'a services::Services>,
     token: &'a Token,
+    /// The holder's word on the workload's alarm.
+    alarms: watch::Receiver<Watched>,
+}
+
+/// Waits until the alarm in force is due and returns it with the time to
+/// answer. An alarm whose request is `done`, fired or answered already, is
+/// not waited for. Dropping it loses nothing.
+async fn ringing(
+    alarms: &mut watch::Receiver<Watched>,
+    done: Option<OutputHeader>,
+) -> (Alarm, u64) {
+    loop {
+        let Watched { alarm, newest } = *alarms.borrow_and_update();
+        let Some(alarm) = alarm.filter(|a| Some(a.request) != done) else {
+            if alarms.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            continue;
+        };
+        let now = services::now_micros();
+        if let Some(at) = alarm::fires(alarm.due, now, newest) {
+            return (alarm, at);
+        }
+        let wait = Duration::from_micros(alarm.due - now);
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            changed = alarms.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
 }
 
 async fn serve(
@@ -269,11 +326,36 @@ async fn serve(
     // there waits for an answer from this executor.
     answered.reach(from);
     let mut events = felix.subscribe_from(&output, from).await?;
+    let mut alarms = serving.alarms.clone();
+    // The alarm already fired or answered, so not waited for again.
+    let mut done: Option<OutputHeader> = None;
+    // The last alarm request read on `.out` and its epoch, so a firing
+    // names its request whole when it can. Otherwise it names it by this
+    // holder's epoch: a step matches a firing by the request's header.
+    let mut last_alarm: Option<(OutputHeader, u64)> = None;
     loop {
-        let event = events
-            .next_event()
-            .await?
-            .context("the output stream closed")?;
+        let event = tokio::select! {
+            event = events.next_event() => event?.context("the output stream closed")?,
+            (ringing, at) = ringing(&mut alarms, done) => {
+                done = Some(ringing.request);
+                if writer.answered.iter().any(|r| r.header == ringing.request) {
+                    continue;
+                }
+                let request = EffectId {
+                    header: ringing.request,
+                    epoch: last_alarm
+                        .filter(|(header, _)| *header == ringing.request)
+                        .map_or(fence.epoch(), |(_, epoch)| epoch),
+                };
+                let outcome = Outcome::Fired { at };
+                let response = Response { request, outcome };
+                writer
+                    .append(response::encode(fence.epoch(), &response), request)
+                    .await?;
+                metrics::effect(alarm::KIND, &response.outcome, None);
+                continue;
+            }
+        };
         if let (Some(w), Some(offset)) = (workload, event.offset) {
             w.effect_read(offset + 1);
         }
@@ -294,6 +376,13 @@ async fn serve(
             header: written.header,
             epoch: written.epoch,
         };
+        // The alarm is answered when it is due, not from here: its request
+        // counts as answered once read.
+        if requested.kind == alarm::KIND {
+            last_alarm = Some((written.header, written.epoch));
+            reach();
+            continue;
+        }
         // A request started and not answered was answered on the claim. It
         // is counted now, when its kind is known.
         if writer.answered.contains(&request) {

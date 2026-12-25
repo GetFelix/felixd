@@ -239,7 +239,7 @@ async fn check_one(
             let Some(input) = read else {
                 continue;
             };
-            let Ok(stepped) = workload.step(input).await? else {
+            let Ok(stepped) = workload.step(step.at, input).await? else {
                 break 'steps;
             };
             for (index, produced) in input::produced(stepped).into_iter().enumerate() {

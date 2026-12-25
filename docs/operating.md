@@ -623,8 +623,11 @@ one it asked for and exits with an error saying so. Upgrade admission and submit
 a deployment allows in its `Policy` ([workloads/admission](../workloads/admission/README.md)).
 
 The holder of a workload that binds effects runs its executor (#71), which answers each request on
-`wl.<id>.resp`. This build performs only `felixd:time/now@0.1.0` and answers any other kind with
-`error` 1. With lease tokens, run `felixd init` again so the node role carries the template for
+`wl.<id>.resp`. This build performs `felixd:time/now@0.1.0` and the workload's alarm,
+`felixd:time/alarm@0.1.0`, and answers any other kind with `error` 1. A spec that binds the alarm
+needs record level 15. An alarm is due by the holder's clock or by the newest append time it has
+read on the workload's streams, so a node whose clock runs ahead fires alarms early by as much: keep
+the clocks of nodes that hold workloads with alarms right, as you would for Felix. With lease tokens, run `felixd init` again so the node role carries the template for
 `.resp`; until then a holder writes the response stream with its node token. An older node that
 holds such a workload runs no executor, so its requests wait until a newer node holds it; upgrade
 every node first.

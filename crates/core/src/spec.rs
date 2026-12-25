@@ -317,7 +317,8 @@ pub const SETTINGS_READS: u32 = 12;
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 13] = [
+pub const LEVELLED: [(u32, &str); 14] = [
+    (crate::alarm::READS, "an alarm"),
     (SETTINGS_READS, "settings"),
     (11, "an archive tier"),
     (8, "a view"),
@@ -429,6 +430,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.effects.kinds.contains(crate::alarm::KIND),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),
             self.view.is_some(),

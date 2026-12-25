@@ -28,6 +28,7 @@
 //! - [`worker`]: the frames between the agent and a worker process.
 
 pub mod admission;
+pub mod alarm;
 pub mod check;
 pub mod class;
 pub mod dead;

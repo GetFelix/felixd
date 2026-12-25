@@ -714,7 +714,7 @@ pub async fn skipped(settings: &Settings, id: &str, trial: Trial<'_>) -> Result<
         let input = step
             .input?
             .with_context(|| format!("skipped offset {at} on {} is not an input", feed.stream()))?;
-        let outcome = match workload.step(input).await? {
+        let outcome = match workload.step(at, input).await? {
             Ok(stepped) => Outcome::Runs {
                 outputs: input::produced(stepped).len(),
             },
@@ -934,7 +934,10 @@ pub(crate) async fn restore(
     let chunks = snapshots::chunks(felix, stream, snapshot)
         .await
         .map_err(snapshots::ReadError::into_anyhow)?;
-    workload.restore(chunks, header.outstanding).await?.map_err(|e| {
+    workload
+        .restore(chunks, header.outstanding, header.alarm)
+        .await?
+        .map_err(|e| {
         let offset = header.input_offset;
         if swapped {
             anyhow!("snapshot not readable by the new module: restoring the snapshot of input {offset} failed: {e}")
@@ -1051,7 +1054,7 @@ async fn run_admitted<T>(
                 continue;
             }
             let stepped = workload
-                .step(input)
+                .step(step.at, input)
                 .await?
                 .with_context(|| StepFailed(step.at))?;
             let outputs = input::produced(stepped);

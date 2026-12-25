@@ -3208,6 +3208,17 @@ kind is at most once. Built (#71, retry): a kind safe to perform again, as
 `now` is, is performed with no start, so one whose executor was lost before
 it answered has neither a start nor a response, and the next holder's
 executor performs it again and answers it as usual instead of `unknown`.
+Built (#456): one alarm per workload, `felixd:time/alarm@0.1.0`. The alarm in
+force is part of the fold, the request that set it named by its header, and a
+snapshot manifest carries it (kinds 6 and 7). The executor does not perform
+it from `.out`: the holder tells it the alarm in force once it has resumed,
+and it answers the request with `fired` once the holder's clock, or the
+newest append time it has read, reaches the time, unless `.resp` answers it
+already. A step passes over a firing of an alarm that is no longer in force,
+so a firing that crosses a step replacing the alarm reaches nobody. A request
+for an alarm counts as answered once the executor has read it, so an alarm
+set an hour ahead does not keep `.out` from being trimmed
+([formal.md](formal.md#alarms)).
 `now` is the only such kind. A start an older build wrote for one is still
 answered `unknown`. Built (#71, metrics): each node counts
 the responses its executors append by kind and outcome, times each effect

@@ -9,6 +9,7 @@ fn manifest(epoch: u64, input_offset: u64) -> Vec<u8> {
                 input_offset,
                 output_tail: input_offset + 1,
                 outstanding: 0,
+                alarm: None,
             },
             epoch,
         },

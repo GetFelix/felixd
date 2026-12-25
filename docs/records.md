@@ -502,9 +502,14 @@ effect requests. Each record is `version (1) | kind (1) | epoch (8) | body`, ver
 The first three fields are the request's id: the header and epoch of the request record (kind 10 on
 `.out`). The outcomes are `ok` (0) with the result's bytes to the end of the record, `error` (1)
 with a code (4) and UTF-8 detail to the end, `timeout` (2), `unknown` (3), `backpressure` (4) and
-`held` (5), the last four with nothing after them. `held` answers a held request (kind 12 on `.out`)
-and is given to the workload as `backpressure`. Unlike every other outcome it answers no outstanding
-request, so it frees no place under the bound. A reader refuses another version or kind, and an agent that
+`held` (5), the last four with nothing after them, and `fired` (6) with a time (8). `held` answers a
+held request (kind 12 on `.out`) and is given to the workload as `backpressure`. Unlike the other
+outcomes it answers no outstanding request, so it frees no place under the bound. `fired` answers the
+request that set the workload's alarm (#456) once it came due, with the time it fired in microseconds
+since the Unix epoch, and is given to the workload as `ok` with that time as 8 bytes big endian. An
+alarm is never outstanding, so `fired` frees no place either. A step at a firing whose request is not
+the one that set the alarm in force is no step: the firing crossed a step that replaced or cleared
+the alarm. A build below level 15 does not read `fired`. A reader refuses another version or kind, and an agent that
 finds one records the workload as needing an operator (reason 7); an unknown outcome or detail that
 is not UTF-8 is poison.
 
@@ -833,9 +838,11 @@ without one is level 0.
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 | 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
 | 14 | Manifests whose chunks are in the `chunks` cache (kind 5) on the archive `wl.<id>.arch` (#77). A holder writes one only while every node that is up reads this level |
+| 15 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 15 when it binds
+the alarm's kind, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

@@ -356,14 +356,22 @@ pub(crate) fn stepped_from(
                         "output {index} names the credential {credential}, which the spec does not bind"
                     )));
                 }
-                checked.push(Emit::Request(Request {
+                let request = Request {
                     kind,
                     credential,
                     body,
                     held: false,
                     target,
                     key,
-                }));
+                };
+                if request.kind == felixd_core::alarm::KIND
+                    && let Err(invalid) = felixd_core::alarm::due_of(&request)
+                {
+                    return Err(broke(format!(
+                        "output {index} asks for an alarm: {invalid}"
+                    )));
+                }
+                checked.push(Emit::Request(request));
             }
         }
     }
