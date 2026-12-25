@@ -1,7 +1,7 @@
 # Proposal: one alarm per workload (#456)
 
-Status: proposed. Nothing here is built. It needs no change of the workload
-contract.
+Status: accepted, 2026-12-25. Nothing here is built yet. It needs no change of
+the workload contract.
 
 ## The problem
 

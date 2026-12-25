@@ -41,7 +41,7 @@ Kubernetes.
 2. **Placement.** Resource-aware scheduling, node labels, spreading and
    draining, all decided through records on the log.
 3. **Services.** Workloads that answer requests, with request and reply over
-   Felix and name-based discovery. Proposed:
+   Felix and name-based discovery. Designed, not built:
    [requests with answers](proposals/457-requests-with-answers.md) and
    [an SDK for programs that wait](proposals/458-sdk.md).
 4. **Effects.** Controlled access to the outside world (HTTP, files, clocks),
@@ -3177,7 +3177,7 @@ settle #27 and are tracked in #71:
   typed backpressure outcome. Queue depth is a metric per workload and per
   executor. Barrelfish found its performance anomalies in queue lengths.
 
-Proposed: calling the web
+Designed, not built: calling the web
 ([proposals/455-web-calls.md](proposals/455-web-calls.md)) and one alarm per
 workload ([proposals/456-alarm.md](proposals/456-alarm.md)).
 
@@ -3382,7 +3382,7 @@ does not expose to clients yet (#133), and dropping `output` from the spec.
 
 [proposals/454-names-in-a-spec.md](proposals/454-names-in-a-spec.md) goes one
 step further: a workload's streams, effects, targets and credentials become one
-list of local names, and the guest sees no others.
+list of local names, and the guest sees no others. Accepted, not built.
 
 Plan 9 resolved a name at every `open`, so a rebind silently changed what a
 program read. Felix fixed the same class of bug for forwards in #1324.
@@ -3788,6 +3788,10 @@ The first native goal is running an unmodified existing program, such as a
 database, from an OCI image through an OCI runtime (runc or crun, for example).
 Images are referenced by digest and their signatures are checked before they
 run.
+
+NineLives runs existing software in small VMs first ([its decision
+0028](https://github.com/GetFelix/ninelives/blob/main/docs/decisions/0028-small-vms-before-the-native-tier.md)).
+This tier starts when their measured cost calls for it.
 
 Some things are not felixd workloads, because felixd depends on them: the Felix
 brokers and control plane, felixd itself, each node's credentials and the base
