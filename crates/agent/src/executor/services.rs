@@ -46,6 +46,8 @@ const FENCE_WAIT: Duration = Duration::from_secs(10);
 pub struct Services {
     sockets: BTreeMap<String, PathBuf>,
     limit: Duration,
+    /// How long past a call's deadline the executor waits for its reply.
+    finish: Duration,
     tenant: String,
 }
 
@@ -83,8 +85,25 @@ impl Services {
         Ok(Services {
             sockets,
             limit,
+            finish: FINISH,
             tenant: tenant.to_owned(),
         })
+    }
+
+    /// These services, with the executor waiting `finish` past a call's
+    /// deadline for its reply, [`FINISH`] to [`service::MOST_FINISH`]. Longer
+    /// than [`FINISH`], each perform says so, which only a service built
+    /// with this build's `felixd-service` reads: an older one refuses the
+    /// call, and the request is lost with it.
+    pub fn with_finish(mut self, finish: Duration) -> Result<Self> {
+        anyhow::ensure!(
+            (FINISH..=service::MOST_FINISH).contains(&finish),
+            "an executor service's finish is {} to {} s",
+            FINISH.as_secs(),
+            service::MOST_FINISH.as_secs()
+        );
+        self.finish = finish;
+        Ok(self)
     }
 
     /// Reads `KIND=SOCKET`, as `felixd agent --executor-service` takes it.
@@ -183,12 +202,16 @@ impl Services {
         deadline: u64,
     ) -> io::Result<Outcome> {
         let call = self.call(requested, token, id, deadline);
-        let lost =
-            match tokio::time::timeout(self.limit + FINISH, exchange(&mut stream, &call)).await {
-                Ok(Ok(reply)) => return Ok(outcome(reply, token)),
-                Ok(Err(error)) => error,
-                Err(_) => io::Error::new(io::ErrorKind::TimedOut, "no reply in time"),
-            };
+        let lost = match tokio::time::timeout(
+            self.limit + self.finish,
+            exchange(&mut stream, &call),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => return Ok(outcome(reply, token)),
+            Ok(Err(error)) => error,
+            Err(_) => io::Error::new(io::ErrorKind::TimedOut, "no reply in time"),
+        };
         if super::retry_safe(requested.kind) {
             return Err(io::Error::new(
                 lost.kind(),
@@ -265,6 +288,8 @@ impl Services {
             target: requested.target.map(str::to_owned),
             deadline,
             body: requested.body.to_vec(),
+            answer_by: (self.finish > FINISH)
+                .then(|| deadline.saturating_add(self.finish.as_micros() as u64)),
         })
     }
 }

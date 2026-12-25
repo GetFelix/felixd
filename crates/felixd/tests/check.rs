@@ -144,6 +144,7 @@ async fn a_snapshot_with_the_wrong_output_tail_fails_the_check() {
         input_offset: s.input + 1,
         output_tail: s.output + 5,
         outstanding: 0,
+        alarm: None,
     };
     t.publish_all(SNAPSHOTS, [snapshot::encode(wrong, 1, &count(2))])
         .await;

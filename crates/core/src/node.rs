@@ -34,8 +34,11 @@ const DRAIN_FORMAT: u32 = 1;
 /// 0.5, which take them; level 13 adds module manifests of format 2, whose
 /// chunks are in the `chunks` cache under keyed addresses; level 14 adds a
 /// spec's `names` and an upgrade's, and modules on workload contract 0.6;
-/// level 15 adds a spec's `answers` (records.md, Record levels).
-pub const READS: u32 = 15;
+/// level 15 adds archive manifests whose chunks are in the `chunks` cache
+/// (kind 5); level 16 adds a workload's alarm, its firing on `.resp` and
+/// manifests that name it (kinds 6 and 7); level 17 adds a spec's `answers`
+/// (records.md, Record levels).
+pub const READS: u32 = 17;
 
 /// Which workloads a node claims (#395): every one it has room for; only
 /// the system workloads, [`names::SYSTEM`], as on a machine that runs the

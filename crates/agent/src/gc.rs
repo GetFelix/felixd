@@ -6,10 +6,10 @@
 //! What is live is found by marking, not counted: every spec in `workloads`,
 //! and in each request still waiting in `sys.intake`, names its module and
 //! the module of each upgrade, a chunk in `modules` is live when its module
-//! is, and a chunk in `chunks` when the manifest of a live module names its
-//! address (#77, piece 2). A Felix cache cannot update a count in the same
-//! step as a write to another key, and a mark is wrong only by keeping too
-//! much.
+//! is, and a chunk in `chunks` when the manifest of a live module, or a
+//! manifest on a live workload's archive, names its address (#77). A Felix
+//! cache cannot update a count in the same step as a write to another key,
+//! and a mark is wrong only by keeping too much.
 //!
 //! A key is deleted only once it has been found unnamed, at the same
 //! version, for the grace period. Cache entries carry no time, so each run
@@ -26,6 +26,7 @@ use bytes::Bytes;
 use felix_client::{CacheCondition, CacheConditionResult};
 use felixd_core::admission::{Decision, Request};
 use felixd_core::module::{self, Head};
+use felixd_core::snapshot;
 use felixd_core::spec::{SpecRecord, WorkloadSpec};
 use felixd_core::{keyed, names, output};
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,7 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
         Lookup::Value(Some(_)) => Some(waiting_from(felix).await?),
         Lookup::Value(None) | Lookup::NoCache => None,
     };
+    let mut ids = Vec::new();
     for (id, value) in felix.entries(names::WORKLOADS).await? {
         // A spec that cannot be read might name anything, so nothing is
         // deleted.
@@ -157,6 +159,7 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
             format!("the spec of workload {id} does not read, so nothing is collected")
         })?;
         specs.push(spec);
+        ids.push(id);
     }
     if let Some(from) = waits {
         specs.extend(waiting(felix, from).await?);
@@ -190,6 +193,10 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
             unnamed.insert(key, found.version);
         }
     }
+    // The chunks the archived snapshots of each workload name (#77).
+    for id in &ids {
+        addresses.extend(archived_addresses(felix, &names::archive_stream(id)).await?);
+    }
     let mut chunks = BTreeMap::new();
     for (key, _) in felix.entries(names::CHUNKS).await? {
         if !keyed::is_address(&key) {
@@ -221,6 +228,39 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
             .await?;
     }
     Ok(report)
+}
+
+/// The addresses in the `chunks` cache that the manifests on archive
+/// `stream` name. None when the workload never archived.
+async fn archived_addresses(felix: &Felix, stream: &str) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let tail = match felix.tail(stream).await {
+        Ok(tail) => tail,
+        Err(error) if crate::felix::not_found(&error) => return Ok(found),
+        Err(error) => return Err(error),
+    };
+    let mut next = felix.oldest_held(stream).await?;
+    while next < tail {
+        let (page, after) = felix.read_page(stream, next, tail).await?;
+        for record in page {
+            // An archive that cannot be read might name anything, so nothing
+            // is collected.
+            let decoded = snapshot::decode(&record.payload).with_context(|| {
+                format!(
+                    "{stream}:{} does not read, so nothing is collected",
+                    record.offset
+                )
+            })?;
+            if let snapshot::Record::Manifest(manifest) = decoded {
+                found.extend(manifest.addresses.iter().map(|a| crate::snapshots::hex(a)));
+            }
+        }
+        if after <= next {
+            break;
+        }
+        next = after;
+    }
+    Ok(found)
 }
 
 struct Run<'a> {

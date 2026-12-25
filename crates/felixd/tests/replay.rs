@@ -91,6 +91,7 @@ async fn a_replay_restores_the_nearest_snapshot_at_or_before_the_target() {
             input_offset: input + i,
             output_tail: output + i + 1,
             outstanding: 0,
+            alarm: None,
         };
         snapshot::encode(header, 1, &count(n))
     };

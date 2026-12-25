@@ -28,6 +28,12 @@ pub struct Config {
     /// Targets that may be called over `http`.
     #[serde(default)]
     pub plain: Vec<String>,
+    /// Targets whose calls may take longer than `limits.call_ms`, each with
+    /// its own ceiling in milliseconds, up to ten minutes, such as a model
+    /// that answers at length. The agent must wait as long: its
+    /// `--executor-service-finish-ms`.
+    #[serde(default)]
+    pub slow: BTreeMap<String, u64>,
     /// Addresses and ranges the cluster itself uses, such as `10.0.0.0/24`.
     /// Never called, whatever `private` says.
     #[serde(default)]
@@ -180,6 +186,14 @@ impl Config {
                 "plain target {target:?} is not http"
             );
         }
+        let most = felixd_core::service::MOST_FINISH.as_millis() as u64;
+        for (target, &call_ms) in &self.slow {
+            Target::parse_prefix(target).with_context(|| format!("slow target {target:?}"))?;
+            ensure!(
+                call_ms > 0 && call_ms <= most,
+                "slow target {target:?} takes 1 to {most} ms, not {call_ms}"
+            );
+        }
         for range in &self.cluster {
             Range::parse(range)?;
         }
@@ -227,6 +241,17 @@ impl Config {
 
     pub fn is_plain(&self, target: &str) -> bool {
         self.plain.iter().any(|p| within(p, target))
+    }
+
+    /// The longest a call to `target` may take: the longest of `slow` for
+    /// the targets that list it, or `limits.call_ms`.
+    pub fn call_ms(&self, target: &str) -> u64 {
+        self.slow
+            .iter()
+            .filter(|(slow, _)| within(slow, target))
+            .map(|(_, &ms)| ms)
+            .max()
+            .unwrap_or(self.limits.call_ms)
     }
 
     pub fn cluster(&self) -> Vec<Range> {

@@ -232,7 +232,7 @@ pub enum Input<'a> {
     /// The answer to the request written as output `index` of its step.
     Response { index: u32, outcome: Outcome },
     /// A call another workload asked (#457), which the platform copied to
-    /// this one's calls: contract 0.6's `call`.
+    /// this one's calls: contract 0.7's `call`.
     Call {
         /// The workload that asked, as the platform says.
         asker: &'a str,

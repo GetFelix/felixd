@@ -90,7 +90,8 @@ pub fn abi() -> String {
 }
 
 /// Every contract version this build runs, the newest first.
-const VERSIONS: [Version; 5] = [
+const VERSIONS: [Version; 6] = [
+    Version::V07,
     Version::V06,
     Version::V05,
     Version::V04,
@@ -135,7 +136,7 @@ impl Runtime {
     }
 
     /// Compiles `bytes` as a component and checks it imports nothing and
-    /// exports the interfaces of a contract from 0.2 to 0.6. This is the slow part of [`Runtime::load`].
+    /// exports the interfaces of a contract from 0.2 to 0.7. This is the slow part of [`Runtime::load`].
     /// A module over the code bounds of [`check_code`] is refused before the
     /// compiler sees it.
     pub fn compile(&self, bytes: &[u8]) -> Result<Compiled, LoadError> {

@@ -1,1 +1,0 @@
-- The accepted design for the content-addressed chunk store of #77: collecting module chunks no manifest names by marking from live specs, keyed addresses per tenant in a `chunks` cache, archived snapshots naming their chunks there, and runtimes per ABI after that ([docs/design.md](docs/design.md#content-addressed-storage)).

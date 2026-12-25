@@ -1,6 +1,6 @@
 # relay
 
-An example of a workload that goes by names (contract 0.6, #454). It never
+An example of a workload that goes by names (contract 0.7, #454) and takes calls (#457). It never
 sees which stream it reads or which service it asks: the spec binds its names,
 so the same module runs against a test service and the real one.
 

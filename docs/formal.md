@@ -16,7 +16,8 @@ before it runs, and the `tla-admission` job checks it ([Admission](#admission)).
 `tla-assignments` job checks it ([Placement rules](#placement-rules)).
 `specs/FelixdActuation.tla` models an effect request that acts on a target outside Felix and the
 fence that keeps a stale holder from acting, and the `tla-actuation` job checks it
-([Effect targets](#effect-targets)).
+([Effect targets](#effect-targets)). `specs/FelixdAlarm.tla` models a workload's alarm and the
+holders that fire it, and the same job checks it ([Alarms](#alarms)).
 `Felixd.tla` and `FelixdMerge.tla` also model trimming and the deletion it allows
 ([Trimming](#trimming)).
 
@@ -30,6 +31,7 @@ TLA_MODULE=FelixdAdmission scripts/check_tla.sh      # the admission model
 TLA_MODULE=FelixdPlacement scripts/check_tla.sh      # the placement groups model
 TLA_MODULE=FelixdAssignments scripts/check_tla.sh    # the placement rules model
 TLA_MODULE=FelixdActuation scripts/check_tla.sh      # the effect target model
+TLA_MODULE=FelixdAlarm scripts/check_tla.sh          # the alarm model
 ```
 
 ## What it checks
@@ -839,6 +841,37 @@ one that takes no steps for a while.
 Not modelled: a target that acts and fails before it records the action (the executor answers
 `unknown`), lost answers from the target, kinds safe to perform again (they get no start, and
 `now` acts on nothing), and the request record itself, which `Felixd.tla` checks as an output.
+
+## Alarms
+
+`specs/FelixdAlarm.tla` models a workload's alarm (#456) and the holders that fire it. The
+workload steps its merge log in order; an input sets the alarm at the step's own position,
+replaces it or clears it, so the alarm in force is a fold over the merge log. A holder restores
+the last snapshot, steps the merge log again, and once it has resumed tells its executor the
+alarm in force. The executor appends a firing that names the request that set the alarm once it
+is due, unless the response stream answers it already, and a holder appends firings to the merge
+log as it does every response. A step that reads a firing of an alarm that is not the one in
+force passes over it. Appends land only while no record from a later epoch is on the stream, as
+elsewhere.
+
+| Invariant | Says |
+|---|---|
+| `ReadsOnlyInForce` | The workload reads a firing only of the alarm in force. |
+| `ReadsOnce` | The workload reads at most one firing of each alarm. |
+| `FiresOnce` | Each alarm fires at most once on the response stream. |
+| `NeverEarly` | No alarm fires before its time. |
+
+| Configuration | Knobs | Outcome |
+|---|---|---|
+| `FelixdAlarm` | two holders, an alarm replaced by one due earlier | passes, 429,053 distinct states |
+| `FelixdAlarmCleared` | two holders, an alarm cleared and set again | passes, 486,261 distinct states |
+| `FelixdAlarmNoPassOver` | every firing is stepped (`PassOver`) | `ReadsOnlyInForce`: a firing that crossed the step replacing its alarm reaches the workload |
+| `FelixdAlarmNoCheck` | the executor does not look at `.resp` (`CheckResp`) | `FiresOnce`: a holder that restores a snapshot from before an earlier firing was stepped fires it again |
+
+Not modelled: clocks that differ between nodes (an alarm is due by the holder's clock or by the
+newest append time it has read, so a clock behind fires late and one ahead fires early by as much),
+`.out`, which the executor never reads an alarm from, and the snapshot manifest, which carries the
+fold as it is here.
 
 ## Not modelled
 

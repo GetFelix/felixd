@@ -1,1 +1,0 @@
-`felixd at --to` a time whose inputs Felix has deleted reads the latest archived snapshot whose last input was appended before it, by the time the archive records beside each snapshot, and says that later inputs may be missing (#76).

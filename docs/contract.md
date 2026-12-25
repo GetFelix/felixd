@@ -1,7 +1,9 @@
 # The workload contract, version 0.6
 
 This is the interface between felixd and a workload, and what each side
-promises. `wit/0.6/workload.wit` holds the WIT below.
+promises. `wit/0.6/workload.wit` holds the WIT below. Version 0.7
+(`wit/0.7/workload.wit`) is 0.6 with one more kind of input, a call from
+another workload: [Version 0.7](#version-07) says what it adds.
 
 Version 0.6 goes by **names** (#454): the guest reads its streams and asks for
 effects by names of its own, and the workload's spec says which stream, service
@@ -15,7 +17,7 @@ the call acts on, and its **key**, what the target deduplicates on, so a
 request the workload asks for again after `unknown` reaches the target as the
 same call (#382). Version 0.3 added the **publisher** of
 each input record, the identity the broker authenticated the write from. felixd
-runs workloads built against 0.6, 0.5, 0.4, 0.3 and 0.2, so no existing workload has
+runs workloads built against 0.7, 0.6, 0.5, 0.4, 0.3 and 0.2, so no existing workload has
 to be rebuilt; a 0.5 workload has no names, a 0.4 workload takes no settings, a 0.3 workload never names a
 target or key, and a 0.2 workload never sees the publisher.
 [Upgrading from 0.5](#upgrading-from-05), [Upgrading from 0.4](#upgrading-from-04), [Upgrading from 0.3](#upgrading-from-03)
@@ -98,17 +100,6 @@ interface step {
     /// The answer to an effect request, read from the workload's response
     /// stream (#71).
     response(effect-response),
-    /// A call another workload asked of this one (#457), when the spec takes
-    /// calls. Answer it as any call, under the key `w/<asker>/<id>`.
-    call(call-in),
-  }
-
-  record call-in {
-    /// The id of the workload that asked. The platform says so, not the
-    /// call: only that workload's holder could have written the request.
-    asker: string,
-    /// The call, a head and a body, as the asker wrote it.
-    payload: list<u8>,
   }
 
   record record-in {
@@ -617,6 +608,35 @@ another. Replay, a resume after takeover and `felixd check` read the merge log
 and step the same records in the same order. An output's input offset is the
 step's offset on the merge log ([records.md](records.md#merge-log-records)).
 
+## Version 0.7
+
+0.7 is 0.6 with one more case of `input-body`, for a call from another workload
+(#457), and its interfaces are `@0.7.0`:
+
+```wit
+  variant input-body {
+    // record(record-in) and response(effect-response), as in 0.6
+    /// A call another workload asked of this one (#457), when the spec takes
+    /// calls. Answer it as any call, under the key `w/<asker>/<id>`.
+    call(call-in),
+  }
+
+  record call-in {
+    /// The id of the workload that asked. The platform says so, not the
+    /// call: only that workload's holder could have written the request.
+    asker: string,
+    /// The call, a head and a body, as the asker wrote it.
+    payload: list<u8>,
+  }
+```
+
+It is a version of its own because 0.6 shipped without the case, and a component
+built against 0.6 would not load against a variant with one more case. A module
+on 0.6 or below that reads a calls stream passes each call over, as before. A
+module on 0.7 needs record level 17 on every node, which `felixd run` asks for.
+To take calls, point the bindings at `wit/0.7` and answer `call` inputs; nothing
+else changes.
+
 ## Upgrading from 0.5
 
 A 0.5 workload keeps running as it is. To go by names, rebuild it against 0.6:
@@ -704,7 +724,7 @@ running the 0.3 admission. A felixd from this release on that meets a contract
 version it does not know leaves the module to an operator, as for a 0.1 module,
 and does not fail the workload; earlier builds fail it as poison. The examples show every version: the `faulty` fixture is built
 against 0.4, `admission` against 0.3, `counter`, `window` and `scheduler`
-against 0.2, and `threshold`, `summary`, `latest` and `route` against 0.5.
+against 0.2, and `threshold` and the others that take settings against 0.5.
 
 ## 0.1 workloads
 
@@ -756,6 +776,21 @@ written is answered `unknown`, since it may have been performed, and the
 workload decides what that means for it. `now` is safe to perform again, so it
 is the exception: one whose executor was lost before its answer was written is
 performed again by the next and answered `ok`, never `unknown`.
+
+A workload has one alarm (#456), set with a request of kind
+`felixd:time/alarm@0.1.0` whose body is the time to be woken at, in
+microseconds since the Unix epoch as 8 bytes big endian, and cleared with one
+whose body is empty. It takes no credential, target or key; a body of any
+other length breaks the contract. Asking again replaces the alarm, and within
+one step the last request counts; what was replaced or cleared is never
+answered. When the alarm is due, the step is given the answer to the request
+that set it, `ok` with the time it fired, never before the time asked for, as
+`now` answers. An alarm due while nobody holds the workload fires once the
+next holder has resumed, late and once; a time already past fires at once. An
+alarm is never held and does not count as outstanding. It carries over an
+upgrade, and one whose spec no longer binds the kind clears it at its input.
+A workload that wants many timers keeps them in its state and sets the alarm
+to the earliest.
 
 A spec may bound the requests a workload has outstanding, asked for and not
 yet answered (`felixd run --max-outstanding <n>`). A request asked for at the

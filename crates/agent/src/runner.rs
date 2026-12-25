@@ -735,13 +735,16 @@ async fn run(
     if let Some(merge) = &mut merge {
         merge.metrics = workload_metrics.clone();
     }
-    // Answers the workload's effect requests while this holder runs (#71).
+    // Answers the workload's effect requests while this holder runs (#71),
+    // and fires its alarm once the holder has resumed (#456).
+    let (alarms, alarms_read) = tokio::sync::watch::channel(executor::Watched::default());
     let _executor = spec.asks().then(|| {
         executor::start(
             felix.clone(),
             id.to_owned(),
             fence.clone(),
             workload_metrics.clone(),
+            alarms_read,
         )
     });
     // Copies the calls other workloads ask of it while this holder runs
@@ -843,8 +846,8 @@ async fn run(
         let chunks = snapshots::chunks(felix, &snap_stream, snapshot)
             .await
             .map_err(read_error)?;
-        let outstanding = snapshot.taken().header.outstanding;
-        workload.restore(chunks, outstanding).await?
+        let header = snapshot.taken().header;
+        workload.restore(chunks, header.outstanding, header.alarm).await?
         .map_err(|error| match error {
             WorkloadError::Failed(Failure {
                 kind: FailureKind::OutOfFuel,
@@ -914,6 +917,7 @@ async fn run(
         deleted_inputs: Vec::new(),
         out_need: None,
         answered: _executor.as_ref().map(executor::Executor::answered),
+        alarms,
         metrics: workload_metrics,
         positions,
         progress,
@@ -1361,6 +1365,8 @@ struct Steps<'a> {
     /// How far the executor has answered the requests on `.out`, when the
     /// spec binds effects. `.out` is deleted no further.
     answered: Option<executor::Answered>,
+    /// Where the executor hears of the workload's alarm.
+    alarms: tokio::sync::watch::Sender<executor::Watched>,
     metrics: Option<Arc<WorkloadMetrics>>,
     positions: Vec<Arc<InputMetrics>>,
     progress: &'a Progress,
@@ -1380,6 +1386,27 @@ impl Steps<'_> {
                 m.resumed(took);
             }
         }
+        self.tell_alarm();
+    }
+
+    /// Tells the executor the alarm in force, once this holder has resumed:
+    /// before, a step it has yet to run again may have replaced it.
+    fn tell_alarm(&self) {
+        if self.resuming.is_some() {
+            return;
+        }
+        let alarm = self.workload.alarm();
+        let newest = self.previous_stamp.unwrap_or(0);
+        self.alarms.send_if_modified(|watched| {
+            // The append time matters only while an alarm waits on it.
+            let next = executor::Watched {
+                alarm,
+                newest: if alarm.is_some() { newest } else { 0 },
+            };
+            let changed = *watched != next;
+            *watched = next;
+            changed
+        });
     }
 
     /// Notes that `input` is stepped up to `next`.
@@ -1431,7 +1458,7 @@ impl Steps<'_> {
             self.workload.inject(fault);
         }
         let started = self.metrics.is_some().then(Instant::now);
-        let stepped = match self.workload.step(input).await {
+        let stepped = match self.workload.step(offset, input).await {
             Err(error) if error.is::<TooMuchOutput>() => {
                 let bytes = error.downcast_ref::<TooMuchOutput>().map_or(0, |t| t.bytes);
                 return Err(too_much_output(offset, bytes));
@@ -1475,6 +1502,9 @@ impl Steps<'_> {
         if offset + 1 >= self.resume.stepped_to() {
             self.resumed();
         }
+        // After the step's outputs are on `.out`, so a firing never names a
+        // request `.out` does not show yet.
+        self.tell_alarm();
         if wrote && faults::fail_after_append() {
             anyhow::bail!("injected: a transient failure after an append");
         }
@@ -1584,9 +1614,13 @@ impl Steps<'_> {
                 self.rebuild(&mut next, upgrade.at).await?;
             } else {
                 let chunks = self.workload.snapshot().await?.map_err(failed)?;
-                next.restore(chunks.all().await?, self.workload.outstanding())
-                    .await?
-                    .map_err(failed)?;
+                next.restore(
+                    chunks.all().await?,
+                    self.workload.outstanding(),
+                    self.workload.alarm(),
+                )
+                .await?
+                .map_err(failed)?;
             }
             tracing::info!(
                 workload = self.snap_stream,
@@ -1673,6 +1707,7 @@ impl Steps<'_> {
                 input_offset,
                 output_tail: self.log.tail(),
                 outstanding: self.workload.outstanding(),
+                alarm: self.workload.alarm(),
             },
             epoch: self.fence.epoch(),
         };

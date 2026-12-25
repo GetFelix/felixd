@@ -140,13 +140,13 @@ pub enum LoadError {
     /// node may run it, so it needs a newer felixd, not a rebuild.
     #[error(
         "the component is built against a workload contract this build does not know ({}); \
-         upgrade felixd, which runs 0.6, 0.5, 0.4, 0.3 and 0.2",
+         upgrade felixd, which runs 0.7, 0.6, 0.5, 0.4, 0.3 and 0.2",
         .0.join(", ")
     )]
     UnknownContract(Vec<String>),
     #[error(
-        "the component does not export the step and state interfaces of felixd:workload@0.6.0, \
-         0.5.0, 0.4.0, 0.3.0 or 0.2.0; it exports {}",
+        "the component does not export the step and state interfaces of felixd:workload@0.7.0, \
+         0.6.0, 0.5.0, 0.4.0, 0.3.0 or 0.2.0; it exports {}",
         found(.0)
     )]
     NotAWorkload(Vec<String>),
@@ -188,13 +188,17 @@ fn found(exports: &[String]) -> String {
 
 /// Marks the requests in `stepped` asked for while `outstanding` requests
 /// were outstanding and `bound` reached as held, in order, and returns how
-/// many are outstanding after it.
+/// many are outstanding after it. A request for the workload's alarm is
+/// never held and is not outstanding ([`crate::alarm`]).
 pub fn hold(stepped: &mut Stepped, mut outstanding: u64, bound: Option<u32>) -> u64 {
     let Stepped::Outputs(outputs) = stepped else {
         return outstanding;
     };
     for output in outputs {
         if let Emit::Request(request) = output {
+            if request.kind == crate::alarm::KIND {
+                continue;
+            }
             if bound.is_some_and(|bound| outstanding >= u64::from(bound)) {
                 request.held = true;
             } else {

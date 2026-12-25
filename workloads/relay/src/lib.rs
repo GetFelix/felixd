@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 wit_bindgen::generate!({
-    path: "../../wit/0.6",
+    path: "../../wit/0.7",
     world: "workload",
 });
 

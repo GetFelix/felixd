@@ -14,6 +14,7 @@ fn snapshot(output_tail: u64) -> SnapshotHeader {
         input_offset: 9,
         output_tail,
         outstanding: 0,
+        alarm: None,
     }
 }
 

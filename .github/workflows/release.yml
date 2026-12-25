@@ -1,7 +1,7 @@
 name: Release
 
-# A v* tag builds felixd for three targets, checks each build is reproducible,
-# signs the checksums and publishes a release. Run by hand (workflow_dispatch)
+# A v* tag builds felixd for three targets and the library workload modules,
+# checks each build is reproducible, signs the checksums and publishes a release. Run by hand (workflow_dispatch)
 # it (or a pull request touching this file) does everything except publish, and keeps the files as workflow artifacts.
 on:
   push:
@@ -13,6 +13,11 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/release-build.sh
+      - scripts/release-modules.sh
+      - workloads/**
+      - wit/**
+      - crates/testkit/src/workloads.rs
+      - crates/runtime/examples/package_workloads.rs
       - Cargo.lock
       - rust-toolchain.toml
 
@@ -80,11 +85,44 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  # Wasm is the same for every target, so the modules are built on one.
+  modules:
+    name: Build workload modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml adds the wasm32-unknown-unknown target.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.97.1"
+
+      # Each run of the script builds in its own temporary directory.
+      - name: Build twice and compare
+        run: |
+          set -euo pipefail
+          scripts/release-modules.sh dist
+          scripts/release-modules.sh dist-second
+          diff -r dist dist-second
+          sha256sum dist/*.wasm
+
+      - name: Upload modules
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: felixd-modules
+          path: dist/*.wasm
+          if-no-files-found: error
+
   # A fresh runner and a fresh checkout build the Linux binary a third time,
-  # so "reproducible" does not rest on one machine's state.
+  # and the modules again, so "reproducible" does not rest on one machine's state.
   reproduce:
     name: Rebuild on a clean runner
-    needs: build
+    needs: [build, modules]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -112,16 +150,29 @@ jobs:
           cmp "first/$name.tar.gz" "rebuilt/$name.tar.gz"
           sha256sum first/*.tar.gz rebuilt/*.tar.gz
 
+      - name: Download the modules
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: felixd-modules
+          path: first-modules
+
+      - name: Compare the modules
+        run: |
+          set -euo pipefail
+          scripts/release-modules.sh rebuilt-modules
+          diff -r first-modules rebuilt-modules
+          sha256sum rebuilt-modules/*.wasm
+
   sign:
     name: Checksums and signature
-    needs: [build, reproduce]
+    needs: [build, modules, reproduce]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Download archives
+      - name: Download archives and modules
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: felixd-*
@@ -130,7 +181,7 @@ jobs:
 
       - name: Checksum
         working-directory: dist
-        run: sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+        run: sha256sum *.tar.gz *.wasm > SHA256SUMS && cat SHA256SUMS
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -159,6 +210,7 @@ jobs:
           name: release-files
           path: |
             dist/*.tar.gz
+            dist/*.wasm
             dist/SHA256SUMS
             dist/SHA256SUMS.sigstore.json
           if-no-files-found: error
@@ -213,5 +265,6 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            dist/*.wasm
             dist/SHA256SUMS
             dist/SHA256SUMS.sigstore.json

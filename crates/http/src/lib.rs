@@ -81,14 +81,18 @@ impl Http {
                 };
             }
         };
-        // The agent stops waiting at the call's deadline and FINISH; the
-        // service answers before that, with a margin for the reply, or a
-        // slow get would be lost and asked again for ever.
-        let heard = felixd_core::service::FINISH.saturating_sub(REPLY_MARGIN);
+        // The agent stops waiting at the call's deadline and FINISH, or when
+        // the call says, if later; the service answers before that, with a
+        // margin for the reply, or a slow get would be lost and asked again
+        // for ever.
+        let agent_waits = call.answer_by.unwrap_or(
+            call.deadline
+                .saturating_add(felixd_core::service::FINISH.as_micros() as u64),
+        );
         let heard_until = Instant::now()
             + Duration::from_micros(
-                call.deadline
-                    .saturating_add(heard.as_micros() as u64)
+                agent_waits
+                    .saturating_sub(REPLY_MARGIN.as_micros() as u64)
                     .saturating_sub(felixd_service::now_micros()),
             );
         let until = (started + Duration::from_millis(prepared.within_ms)).min(heard_until);

@@ -173,6 +173,20 @@ fn a_contract_05_module_or_settings_need_the_settings_level() {
     assert_eq!(spec.reads_needed(), Some((SETTINGS_READS, "settings")));
 }
 
+/// A module on contract 0.7 takes calls, which no build below the calls
+/// level knows, so it needs that level with or without names; one on 0.6
+/// needs only what its spec has.
+#[test]
+fn a_contract_07_module_needs_the_calls_level() {
+    use felixd_core::spec::ANSWERS_READS;
+    let spec = admission::running("wl", "abc", vec!["in".to_owned()]);
+    assert_eq!(
+        super::needs_for(&spec, "0.7.0", false),
+        Some((ANSWERS_READS, "a module on workload contract 0.7"))
+    );
+    assert_eq!(super::needs_for(&spec, "0.6.0", false), None);
+}
+
 /// `--max-outstanding` alone changes the bound and nothing else, so a workload
 /// that went over to names keeps what its earlier inputs could ask for.
 #[test]

@@ -10,8 +10,9 @@ use felixd_core::labels::Labels;
 use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
-    DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity, SETTINGS_READS, SpecRecord,
-    Upgrade, WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs,
+    ANSWERS_READS, DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, RestartIntensity,
+    SETTINGS_READS, SpecRecord, Upgrade, WorkloadSpec, WorkloadState, validate_abi, validate_group,
+    validate_inputs,
 };
 use felixd_core::{module, names, node, output};
 use felixd_runtime::Runtime;
@@ -578,6 +579,11 @@ async fn ensure_streams(
     if submission.inputs.contains(&own) {
         admin::ensure_stream(settings, &own, kind).await?;
     }
+    // A system program's requests, in the system namespace (#465).
+    let requests = names::system_input(&submission.id);
+    if names::REQUESTED.contains(&submission.id.as_str()) && submission.inputs.contains(&requests) {
+        admin::ensure_stream(settings, &requests, kind).await?;
+    }
     admin::ensure_stream(settings, &names::output_stream(&submission.id), kind).await?;
     admin::ensure_stream(settings, &names::snapshot_stream(&submission.id), kind).await?;
     // An archive kept from the spec before was made when that one was.
@@ -614,7 +620,8 @@ pub fn configured(module: &[u8], limits: Limits, given: &Given) -> Result<String
 /// workload contract `contract` (#65): [`WorkloadSpec::reads_needed`], or
 /// level 10 for a module on 0.4 that binds effects, whose requests may name a
 /// target or key (#382), or [`SETTINGS_READS`] for one on 0.5, which a build
-/// below it does not know, or [`module::KEYED_READS`] when `keyed`, for a
+/// below it does not know, or [`ANSWERS_READS`] for one on 0.7, which takes
+/// calls from other workloads (#457), or [`module::KEYED_READS`] when `keyed`, for a
 /// module stored in chunks under keyed addresses (#77).
 pub(crate) fn needs_for(
     spec: &WorkloadSpec,
@@ -624,6 +631,9 @@ pub(crate) fn needs_for(
     let mut needs = spec.reads_needed();
     if contract == "0.5.0" && needs.is_none_or(|(level, _)| level < SETTINGS_READS) {
         needs = Some((SETTINGS_READS, "a module on workload contract 0.5"));
+    }
+    if contract == "0.7.0" && needs.is_none_or(|(level, _)| level < ANSWERS_READS) {
+        needs = Some((ANSWERS_READS, "a module on workload contract 0.7"));
     }
     if contract == "0.4.0"
         && !spec.effects.is_empty()

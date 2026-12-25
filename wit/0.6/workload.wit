@@ -18,17 +18,6 @@ interface step {
     /// The answer to an effect request, read from the workload's response
     /// stream (#71).
     response(effect-response),
-    /// A call another workload asked of this one (#457), when the spec takes
-    /// calls. Answer it as any call, under the key `w/<asker>/<id>`.
-    call(call-in),
-  }
-
-  record call-in {
-    /// The id of the workload that asked. The platform says so, not the
-    /// call: only that workload's holder could have written the request.
-    asker: string,
-    /// The call, a head and a body, as the asker wrote it.
-    payload: list<u8>,
   }
 
   record record-in {

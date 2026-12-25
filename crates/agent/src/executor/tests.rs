@@ -61,7 +61,14 @@ fn a_kind_no_executor_performs_or_a_credential_now_takes_none_of_is_an_error() {
             ..
         }
     ));
-    assert_eq!(SERVED, [NOW, felixd_core::calls::copies::KIND]);
+    assert_eq!(
+        SERVED,
+        [
+            NOW,
+            felixd_core::alarm::KIND,
+            felixd_core::calls::copies::KIND
+        ]
+    );
 }
 
 #[test]

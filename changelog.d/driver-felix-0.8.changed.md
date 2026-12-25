@@ -1,1 +1,0 @@
-- felixd-driver asks for `felix-client` 0.8.0, not 0.8.0-preview.4, like the rest of the workspace.

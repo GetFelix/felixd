@@ -167,8 +167,12 @@ fn names_go_with_a_module_that_takes_them() {
         Some(LoadError::TakesNoNames("0.5.0".to_owned()))
     );
     assert_eq!(
-        load("relay", &Given::default()),
+        load("join", &Given::default()),
         Some(LoadError::NeedsNames("0.6.0".to_owned()))
+    );
+    assert_eq!(
+        load("relay", &Given::default()),
+        Some(LoadError::NeedsNames("0.7.0".to_owned()))
     );
     // A module says which of its names it cannot do without.
     let mut without = named;

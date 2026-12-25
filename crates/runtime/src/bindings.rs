@@ -1,8 +1,9 @@
-//! Generated from `wit/0.2` to `wit/0.6`, one module per contract version.
+//! Generated from `wit/0.2` to `wit/0.7`, one module per contract version.
 //! `step` and `state` differ between them only in `input` and
 //! `effect-request`, so everything else is written once and expanded in
 //! each. 0.5 adds `settings`, which [`Guest::configure`] calls, and 0.6 puts
-//! names in it, in `record-in` and in `effect-request`.
+//! names in it, in `record-in` and in `effect-request`; 0.7 adds `call`, a
+//! call from another workload (#457).
 
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker};
@@ -66,6 +67,8 @@ macro_rules! contract {
                         Outcome::Unknown => wit::Outcome::Unknown,
                         // A held request is the workload's own backpressure.
                         Outcome::Backpressure | Outcome::Held => wit::Outcome::Backpressure,
+                        // An alarm's firing reads as `now` answers: the time.
+                        Outcome::Fired { at } => wit::Outcome::Ok(at.to_be_bytes().to_vec()),
                     },
                 }
             }
@@ -225,6 +228,30 @@ contract!(
     |input, name, response| wit::Input {
         offset: input.offset,
         timestamp_micros: input.timestamp_micros,
+        body: match response {
+            Some(response) => wit::InputBody::Response(response),
+            None => wit::InputBody::Record(wit::RecordIn {
+                name: name.to_owned(),
+                key: input.key.map(<[u8]>::to_vec),
+                payload: input.payload.to_vec(),
+                publisher: input.publisher.map(str::to_owned),
+            }),
+        },
+    },
+    |request| Emitted::Asked {
+        name: request.name,
+        path: request.path,
+        body: request.body,
+        key: request.key,
+    }
+);
+
+contract!(
+    v07,
+    "../../wit/0.7",
+    |input, name, response| wit::Input {
+        offset: input.offset,
+        timestamp_micros: input.timestamp_micros,
         body: match (response, input.asker) {
             (Some(response), _) => wit::InputBody::Response(response),
             (None, Some(asker)) => wit::InputBody::Call(wit::CallIn {
@@ -255,6 +282,7 @@ pub(crate) enum Version {
     V04,
     V05,
     V06,
+    V07,
 }
 
 impl Version {
@@ -266,6 +294,7 @@ impl Version {
             Version::V04 => "0.4.0",
             Version::V05 => "0.5.0",
             Version::V06 => "0.6.0",
+            Version::V07 => "0.7.0",
         }
     }
 
@@ -277,6 +306,7 @@ impl Version {
             Version::V04 => ("felixd:workload/step@0.4.0", "felixd:workload/state@0.4.0"),
             Version::V05 => ("felixd:workload/step@0.5.0", "felixd:workload/state@0.5.0"),
             Version::V06 => ("felixd:workload/step@0.6.0", "felixd:workload/state@0.6.0"),
+            Version::V07 => ("felixd:workload/step@0.7.0", "felixd:workload/state@0.7.0"),
         }
     }
 
@@ -287,13 +317,14 @@ impl Version {
             Version::V02 | Version::V03 | Version::V04 => None,
             Version::V05 => Some("felixd:workload/settings@0.5.0"),
             Version::V06 => Some("felixd:workload/settings@0.6.0"),
+            Version::V07 => Some("felixd:workload/settings@0.7.0"),
         }
     }
 
     /// Whether a workload of this version reads its streams and asks for
     /// effects by name (#454).
     pub(crate) const fn by_name(self) -> bool {
-        matches!(self, Version::V06)
+        matches!(self, Version::V06 | Version::V07)
     }
 }
 
@@ -304,6 +335,7 @@ pub(crate) enum Guest {
     V04(v04::Workload),
     V05(v05::Workload),
     V06(v06::Workload),
+    V07(v07::Workload),
 }
 
 impl Guest {
@@ -319,6 +351,7 @@ impl Guest {
             Version::V04 => Guest::V04(v04::instantiate(store, component, linker)?),
             Version::V05 => Guest::V05(v05::instantiate(store, component, linker)?),
             Version::V06 => Guest::V06(v06::instantiate(store, component, linker)?),
+            Version::V07 => Guest::V07(v07::instantiate(store, component, linker)?),
         })
     }
 
@@ -368,6 +401,29 @@ impl Guest {
                     .felixd_workload_settings()
                     .call_configure(store, &names, &settings)
             }
+            Guest::V07(guest) => {
+                use v07::exports::felixd::workload::settings as wit;
+                let settings: Vec<_> = settings
+                    .map(|(name, value)| wit::Setting {
+                        name: name.to_owned(),
+                        value: value.to_owned(),
+                    })
+                    .collect();
+                let names: Vec<_> = given
+                    .names
+                    .iter()
+                    .map(|(name, binding)| wit::Name {
+                        name: name.to_owned(),
+                        use_: match binding.to {
+                            Bound::Read(_) => wit::Binding::Read,
+                            Bound::Ask(_) => wit::Binding::Ask,
+                        },
+                    })
+                    .collect();
+                guest
+                    .felixd_workload_settings()
+                    .call_configure(store, &names, &settings)
+            }
         }
     }
 
@@ -381,7 +437,7 @@ impl Guest {
     ) -> wasmtime::Result<Result<Vec<Emitted>, Refused>> {
         // A call from another workload (#457) is given only to a workload
         // that can tell it from a record; an older one passes it over.
-        if input.asker.is_some() && !matches!(self, Guest::V06(_)) {
+        if input.asker.is_some() && !matches!(self, Guest::V07(_)) {
             return Ok(Ok(Vec::new()));
         }
         match self {
@@ -390,6 +446,7 @@ impl Guest {
             Guest::V04(guest) => v04::step(guest, store, input, name),
             Guest::V05(guest) => v05::step(guest, store, input, name),
             Guest::V06(guest) => v06::step(guest, store, input, name),
+            Guest::V07(guest) => v07::step(guest, store, input, name),
         }
     }
 
@@ -400,6 +457,7 @@ impl Guest {
             Guest::V04(guest) => v04::snapshot(guest, store),
             Guest::V05(guest) => v05::snapshot(guest, store),
             Guest::V06(guest) => v06::snapshot(guest, store),
+            Guest::V07(guest) => v07::snapshot(guest, store),
         }
     }
 
@@ -414,6 +472,7 @@ impl Guest {
             Guest::V04(guest) => v04::snapshot_chunk(guest, store, index),
             Guest::V05(guest) => v05::snapshot_chunk(guest, store, index),
             Guest::V06(guest) => v06::snapshot_chunk(guest, store, index),
+            Guest::V07(guest) => v07::snapshot_chunk(guest, store, index),
         }
     }
 
@@ -428,6 +487,7 @@ impl Guest {
             Guest::V04(guest) => v04::restore(guest, store, chunks),
             Guest::V05(guest) => v05::restore(guest, store, chunks),
             Guest::V06(guest) => v06::restore(guest, store, chunks),
+            Guest::V07(guest) => v07::restore(guest, store, chunks),
         }
     }
 
@@ -443,6 +503,7 @@ impl Guest {
             Guest::V04(guest) => v04::restore_chunk(guest, store, index, chunk),
             Guest::V05(guest) => v05::restore_chunk(guest, store, index, chunk),
             Guest::V06(guest) => v06::restore_chunk(guest, store, index, chunk),
+            Guest::V07(guest) => v07::restore_chunk(guest, store, index, chunk),
         }
     }
 
@@ -453,6 +514,7 @@ impl Guest {
             Guest::V04(guest) => v04::inspect(guest, store),
             Guest::V05(guest) => v05::inspect(guest, store),
             Guest::V06(guest) => v06::inspect(guest, store),
+            Guest::V07(guest) => v07::inspect(guest, store),
         }
     }
 }
