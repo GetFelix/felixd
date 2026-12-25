@@ -133,13 +133,23 @@ For a workload that asked, the outcomes mean what they mean for every effect.
 
 - `ok`: the answer, whatever its `outcome` says.
 - `timeout`: nothing happened, and nothing will. The executor says so only
-  when it can show it: the call is not on `.calls`, and a later record there
-  has an append time past `by`. A copy made after that is expired.
+  when it can show it: the call is not on `.calls`, a later record there has
+  an append time past `by`, and `.calls` is held from its start or from a
+  record appended before the request, since a copy trimmed away looks like
+  one that never came. A copy made after that is expired.
+- `error` 35 (`unreadable_answer`): the callee answered and the answer can't
+  be read, as when it was too large for the cache and its record is gone, or
+  the asker can't read the callee's output.
 - `unknown`: `by` passed a few seconds ago, there is no answer, and neither of
   the above can be shown. The callee may be down, or at work.
 
 Waiting is safe to do again, so the request gets no start record and a new
-holder's executor goes on waiting. An unanswered request keeps the asker's
+holder's executor goes on waiting. What goes wrong in one wait is that
+call's alone: the executor tries again until `by` and a few seconds have
+passed and then answers that call, so one callee can't hold up the asker's
+other requests. On the callee's side, the holder follows each asker's
+output on its own, and one it can't read is tried again alone, waiting
+longer each time. An unanswered request keeps the asker's
 `.out` from being trimmed, which `by` bounds. Something that takes days, such
 as a person's approval, is two calls: one that starts it, and one that comes
 back.

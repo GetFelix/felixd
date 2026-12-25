@@ -347,7 +347,7 @@ async fn serve(
         if requested.kind == felixd_core::calls::copies::KIND
             && let Some(at) = event.offset
         {
-            let ask = asking::Ask::new(request, &requested);
+            let ask = asking::Ask::new(request, event.timestamp_micros, &requested);
             let (felix, asker) = (felix.clone(), id.to_owned());
             waiting.insert(at);
             waits.spawn(async move {

@@ -39,6 +39,10 @@ pub mod error {
     pub const NOT_A_CALL: u32 = 33;
     /// A call takes no credential.
     pub const CREDENTIAL: u32 = 34;
+    /// The callee answered, and the answer can't be read: its entry doesn't
+    /// decode, or it was too large for the cache and its record is gone or
+    /// the asker can't read the callee's output.
+    pub const UNREADABLE_ANSWER: u32 = 35;
 }
 
 const VERSION: u8 = 1;

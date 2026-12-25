@@ -34,8 +34,13 @@ use crate::felix::{Felix, Trimmed};
 use crate::lease::Fence;
 use crate::runner::{LostLease, Superseded};
 
-/// How long the copier waits before it starts again after an error.
+/// How long the copier waits before it starts again after an error, and
+/// before it opens the workloads watch again when one ends.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// The longest a follower of one asker waits before it tries that asker's
+/// output again: its wait doubles from [`RETRY`] with each failure in a row.
+const MOST_RETRY: Duration = Duration::from_secs(60);
 
 /// The copier of workload `id`, running until dropped.
 pub(crate) struct Calling(JoinHandle<()>);
@@ -52,7 +57,12 @@ impl Drop for Calling {
 /// other error.
 pub(crate) fn start(felix: Felix, id: String, fence: Fence) -> Calling {
     Calling(tokio::spawn(async move {
+        // Doubles with each failure in a row, so a holder that can't write
+        // the calls stream, as when `felixd init` hasn't been run again for
+        // `.calls`, says so and tries again now and then, not every second.
+        let mut wait = RETRY;
         loop {
+            let began = tokio::time::Instant::now();
             match copy(&felix, &id, &fence).await {
                 Ok(()) => return,
                 Err(error) if error.is::<LostLease>() || error.is::<Superseded>() => {
@@ -60,12 +70,17 @@ pub(crate) fn start(felix: Felix, id: String, fence: Fence) -> Calling {
                     return;
                 }
                 Err(error) => {
+                    if began.elapsed() > MOST_RETRY {
+                        wait = RETRY;
+                    }
                     tracing::warn!(
                         workload = id,
                         error = format!("{error:#}"),
+                        retry_s = wait.as_secs(),
                         "copying calls failed, starting again"
                     );
-                    tokio::time::sleep(RETRY).await;
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(MOST_RETRY);
                 }
             }
         }
@@ -117,7 +132,7 @@ async fn copy(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
                     let asker = change.key;
                     if binds && asker != id && askers.insert(asker.clone()) {
                         let from = writer.reached.get(&asker).copied();
-                        let handle = ended.spawn(follow(
+                        let handle = ended.spawn(follow_again(
                             felix.clone(),
                             id.to_owned(),
                             asker.clone(),
@@ -131,8 +146,10 @@ async fn copy(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
                         follower.abort();
                     }
                 }
-                // The watch ended: a new one delivers every workload again.
+                // The watch ended: a new one delivers every workload again,
+                // after a moment, so one that ends at once doesn't spin.
                 _ => {
+                    tokio::time::sleep(RETRY).await;
                     watch = felix
                         .watch_retained(names::WORKLOADS)
                         .await
@@ -157,16 +174,61 @@ async fn copy(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
     }
 }
 
-/// Follows `asker`'s output stream from `from`, or from the oldest record
-/// Felix holds, for calls to `callee`.
-async fn follow(
+/// Follows `asker` as [`follow`] does, and starts that follower again alone
+/// after an error, from past the last call it found, waiting longer each
+/// time in a row: one asker whose output can't be read, such as one just
+/// removed or with no grant, stops no other asker's calls.
+async fn follow_again(
     felix: Felix,
     callee: String,
     asker: String,
     from: Option<u64>,
     found: mpsc::Sender<Found>,
 ) -> Result<()> {
-    let output = names::output_stream(&asker);
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut wait = RETRY;
+    let mut said = false;
+    loop {
+        let reached = next.load(std::sync::atomic::Ordering::Relaxed);
+        let from = match (from, reached) {
+            (from, 0) => from,
+            (from, reached) => Some(from.unwrap_or(0).max(reached)),
+        };
+        let before = reached;
+        match follow(&felix, &callee, &asker, from, &found, &next).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if !said {
+                    tracing::warn!(
+                        workload = callee,
+                        asker,
+                        error = format!("{error:#}"),
+                        "could not follow an asker's calls; trying it again, alone"
+                    );
+                    said = true;
+                }
+                if next.load(std::sync::atomic::Ordering::Relaxed) > before {
+                    wait = RETRY;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(MOST_RETRY);
+            }
+        }
+    }
+}
+
+/// Follows `asker`'s output stream from `from`, or from the oldest record
+/// Felix holds, for calls to `callee`, and keeps in `next` the offset past
+/// the last call it found.
+async fn follow(
+    felix: &Felix,
+    callee: &str,
+    asker: &str,
+    from: Option<u64>,
+    found: &mpsc::Sender<Found>,
+    next: &std::sync::atomic::AtomicU64,
+) -> Result<()> {
+    let output = names::output_stream(asker);
     let oldest = felix.oldest_held(&output).await?;
     let from = from.unwrap_or(oldest).max(oldest);
     let mut events = match felix.subscribe_from(&output, from).await {
@@ -189,7 +251,7 @@ async fn follow(
         if requested.kind != copies::KIND
             || requested.held
             || requested.credential.is_some()
-            || requested.target.and_then(copies::callee).as_deref() != Some(callee.as_str())
+            || requested.target.and_then(copies::callee).as_deref() != Some(callee)
         {
             continue;
         }
@@ -202,7 +264,7 @@ async fn follow(
         }
         let copy = copies::Copy {
             epoch: 0,
-            asker: asker.clone(),
+            asker: asker.to_owned(),
             offset,
             input_offset: written.header.input_offset,
             index: written.header.index,
@@ -210,13 +272,14 @@ async fn follow(
             call: requested.body.to_vec(),
         };
         let found_one = Found {
-            asker: asker.clone(),
+            asker: asker.to_owned(),
             offset,
             copy,
         };
         if found.send(found_one).await.is_err() {
             return Ok(());
         }
+        next.fetch_max(offset + 1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
