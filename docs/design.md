@@ -3146,6 +3146,10 @@ settle #27 and are tracked in #71:
   typed backpressure outcome. Queue depth is a metric per workload and per
   executor. Barrelfish found its performance anomalies in queue lengths.
 
+Proposed: calling the web
+([proposals/455-web-calls.md](proposals/455-web-calls.md)) and one alarm per
+workload ([proposals/456-alarm.md](proposals/456-alarm.md)).
+
 Built (#71, first part): the request record. A request is an output of kind
 10 on `.out` ([records.md](records.md)), matched, skipped, reconciled and
 compared like any output by `felixd check`, `replay --diff` and a new owner,
