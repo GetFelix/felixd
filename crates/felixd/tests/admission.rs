@@ -1133,3 +1133,44 @@ async fn a_revocation_in_felix_is_copied_once_with_the_rules_that_reached_it() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(revocations_of(&t, &principal).await.len(), 1);
 }
+
+/// The name service is a system workload an operator runs: it reads its own
+/// requests on `sys.names.in` beside a running admission, and a workload
+/// submitted through admission can't read that stream (#465).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_service_reads_its_own_requests_and_nothing_else_may() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let _a = t.start_agent();
+    let counter = felixd_testkit::workload("counter");
+    let requests = names::system_input(names::NAME_SERVICE);
+    assert!(
+        t.run(names::NAME_SERVICE, &counter, &requests, &[])
+            .success(),
+        "an operator's felixd run of the name service failed"
+    );
+    t.publish_all(&requests, (0..3).map(count)).await;
+    let out = names::output_stream(names::NAME_SERVICE);
+    eventually(
+        "the name service's answers",
+        Duration::from_secs(60),
+        || async { (t.outputs(&out).await.len() >= 3).then_some(()) },
+    )
+    .await;
+    assert!(
+        decisions_for(&t, names::NAME_SERVICE).await.is_empty(),
+        "the name service went through admission"
+    );
+
+    // Nothing else reads its requests.
+    assert!(
+        !t.run("eavesdrop", &counter, &requests, &[]).success(),
+        "a workload was run on the name service's requests"
+    );
+    assert!(
+        decisions_for(&t, "eavesdrop")
+            .await
+            .iter()
+            .all(|(_, d)| !matches!(d.outcome, Outcome::Accepted { .. }))
+    );
+}

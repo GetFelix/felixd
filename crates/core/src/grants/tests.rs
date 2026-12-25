@@ -54,7 +54,13 @@ fn a_submitter_publishes_only_requests() {
         .filter(|p| p.action == "stream.publish")
         .map(|p| p.object)
         .collect();
-    assert_eq!(publishes, ["stream:t/prod.sys/sys.intake"]);
+    assert_eq!(
+        publishes,
+        [
+            "stream:t/prod.sys/sys.intake",
+            "stream:t/prod.sys/sys.names.in"
+        ]
+    );
     assert!(holds(
         Role::Submitter,
         "cache.write",
