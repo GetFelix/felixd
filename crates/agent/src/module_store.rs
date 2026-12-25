@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use felixd_core::module::{self, CHUNK_BYTES, Corrupt, Head, Manifest};
 use felixd_core::names;
+use felixd_core::spec::WorkloadSpec;
 use tokio::task::JoinSet;
 
 use crate::felix::{Felix, Lookup};
@@ -54,12 +55,27 @@ pub async fn put(felix: &Felix, module: &[u8]) -> Result<Stored> {
 /// secret for a module too large to store whole, if there is one. A caller
 /// that needs to know before it puts whether the module will be keyed reads
 /// this, then puts with [`put_with`].
+///
+/// `None` too for a module that a spec below [`module::KEYED_READS`] names. A
+/// module has one manifest, whoever put it, so a keyed one would take the
+/// place of the one that spec's nodes read, and an older build among them
+/// would fail the workload on it.
 pub async fn secret_for(felix: &Felix, module: &[u8]) -> Result<Option<Secret>> {
-    if module.len() > module::MAX_WHOLE_BYTES {
-        chunk_secret(felix).await
-    } else {
-        Ok(None)
+    if module.len() <= module::MAX_WHOLE_BYTES {
+        return Ok(None);
     }
+    let Some(secret) = chunk_secret(felix).await? else {
+        return Ok(None);
+    };
+    let hash = module::hash(module);
+    let workloads = felix.entries(names::WORKLOADS).await?;
+    let read_as_before = workloads.iter().any(|(_, value)| {
+        WorkloadSpec::decode(value).is_ok_and(|spec| {
+            spec.reads < module::KEYED_READS
+                && (spec.module == hash || spec.upgrades.iter().any(|u| u.module == hash))
+        })
+    });
+    Ok((!read_as_before).then_some(secret))
 }
 
 /// As [`put`], with the chunks under `secret`'s addresses in `chunks`, or

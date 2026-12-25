@@ -221,7 +221,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
 | Submitter | `felixd run` through admission | Put modules, and a large module's chunks in `chunks` under addresses keyed with the namespace's secret, which it reads in `secrets`; publish requests on `sys.intake`, read decisions and specs |
 | Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log and events, or that resource's entry in `observed`. One principal per host and plugin, holding no other felixd role |
-| Viewer | `felixd ps`, `check`, `replay` | Read everything, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read |
+| Viewer | `felixd ps`, `check`, `replay` | Read everything but the `secrets` cache, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read. A rule on every cache covers `secrets` too, so grant the others by name if a viewer must not be able to test the store for a known file |
 | Operator | `felixd init`, `drain`, `gc`, `run` without admission | Create namespaces, streams and caches. `init` also needs `rbac.view` over the whole tenant and `rbac.policy.manage`. `run` without admission also writes `workloads`, `sys.specs` and `modules`. `drain` and `undrain` write the `drains` cache. `gc --modules` reads `workloads`, `sys.specs`, `sys.intake` and `wl.admission.out`, and reads, writes and deletes in `modules` and `chunks` |
 
 [design.md](design.md#grants) has the exact rules. To set them up:
@@ -411,7 +411,8 @@ different addresses, and someone who can read the cache but not the secret canno
 holds a known file. A spec whose module is stored so needs record level 13, and keeps it for its
 later changes, so a node of an older build leaves it. An admission module of an older build cannot
 read such a module, so upgrade admission before you run one. Without the secret, chunks go to
-`modules` as before. Deleting a namespace's data means deleting `secrets` and `chunks` with it:
+`modules` as before. So do those of a module that a spec below level 13 names already, since a module
+has one manifest for all who run it, and a node of an older build could not read the new kind. Deleting a namespace's data means deleting `secrets` and `chunks` with it:
 with the secret gone, nothing can compute an address to ask for what is left.
 
 **Request size.** Felix refuses a frame over 16 MiB by default. A cache value is sent as base64, so
