@@ -3179,7 +3179,9 @@ settle #27 and are tracked in #71:
 
 Designed, not built: calling the web
 ([proposals/455-web-calls.md](proposals/455-web-calls.md)) and one alarm per
-workload ([proposals/456-alarm.md](proposals/456-alarm.md)).
+workload ([proposals/456-alarm.md](proposals/456-alarm.md)), and a node
+whose effect kinds change while it runs
+([proposals/382-kinds-that-change.md](proposals/382-kinds-that-change.md)).
 
 Built (#71, first part): the request record. A request is an output of kind
 10 on `.out` ([records.md](records.md)), matched, skipped, reconciled and
