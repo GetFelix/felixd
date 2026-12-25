@@ -4,7 +4,7 @@ The formats live in `felixd-core`, which does no I/O. Binary records start with 
 reader refuses a version it does not know, so an older felixd fails a workload whose stream holds a
 newer record instead of misreading it. Integers are big endian.
 
-The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`, `sys.revocations`) live in the namespace
+The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`, `sys.revocations`, `sys.grants`) live in the namespace
 `<namespace>.sys`; every other stream and every cache in the workload namespace.
 
 ## Output stream records
@@ -602,6 +602,16 @@ reached it by, each with `user` and `role`. When these do not fit 4 MiB they are
 records that repeat the rest, `part` 1 to `parts`; one that fits is `part` 1 of 1. After a set cut
 short, the next holder writes the whole set again from `part` 1, and the part it had counts for
 nothing.
+
+## The tenant's rules
+
+Copies of the tenant's Felix rules are on `sys.grants`, one shard, written by the node holding
+admission's lease whenever they differ from the last whole copy there. Each record is JSON:
+`format` (1), `tenant` and `namespace`, which a rule's object names, `hash`, the sha256 of the
+whole copy in hex, the same in each of its records, `grants`, each with `subject`, `object` and
+`action`, and `assignments`, each with `user` and `role`, both sorted and without repeats. A copy
+that does not fit 4 MiB is split as a revocation is, `part` 1 to `parts`, and a reader takes it
+once it has read every part in order; one cut short is written again whole.
 
 ## Node facts and assignments
 

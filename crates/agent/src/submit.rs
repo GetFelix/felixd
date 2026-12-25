@@ -462,8 +462,10 @@ async fn ensure_streams(
     // The scheduler's other input. Nodes append to it only while one runs.
     admin::ensure_stream(settings, names::FACTS, kind).await?;
     admin::ensure_stream(settings, names::INTAKE, kind).await?;
-    // Felix's revocations, which admission's holder copies there (#394).
+    // Felix's revocations and the tenant's rules, which admission's holder
+    // copies there (#394, typed requests).
     admin::ensure_stream(settings, names::REVOCATIONS, kind).await?;
+    admin::ensure_stream(settings, names::GRANTS, kind).await?;
     admin::ensure_stream(settings, &names::output_stream(&submission.id), kind).await?;
     admin::ensure_stream(settings, &names::snapshot_stream(&submission.id), kind).await?;
     // An archive kept from the spec before was made when that one was.

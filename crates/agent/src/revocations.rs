@@ -10,6 +10,11 @@
 //! moves. Against a Felix without the tenant's feed, it reads the cluster's
 //! feed and keeps the tenant's rows, which needs `node.view:cluster:*`;
 //! without either it says so once and tries again later.
+//!
+//! On the same poll it reads the tenant's grants and role assignments, and
+//! appends them to [`names::GRANTS`] when they differ from the last whole
+//! copy there ([`RulesCopier`]), so admission can decide what a requester may
+//! do (docs/proposals/typed-requests.md).
 
 use std::time::Duration;
 
@@ -17,6 +22,7 @@ use anyhow::{Context, Result, bail};
 use felix_client::ConditionalWrite;
 use felixd_core::names;
 use felixd_core::revocations::{Assignment, Grant, Revocation};
+use felixd_core::rules::Rules;
 use serde::Deserialize;
 use tokio::sync::watch;
 
@@ -80,7 +86,44 @@ struct Copier {
 pub(crate) async fn copy(felix: &Felix, settings: &Settings, mut stop: watch::Receiver<bool>) {
     let mut copier = None;
     let mut said = false;
+    let mut rules_copier = None;
+    let mut said_rules = false;
     loop {
+        let rules_step = async {
+            let found = match rules_copier.take() {
+                Some(found) => found,
+                None => RulesCopier::start(felix).await?,
+            };
+            let found = rules_copier.insert(found);
+            let mut ends = Live {
+                felix,
+                settings,
+                feed: Feed::Tenant,
+            };
+            found
+                .sync(&mut ends, &settings.tenant, &settings.namespace)
+                .await
+        };
+        let synced = tokio::select! {
+            synced = rules_step => synced,
+            _ = stop.wait_for(|stop| *stop) => {
+                metrics::revocations_followed(None);
+                return;
+            }
+        };
+        match synced {
+            Ok(_) => said_rules = false,
+            Err(error) => {
+                if !said_rules {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "could not copy the tenant's rules from Felix; admission decides typed requests from the last copy"
+                    );
+                }
+                said_rules = true;
+                rules_copier = None;
+            }
+        }
         let step = async {
             // Dropped where it is when `stop` is set, so a long copy holds up
             // no release of admission's lease. The next copier reads what
@@ -243,6 +286,61 @@ impl Copier {
     }
 }
 
+/// Copies the tenant's rules to [`names::GRANTS`] when they change.
+pub(crate) struct RulesCopier {
+    /// The hash of the last whole copy on the stream, `None` when there is
+    /// none or the last was cut short, so the next is written whole.
+    last: Option<String>,
+    /// The tail of the stream it expects to append at.
+    tail: u64,
+}
+
+impl RulesCopier {
+    /// Starts from the last record on the stream, at its tail.
+    async fn start(felix: &Felix) -> Result<RulesCopier> {
+        let tail = felix
+            .read_tail_if_exists(names::GRANTS)
+            .await?
+            .with_context(|| format!("{} does not exist; run felixd init", names::GRANTS))?;
+        let mut last = None;
+        let mut end = tail;
+        while last.is_none() && end > 0 {
+            let from = end.saturating_sub(LOOK_BACK);
+            last = felix
+                .read_range(names::GRANTS, from, end)
+                .await?
+                .iter()
+                .rev()
+                .find_map(|record| Rules::decode(&record.payload).ok());
+            end = from;
+        }
+        Ok(RulesCopier {
+            last: last.filter(Rules::is_last).map(|r| r.hash),
+            tail,
+        })
+    }
+
+    /// Reads the rules and appends them when they differ from the last
+    /// copy: whether it wrote.
+    async fn sync(&mut self, ends: &mut impl Ends, tenant: &str, namespace: &str) -> Result<bool> {
+        let (grants, assignments) = ends.rules().await?;
+        let copy = Rules::of(tenant, namespace, &grants, &assignments);
+        if self.last.as_deref() == Some(copy.hash.as_str()) {
+            return Ok(false);
+        }
+        let hash = copy.hash.clone();
+        for record in copy.split(MAX_RECORD_BYTES) {
+            let Some(offset) = ends.append_rules(record.encode(), self.tail).await? else {
+                bail!("{} moved on while copying", names::GRANTS);
+            };
+            self.tail = offset + 1;
+        }
+        tracing::info!(%hash, "copied the tenant's rules");
+        self.last = Some(hash);
+        Ok(true)
+    }
+}
+
 /// What a copier reads and writes.
 trait Ends {
     /// One page of the feed from `since`.
@@ -252,6 +350,8 @@ trait Ends {
     /// Appends `record` at `tail`: the offset it landed at, `None` if the
     /// stream had moved on.
     async fn append(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>>;
+    /// Appends `record` to [`names::GRANTS`] at `tail`, as [`Self::append`].
+    async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>>;
 }
 
 /// Felix and its control plane.
@@ -271,17 +371,21 @@ impl Ends for Live<'_> {
     }
 
     async fn append(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
-        Ok(
-            match self
-                .felix
-                .publish_if_ready(names::REVOCATIONS, vec![record], tail)
-                .await?
-            {
-                ConditionalWrite::Written { offset } => Some(offset),
-                ConditionalWrite::Refused { .. } => None,
-            },
-        )
+        append_to(self.felix, names::REVOCATIONS, record, tail).await
     }
+
+    async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
+        append_to(self.felix, names::GRANTS, record, tail).await
+    }
+}
+
+async fn append_to(felix: &Felix, stream: &str, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
+    Ok(
+        match felix.publish_if_ready(stream, vec![record], tail).await? {
+            ConditionalWrite::Written { offset } => Some(offset),
+            ConditionalWrite::Refused { .. } => None,
+        },
+    )
 }
 
 /// A control plane answer other than 200.

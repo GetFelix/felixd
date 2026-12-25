@@ -9,6 +9,11 @@ struct Fake {
     /// The `since` of each page read.
     read_from: Vec<u64>,
     appended: Vec<Revocation>,
+    /// The records appended to the rules stream.
+    rules_appended: Vec<Rules>,
+    /// The grants `rules` answers, one per subject; one for `p:bob` unless
+    /// set.
+    subjects: Option<Vec<String>>,
     /// Refuse the next append, as when another copier got there first.
     refuse: bool,
 }
@@ -23,12 +28,19 @@ impl Ends for Fake {
     }
 
     async fn rules(&mut self) -> Result<(Vec<Grant>, Vec<Assignment>)> {
+        let subjects = self
+            .subjects
+            .clone()
+            .unwrap_or_else(|| vec!["p:bob".to_owned()]);
         Ok((
-            vec![Grant {
-                subject: "p:bob".to_owned(),
-                object: "stream:t/ns/in".to_owned(),
-                action: "stream.subscribe".to_owned(),
-            }],
+            subjects
+                .into_iter()
+                .map(|subject| Grant {
+                    subject,
+                    object: "stream:t/ns/in".to_owned(),
+                    action: "stream.subscribe".to_owned(),
+                })
+                .collect(),
             Vec::new(),
         ))
     }
@@ -39,6 +51,19 @@ impl Ends for Fake {
         }
         assert_eq!(tail, self.appended.len() as u64, "appends at the tail");
         self.appended.push(Revocation::decode(&record).unwrap());
+        Ok(Some(tail))
+    }
+
+    async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
+        if std::mem::take(&mut self.refuse) {
+            return Ok(None);
+        }
+        assert_eq!(
+            tail,
+            self.rules_appended.len() as u64,
+            "appends at the tail"
+        );
+        self.rules_appended.push(Rules::decode(&record).unwrap());
         Ok(Some(tail))
     }
 }
@@ -116,6 +141,9 @@ async fn a_refused_append_leaves_the_copier_after_the_last_landed_row() {
             }
             self.0.append(record, tail).await
         }
+        async fn append_rules(&mut self, record: Vec<u8>, tail: u64) -> Result<Option<u64>> {
+            self.0.append_rules(record, tail).await
+        }
     }
     let mut second = Second(std::mem::take(&mut fake));
     assert!(copier.walk(&mut second, "t").await.is_err());
@@ -177,4 +205,44 @@ async fn a_feed_that_goes_back_is_followed_from_where_it_now_ends() {
     restarted.walk(&mut empty, "t").await.unwrap();
     assert_eq!(empty.read_from, [7, 0]);
     assert_eq!(restarted.since, 0);
+}
+
+/// The rules are copied when they change, not on every poll, and a copy too
+/// large for one record goes as its parts, each at the tail.
+#[tokio::test]
+async fn the_rules_are_copied_when_they_change() {
+    let mut fake = Fake::default();
+    let mut rules = RulesCopier {
+        last: None,
+        tail: 0,
+    };
+    assert!(rules.sync(&mut fake, "t", "ns").await.unwrap());
+    assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
+    assert_eq!(fake.rules_appended.len(), 1);
+    assert_eq!(fake.rules_appended[0].tenant, "t");
+
+    fake.subjects = Some(
+        (0..60_000)
+            .map(|i| format!("p:someone-with-a-long-name-{i}"))
+            .collect(),
+    );
+    assert!(rules.sync(&mut fake, "t", "ns").await.unwrap());
+    let parts = &fake.rules_appended[1..];
+    assert!(parts.len() > 1, "{}", parts.len());
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.hash == parts[0].hash && p.parts as usize == parts.len())
+    );
+    assert_eq!(rules.tail, fake.rules_appended.len() as u64);
+    assert!(!rules.sync(&mut fake, "t", "ns").await.unwrap());
+
+    // A refused append leaves the copy to be written again whole.
+    fake.subjects = None;
+    fake.refuse = true;
+    assert!(rules.sync(&mut fake, "t", "ns").await.is_err());
+    assert_ne!(
+        rules.last.as_deref(),
+        Some(fake.rules_appended[0].hash.as_str())
+    );
 }

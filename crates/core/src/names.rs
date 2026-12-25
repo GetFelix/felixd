@@ -58,6 +58,11 @@ pub const INTAKE: &str = "sys.intake";
 /// ([`crate::revocations`], #394).
 pub const REVOCATIONS: &str = "sys.revocations";
 
+/// Stream of copies of the tenant's Felix rules, which the node holding
+/// admission's lease writes whenever they change, for admission to decide
+/// what a requester may do ([`crate::rules`]).
+pub const GRANTS: &str = "sys.grants";
+
 /// The system streams as they were named before they moved to the system
 /// namespace, where `felixd init` and the agent look for leftovers.
 pub const LEGACY_SYSTEM_STREAMS: [&str; 3] = [SPECS, INTAKE, FACTS];

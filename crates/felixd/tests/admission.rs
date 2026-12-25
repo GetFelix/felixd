@@ -1059,6 +1059,12 @@ async fn claiming_an_operator_s_workload_does_not_let_a_requester_read_it() {
 /// Removes, as the operator, a policy for `principal`, which Felix records as
 /// a revocation of it. The policy is added first if it is not there.
 fn revoke_by_removing_a_policy(t: &TestFelix, principal: &str) {
+    change_a_policy(t, principal, true, true);
+}
+
+/// Adds, removes or both, as the operator, `principal`'s policy to read
+/// the input stream.
+fn change_a_policy(t: &TestFelix, principal: &str, add: bool, remove: bool) {
     let url = format!(
         "{}/v1/tenants/{}/rbac/policies",
         t.settings.controlplane_url.trim_end_matches('/'),
@@ -1071,18 +1077,22 @@ fn revoke_by_removing_a_policy(t: &TestFelix, principal: &str) {
         "object": format!("stream:{}/{}/{INPUT}", t.settings.tenant, t.settings.namespace),
         "action": "stream.subscribe",
     });
-    let added = ureq::post(&url)
-        .header("Authorization", &bearer)
-        .send_json(&policy);
-    assert!(
-        added.is_ok() || matches!(added, Err(ureq::Error::StatusCode(409))),
-        "adding a policy: {added:?}"
-    );
-    ureq::delete(&url)
-        .header("Authorization", &bearer)
-        .force_send_body()
-        .send_json(&policy)
-        .expect("removing a policy");
+    if add {
+        let added = ureq::post(&url)
+            .header("Authorization", &bearer)
+            .send_json(&policy);
+        assert!(
+            added.is_ok() || matches!(added, Err(ureq::Error::StatusCode(409))),
+            "adding a policy: {added:?}"
+        );
+    }
+    if remove {
+        ureq::delete(&url)
+            .header("Authorization", &bearer)
+            .force_send_body()
+            .send_json(&policy)
+            .expect("removing a policy");
+    }
 }
 
 /// The revocations on `sys.revocations` of `principal`.
@@ -1122,4 +1132,72 @@ async fn a_revocation_in_felix_is_copied_once_with_the_rules_that_reached_it() {
     // The copier reads Felix's feed every 2 s.
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(revocations_of(&t, &principal).await.len(), 1);
+}
+
+/// The whole copies of the tenant's rules on `sys.grants`.
+async fn rule_copies(t: &TestFelix) -> Vec<felixd_core::rules::Rules> {
+    let mut assembler = felixd_core::rules::Assembler::default();
+    t.read_all(names::GRANTS)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| felixd_core::rules::Rules::decode(&r).ok())
+        .filter_map(|r| assembler.push(r))
+        .collect()
+}
+
+/// The holder of admission's lease copies the tenant's rules to
+/// `sys.grants` when they change, and a new holder copies them no second
+/// time while they stay the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tenants_rules_are_copied_when_they_change() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let mut a = t.start_agent();
+    admission_held_by(&t, &a.node_id).await;
+    let principal = format!("p:copied-{}", t.settings.namespace);
+    let object = format!(
+        "stream:{}/{}/{INPUT}",
+        t.settings.tenant, t.settings.namespace
+    );
+    let holds =
+        |copy: &felixd_core::rules::Rules| copy.allows(&principal, "stream.subscribe", &object);
+    let first = eventually("the rules copied", Duration::from_secs(60), || async {
+        rule_copies(&t).await.pop()
+    })
+    .await;
+    assert_eq!(first.tenant, t.settings.tenant);
+    assert_eq!(first.namespace, t.settings.namespace);
+    assert!(!holds(&first));
+
+    // A policy added, then removed: a copy with it, then one without.
+    change_a_policy(&t, &principal, true, false);
+    eventually(
+        "the added policy copied",
+        Duration::from_secs(60),
+        || async {
+            rule_copies(&t)
+                .await
+                .last()
+                .filter(|c| holds(c))
+                .map(|_| ())
+        },
+    )
+    .await;
+    change_a_policy(&t, &principal, false, true);
+    eventually("the removal copied", Duration::from_secs(60), || async {
+        rule_copies(&t)
+            .await
+            .last()
+            .filter(|c| !holds(c))
+            .map(|_| ())
+    })
+    .await;
+
+    // Another node takes admission over and writes no copy of the same rules.
+    let copies = rule_copies(&t).await.len();
+    let b = t.start_agent();
+    a.kill();
+    admission_held_by(&t, &b.node_id).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(rule_copies(&t).await.len(), copies);
 }
