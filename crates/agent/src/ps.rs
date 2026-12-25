@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use felixd_core::class::Failure;
+use felixd_core::guest_names::GuestNames;
 use felixd_core::labels::{self, Labels};
 use felixd_core::lease::Lease;
 use felixd_core::node::{self, Drain, NodeInfo};
@@ -143,6 +144,8 @@ pub struct Workload {
     pub abi: Option<String>,
     /// The effect kinds the spec binds (#71).
     pub bound: BTreeSet<String>,
+    /// The names it goes by, as its spec ends on (#454).
+    pub names: GuestNames,
     /// The node labels the spec places the workload on (#100).
     pub on: Labels,
     /// The operator's own labels on the spec (#101).
@@ -484,6 +487,7 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
             spec_record: None,
             abi: None,
             bound: BTreeSet::new(),
+            names: GuestNames::default(),
             on: Labels::new(),
             labels: Labels::new(),
             reads: 0,
@@ -500,7 +504,8 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
             Ok(spec) => {
                 workload.spec_record = spec.record;
                 workload.abi = spec.abi.clone();
-                workload.bound = spec.effects.kinds.clone();
+                workload.bound = spec.bound_kinds();
+                workload.names = spec.names_at(u64::MAX).clone();
                 workload.on = spec.on.clone();
                 workload.labels = spec.labels.clone();
                 workload.owner = spec.owner.clone();

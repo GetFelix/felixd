@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::revocations::{ALL, Revocation};
 use crate::rules::{Assembler, Rules};
+use crate::guest_names::{Ask, Bound, within};
 use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
 use crate::{DecodeError, module, names, node};
 
@@ -299,6 +300,9 @@ pub enum Reason {
     /// principal's workload stream, or a stream the policy does not list as
     /// shared.
     NotReader,
+    /// A name of the spec is bound to an effect the policy does not allow as
+    /// a whole: its kind on that target with that credential (#454).
+    NameNotAllowed,
     /// A typed request of a type the admission module has no rule for, or of
     /// a type not of the shape `publisher:resource/action@major`.
     UnknownType,
@@ -329,9 +333,10 @@ impl Reason {
             Reason::EffectNotAllowed => 10,
             Reason::NotOwner => 11,
             Reason::NotReader => 12,
-            Reason::UnknownType => 13,
-            Reason::NoGrant => 14,
-            Reason::Refused => 15,
+            Reason::NameNotAllowed => 13,
+            Reason::UnknownType => 14,
+            Reason::NoGrant => 15,
+            Reason::Refused => 16,
             Reason::Unknown => 0,
         }
     }
@@ -352,6 +357,7 @@ impl std::fmt::Display for Reason {
             Reason::EffectNotAllowed => "effect_not_allowed",
             Reason::NotOwner => "not_owner",
             Reason::NotReader => "not_reader",
+            Reason::NameNotAllowed => "name_not_allowed",
             Reason::UnknownType => "unknown_type",
             Reason::NoGrant => "no_grant",
             Reason::Refused => "refused",
@@ -402,6 +408,29 @@ fn unknown(format: u32) -> DecodeError {
     DecodeError::UnknownVersion(u8::try_from(format).unwrap_or(u8::MAX))
 }
 
+/// An effect a [`Policy`] lets a name be bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllowedAsk {
+    pub kind: &'static str,
+    /// The target. One that ends in `/` allows every binding to something
+    /// below it. `None` allows only a binding without one.
+    pub target: Option<&'static str>,
+    /// The credential the binding has. `None` allows only a binding without
+    /// one.
+    pub credential: Option<&'static str>,
+}
+
+impl AllowedAsk {
+    fn covers(&self, ask: &Ask) -> bool {
+        self.kind == ask.kind
+            && self.credential == ask.credential.as_deref()
+            && match (self.target, ask.target.as_deref()) {
+                (Some(allowed), Some(target)) => within(allowed, target),
+                (allowed, target) => allowed == target,
+            }
+    }
+}
+
 /// What admission allows. It is compiled into the admission module, so a
 /// policy change is a module change, and `felixd replay --diff --module`
 /// shows which recorded requests it would decide differently.
@@ -422,6 +451,11 @@ pub struct Policy {
     pub effect_kinds: &'static [&'static str],
     /// The credential names a spec may bind. Empty allows none.
     pub credentials: &'static [&'static str],
+    /// The effects a spec's names may be bound to (#454), each a kind, its
+    /// target and its credential together, so a credential is used only where
+    /// it is listed. For a spec with names this is read in place of
+    /// `effect_kinds` and `credentials`. Empty allows none.
+    pub asks: &'static [AllowedAsk],
     /// The principals that may change or stop any workload, whoever owns
     /// it, exactly as the broker names them (#380). Empty means only each
     /// workload's owner may.
@@ -454,6 +488,7 @@ impl Default for Policy {
             requesters: &[],
             effect_kinds: &[],
             credentials: &[],
+            asks: &[],
             operators: &[],
             shared_inputs: &[],
             listed_inputs_only: false,
@@ -1157,6 +1192,35 @@ fn check<'a>(
             return Err((
                 Reason::EffectNotAllowed,
                 format!("the policy does not allow the credential {credential}"),
+            ));
+        }
+    }
+    if let Some(why) = spec.bindings_problem() {
+        return Err((Reason::InvalidSpec, why));
+    }
+    for (name, binding) in spec.names.iter() {
+        let Bound::Ask(ask) = &binding.to else {
+            // What a name reads is an input, checked above and by its owner.
+            continue;
+        };
+        if !policy.asks.iter().any(|allowed| allowed.kind == ask.kind) {
+            return Err((
+                Reason::EffectNotAllowed,
+                format!("the policy does not allow {} effects", ask.kind),
+            ));
+        }
+        if !policy.asks.iter().any(|allowed| allowed.covers(ask)) {
+            return Err((
+                Reason::NameNotAllowed,
+                format!(
+                    "the policy does not allow name {name} to be bound to {} on {} with {}",
+                    ask.kind,
+                    ask.target.as_deref().unwrap_or("no target"),
+                    match &ask.credential {
+                        Some(credential) => format!("credential {credential}"),
+                        None => "no credential".to_owned(),
+                    }
+                ),
             ));
         }
     }

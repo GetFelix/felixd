@@ -9,6 +9,7 @@ use super::{stages, troubled, worse};
 
 fn workload(id: &str, state: State) -> Workload {
     Workload {
+        names: Default::default(),
         owner: None,
         on: Default::default(),
         labels: Default::default(),

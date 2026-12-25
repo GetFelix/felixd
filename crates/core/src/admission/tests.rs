@@ -17,6 +17,7 @@ use crate::spec::Limits;
 
 fn spec(id: &str) -> WorkloadSpec {
     WorkloadSpec {
+        names: Default::default(),
         settings: Default::default(),
         owner: None,
         on: Default::default(),
@@ -376,6 +377,7 @@ fn a_module_larger_than_one_write_is_accepted_up_to_the_limit() {
 fn a_request_cannot_name_module_upgrades() {
     let mut asked = request("wl");
     asked.spec.upgrades = vec![crate::spec::Upgrade {
+        names: None,
         settings: None,
         at: 5,
         module: "cd".repeat(32),
@@ -523,6 +525,7 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
     let decision = decided(&request("wl"));
     let mut admission = spec(names::ADMISSION);
     admission.upgrades.push(crate::spec::Upgrade {
+        names: None,
         settings: None,
         at: 7,
         module: "cd".repeat(32),
@@ -533,6 +536,7 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
     // Decided at the upgrade's own input, by the new module.
     assert_eq!(decision.module_reads(&admission), Some(node::READS));
     admission.upgrades.push(crate::spec::Upgrade {
+        names: None,
         settings: None,
         at: 8,
         module: "ef".repeat(32),
@@ -1379,4 +1383,84 @@ fn only_a_workloads_owner_may_name_its_own_input_stream() {
     assert_eq!(rejected(&decisions[2]), Reason::NotReader);
     assert_eq!(rejected(&decisions[3]), Reason::NotOwner);
     assert!(decisions[4].accepted().is_some());
+}
+
+#[test]
+fn a_policy_allows_a_kind_a_target_and_a_credential_together() {
+    let policy = Policy {
+        asks: &[
+            AllowedAsk {
+                kind: FETCH,
+                target: Some("https://models.example/v1/"),
+                credential: Some("model-key"),
+            },
+            AllowedAsk {
+                kind: FETCH,
+                target: Some("https://status.example/up"),
+                credential: None,
+            },
+        ],
+        ..Policy::default()
+    };
+    let asking = |target: Option<&str>, credential: Option<&str>, kind: &str| {
+        let mut request = request("wl");
+        let input = request.spec.inputs[0].clone();
+        let names = serde_json::json!({
+            "in": {"read": input},
+            "api": {"ask": {"kind": kind, "target": target, "credential": credential}}
+        });
+        request.spec.names = serde_json::from_value(names).unwrap();
+        let decision = decide(&policy, 7, Some(ALICE), &request.encode());
+        match decision.outcome {
+            Outcome::Accepted { .. } => None,
+            Outcome::Rejected { reason, .. } => Some(reason),
+            other => panic!("{other:?}"),
+        }
+    };
+    let key = Some("model-key");
+    for target in [
+        "https://models.example/v1/",
+        "https://models.example/v1/chat",
+        "https://models.example/v1/chat/",
+    ] {
+        assert_eq!(asking(Some(target), key, FETCH), None, "{target}");
+    }
+    assert_eq!(asking(Some("https://status.example/up"), None, FETCH), None);
+    for (target, credential) in [
+        (Some("https://models.example/v1/chat"), None),
+        (Some("https://models.example/"), key),
+        (Some("https://models.example/v1"), key),
+        (Some("https://models.example/v1/../v2"), key),
+        (Some("https://status.example/up"), key),
+        (Some("https://status.example/up/"), None),
+        (None, None),
+    ] {
+        assert_eq!(
+            asking(target, credential, FETCH),
+            Some(Reason::NameNotAllowed),
+            "{target:?} {credential:?}"
+        );
+    }
+    let mail = asking(None, None, "felixd:mail/send@0.1.0");
+    assert_eq!(mail, Some(Reason::EffectNotAllowed));
+    assert_eq!(Reason::NameNotAllowed.code(), 13);
+    assert_eq!(Reason::NameNotAllowed.to_string(), "name_not_allowed");
+    // The flat lists say nothing of a name.
+    let listed = Policy {
+        effect_kinds: &[FETCH],
+        credentials: &["model-key"],
+        ..Policy::default()
+    };
+    let mut named = request("wl");
+    let json = format!(
+        r#"{{"in":{{"read":"{}"}},"api":{{"ask":{{"kind":"{FETCH}"}}}}}}"#,
+        named.spec.inputs[0]
+    );
+    named.spec.names = serde_json::from_str(&json).unwrap();
+    let decision = decide(&listed, 7, Some(ALICE), &named.encode());
+    assert_eq!(rejected(&decision), Reason::EffectNotAllowed);
+    // Names that do not read what the spec does are no spec at all.
+    named.spec.inputs = vec!["another".to_owned()];
+    let decision = decide(&policy, 7, Some(ALICE), &named.encode());
+    assert_eq!(rejected(&decision), Reason::InvalidSpec);
 }

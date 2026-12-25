@@ -821,6 +821,7 @@ dependencies = [
  "libc",
  "rustix",
  "seccompiler",
+ "serde_json",
  "thiserror",
  "wasmtime",
  "wat",
