@@ -10,6 +10,8 @@
 //!   `nodes` and `drains` caches.
 //! - [`class`]: error classes and what an operator has to fix.
 //! - [`placement`]: which free workloads a node claims.
+//! - [`guest_names`]: the names a spec gives its workload's module, and what
+//!   each is bound to.
 //! - [`guest_settings`]: the settings a spec gives its workload's module.
 //! - [`labels`]: node labels and the labels a spec asks for.
 //! - [`schedule`]: the scheduler workload's inputs, assignments and fold.
@@ -26,12 +28,14 @@
 //! - [`workload`]: what a step produces, and why a workload or a module
 //!   fails.
 //! - [`worker`]: the frames between the agent and a worker process.
+//! - [`web`]: the kinds that call the web, and their requests and answers.
 
 pub mod admission;
 pub mod check;
 pub mod class;
 pub mod dead;
 pub mod grants;
+pub mod guest_names;
 pub mod guest_settings;
 pub mod intensity;
 pub mod keyed;
@@ -55,6 +59,7 @@ pub mod spec;
 pub mod status;
 pub mod trim;
 pub mod views;
+pub mod web;
 pub mod whatif;
 pub mod worker;
 pub mod workload;

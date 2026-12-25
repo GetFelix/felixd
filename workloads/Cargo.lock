@@ -27,6 +27,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "alert"
+version = "0.0.0"
+dependencies = [
+ "felixd-core",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -52,6 +61,15 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "changes"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "stream-kit",
+ "wit-bindgen",
+]
 
 [[package]]
 name = "counter"
@@ -80,6 +98,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dedupe"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "stream-kit",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-core"
-version = "0.2.0-preview.3"
+version = "0.2.0-preview.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -169,6 +196,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "join"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "stream-kit",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "keyed"
 version = "0.0.0"
 dependencies = [
@@ -200,6 +236,14 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "mask"
+version = "0.0.0"
+dependencies = [
+ "stream-kit",
+ "wit-bindgen",
+]
 
 [[package]]
 name = "memchr"
@@ -240,6 +284,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
+]
+
+[[package]]
+name = "relay"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -324,6 +375,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -386,6 +438,14 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "validate"
+version = "0.0.0"
+dependencies = [
+ "stream-kit",
+ "wit-bindgen",
+]
 
 [[package]]
 name = "version_check"

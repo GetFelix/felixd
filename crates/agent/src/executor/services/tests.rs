@@ -108,6 +108,7 @@ async fn perform(services: &Services, body: &[u8], epoch: u64) -> Outcome {
             services.deadline(now_micros()),
         )
         .await
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -176,6 +177,45 @@ async fn a_call_lost_after_it_was_sent_is_unknown() {
     });
     let services = services(&socket, Duration::from_secs(5));
     assert_eq!(perform(&services, b"go", 1).await, Outcome::Unknown);
+}
+
+/// A web `get` is never answered `unknown`: the executor starts again and
+/// performs it again, as after a lost holder (#455).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_get_lost_after_it_was_sent_is_an_error_not_an_answer() {
+    let socket = dir().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = felixd_service::read_frame(&mut stream).await;
+    });
+    let get = felixd_core::web::GET;
+    let services = Services::new(
+        BTreeMap::from([(get.to_owned(), socket.clone())]),
+        Duration::from_secs(5),
+        "acme",
+    )
+    .unwrap();
+    let requested = Requested {
+        kind: get,
+        credential: None,
+        body: b"",
+        held: false,
+        target: Some("https://example.org/a"),
+        key: None,
+    };
+    let stream = services.connect(get).await.unwrap();
+    let lost = services
+        .perform(
+            stream,
+            &requested,
+            &token(1),
+            &id(),
+            services.deadline(now_micros()),
+        )
+        .await
+        .unwrap_err();
+    assert!(lost.to_string().contains("was lost"), "{lost}");
 }
 
 #[test]

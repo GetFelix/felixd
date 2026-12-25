@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 pub use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// The rejection codes the library's streams share.
 pub mod code {
@@ -16,6 +17,8 @@ pub mod code {
     pub const NO_FIELD: u32 = 2;
     /// The record's key is new and the workload holds as many as it may.
     pub const TOO_MANY_KEYS: u32 = 3;
+    /// The record is not of the shape the settings give.
+    pub const NOT_VALID: u32 = 4;
 }
 
 /// Why a record was rejected: its code and what to tell a person.
@@ -121,6 +124,11 @@ pub fn write(value: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(value).expect("it has no key that is not text")
 }
 
+/// What [`write`] wrote.
+pub fn read<T: DeserializeOwned>(chunk: &[u8]) -> Option<T> {
+    serde_json::from_slice(chunk).ok()
+}
+
 /// The longest key a record may have. A longer one is more likely the wrong
 /// field than a name.
 pub const MAX_KEY_BYTES: usize = 256;
@@ -144,6 +152,15 @@ pub fn key_of(record: &Value, field: &str) -> Result<String, Rejected> {
         ));
     }
     Ok(key)
+}
+
+/// The key an output is written under: the record's name at `field`, or none
+/// when the settings name no field.
+pub fn output_key(record: &Value, field: &str) -> Result<Option<Vec<u8>>, Rejected> {
+    match field {
+        "" => Ok(None),
+        field => Ok(Some(key_of(record, field)?.into_bytes())),
+    }
 }
 
 /// The number at `field`.
@@ -175,7 +192,7 @@ impl From<Bits> for u64 {
 
 /// How many chunks [`Keyed`] spreads its keys over. It is part of the
 /// snapshot layout.
-const BUCKETS: usize = 32;
+pub const BUCKETS: usize = 32;
 
 /// State by key. Its snapshot is one chunk for `T`, what there is one of,
 /// and [`BUCKETS`] chunks of keys, each key always in the same one. The host
@@ -231,8 +248,41 @@ impl<T: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> Keyed<T, 
     }
 }
 
-/// FNV-1a, which depends on nothing but the key.
-fn bucket_of(key: &str) -> usize {
+/// The first 128 bits of the SHA-256 of `bytes`, in hex: a name of one length
+/// for something of any.
+pub fn digest(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// The first 128 bits of the HMAC-SHA-256 of `bytes` under `secret`, in hex.
+pub fn keyed_digest(secret: &[u8], bytes: &[u8]) -> String {
+    const BLOCK: usize = 64;
+    let mut key = [0u8; BLOCK];
+    match secret.len() {
+        0..=BLOCK => key[..secret.len()].copy_from_slice(secret),
+        _ => key[..32].copy_from_slice(&Sha256::digest(secret)),
+    }
+    let inner = Sha256::new()
+        .chain_update(key.map(|byte| byte ^ 0x36))
+        .chain_update(bytes)
+        .finalize();
+    let outer = Sha256::new()
+        .chain_update(key.map(|byte| byte ^ 0x5c))
+        .chain_update(inner)
+        .finalize();
+    hex(&outer)
+}
+
+fn hex(hash: &[u8]) -> String {
+    hash[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Which of the [`BUCKETS`] chunks `key` is in: FNV-1a, which depends on
+/// nothing but the key.
+pub fn bucket_of(key: &str) -> usize {
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });

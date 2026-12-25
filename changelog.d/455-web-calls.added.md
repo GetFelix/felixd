@@ -1,0 +1,1 @@
+`felixd-http`, an executor service that performs `felixd:http/get@0.1.0` and `felixd:http/fetch@0.1.0` for a node's agent: credentials sent only to their targets and tenants over TLS, every resolved address checked before it is called, no redirects or proxies, bounded calls and answers, and a `get` performed again after a lost service or holder (#455).

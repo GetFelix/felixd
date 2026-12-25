@@ -249,6 +249,7 @@ fn a_record_a_newer_build_may_have_written_says_what_it_is_otherwise() {
 fn the_snapshot_before_an_abi_switch_restores_under_the_abi_after() {
     let mut switched = pinned_to("A");
     switched.upgrades = vec![felixd_core::spec::Upgrade {
+        names: None,
         settings: None,
         at: 10,
         module: switched.module.clone(),
