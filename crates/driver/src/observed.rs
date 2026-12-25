@@ -6,14 +6,20 @@
 //!   status the plugin defines, the desired version it last acted on (like
 //!   Kubernetes' `observedGeneration`), the claim's epoch and the host. No
 //!   host clock goes in it; when something was seen is the log's order.
-//! - an event on `obs.<host>.<plugin>` ([`events`]) for each change, keyed by
-//!   the resource, so a controller that needs a replayable view folds the
-//!   stream instead of reading the cache.
+//! - an event on `obs.<plugin>` ([`events`]), the plugin's one stream for
+//!   every host, for each change, keyed by the resource, so a controller that
+//!   needs a replayable view folds the stream instead of reading the cache.
+//!   A controller is a workload whose inputs are fixed once it has output, so
+//!   it has the stream as an input from the start, and machines that join
+//!   later write to it too.
 //!
 //! The entry is written through a client that presents the resource claim's
 //! lease token ([`Felix::under`]), whose template names `observed/<key>`, so
-//! only the resource's holder writes it. The event goes through the host
-//! claim's token, whose template names the host's stream. A [`Reporter`]
+//! only the resource's holder writes it. The event goes out with the driver's
+//! own client, so the broker records the host's driver principal as its
+//! publisher, and a controller drops an event whose publisher is not the
+//! driver principal of the host the event names: a machine can say what it
+//! likes of itself and nothing of another. A [`Reporter`]
 //! never moves an entry back: it refuses a desired version below the one
 //! the entry already names ([`Behind`]), and an entry a later claim wrote
 //! ([`Superseded`]). It writes the entry only while it is still at the version
@@ -22,7 +28,7 @@
 //!
 //! An event goes out before its entry, so one may repeat, and one from a
 //! driver that has just lost the resource names an entry that was never
-//! written. Two hosts' streams have no order between them either. So a
+//! written. Two hosts' events have no order between them either. So a
 //! controller that folds events keeps, per resource, the one with the highest
 //! epoch, and the latest of those.
 
@@ -39,15 +45,9 @@ use crate::claim::Claim;
 /// The format of every entry and event this build writes and reads.
 pub const FORMAT: u32 = 1;
 
-/// The event stream of `plugin`'s driver on `host`.
-pub fn events(host: &str, plugin: &str) -> String {
-    events_of(&format!("{host}.{plugin}"))
-}
-
-/// The event stream of the host claim `key`, `<host>.<plugin>`: the stream
-/// its lease token's template names.
-pub fn events_of(key: &str) -> String {
-    format!("obs.{key}")
+/// The event stream of `plugin`'s drivers, on every host.
+pub fn events(plugin: &str) -> String {
+    felixd_core::grants::driver_events(plugin)
 }
 
 /// One resource's observed entry.
@@ -338,7 +338,8 @@ impl Entry for Felix {
     }
 }
 
-/// A host's event stream on Felix, written with the host claim's token.
+/// A plugin's event stream on Felix, written by a host's driver with its own
+/// client.
 #[derive(Clone)]
 pub struct FelixEvents {
     client: Arc<Client>,
@@ -348,18 +349,23 @@ pub struct FelixEvents {
 }
 
 impl FelixEvents {
-    /// The event stream of host claim `host`, which must carry a lease token.
-    pub async fn under(
-        client: &Client,
+    /// The event stream of the plugin of host claim `host`, `<host>.<plugin>`.
+    /// The claim says which plugin; events are published with `client`, whose
+    /// principal is the one a controller checks.
+    pub fn of(
+        client: &Arc<Client>,
         tenant: &str,
         namespace: &str,
         host: &Claim,
     ) -> Result<FelixEvents> {
+        let Some((_, plugin)) = host.key.rsplit_once('.') else {
+            bail!("host claim {} is not <host>.<plugin>", host.key);
+        };
         Ok(FelixEvents {
-            client: under(client, tenant, &host.key, host).await?,
+            client: client.clone(),
             tenant: tenant.to_owned(),
             namespace: namespace.to_owned(),
-            stream: events_of(&host.key),
+            stream: events(plugin),
         })
     }
 }

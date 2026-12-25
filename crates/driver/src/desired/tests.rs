@@ -17,8 +17,16 @@ impl Key {
 }
 
 impl Source for Key {
-    async fn get(&self, _: &str) -> Result<Option<(u64, Vec<u8>)>> {
-        Ok(self.0.lock().unwrap().clone())
+    async fn get(&self, _: &str) -> Result<Found> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Found::Absent, |(version, value)| Found::Set {
+                version,
+                value,
+            }))
     }
 }
 
@@ -180,4 +188,57 @@ async fn an_entry_a_stale_read_missed_is_handed_out_again() {
         Some(Desired::Deleted)
     );
     assert_eq!(tracker.resync(&source).await.unwrap(), None);
+}
+
+/// A view: what a read finds, as the tracker takes it.
+struct View(Mutex<Found>);
+
+impl Source for View {
+    async fn get(&self, _: &str) -> Result<Found> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+#[tokio::test]
+async fn a_views_missing_entry_is_no_delete_and_its_deleted_entry_is_one() {
+    let source = View(Mutex::new(Found::NotYet));
+    let mut tracker = Tracker::from(VM, 4);
+    // Behind, recreated or not folded yet: nothing, however often it is read.
+    assert_eq!(tracker.resync(&source).await.unwrap(), None);
+    assert_eq!(tracker.resync(&source).await.unwrap(), None);
+    *source.0.lock().unwrap() = Found::Set {
+        version: 7,
+        value: b"a".to_vec(),
+    };
+    assert_eq!(tracker.resync(&source).await.unwrap(), set(7, b"a"));
+    *source.0.lock().unwrap() = Found::NotYet;
+    assert_eq!(tracker.resync(&source).await.unwrap(), None);
+    // A delete older than what was handed out is a view that is behind.
+    *source.0.lock().unwrap() = Found::Deleted { version: 5 };
+    assert_eq!(tracker.resync(&source).await.unwrap(), None);
+    *source.0.lock().unwrap() = Found::Deleted { version: 9 };
+    assert_eq!(
+        tracker.resync(&source).await.unwrap(),
+        Some(Desired::Deleted)
+    );
+    assert_eq!(tracker.last(), 9);
+    assert_eq!(tracker.resync(&source).await.unwrap(), None);
+    // Set again by a later output.
+    *source.0.lock().unwrap() = Found::Set {
+        version: 12,
+        value: b"b".to_vec(),
+    };
+    assert_eq!(tracker.resync(&source).await.unwrap(), set(12, b"b"));
+}
+
+#[test]
+fn a_views_entries_are_keyed_under_the_controller() {
+    let place = Place::View {
+        controller: "vm-placement".to_owned(),
+        view: "desired".to_owned(),
+    };
+    assert_eq!(place.cache(), "views");
+    assert_eq!(place.key(VM), "vm-placement/desired/vm-qemu.vm.a");
+    assert_eq!(Place::Cache.cache(), "desired");
+    assert_eq!(Place::Cache.key(VM), VM);
 }

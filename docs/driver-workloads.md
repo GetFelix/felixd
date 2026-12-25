@@ -193,6 +193,7 @@ On start or after a lease change, the driver:
 2. Reads the desired entries for the resources it holds, and subscribes to
    changes with a cache watch. A watch resumed from too far back is answered
    with current values, which is what a level-triggered loop wants anyway.
+   Where it reads them is in [Where desired state comes from](#where-desired-state-comes-from).
 3. Compares each desired entry with what it observes and acts on the
    difference, one keyed step at a time. It never acts on a desired version
    lower than the one in its observed entry for that resource, so a cache
@@ -219,6 +220,35 @@ change, is acted on only after a second read a few seconds later finds the
 entry still gone, which narrows the window and does not close it. The
 version floor also fails if the cache is recreated (felixd#133).
 
+### Where desired state comes from
+
+A controller that is a felixd workload writes its decisions as outputs
+under one name, keyed by resource, with an empty payload for a delete, and
+names them in its spec's `view` ([Views](design.md#views)). Its holder folds
+them into cache `views`, latest per key, under
+`<controller>/<view>/<resource>`. A driver granted
+`felixd init --grant-driver <plugin>=<controller>[/<view>]` reads its
+resources there (`felixd_driver::desired::Place::View`), and that changes
+three things against cache `desired`:
+
+- **The version is the output's offset** on the controller's stream, so it
+  survives the cache being recreated, and the floor in the observed entry
+  holds across it.
+- **A deleted key is an entry that says so**, and is acted on at once. No
+  entry means the view is behind, was recreated, or the controller has said
+  nothing of the resource yet: the driver waits. A cache that comes back
+  empty no longer reads as every resource being unwanted.
+- **An entry can be checked against its output.** Every node of the
+  namespace may write cache `views`; only the controller's holder writes its
+  output stream. Before a step that can't be taken back, the loop reads the
+  record the entry names and takes the step only if it says the same
+  (`Source::vouch`), so a forged or stale entry stops it. That holds while
+  the stream keeps the record. A payload too large for a cache value is read
+  from the record too.
+
+Cache `desired` stays for a controller that is not a workload, with the
+second read below.
+
 ## Reporting observed state
 
 A driver writes two things:
@@ -227,8 +257,16 @@ A driver writes two things:
   desired version it last acted on (like Kubernetes' `observedGeneration`),
   the token it holds and the host. No host clock goes in it; when something
   was seen is the log's order. Controllers read this as the current picture.
-- An event on `obs.<host>.<plugin>` for each change, so controllers that need
-  a recorded, replayable view fold the stream instead of reading the cache.
+- An event on `obs.<plugin>`, one stream for the plugin's drivers on every
+  host, for each change, so controllers that need a recorded, replayable view
+  fold the stream instead of reading the cache. A controller's inputs are
+  fixed once it has output, so a stream per host could not reach a machine
+  that joins later. The driver publishes with its own principal, which the
+  broker records as the event's publisher, and the controller drops an event
+  whose publisher is not the driver principal of the host the event names: a
+  machine can report on itself and on no other. Brokers must record
+  publishers for that. One machine could still flood the stream; it is cut
+  off by revoking its principal.
   Events of two hosts have no order between them, and a driver that has just
   lost a resource can still publish one. A controller keeps, per resource, the
   event with the highest epoch, and the latest of those.
@@ -290,8 +328,8 @@ felixd's design answers each part:
    token cannot write a stream named after the host: Felix's lease
    templates name a stream or cache key after the lease's own key. So the
    driver also claims `<host>.<plugin>` in cache `driver-hosts`, and that
-   lease's token writes the host's two streams through templates on
-   `drv.{driver-hosts}.actions` and `obs.{driver-hosts}`. Separate caches keep
+   lease's token writes the host's action log through a template on
+   `drv.{driver-hosts}.actions`. Separate caches keep
    a resource key from ever naming a host's stream.
 4. **The action log**, `drv.<host>.<plugin>.actions`: a claim record when the
    host claim is taken, then intents and outcomes, each appended with
@@ -309,8 +347,8 @@ felixd's design answers each part:
    would look like two and be acted on twice. Observed entries, one per resource in cache `observed`
    under the resource's key, are written with the resource's lease token,
    through a template on that cache's `{driver-leases}` key, so only the
-   resource's holder writes them. Events go to `obs.<host>.<plugin>` with the
-   host claim's token.
+   resource's holder writes them. Events go to the plugin's stream,
+   `obs.<plugin>`, with the driver's own principal.
 
 Felix gaps, unchanged from above: deleting a disk waits for a write guarded
 by another key's version (GetFelix/felix#3611), and the incarnation in an
@@ -352,9 +390,9 @@ operator. Claims take epochs one at a
 time, so no honest counter gets near it, and a counter raised to it still
 has the rest of the range for claims.
 
-What NineLives' shape changes: keys as above; events are per host and
-plugin, `obs.<host>.<plugin>`, not per host; and a driver holds a host claim
-besides its resource claims.
+What NineLives' shape changes: keys as above; events are per plugin,
+`obs.<plugin>`, not per host; and a driver holds a host claim besides its
+resource claims.
 
 ## Open questions
 

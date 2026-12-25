@@ -199,8 +199,15 @@ impl Plugin for Toy {
 struct Source(StdMutex<Option<(u64, Vec<u8>)>>);
 
 impl desired::Source for Arc<Source> {
-    async fn get(&self, _: &str) -> Result<Option<(u64, Vec<u8>)>> {
-        Ok(self.0.lock().unwrap().clone())
+    async fn get(&self, _: &str) -> Result<desired::Found> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(desired::Found::Absent, |(version, value)| {
+                desired::Found::Set { version, value }
+            }))
     }
 }
 

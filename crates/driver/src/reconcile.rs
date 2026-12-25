@@ -44,7 +44,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::actions::{ActionKey, ActionLog, Intent, Log, Verdict};
 use crate::claim::{Claim, State};
-use crate::desired::{self, Desired};
+use crate::desired::{self, Desired, Found};
 use crate::observed::{self, Entry, Events, Reporter};
 
 /// What a plugin knows how to do with its resources.
@@ -409,16 +409,23 @@ where
 
     /// Reads the desired entry again, for a destructive step. False, with
     /// nothing changed, when the read is older than the entry already
-    /// handed out: the cache is behind, so nothing destructive is taken on it.
+    /// handed out, a view has no entry for the resource, or the controller's
+    /// own record does not say what the read found ([`desired::Source::vouch`]):
+    /// nothing destructive is taken on a cache that is behind or was written
+    /// by someone else.
     async fn read_again(&mut self) -> Result<bool> {
-        let fresh = match self
+        let found = self
             .source
             .get(self.key())
             .await
-            .with_context(|| format!("reading {} again", self.key()))?
-        {
-            Some((version, value)) => Desired::Set { version, value },
-            None => Desired::Deleted,
+            .with_context(|| format!("reading {} again", self.key()))?;
+        let fresh = match &found {
+            Found::Set { version, value } => Desired::Set {
+                version: *version,
+                value: value.clone(),
+            },
+            Found::Absent | Found::Deleted { .. } => Desired::Deleted,
+            Found::NotYet => return Ok(false),
         };
         let had = match &self.desired {
             Some(Desired::Set { version, .. }) => *version,
@@ -427,6 +434,15 @@ where
         if let Desired::Set { version, .. } = &fresh
             && *version < had.max(self.acted_on)
         {
+            return Ok(false);
+        }
+        if !self
+            .source
+            .vouch(self.key(), &found)
+            .await
+            .with_context(|| format!("checking {} against its controller's record", self.key()))?
+        {
+            tracing::warn!(resource = %self.key(), "the desired entry is not what its controller wrote; no step that can't be undone is taken on it");
             return Ok(false);
         }
         self.confirmed = self.desired.as_ref() == Some(&fresh);
