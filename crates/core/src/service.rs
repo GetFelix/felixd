@@ -28,6 +28,9 @@ pub const VERSION: u8 = 1;
 /// other allocate without bound.
 pub const MAX_FRAME: usize = 16 << 20;
 
+/// The most kinds a service of a family says it performs (#382).
+pub const MAX_KINDS: usize = 256;
+
 /// What the executor asks of a service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
@@ -51,6 +54,10 @@ pub enum Call {
         key: String,
         deadline: u64,
     },
+    /// Say which kinds of its family the service performs now, and say it
+    /// again each time that changes, on the same connection, until either
+    /// side closes it (#382). An older service refuses it.
+    Kinds,
 }
 
 /// One effect request, as the executor hands it to a service.
@@ -100,11 +107,15 @@ pub enum Reply {
     NotStarted,
     /// To a settle: the service cannot tell whether it started the call.
     Unknown,
+    /// To `Kinds`: the kinds the service performs now, in order, at most
+    /// [`MAX_KINDS`]. The whole list each time.
+    Kinds(Vec<String>),
 }
 
 const FENCE: u8 = 0;
 const PERFORM: u8 = 1;
 const SETTLE: u8 = 2;
+const KINDS: u8 = 3;
 
 const RAISED: u8 = 0;
 const OK: u8 = 1;
@@ -112,6 +123,7 @@ const ERROR: u8 = 2;
 const FENCED: u8 = 3;
 const NOT_STARTED: u8 = 4;
 const UNKNOWN: u8 = 5;
+const KIND_LIST: u8 = 6;
 
 impl Call {
     pub fn encode(&self) -> Vec<u8> {
@@ -163,6 +175,7 @@ impl Call {
                 string(&mut out, key);
                 out.extend_from_slice(&deadline.to_be_bytes());
             }
+            Call::Kinds => out.push(KINDS),
         }
         out
     }
@@ -223,6 +236,7 @@ impl Call {
                     deadline,
                 }
             }
+            KINDS => Call::Kinds,
             tag => return Err(DecodeError::UnknownKind(tag)),
         };
         end(&r)?;
@@ -250,6 +264,13 @@ impl Reply {
             }
             Reply::NotStarted => out.push(NOT_STARTED),
             Reply::Unknown => out.push(UNKNOWN),
+            Reply::Kinds(kinds) => {
+                out.push(KIND_LIST);
+                out.extend_from_slice(&(kinds.len() as u16).to_be_bytes());
+                for kind in kinds {
+                    string(&mut out, kind);
+                }
+            }
         }
         out
     }
@@ -269,6 +290,17 @@ impl Reply {
             FENCED => Reply::Fenced { at: r.u64()? },
             NOT_STARTED => Reply::NotStarted,
             UNKNOWN => Reply::Unknown,
+            KIND_LIST => {
+                let count = usize::from(r.u16()?);
+                if count > MAX_KINDS {
+                    return Err(DecodeError::InvalidResponse);
+                }
+                let mut kinds = Vec::with_capacity(count);
+                for _ in 0..count {
+                    kinds.push(read_string(&mut r)?);
+                }
+                Reply::Kinds(kinds)
+            }
             tag => return Err(DecodeError::UnknownKind(tag)),
         };
         end(&r)?;

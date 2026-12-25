@@ -233,7 +233,9 @@ impl Services {
             // Past its deadline and never started: nothing happened.
             Reply::NotStarted => Outcome::Timeout,
             Reply::Ok(_) | Reply::Error { .. } => outcome(reply, token),
-            Reply::Unknown | Reply::Fenced { .. } | Reply::Raised => Outcome::Unknown,
+            Reply::Unknown | Reply::Fenced { .. } | Reply::Raised | Reply::Kinds(_) => {
+                Outcome::Unknown
+            }
         })
     }
 
@@ -295,9 +297,9 @@ pub fn outcome(reply: Reply, token: &Token) -> Outcome {
         },
         // The service says it never started, so nothing happened.
         Reply::NotStarted => Outcome::Timeout,
-        // A fence's or a settle's reply to a perform: the service is broken,
-        // and may have done anything.
-        Reply::Raised | Reply::Unknown => Outcome::Unknown,
+        // A fence's, a settle's or a list's reply to a perform: the service
+        // is broken, and may have done anything.
+        Reply::Raised | Reply::Unknown | Reply::Kinds(_) => Outcome::Unknown,
     }
 }
 
