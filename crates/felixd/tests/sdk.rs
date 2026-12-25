@@ -50,8 +50,8 @@ fn of(answers: &[(String, String)], key: &str) -> Vec<String> {
 }
 
 /// Every deposit and withdrawal waits for the executor's time, so the
-/// calls to one account wait their turn, and the holder is killed while
-/// some of them wait.
+/// calls to one account wait their turn, and the holder is killed partway,
+/// when some may still wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn accounts_keep_their_balances_through_a_takeover() {
     let Some(t) = test_felix().await else { return };
