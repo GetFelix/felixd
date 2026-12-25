@@ -292,11 +292,17 @@ felixd call desk receipts:desk/file@1 --key ana --body '{"amount": 12}'
 
 It publishes a call to the workload's first input, waits for the answer kept under its own
 principal, and sends the same call again every 5 s (`--again-secs`) until the call's time is up
-(`--within-secs`, 30 by default). The body goes to stdout. It exits 0 when the call was answered,
-2 when the workload refused it, 3 when it came after its time and nothing was done, and 1 when
-nothing came back: the workload may still have taken it, and `--id` with the same id asks for that
-call again. The caller is the principal the broker records for the token, so a client reads only
-answers to its own calls by key; a grant on `views` lets it read the rest of the cache too.
+(`--within-secs`, 30 by default). It prints the call's id and `by` first. The body goes to
+stdout. It exits 0 when the call was answered, 2 when the workload refused it, 3 when it came after
+its time and nothing was done, 4 when it was taken up and may or may not have happened, and 1 when
+nothing came back: the workload may still have taken it. `--id ID --by BY`, as printed, asks for
+that call again byte for byte; with `--id` alone an answered call is read and nothing is sent. A
+call with the same id and another `by` is another call, which a workload that keeps ids refuses.
+
+The caller is the principal the broker records for the token, so a client reads only answers to
+its own calls by key; a grant on `views` lets it read the rest of the cache too. An answer too
+large for a cache value is read from the workload's output stream, which needs `stream.subscribe`
+on it.
 
 ## Who may do what
 

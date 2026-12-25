@@ -204,7 +204,8 @@ killed between the copy and the merge, and the call is taken up once.
 ## As built
 
 Steps 1 and 2. `felixd_core::calls` has the head (`Call`, with `as` read as
-`on_behalf`), the outcomes (`Answer`), the shared refusal codes (`id_reused`
+`on_behalf`, and a gateway's `as_groups` and `web`), the outcomes (`Answer`,
+`unknown` among them), the shared refusal codes (`id_reused`
 1, `by_too_far` 2, `malformed` 3), the caller and key forms, and
 `Call::take_up`, which says whether a call appended at a time may be taken up
 under `keep_s`. A spec's `answers` (`--answers-keep-s`) is record level 15.
@@ -213,10 +214,12 @@ Its holder folds `answer` outputs into `views` with a time to live, and keeps
 
 `felixd call <workload> <what>` publishes to the workload's first input (or
 `--input`), reads the answer under the token's own principal (its `sub`), and
-sends the same call again every `--again-secs` until `by`. It exits 0, 2 or 3
-for answered, refused and expired, and 1 when nothing came back.
+sends the same call again every `--again-secs` until `by`. It exits 0, 2, 3 or
+4 for answered, refused, expired and unknown, and 1 when nothing came back.
+With `--id` it reads the answer before sending anything, and `--by` sends a
+call again byte for byte.
 
-Not yet: the gateway's `as`, which a workload believes only from publishers
-its settings name; `.calls` between workloads (step 3); the executor's kind
+Not yet: believing a gateway's `as`, `as_groups` and `web`, which a workload
+does only from publishers its settings name; `.calls` between workloads (step 3); the executor's kind
 (step 4); the grant on a caller's own prefix, since Felix grants cache keys
 one by one; and keeping ids in the guest's state, which the SDK does (#458).

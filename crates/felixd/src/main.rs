@@ -423,8 +423,9 @@ enum Command {
     /// input, read the answer its holder keeps in cache `views` under this
     /// token's principal, and send the same call again while none has come.
     /// The body goes to stdout; the outcome to stderr. Exits 0 for an
-    /// answer, 2 for a refusal, 3 when the call came too late, and 1 when
-    /// nothing came back, in which case the workload may still have taken it.
+    /// answer, 2 for a refusal, 3 when the call came too late, 4 when it may
+    /// or may not have happened, and 1 when nothing came back, in which case
+    /// the workload may still have taken it.
     Call {
         #[command(flatten)]
         connection: Connection,
@@ -442,9 +443,15 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         body_file: Option<PathBuf>,
         /// The call's id: the same as an earlier call's to ask for that one
-        /// again. A new one by default.
+        /// again, with its --by. A new one by default. An answered call is
+        /// read, not sent again.
         #[arg(long)]
         id: Option<String>,
+        /// The call's by, in microseconds since the Unix epoch, as printed
+        /// when it was first sent: the same id needs the same by, or a
+        /// workload refuses it as another call.
+        #[arg(long, requires = "id")]
+        by: Option<u64>,
         /// How long the call may still be taken up.
         #[arg(long, value_name = "SECONDS", default_value_t = 30)]
         within_secs: u64,
@@ -1103,6 +1110,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             body,
             body_file,
             id,
+            by,
             within_secs,
             again_secs,
             input,
@@ -1121,6 +1129,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 key,
                 body,
                 id,
+                by,
                 within: Duration::from_secs(within_secs),
                 again: Duration::from_secs(again_secs.max(1)),
                 input,
@@ -1143,6 +1152,13 @@ async fn felixd(cli: Cli) -> Result<()> {
                         answered.id
                     );
                     3
+                }
+                felixd_core::calls::Answer::Unknown { detail } => {
+                    eprintln!(
+                        "call {}: it was taken up and may or may not have happened: {detail}",
+                        answered.id
+                    );
+                    4
                 }
             };
             std::process::exit(code);

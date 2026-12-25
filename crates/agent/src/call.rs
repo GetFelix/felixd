@@ -28,6 +28,10 @@ pub struct Asked {
     pub body: Vec<u8>,
     /// The call's id; a new one when `None`.
     pub id: Option<String>,
+    /// The call's `by`, in microseconds since the Unix epoch, to send a call
+    /// that was sent before again byte for byte; `within` from now when
+    /// `None`.
+    pub by: Option<u64>,
     /// How long the call may still be taken up.
     pub within: Duration,
     /// How often to send the same call again while no answer has come.
@@ -67,28 +71,50 @@ pub async fn call(settings: &Settings, asked: &Asked) -> Result<Answered> {
     };
     let caller = calls::publisher_caller(&principal(settings)?);
     let id = asked.id.clone().unwrap_or_else(new_id);
-    let call = Call {
-        call: calls::VERSION,
-        id: id.clone(),
-        what: asked.what.clone(),
-        key: asked.key.clone(),
-        by: now_micros() + asked.within.as_micros() as u64,
-        on_behalf: None,
-    };
-    call.validate()?;
-    let record = call.encode(&asked.body);
     let key = views::entry_key(
         &asked.workload,
         calls::ANSWER,
         &calls::answer_key(&caller, &id),
     );
+    // A call asked for again may have its answer already: read it before
+    // sending anything, so a call that was answered isn't sent again.
+    if asked.id.is_some()
+        && let Some((answer, body)) = answer(&felix, &spec, &key).await?
+    {
+        return Ok(Answered {
+            id,
+            answer,
+            body,
+            sent: 0,
+        });
+    }
+    // A call sent again keeps the `by` it was first sent with, as printed
+    // then: the same id with another `by` is another call, which a workload
+    // that keeps ids refuses as id_reused.
+    let by = asked
+        .by
+        .unwrap_or_else(|| now_micros() + asked.within.as_micros() as u64);
+    let call = Call {
+        call: calls::VERSION,
+        id: id.clone(),
+        what: asked.what.clone(),
+        key: asked.key.clone(),
+        by,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    call.validate()?;
+    let record = call.encode(&asked.body);
+    eprintln!("call {id}, by {by}");
+    let within = Duration::from_micros(by.saturating_sub(now_micros()));
     // The workload may take a call up to `by`, and answer it after.
-    let give_up = asked.within + Duration::from_secs(5);
+    let give_up = within + Duration::from_secs(5);
     let started = tokio::time::Instant::now();
     let mut sent = 0;
     let mut next_send = started;
     loop {
-        if tokio::time::Instant::now() >= next_send && started.elapsed() < asked.within {
+        if tokio::time::Instant::now() >= next_send && started.elapsed() < within {
             felix.publish(&input, record.clone()).await?;
             sent += 1;
             next_send += asked.again;
@@ -104,7 +130,7 @@ pub async fn call(settings: &Settings, asked: &Asked) -> Result<Answered> {
         if started.elapsed() >= give_up {
             bail!(
                 "no answer to call {id} from workload {} by {} s after it was sent; it may \
-                 still have been taken up",
+                 still have been taken up. Ask for it again with --id {id} --by {by}",
                 asked.workload,
                 give_up.as_secs()
             );
@@ -138,7 +164,14 @@ async fn answer(
         Value::Elsewhere => {
             let (records, _) = felix
                 .read_page(&spec.output, entry.at, entry.at + 1)
-                .await?;
+                .await
+                .with_context(|| {
+                    format!(
+                        "the answer is too large for the cache, and reading it from {} needs \
+                         stream.subscribe on that stream",
+                        spec.output
+                    )
+                })?;
             let record = records
                 .into_iter()
                 .find(|r| r.offset == entry.at)

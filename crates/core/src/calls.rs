@@ -54,6 +54,25 @@ pub struct Call {
     /// settings name as a gateway.
     #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
     pub on_behalf: Option<String>,
+    /// Those of that person's groups the gateway passes on, believed as `as`
+    /// is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_groups: Option<Vec<String>>,
+    /// What a gateway for the web was sent, believed as `as` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<Web>,
+}
+
+/// What a browser sent a gateway for the web, as it passes it on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Web {
+    pub method: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
 }
 
 /// What came of a call.
@@ -66,6 +85,10 @@ pub enum Answer {
     Refused { code: u32, detail: String },
     /// It arrived after `by`, and nothing was done.
     Expired,
+    /// It was taken up, and it may or may not have happened: the workload's
+    /// own request on the way came back `unknown`. `detail` says what was
+    /// lost. A caller that wants it done after all sends a new `id`.
+    Unknown { detail: String },
 }
 
 /// The codes a workload refuses a call with that every workload shares.
