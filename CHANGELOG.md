@@ -14,8 +14,8 @@ every node first, then admission's module, as workloads/admission/README.md says
 revocations. Then run `felixd init` again on each namespace: for `sys.grants`, the nodes' right to
 write `chunks`, the submitter role's read on `modules`, and each plugin's stream `obs.<plugin>`
 with `--grant-driver`; it says so if admission still has no copiers. This build reads records up
-to level 16: upgrade every node before a spec binds the alarm. Drivers publish on `obs.<plugin>` and no longer on
-`obs.<host>.<plugin>`, so upgrade them with whatever reads their events.
+to level 16: upgrade every node before a spec binds the alarm. Drivers publish on `obs.<plugin>`
+and no longer on `obs.<host>.<plugin>`, so upgrade them with whatever reads their events.
 
 ### Added
 - A revocation that takes away a grant a running workload's owner needs to read one of its inputs stops the workload (#394): admission decides `stopped` for it, and the projector records its spec with state `stopped`. A revocation is checked against the grants it carries, read after Felix's feed row, so a grant taken away just before it counts as gone. A request appended before its requester's revocation and decided after it gets the same check. A stop isn't a ban: a request after the cutoff is decided as any other. This takes effect once admission's setting `copiers` names who copies them: `felixd init` sets it on a new namespace, and an upgrade of admission's module with `--set` on one from before.
