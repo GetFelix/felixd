@@ -622,6 +622,7 @@ fn a_refused_new_module_never_decides_what_a_check_runs() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let (a, b) = (spec("aa", 100), spec("bb", 1));
     let claimed = HashMap::from([(0, a.clone()), (1, b.clone())]);
@@ -677,6 +678,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let (r1, r2) = (spec("in", 100), spec("other", 1));
     let claimed = HashMap::from([(1, r1.clone())]);
@@ -728,6 +730,7 @@ fn a_degraded_record_before_the_first_claim_is_passed_over() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
     let records = [
@@ -1096,6 +1099,7 @@ fn a_check_judges_a_cut_stream_under_the_spec_its_trim_carries() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let (written, refused) = (spec("aa", 100), spec("bb", 1));
     let claimed = HashMap::from([(3, written.clone())]);
@@ -1264,6 +1268,7 @@ fn a_divergence_record_before_the_first_claim_is_passed_over() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
     let records = [
@@ -1346,6 +1351,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let upgraded = spec(vec![Upgrade {
         names: None,
@@ -1404,6 +1410,7 @@ fn the_latest_spec_that_ran_decides_the_skips() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let claimed = HashMap::from([(0, spec(&[])), (1, spec(&[1]))]);
     let records = [

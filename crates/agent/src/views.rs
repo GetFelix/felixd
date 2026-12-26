@@ -21,12 +21,21 @@ const ERROR_WAIT: Duration = Duration::from_secs(5);
 const PAGE_RECORDS: u64 = 256;
 
 /// Folds workload `id`'s outputs named `view`, on stream `output`, into
-/// cache `views`, until dropped. A failure is logged once until a pass
-/// succeeds again, and retried.
-pub(crate) async fn fold(felix: Felix, id: String, view: String, output: String) {
+/// cache `views`, until dropped. Each entry is kept `ttl_ms` past its write
+/// when that is set, as answers are (#457); the cursor is kept for good. A
+/// failure is logged once until a pass succeeds again, and retried.
+pub(crate) async fn fold(
+    felix: Felix,
+    id: String,
+    view: String,
+    output: String,
+    ttl_ms: Option<u64>,
+) {
     let mut store = Live {
         felix: &felix,
         output: &output,
+        cursor: views::cursor_key(&id, &view),
+        ttl_ms,
     };
     let mut said = false;
     loop {
@@ -167,6 +176,10 @@ fn past_the_trim(error: anyhow::Error, from: u64) -> Result<Page> {
 struct Live<'a> {
     felix: &'a Felix,
     output: &'a str,
+    /// The cursor's key, which never expires.
+    cursor: String,
+    /// How long an entry is kept, if not for good.
+    ttl_ms: Option<u64>,
 }
 
 impl Store for Live<'_> {
@@ -180,9 +193,10 @@ impl Store for Live<'_> {
 
     async fn put_if(&mut self, key: &str, value: Vec<u8>, version: Option<u64>) -> Result<bool> {
         let condition = version.map_or(CacheCondition::Absent, CacheCondition::Version);
+        let ttl_ms = self.ttl_ms.filter(|_| key != self.cursor);
         Ok(self
             .felix
-            .cache_put_if(names::VIEWS, key, Bytes::from(value), None, condition)
+            .cache_put_if(names::VIEWS, key, Bytes::from(value), ttl_ms, condition)
             .await?
             .applied)
     }

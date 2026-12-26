@@ -1375,6 +1375,7 @@ async fn refused_and_left_for_an_operator(old: Vec<u8>) {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     })
     .await;
     // Two nodes: one records it, and the other finds the record and skips it.
@@ -1443,6 +1444,7 @@ async fn a_missing_module_is_recorded_until_the_spec_changes() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     t.put_spec(&spec).await;
     let _agent = t.start_agent();

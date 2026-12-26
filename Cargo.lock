@@ -747,6 +747,7 @@ dependencies = [
  "felixd-core",
  "felixd-driver",
  "felixd-runtime",
+ "felixd-sdk",
  "felixd-service",
  "felixd-testkit",
  "rustix",
@@ -845,6 +846,18 @@ dependencies = [
  "thiserror",
  "wasmtime",
  "wat",
+]
+
+[[package]]
+name = "felixd-sdk"
+version = "0.2.0-preview.6"
+dependencies = [
+ "felixd-core",
+ "postcard",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]

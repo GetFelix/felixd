@@ -1,8 +1,8 @@
 # Proposal: requests with answers (#457)
 
-Status: accepted, 2026-12-25. Nothing here is built yet. It needs names in a
-spec ([#454](454-names-in-a-spec.md)). It is step 3 of [the
-path](../design.md#the-path).
+Status: accepted; steps 1 and 2 built (see "As built" at the end). It needs names in a spec
+([#454](454-names-in-a-spec.md)). It is step 3 of
+[the path](../design.md#the-path).
 
 ## The problem
 
@@ -127,12 +127,18 @@ A caller that heard nothing sends the same call again, with the same `id` and
 the same `by`.
 
 - The workload keeps the ids it has taken up, with a hash of the call, until
-  their `by` has passed. The same call again starts nothing: its answer is, or
-  will be, under its key.
+  the call has ended and its `by` is a minute past. The id is looked at
+  first: the same call again starts nothing and says nothing, late or not,
+  since its answer is, or will be, under its key. A copy sent just before
+  `by` can be appended just after it, and is the same call, not a late one.
 - The same id with other contents is refused as `id_reused`.
-- A call appended after its `by` is answered `expired`. So once an id is
-  forgotten, no copy of it can be taken up. The append time is the broker's,
-  and is the same in every replay.
+- A call whose id isn't kept and that is appended after its `by` is answered
+  `expired`. So once an id is forgotten, no copy of it can be taken up.
+- Times are the latest append time the workload has read, not each record's
+  own. A workload with more than one input reads them merged, and each
+  record's time is its own stream's, so the times can go back; an id is
+  forgotten only once every later copy of the call is late. The append times
+  are the broker's, and the same in every replay.
 - `by` may be at most `keep_s` after the append time, or the call is refused
   as `by_too_far`. That bounds what a workload remembers.
 
@@ -222,3 +228,26 @@ request came back `unknown` answers `unknown`, twice if it is asked twice; one p
 can't read another's answers; one workload asks another, and the first one's
 replay runs with the second one's streams deleted; the callee's holder is
 killed between the copy and the merge, and the call is taken up once.
+
+## As built
+
+Steps 1 and 2. `felixd_core::calls` has the head (`Call`, with `as` read as
+`on_behalf`, and a gateway's `as_groups` and `web`), the outcomes (`Answer`,
+`unknown` among them), the shared refusal codes (`id_reused`
+1, `by_too_far` 2, `malformed` 3), the caller and key forms, and
+`Call::take_up`, which says whether a call appended at a time may be taken up
+under `keep_s`. A spec's `answers` (`--answers-keep-s`) is record level 17.
+Its holder folds `answer` outputs into `views` with a time to live, and keeps
+`.out` until they are folded, as for a view.
+
+`felixd call <workload> <what>` publishes to the workload's first input (or
+`--input`), reads the answer under the token's own principal (its `sub`), and
+sends the same call again every `--again-secs` until `by`. It exits 0, 2, 3 or
+4 for answered, refused, expired and unknown, and 1 when nothing came back.
+With `--id` it reads the answer before sending anything, and `--by` sends a
+call again byte for byte.
+
+Not yet: believing a gateway's `as`, `as_groups` and `web`, which a workload
+does only from publishers its settings name; `.calls` between workloads (step 3); the executor's kind
+(step 4); the grant on a caller's own prefix, since Felix grants cache keys
+one by one; and keeping ids in the guest's state, which the SDK does (#458).

@@ -313,6 +313,29 @@ input's place, so the same alert asked again is the same post to a webhook that 
 happened, and `unknown` under `unknown`: the webhook may have taken it. A replay reads the recorded
 answers and needs no service.
 
+### Calls and answers
+
+A workload that takes calls (#457) is run with `--answers-keep-s SECONDS`, which keeps each
+answer it writes, an output named `answer`, in cache `views` for that long. Call it with:
+
+```sh
+felixd call desk receipts:desk/file@1 --key ana --body '{"amount": 12}'
+```
+
+It publishes a call to the workload's first input, waits for the answer kept under its own
+principal, and sends the same call again every 5 s (`--again-secs`) until the call's time is up
+(`--within-secs`, 30 by default). It prints the call's id and `by` first. The body goes to
+stdout. It exits 0 when the call was answered, 2 when the workload refused it, 3 when it came after
+its time and nothing was done, 4 when it was taken up and may or may not have happened, and 1 when
+nothing came back: the workload may still have taken it. `--id ID --by BY`, as printed, asks for
+that call again byte for byte; with `--id` alone an answered call is read and nothing is sent. A
+call with the same id and another `by` is another call, which a workload that keeps ids refuses.
+
+The caller is the principal the broker records for the token, so a client reads only answers to
+its own calls by key; a grant on `views` lets it read the rest of the cache too. An answer too
+large for a cache value is read from the workload's output stream, which needs `stream.subscribe`
+on it.
+
 ## Who may do what
 
 Felix decides, with RBAC policies on each token. felixd needs a different set for each job, so use

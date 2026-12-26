@@ -44,6 +44,12 @@ to each record what a slower stream last said of the same thing. It is tested in
 [`alert`](alert/README.md) posts each record it reads to a webhook through `felixd-http` (#455),
 and writes down what came of each post. It is tested on a broker in `crates/felixd/tests/alert.rs`.
 
+`accounts` is written with [`felixd-sdk`](../crates/sdk) (#458), on 0.5: an account per key, each
+with its own balance, that takes deposits and withdrawals one call at a time and waits for the
+executor's time on each. It is the SDK's
+example, tested in the SDK's harness and on a broker in `crates/felixd/tests/sdk.rs`, where
+`felixd call` calls it too (`--answers-keep-s`, #457).
+
 `scheduler` is the placement scheduler, which felixd runs as an ordinary workload. It reads spec
 records and node facts and writes assignments; see [scheduler/README.md](scheduler/README.md).
 

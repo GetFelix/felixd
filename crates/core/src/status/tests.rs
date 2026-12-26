@@ -30,6 +30,7 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         abi: None,
         record,
         view: None,
+        answers: None,
     }
 }
 
