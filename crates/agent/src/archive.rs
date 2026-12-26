@@ -107,9 +107,28 @@ impl Archive {
     ) -> Result<()> {
         self.since = 0;
         if let Some(secret) = self.keyed(felix).await {
-            return self
-                .copy_keyed(felix, fence, taken, abi, chunks, rendering, stamp, &secret)
-                .await;
+            match put_keyed(felix, chunks, &secret).await {
+                Ok((refs, addresses)) => {
+                    let manifest = snapshot::Manifest {
+                        taken,
+                        chunks: refs,
+                        abi: abi.map(str::to_owned),
+                        addresses,
+                    };
+                    let last = last_records(&manifest, rendering, stamp);
+                    self.write(felix, fence, &last).await?;
+                    return Ok(());
+                }
+                // As in a namespace whose node role does not write `chunks`
+                // yet: the archive still gets its snapshot, whole. Chunks
+                // that were written are collected.
+                Err(error) => tracing::warn!(
+                    archive = self.stream,
+                    error = %format!("{error:#}"),
+                    "could not write a snapshot's chunks to cache chunks, so the archive holds them; \
+                     if the node may not write that cache, run felixd init again"
+                ),
+            }
         }
         let mut planner = snapshot::Planner::new(None);
         let mut written_at = Vec::new();
@@ -166,59 +185,6 @@ impl Archive {
         behind.is_empty().then_some(secret)
     }
 
-    /// Copies the snapshot `taken` with its chunks in the `chunks` cache
-    /// under their keyed addresses (#77), and on the archive its manifest,
-    /// naming them, `rendering` and `stamp`. A chunk two archived snapshots
-    /// share is stored once.
-    #[allow(clippy::too_many_arguments)]
-    async fn copy_keyed(
-        &mut self,
-        felix: &Felix,
-        fence: &Fence,
-        taken: Taken,
-        abi: Option<&str>,
-        chunks: &[Bytes],
-        rendering: Option<&str>,
-        stamp: Option<u64>,
-        secret: &Secret,
-    ) -> Result<()> {
-        let mut addresses = Vec::with_capacity(chunks.len());
-        let mut refs = Vec::with_capacity(chunks.len());
-        let mut writes = JoinSet::new();
-        let mut written = HashSet::new();
-        for chunk in chunks {
-            let address = secret.address_bytes(chunk);
-            addresses.push(address);
-            refs.push(snapshot::ChunkRef {
-                sha256: snapshot::sha256(chunk),
-                offset: 0,
-            });
-            if !written.insert(address) {
-                continue;
-            }
-            while writes.len() >= PARALLEL {
-                if let Some(done) = writes.join_next().await {
-                    done??;
-                }
-            }
-            let felix = felix.clone();
-            let (key, chunk) = (snapshots::hex(&address), chunk.clone());
-            writes.spawn(async move { felix.cache_put(names::CHUNKS, &key, chunk).await });
-        }
-        while let Some(done) = writes.join_next().await {
-            done??;
-        }
-        let manifest = snapshot::Manifest {
-            taken,
-            chunks: refs,
-            abi: abi.map(str::to_owned),
-            addresses,
-        };
-        self.write(felix, fence, &last_records(&manifest, rendering, stamp))
-            .await?;
-        Ok(())
-    }
-
     /// Writes `batch` at the tail, again at the new tail after a refusal,
     /// and returns where it landed.
     async fn write(&mut self, felix: &Felix, fence: &Fence, batch: &[Vec<u8>]) -> Result<u64> {
@@ -258,6 +224,42 @@ impl Archive {
         }
         Ok(())
     }
+}
+
+/// Puts `chunks` in the `chunks` cache under their keyed addresses (#77), a
+/// chunk that comes twice once, and returns what a manifest names them by.
+async fn put_keyed(
+    felix: &Felix,
+    chunks: &[Bytes],
+    secret: &Secret,
+) -> Result<(Vec<snapshot::ChunkRef>, Vec<snapshot::Hash>)> {
+    let mut addresses = Vec::with_capacity(chunks.len());
+    let mut refs = Vec::with_capacity(chunks.len());
+    let mut writes = JoinSet::new();
+    let mut written = HashSet::new();
+    for chunk in chunks {
+        let address = secret.address_bytes(chunk);
+        addresses.push(address);
+        refs.push(snapshot::ChunkRef {
+            sha256: snapshot::sha256(chunk),
+            offset: 0,
+        });
+        if !written.insert(address) {
+            continue;
+        }
+        while writes.len() >= PARALLEL {
+            if let Some(done) = writes.join_next().await {
+                done??;
+            }
+        }
+        let felix = felix.clone();
+        let (key, chunk) = (snapshots::hex(&address), chunk.clone());
+        writes.spawn(async move { felix.cache_put(names::CHUNKS, &key, chunk).await });
+    }
+    while let Some(done) = writes.join_next().await {
+        done??;
+    }
+    Ok((refs, addresses))
 }
 
 /// The records written last for an archived snapshot, in one write: its
