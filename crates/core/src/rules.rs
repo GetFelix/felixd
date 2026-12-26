@@ -269,6 +269,15 @@ impl<'a> Index<'a> {
         self
     }
 
+    /// The objects on which some group holds `action`.
+    pub(crate) fn group_objects(&self, action: &str) -> impl Iterator<Item = &'a str> {
+        let held = self
+            .groups
+            .iter()
+            .filter(move |grant| grant.action == action);
+        held.map(|grant| grant.object.as_str())
+    }
+
     fn build(
         grants: &'a [Grant],
         assignments: &'a [Assignment],
@@ -426,6 +435,54 @@ impl Assembler {
 /// object must match. Other regular expression syntax is taken as written.
 pub fn object_matches(object: &str, pattern: &str) -> bool {
     matches(object.as_bytes(), pattern.as_bytes())
+}
+
+/// A pattern that many objects are held against. What it says as written, up to
+/// a tenant (`stream:t` is `stream` and a segment) and after it, is read
+/// once, and tells most objects apart without the rest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pattern<'a> {
+    head: &'a [u8],
+    /// After the segment that follows `head`, if one does.
+    then: Option<&'a [u8]>,
+    rest: &'a [u8],
+}
+
+impl<'a> Pattern<'a> {
+    pub(crate) fn of(pattern: &'a str) -> Pattern<'a> {
+        let written = |pattern: &'a [u8]| {
+            let mut rest = pattern;
+            while let Some((Token::Byte(_), after)) = next_token(rest) {
+                rest = after;
+            }
+            (&pattern[..pattern.len() - rest.len()], rest)
+        };
+        let (head, rest) = written(pattern.as_bytes());
+        let (then, rest) = match next_token(rest) {
+            Some((Token::Segment, after)) => {
+                let (then, rest) = written(after);
+                (Some(then), rest)
+            }
+            _ => (None, rest),
+        };
+        Pattern { head, then, rest }
+    }
+
+    /// As [`object_matches`] says.
+    pub(crate) fn matches(&self, object: &str) -> bool {
+        let Some(mut object) = object.as_bytes().strip_prefix(self.head) else {
+            return false;
+        };
+        if let Some(then) = self.then {
+            // What follows a segment starts with a `/`, or nothing does.
+            let segment = object.iter().take_while(|b| **b != b'/').count();
+            match object[segment..].strip_prefix(then) {
+                Some(after) if segment > 0 => object = after,
+                _ => return false,
+            }
+        }
+        matches(object, self.rest)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

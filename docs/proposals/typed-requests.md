@@ -86,6 +86,12 @@ grants its owner still has.
    mix (`overlapping_grants`). A plugin's own actions in Felix would read
    better and can replace this later without a change to requests.
 
+   A request can name more than its own key: a VM is on a network and starts
+   from an image. The type's rule asks for a grant on each
+   (`network.attach` on the network), and lists those grants beside the
+   type's own, so that one that a `.` would mix is found in the table and
+   not in a rule someone wrote.
+
    A grant held through an IdP group gives a typed request nothing: who is in
    the group can't be told from here, so the refusal says to assign the
    person or a role. Taking away is the other way round: a group's grant may
@@ -101,6 +107,32 @@ grants its owner still has.
    The projector of an older felixd stops at a decision it cannot read, so,
    as for every change to `decide`, nodes are upgraded before admission's
    module.
+
+   **A request that starts several things.** An app is several workloads and
+   VMs, started whole or not at all. The rule for its type accepts it with a
+   list of items, each a workload request or a typed one. Admission decides
+   each by its own type's rule and grant, with the same requester, against
+   what the ones before it did. If one is refused the request is, and the
+   state is as it was. Otherwise the request's own decision is followed by one
+   per item, as if each had been asked for alone. The projector, a controller
+   and the check that a spec record has its decision see what they always see,
+   and need to know nothing of apps. The outputs of one step are written in
+   order and once, so no reader finds some of them and never the rest.
+
+   Two more things follow from an app's update, which goes in steps that a
+   program asks for one by one. A rule can have items *tried*: decided, and
+   undone, so an update is refused at once if its person may not have one of
+   its steps. And a rule can say as whom an item is decided, so that a step
+   needs the grants of the person who asked for the update and not the
+   program's, and what it makes is theirs. No request can say so of itself.
+
+   **Two people who edit one thing.** Admission keeps, for each key, the
+   offset of the latest request it accepted about it, and who made it. A
+   request may say which one its person was looking at (`if`), and is refused
+   as `changed_since` if there is a later one.
+
+   A rule's refusal has a word for programs, such as `exists`, beside its
+   text for people: felixd's own reasons can't name what only the type knows.
 
 5. **#394 slice 3 on the same grants.** A revocation is checked against the
    grants it carries, which the copier reads after the feed row, and the
@@ -145,6 +177,9 @@ tenant's rules are hundreds of rows, not millions.
   enforces the grant itself, with no copy. But one grant per action means a
   stream per action, admission's inputs grow with every plugin, and a request
   published before a revocation is still decided after it.
+- **One decision that holds an app's items as a list.** Every reader of
+  decisions, the projector, the gate and each controller, then has to look
+  inside a type it doesn't know, and an older one misses what is in there.
 - **Grants listed in the admission module's policy.** Deterministic and
   simple, but every change of who may create a VM rebuilds and upgrades
   admission.
@@ -157,6 +192,7 @@ tenant's rules are hundreds of rows, not millions.
    contract 0.5 and its copiers from its settings, and `init` names them.
 3. felixd-core: the typed request, the rule table, grant matching, and
    admission taking copies from its copiers; `unknown_type` and `no_grant`.
+   Then further grants, items and `if`.
 4. felixd-core and agent: the `stopped` outcome and its projection (#394
    slice 3).
 5. ninelives: the admission module with rule sets for VMs, machines, library

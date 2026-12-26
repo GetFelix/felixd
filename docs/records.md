@@ -580,7 +580,9 @@ from, which a broker stores only when it is set to (`FELIX_RECORD_PUBLISHERS=tru
 
 A typed request is JSON too: `format` (2), `type`, `publisher:resource/action@major` such as
 `ninelives:vm/create@1`, `key`, the resource it is about, and `body`, which the type's rule in the
-admission module reads ([typed requests](proposals/typed-requests.md)). A copy of the tenant's
+admission module reads ([typed requests](proposals/typed-requests.md)). `if` is left out, or holds
+the `request` of the latest decision about the key that the person asking had seen: the request is
+then refused as `changed_since` when a later one about the key was accepted. A copy of the tenant's
 rules ([The tenant's rules](#the-tenants-rules)) or a revocation ([Revocations](#revocations))
 may be on `sys.intake` too; admission takes them only from a copier it is told to trust.
 
@@ -596,7 +598,10 @@ is left out when there are none, and by a module from before it:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
-  `<resource>/<key>`, and the output is keyed by it.
+  `<resource>/<key>`, and the output is keyed by it. A type's rule may accept a request with
+  items, such as the workloads of an app: after the request's own decision comes one for each, in
+  order, `accepted` or `granted` as if it had been asked for alone, with the same `request`. A
+  reader of such a decision needs to know nothing of the request it came with.
 - `stopped`, a running workload stopped because a revocation took away a grant its owner needs
   to read an input (#394), with `principal`, the principal revoked or `*`, `seq`, the
   revocation's position in Felix's feed, and `detail`, for people. `request` is the `sys.intake`
@@ -604,7 +609,11 @@ is left out when there are none, and by a module from before it:
   revocation can stop several workloads, one decision each. The projector records the
   workload's spec in force with state `stopped`, naming the decision, which admits only a
   stopped spec of that workload.
-- `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
+- `rejected`, with `reason`, `detail`, for people, and, where the reason is `refused`, `word`: what
+  the type's rule calls it, such as `exists`, for programs. A request is refused if one of its
+  items would be, with the item's reason and word and its name in `detail`, and then none of the
+  items is decided. A request has at most 64 items, whose workloads read at most 256 streams
+  together. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
@@ -619,7 +628,8 @@ is left out when there are none, and by a module from before it:
   rule refused it).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
-Every request gets exactly one decision. A copy of the rules or a revocation from a copier gets
+Every request gets a decision, the first one with its offset, and only an accepted request with
+items gets more. A copy of the rules or a revocation from a copier gets
 none, or a `stopped` decision for each workload it stops. A reader refuses another format. A
 felixd before typed requests cannot read a `granted` or `stopped` decision, and its projector stops
 at one, so nodes are upgraded before admission's module.
