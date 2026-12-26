@@ -20,7 +20,9 @@ use felixd_agent::admission::{self, Submitted};
 use felixd_agent::module_store;
 use felixd_core::admission::{Decision, Outcome, Policy, Reason, Request};
 use felixd_core::revocations::Revocation;
-use felixd_core::spec::{Limits, SpecRecord, WorkloadSpec, WorkloadState};
+use felixd_core::spec::{
+    ChangeFact, ChangeFound, Limits, NextChange, SpecRecord, WorkloadSpec, WorkloadState,
+};
 use felixd_core::{module, names};
 
 fn count(i: u64) -> Vec<u8> {
@@ -576,6 +578,203 @@ async fn an_old_acceptance_replayed_after_a_stop_never_runs() {
         5,
         "a replayed acceptance ran the workload again after its stop"
     );
+}
+
+/// An operator skipped an input of a workload its owner asked for; the
+/// owner stops it, carrying the skip, and the stop is recorded. One that
+/// carries a skip the workload doesn't have is recorded as skipped (#483).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_stops_a_workload_an_operator_changed() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let _a = t.start_agent();
+    let counter = felixd_testkit::workload("counter");
+    assert!(t.run(ID, &counter, INPUT, &[]).success());
+    t.publish_all(INPUT, (0..3).map(count)).await;
+    eventually("the first outputs", Duration::from_secs(60), || async {
+        (t.outputs(OUTPUT).await.len() >= 3).then_some(())
+    })
+    .await;
+    let (_, mut changed) = records(&t)
+        .await
+        .into_iter()
+        .rfind(|(_, r)| r.id == ID)
+        .unwrap();
+    // What an operator's skip leaves in force.
+    let first = t.read_all(INPUT).await[0].0;
+    changed.spec.skips.insert(first + 1);
+    write_around_admission(&t, changed.clone()).await;
+
+    let stop = |skips: std::collections::BTreeSet<u64>| {
+        let mut stopped = changed.spec.clone();
+        stopped.state = WorkloadState::Stopped;
+        stopped.record = None;
+        stopped.skips = skips;
+        stopped
+    };
+    let last_record = || async {
+        records(&t)
+            .await
+            .into_iter()
+            .rfind(|(_, r)| r.id == ID)
+            .unwrap()
+            .1
+    };
+    let other = stop([first].into());
+    let refused = admission::request(
+        &t.felix,
+        ID,
+        counter.clone(),
+        other,
+        replication_factor(),
+        Duration::from_secs(60),
+    )
+    .await
+    .expect_err("a stop naming another skip is not recorded");
+    assert!(
+        refused.to_string().contains("not the workload's own"),
+        "{refused:#}"
+    );
+    let skipped = last_record().await;
+    assert!(skipped.skipped && skipped.spec.state == WorkloadState::Stopped);
+    assert_eq!(t.spec_of(ID).await.state, WorkloadState::Running);
+
+    let own = stop(changed.spec.skips.clone());
+    let submitted = admission::request(
+        &t.felix,
+        ID,
+        counter.clone(),
+        own,
+        replication_factor(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(submitted, Submitted::Accepted { .. }),
+        "{submitted}"
+    );
+    let recorded = eventually("the stop recorded", Duration::from_secs(30), || async {
+        let record = last_record().await;
+        (record.spec.state == WorkloadState::Stopped && !record.skipped).then_some(record)
+    })
+    .await;
+    assert_eq!(recorded.spec.skips, changed.spec.skips);
+    let current = t.spec_of(ID).await;
+    assert_eq!(current.state, WorkloadState::Stopped);
+}
+
+/// The owner changes a running workload's settings by requests alone: one with
+/// the change, on which its holder says where it can start, and one with the
+/// upgrade there. An upgrade at any other input that has run, or with anything
+/// else in it, is recorded as skipped, and so is a spec that forgets the
+/// upgrade. A change that is left out of the next request is taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_changes_a_running_workload_by_request() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let _a = t.start_agent();
+    let threshold = felixd_testkit::workload("threshold");
+    let first = ["--set", "above=80"];
+    assert!(t.run(ID, &threshold, INPUT, &first).success());
+    let reading = |value: u64| format!(r#"{{"value":{value}}}"#).into_bytes();
+    t.publish_all(INPUT, [90, 70].map(reading)).await;
+    eventually("the first alerts", Duration::from_secs(60), || async {
+        (t.outputs(OUTPUT).await.len() >= 2).then_some(())
+    })
+    .await;
+
+    let ask = |spec: WorkloadSpec| {
+        let (t, module) = (&t, threshold.clone());
+        async move {
+            let spec = WorkloadSpec {
+                record: None,
+                ..spec
+            };
+            let within = Duration::from_secs(60);
+            admission::request(&t.felix, ID, module, spec, replication_factor(), within).await
+        }
+    };
+    let refused = |asked: anyhow::Result<Submitted>| {
+        let why = asked.expect_err("it is not recorded").to_string();
+        assert!(why.contains("not the workload's own"), "{why}");
+    };
+    // Where its holder says that the change in the spec in force can start.
+    let ready = || async {
+        eventually("the holder's word", Duration::from_secs(60), || async {
+            let record = t.spec().await.record;
+            let facts = t.read_all(names::FACTS).await;
+            facts.iter().rev().find_map(|(_, fact)| {
+                let fact = ChangeFact::decode(fact).ok()?;
+                (Some(fact.record) == record).then_some(fact.found)
+            })
+        })
+        .await
+    };
+    let above = |limit: &str| {
+        let settings = serde_json::from_value(serde_json::json!({"above": limit})).unwrap();
+        NextChange {
+            module: module::hash(&threshold),
+            settings: Some(settings),
+            names: None,
+        }
+    };
+
+    let mut changing = t.spec().await;
+    changing.change = Some(above("60"));
+    ask(changing.clone()).await.unwrap();
+    let next = t.read_all(INPUT).await.last().unwrap().0 + 1;
+    assert_eq!(ready().await, ChangeFound::Ready(next));
+    // It waits, and what comes in is stepped after it.
+    t.publish_all(INPUT, [65].map(reading)).await;
+
+    let settled = |change: NextChange, at: u64| {
+        let mut spec = changing.clone();
+        spec.change = None;
+        spec.upgrades.push(change.at(at));
+        spec
+    };
+    refused(ask(settled(above("60"), next - 1)).await);
+    refused(ask(settled(above("50"), next)).await);
+    assert!(t.spec().await.change.is_some());
+    ask(settled(above("60"), next)).await.unwrap();
+    eventually("the next alert", Duration::from_secs(60), || async {
+        (t.outputs(OUTPUT).await.len() >= 3).then_some(())
+    })
+    .await;
+    let now = t.spec().await;
+    assert_eq!(now.settings_at(next).get("above"), Some("60"));
+    assert_eq!(now.settings_at(next - 1).get("above"), Some("80"));
+
+    // The spec it began with is no longer its own.
+    let mut forgets = now.clone();
+    forgets.upgrades.clear();
+    refused(ask(forgets).await);
+
+    // One it can't take is refused by its holder and taken back.
+    let mut wrong = now.clone();
+    let mut hot = above("60");
+    hot.settings =
+        Some(serde_json::from_value(serde_json::json!({"below": "70", "above": "60"})).unwrap());
+    wrong.change = Some(hot);
+    let why = ask(wrong)
+        .await
+        .expect_err("the module refuses its settings");
+    assert!(
+        why.to_string().contains("every reading is an alert"),
+        "{why:#}"
+    );
+    let mut other = now.clone();
+    other.change = Some(above("99"));
+    ask(other).await.unwrap();
+    assert_eq!(ready().await, ChangeFound::Ready(next + 1));
+    ask(now.clone()).await.unwrap();
+    t.publish_all(INPUT, [55, 61].map(reading)).await;
+    eventually("the last alerts", Duration::from_secs(60), || async {
+        (t.outputs(OUTPUT).await.len() >= 5).then_some(())
+    })
+    .await;
+    assert_eq!(t.spec().await.upgrades, now.upgrades);
 }
 
 #[tokio::test(flavor = "multi_thread")]

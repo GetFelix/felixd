@@ -1075,22 +1075,57 @@ struct Checked {
 /// can be taken past `at` by the old module. Refused, something landed
 /// in between and the check must run again.
 async fn record_upgrade(felix: &Felix, checked: &Checked) -> Result<()> {
+    if append_upgrade(felix, checked).await? {
+        return Ok(());
+    }
+    bail!(
+        "a snapshot was written while the upgrade was checked; run it again to check \
+         input {} against it",
+        checked.at
+    )
+}
+
+/// Checks that `next`, an accepted spec with one upgrade more than `current`,
+/// the spec in force, leaves every input that has run as it was, and records
+/// the upgrade as a submit does. Returns why it may not follow, if so.
+pub(crate) async fn settle_accepted(
+    felix: &Felix,
+    id: &str,
+    current: &WorkloadSpec,
+    next: &WorkloadSpec,
+    at: u64,
+) -> Result<Option<String>> {
+    let snapshots = names::snapshot_stream(id);
+    loop {
+        let snap_tail = felix.tail(&snapshots).await?;
+        let stepped = stepped(felix, id, current, snap_tail).await?;
+        if let Some(conflict) = next.upgrade_conflict(current, stepped) {
+            return Ok(Some(conflict));
+        }
+        let checked = Checked {
+            snapshots: snapshots.clone(),
+            snap_tail,
+            at,
+        };
+        // Refused, a snapshot landed since: its holder waits, so few do.
+        if append_upgrade(felix, &checked).await? {
+            return Ok(None);
+        }
+    }
+}
+
+/// Appends the upgrade record of [`record_upgrade`], and returns whether it
+/// landed.
+async fn append_upgrade(felix: &Felix, checked: &Checked) -> Result<bool> {
     let pending = Pending {
         at: checked.at,
         specs_from: felix.tail(names::SPECS).await?,
     };
     let record = snapshot::encode_upgrade(&pending);
-    match felix
+    let written = felix
         .publish_if(&checked.snapshots, vec![record], checked.snap_tail)
-        .await?
-    {
-        ConditionalWrite::Written { .. } => Ok(()),
-        ConditionalWrite::Refused { .. } => bail!(
-            "a snapshot was written while the upgrade was checked; run it again to check \
-             input {} against it",
-            checked.at
-        ),
-    }
+        .await?;
+    Ok(matches!(written, ConditionalWrite::Written { .. }))
 }
 
 async fn module_info(felix: &Felix, hash: &str) -> Result<ModuleInfo> {

@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use felix_client::ConditionalWrite;
-use felixd_core::admission::{self, Decision, Outcome, Reason, Request};
+use felixd_core::admission::{self, Decision, Follows, Outcome, Reason, Request, follows};
 use felixd_core::class::OperatorReason;
+use felixd_core::guest_names::Given;
 use felixd_core::spec::{SpecRecord, WorkloadSpec, WorkloadState};
 use felixd_core::{names, output};
 use tokio::sync::watch;
@@ -739,9 +740,15 @@ impl Projector {
         };
         let refused = match refused {
             Some(why) => Some(why),
-            None => module_matches(felix, &spec.module, module_bytes)
-                .await?
-                .err(),
+            None => {
+                let module = spec.change.as_ref().map_or(&spec.module, |c| &c.module);
+                module_matches(felix, module, module_bytes).await?.err()
+            }
+        };
+        // Last, since it may record an upgrade.
+        let refused = match refused {
+            Some(why) => Some(why),
+            None => follow_refused(felix, &id, &spec).await?,
         };
         if let Some(why) = refused {
             tracing::error!(workload = %id, decision = at, %why, "skipping an accepted spec");
@@ -948,6 +955,24 @@ async fn owned_inputs_refused(
     Ok(None)
 }
 
+/// Why accepted `spec` of workload `id` may not be recorded over the one in
+/// force, if its upgrades, skips or change don't follow from that one's. A
+/// change the workload waited on is checked against what has run, and its
+/// upgrade recorded on the snapshot stream as a submit does.
+async fn follow_refused(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<String>> {
+    let current = match felix.cache_get(names::WORKLOADS, id).await? {
+        Some(value) => WorkloadSpec::decode(&value).ok(),
+        None => None,
+    };
+    match (follows(current.as_ref(), spec), &current) {
+        (Err(why), _) => Ok(Some(why)),
+        (Ok(Follows::Settles(at)), Some(current)) => {
+            crate::submit::settle_accepted(felix, id, current, spec, at).await
+        }
+        (Ok(_), _) => Ok(None),
+    }
+}
+
 /// Whether the `modules` cache holds a module hashing to `hash` of exactly
 /// `bytes` bytes. The outer error is a failed read.
 async fn module_matches(felix: &Felix, hash: &str, bytes: u64) -> Result<Result<(), String>> {
@@ -1039,7 +1064,15 @@ pub async fn request_of(
     spec.owner = None;
     // Admission does not run the module, so whether it takes its settings and
     // names is found here, before anything is asked.
-    let contract = crate::submit::configured(&module, spec.limits, &spec.given_at(0))?;
+    // The module sent is the one of the spec's change, or the one it began with.
+    let given = match &spec.change {
+        Some(change) => spec.given_next(change),
+        None => Given {
+            settings: spec.settings.clone(),
+            names: spec.names.clone(),
+        },
+    };
+    let contract = crate::submit::configured(&module, spec.limits, &given)?;
     let secret = module_store::secret_for(felix, &module).await?;
     // A spec stays at the level once a module stored with keyed chunks has
     // run under it, as in `felixd run`.
@@ -1149,8 +1182,10 @@ pub async fn request_of(
                 bail!(
                     "admission accepted the request at {decisions}:{decision_at}, and its \
                      projector skipped it at {}:{record} for good: the module did not match \
-                     what was uploaded, so submit it again, or the workload has no owner and \
-                     an operator wrote its spec, so only an operator may change it",
+                     what was uploaded, so submit it again; or the workload has no owner and \
+                     an operator wrote its spec, so only an operator may change it; or its \
+                     upgrades or skips are not the workload's own, so send the workload's \
+                     spec with the ones it has",
                     names::SPECS
                 );
             }

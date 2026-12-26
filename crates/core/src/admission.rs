@@ -61,7 +61,8 @@ pub struct Request {
     /// output stream, and `record` and `failure` must be unset.
     pub spec: WorkloadSpec,
     /// The module's length in bytes, which the projector checks against the
-    /// `modules` cache before the spec is recorded.
+    /// `modules` cache before the spec is recorded: of the module of its
+    /// `change`, or without one of the module it began with.
     pub module_bytes: u64,
     /// Replicas of the workload's output and snapshot streams.
     pub replication_factor: u32,
@@ -1184,8 +1185,7 @@ fn subscribes(rules: Option<&Rules>, owner: &str, namespace: &str, input: &str) 
 /// The targets of every name, under any of the spec's names, bound to call
 /// another workload (#457).
 fn called(spec: &WorkloadSpec) -> impl Iterator<Item = &str> {
-    std::iter::once(&spec.names)
-        .chain(spec.upgrades.iter().filter_map(|u| u.names.as_ref()))
+    spec.all_names()
         .flat_map(|names| names.asks())
         .filter(|ask| ask.kind == crate::calls::copies::KIND)
         .filter_map(|ask| ask.target.as_deref())
@@ -1257,14 +1257,18 @@ fn check<'a>(
     // The operator's own labels decide nothing, but stay as well formed as
     // a node's (#101).
     crate::labels::validate_all(&spec.labels).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
-    if !spec.upgrades.is_empty() {
-        return invalid("a request names no module upgrades; an operator upgrades a module");
-    }
-    if spec.change.is_some() {
-        return invalid("a request names no change; an operator changes what a workload runs");
-    }
-    if !spec.skips.is_empty() {
-        return invalid("a request names no skipped inputs; an operator skips an input");
+    // A request may carry the upgrades and skips the workload has, since its
+    // spec must keep what its history ran under (#483), and an upgrade that a
+    // holder found it can start. Admission doesn't read `workloads`, so the
+    // projector records it only if they are the workload's own
+    // ([`follows`]).
+    if let Some(change) = &spec.change {
+        if spec.state != WorkloadState::Running {
+            return invalid("only a workload that is to run changes at its next input");
+        }
+        if !is_module_hash(&change.module) {
+            return invalid("the module of a change is the hex sha256 of its bytes");
+        }
     }
     if spec.record.is_some() || spec.failure.is_some() {
         return invalid("a request names no spec record and no failure");
@@ -1382,7 +1386,15 @@ fn check<'a>(
     if let Some(why) = spec.bindings_problem() {
         return Err((Reason::InvalidSpec, why));
     }
-    for (name, binding) in spec.names.iter() {
+    // The names of a stop's upgrades are only what its history ran under.
+    let given = spec
+        .all_names()
+        .take(if spec.state == WorkloadState::Running {
+            usize::MAX
+        } else {
+            1
+        });
+    for (name, binding) in given.flat_map(|names| names.iter()) {
         let Bound::Ask(ask) = &binding.to else {
             // What a name reads is an input, checked above and by its owner.
             continue;
@@ -1479,6 +1491,69 @@ pub fn admits_in(
         Outcome::Stopped { .. } if spec.state == WorkloadState::Stopped => Ok(()),
         Outcome::Stopped { .. } => Err("it stopped the workload".to_owned()),
     }
+}
+
+/// What an accepted spec does to the spec in force ([`follows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follows {
+    /// It keeps the workload's upgrades and skips as they are.
+    Keeps,
+    /// It has the change that the spec in force waits on as an upgrade at this
+    /// input. Whoever records it checks first that none at or past it has run.
+    Settles(u64),
+}
+
+/// What the accepted `next` does to `current`, the spec in force, or why it may
+/// not be recorded over it.
+///
+/// A request can't give a workload skips, nor upgrades of its own making. So one
+/// that names any must name exactly the workload's own (#483), with at most one
+/// upgrade more: the change `current` waits on, with the module, settings and
+/// names it named and nothing else, at the input its holder said it can start at.
+/// One that leaves a waiting change out takes it back, and one that names a
+/// change asks for it, or for another in its place. One that leaves out the
+/// workload's upgrades or skips would leave a spec that no node can run on.
+pub fn follows(current: Option<&WorkloadSpec>, next: &WorkloadSpec) -> Result<Follows, String> {
+    let plain = |spec: &WorkloadSpec| spec.upgrades.is_empty() && spec.skips.is_empty();
+    if plain(next) && next.change.is_none() && current.is_none_or(plain) {
+        return Ok(Follows::Keeps);
+    }
+    let Some(current) = current else {
+        return Err(
+            "it names upgrades, skipped inputs or a change, and the workload has no spec"
+                .to_owned(),
+        );
+    };
+    if let Some(why) = current.conflicts_with_history(next) {
+        return Err(why);
+    }
+    if current.skips != next.skips {
+        return Err("it names other skipped inputs than the workload's own".to_owned());
+    }
+    if current.upgrades == next.upgrades {
+        return match current.upgrades.last() {
+            Some(last) if last.provisional && next.change.is_some() => Err(format!(
+                "the workload has a provisional upgrade at input {}, which an operator confirms \
+                 or withdraws first",
+                last.at
+            )),
+            _ => Ok(Follows::Keeps),
+        };
+    }
+    let settled = match (next.upgrades.split_last(), &current.change) {
+        (Some((last, before)), Some(change))
+            if before == current.upgrades
+                && next.change.is_none()
+                && *last == change.at(last.at) =>
+        {
+            Some(last.at)
+        }
+        _ => None,
+    };
+    settled.map(Follows::Settles).ok_or_else(|| {
+        "it names other module upgrades than the workload's own and the change it waits on"
+            .to_owned()
+    })
 }
 
 /// Whether a spec record of workload `id` must name an accepting decision,

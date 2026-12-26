@@ -301,6 +301,21 @@ pub struct NextChange {
     pub names: Option<GuestNames>,
 }
 
+impl NextChange {
+    /// The upgrade it becomes at input `at`, where a holder said it can start.
+    pub fn at(&self, at: u64) -> Upgrade {
+        Upgrade {
+            at,
+            module: self.module.clone(),
+            abi: None,
+            provisional: false,
+            from_start: false,
+            settings: self.settings.clone(),
+            names: self.names.clone(),
+        }
+    }
+}
+
 /// The [`names::FACTS`] record format of a [`ChangeFact`], beside a node's own
 /// facts.
 const CHANGE_FACT_FORMAT: u32 = 2;
@@ -594,7 +609,7 @@ impl WorkloadSpec {
     }
 
     /// Every set of names the workload runs under, the first one first.
-    fn all_names(&self) -> impl Iterator<Item = &GuestNames> {
+    pub(crate) fn all_names(&self) -> impl Iterator<Item = &GuestNames> {
         std::iter::once(&self.names)
             .chain(self.upgrades.iter().filter_map(|u| u.names.as_ref()))
             .chain(self.change.iter().filter_map(|c| c.names.as_ref()))

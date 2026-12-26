@@ -451,19 +451,18 @@ fn a_module_larger_than_one_write_is_accepted_up_to_the_limit() {
     assert_eq!(detail, "the module is 67108865 bytes, not 1 to 67108864");
 }
 
+/// The owner of a workload that an operator upgraded or skipped an input of
+/// stops it or runs it again (#483): the request carries them, so its spec keeps
+/// what the history ran under. Whether they are the workload's own is the
+/// projector's to check ([`follows`]).
 #[test]
-fn a_request_cannot_name_module_upgrades() {
+fn a_request_may_carry_the_workloads_upgrades_and_skips() {
     let mut asked = request("wl");
-    asked.spec.upgrades = vec![crate::spec::Upgrade {
-        names: None,
-        settings: None,
-        at: 5,
-        module: "cd".repeat(32),
-        abi: None,
-        provisional: false,
-        from_start: false,
-    }];
-    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+    asked.spec.upgrades = vec![changing_to("cd").at(5)];
+    asked.spec.skips.insert(3);
+    assert!(decided(&asked).accepted().is_some());
+    asked.spec.state = WorkloadState::Stopped;
+    assert!(decided(&asked).accepted().is_some());
 }
 
 #[test]
@@ -475,13 +474,6 @@ fn operator_labels_are_accepted_as_asked_and_checked_like_a_node_s() {
     let mut bad = request("wl");
     bad.spec.labels.insert("Team".into(), "billing".into());
     assert_eq!(rejected(&decided(&bad)), Reason::InvalidSpec);
-}
-
-#[test]
-fn a_request_cannot_name_skipped_inputs() {
-    let mut asked = request("wl");
-    asked.spec.skips.insert(5);
-    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
 
 #[test]
@@ -625,16 +617,99 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
     assert_eq!(decision.module_reads(&admission), None);
 }
 
-/// A holder would stop for it, and admission cannot settle it yet.
-#[test]
-fn a_request_with_a_change_at_the_next_input_is_refused() {
-    let mut asked = request("wl");
-    asked.spec.change = Some(crate::spec::NextChange {
-        module: "cd".repeat(32),
+fn changing_to(module: &str) -> crate::spec::NextChange {
+    crate::spec::NextChange {
+        module: module.repeat(32),
         settings: None,
         names: None,
-    });
-    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+    }
+}
+
+#[test]
+fn a_change_at_the_next_input_is_asked_for_by_a_workload_that_is_to_run() {
+    let mut asked = request("wl");
+    asked.spec.change = Some(changing_to("cd"));
+    assert!(decided(&asked).accepted().is_some());
+
+    let mut stop = asked.clone();
+    stop.spec.state = WorkloadState::Stopped;
+    assert_eq!(rejected(&decided(&stop)), Reason::InvalidSpec);
+    let mut no_module = asked.clone();
+    no_module.spec.change = Some(changing_to("zz"));
+    assert_eq!(rejected(&decided(&no_module)), Reason::InvalidSpec);
+}
+
+/// Every spec that may follow another by a request: the workload's own
+/// upgrades and skips, a change, and that change at the input its holder said.
+#[test]
+fn a_spec_follows_the_one_in_force() {
+    let mut now = spec("wl");
+    now.skips.insert(3);
+    now.upgrades = vec![changing_to("cd").at(5)];
+    let keeps = Ok(Follows::Keeps);
+    assert_eq!(follows(Some(&now), &now), keeps);
+    let with = |edit: &dyn Fn(&mut WorkloadSpec)| {
+        let mut next = now.clone();
+        edit(&mut next);
+        next
+    };
+    // The rest of the spec may change beside them.
+    let slower = with(&|s| s.snapshot_every += 1);
+    assert_eq!(follows(Some(&now), &slower), keeps);
+    for wrong in [
+        with(&|s| s.skips.clear()),
+        with(&|s| {
+            s.skips.insert(4);
+        }),
+        with(&|s| s.upgrades.clear()),
+        with(&|s| s.upgrades.push(changing_to("ef").at(9))),
+        with(&|s| s.upgrades[0].at = 6),
+        with(&|s| s.module = "ef".repeat(32)),
+        with(&|s| {
+            s.upgrades.clear();
+            s.skips.clear();
+        }),
+    ] {
+        assert!(follows(Some(&now), &wrong).is_err(), "{wrong:?}");
+    }
+
+    let asks = with(&|s| s.change = Some(changing_to("ef")));
+    assert_eq!(follows(Some(&now), &asks), keeps);
+    let other = with(&|s| s.change = Some(changing_to("ab")));
+    assert_eq!(follows(Some(&asks), &other), keeps);
+    // Taken back, and settled.
+    assert_eq!(follows(Some(&asks), &now), keeps);
+    let settled = with(&|s| s.upgrades.push(changing_to("ef").at(9)));
+    assert_eq!(follows(Some(&asks), &settled), Ok(Follows::Settles(9)));
+    for wrong in [
+        with(&|s| s.upgrades.push(changing_to("ab").at(9))),
+        with(&|s| {
+            s.upgrades.push(changing_to("ef").at(9));
+            s.change = Some(changing_to("ef"));
+        }),
+        with(&|s| {
+            let mut from_start = changing_to("ef").at(9);
+            from_start.from_start = true;
+            s.upgrades.push(from_start);
+        }),
+        with(&|s| s.upgrades = vec![changing_to("ef").at(9)]),
+        with(&|s| {
+            s.upgrades.push(changing_to("ef").at(9));
+            s.upgrades.push(changing_to("ef").at(12));
+        }),
+    ] {
+        assert!(follows(Some(&asks), &wrong).is_err(), "{wrong:?}");
+    }
+
+    let mut provisional = now.clone();
+    provisional.upgrades[0].provisional = true;
+    assert_eq!(follows(Some(&provisional), &provisional), keeps);
+    let mut asks = provisional.clone();
+    asks.change = Some(changing_to("ef"));
+    assert!(follows(Some(&provisional), &asks).is_err());
+
+    assert_eq!(follows(None, &spec("wl")), keeps);
+    assert!(follows(None, &now).is_err());
 }
 
 const BOB: &str = "p:bob";
@@ -1554,6 +1629,24 @@ fn a_policy_allows_a_kind_a_target_and_a_credential_together() {
     }
     let mail = asking(None, None, "felixd:mail/send@0.1.0");
     assert_eq!(mail, Some(Reason::EffectNotAllowed));
+
+    // A change's names are decided as the spec's.
+    let bound = |target: &str, credential: Option<&str>| -> crate::guest_names::GuestNames {
+        serde_json::from_value(serde_json::json!({
+            "in": {"read": request("wl").spec.inputs[0].clone()},
+            "api": {"ask": {"kind": FETCH, "target": target, "credential": credential}}
+        }))
+        .unwrap()
+    };
+    for (credential, accepted) in [(key, true), (None, false)] {
+        let mut changing = request("wl");
+        changing.spec.names = bound("https://status.example/up", None);
+        let mut change = changing_to("cd");
+        change.names = Some(bound("https://models.example/v1/", credential));
+        changing.spec.change = Some(change);
+        let decision = decide(&policy, 7, Some(ALICE), &changing.encode());
+        assert_eq!(decision.accepted().is_some(), accepted, "{decision:?}");
+    }
     assert_eq!(Reason::NameNotAllowed.code(), 13);
     assert_eq!(Reason::NameNotAllowed.to_string(), "name_not_allowed");
     // The flat lists say nothing of a name.

@@ -530,7 +530,9 @@ yourself; it has to be one the workload has not reached yet.
 
 This writes the spec directly, as every `--upgrade-at` does. Where admission runs, nodes run a
 workload only under a spec it accepted and a request cannot name an upgrade, so there the settings
-of a workload that has run are changed by submitting it under a new id.
+of a workload that has run are changed by submitting it under a new id. Its owner can still stop
+it: a stop carries the spec as it is, upgrades and skipped inputs included, and the projector
+records it only if they are the workload's own (#483).
 
 ### Names
 
