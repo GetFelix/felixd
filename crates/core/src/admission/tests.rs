@@ -1928,6 +1928,19 @@ fn a_request_has_so_many_items_and_no_more() {
     let body = serde_json::json!({"items": vms(MAX_ITEMS)});
     let decided = apps_decide(&mut owners, 8, ALICE, &start("shop", body));
     assert_eq!(decided.len(), MAX_ITEMS + 1);
+
+    let reads = |id: &str, n: usize| {
+        let mut request = request(id);
+        request.spec.inputs = (0..n).map(|i| format!("in-{i}")).collect();
+        serde_json::json!({"workload": request})
+    };
+    let four = ["a", "b", "c", "d"].map(|id| reads(id, MAX_ITEM_INPUTS / 4));
+    let body = serde_json::json!({"items": four, "tried": [reads("e", 1)]});
+    let over = one(apps_decide(&mut owners, 9, ALICE, &start("read", body)));
+    assert_eq!(rejected(&over), Reason::OverLimit);
+    let body = serde_json::json!({"items": four});
+    let decided = apps_decide(&mut owners, 10, ALICE, &start("read", body));
+    assert_eq!(decided.len(), 5);
 }
 
 /// A program that carries out what a person was granted asks as them: their

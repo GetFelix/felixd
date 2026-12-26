@@ -602,7 +602,8 @@ is left out when there are none, and by a module from before it:
 - `rejected`, with `reason`, `detail`, for people, and, where the reason is `refused`, `word`: what
   the type's rule calls it, such as `exists`, for programs. A request is refused if one of its
   items would be, with the item's reason and word and its name in `detail`, and then none of the
-  items is decided. Reasons and their codes: `unreadable` (1),
+  items is decided. A request has at most 64 items, whose workloads read at most 256 streams
+  together. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and

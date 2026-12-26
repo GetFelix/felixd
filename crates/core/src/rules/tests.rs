@@ -141,6 +141,62 @@ fn objects_match_as_casbin_key_match2_does() {
     assert!(!object_matches("xstream:t/ns/orders", "stream:t/ns/orders"));
 }
 
+/// What is read once of a pattern changes no answer.
+#[test]
+fn a_pattern_for_many_objects_matches_the_same_ones() {
+    let patterns = [
+        "stream:t/ns/*",
+        "stream:t/ns/in-.*",
+        "stream:t/ns/in-1",
+        "stream:t/ns.sys/in-1",
+        "stream:t",
+        "stream:",
+        "stream:/ns/in-1",
+        "stream:t/:ns/in-1",
+        "stream/:id",
+        "stream/*",
+        ":t/ns",
+        "in-*",
+        "in-1:",
+        ".*",
+        "*",
+        "",
+    ];
+    let objects = [
+        "stream:t/ns/in-1",
+        "stream:t/ns/in-12",
+        "stream:other/ns/in-1",
+        "streamx/ns/in-1",
+        "stream/ns/in-1",
+        "stream:t/nsxsys/in-1",
+        "stream:t/ns/",
+        "stream:t/ns",
+        "stream:t",
+        "stream:",
+        "stream",
+        "x/ns",
+        "/ns",
+        "in-",
+        "in--",
+        "in-1:",
+        "*",
+        "",
+    ];
+    let mut matched = 0;
+    for pattern in patterns {
+        for object in objects {
+            let expected = object_matches(object, pattern);
+            assert_eq!(
+                Pattern::of(pattern).matches(object),
+                expected,
+                "{object:?} and {pattern:?}"
+            );
+            matched += usize::from(expected);
+        }
+    }
+    assert!(matched > 40, "{matched}");
+}
+
 /// A large copy is split, every part names the copy, and the assembler puts
 /// it back together; a part out of order starts over.
 #[test]

@@ -22,13 +22,14 @@
 //! record is there, agents run a spec record of any other workload only if
 //! the decision it names accepted exactly that spec ([`admits`]).
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::guest_names::{Ask, Bound, within};
 use crate::revocations::{ALL, Revocation};
-use crate::rules::{Assembler, Index, Rules};
+use crate::rules::{Assembler, Index, Pattern, Rules};
 use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
 use crate::{DecodeError, module, names, node};
 
@@ -36,8 +37,8 @@ mod typed;
 
 use typed::Intake;
 pub use typed::{
-    Allowed, Ask as ItemAsk, Asked, Change, Held, Item, MAX_ITEMS, Refusal, Resources, TypeRule,
-    TypedRequest, grant_object, overlapping_grants,
+    Allowed, Ask as ItemAsk, Asked, Change, Held, Item, MAX_ITEM_INPUTS, MAX_ITEMS, Refusal,
+    Resources, TypeRule, TypedRequest, grant_object, overlapping_grants,
 };
 
 /// The request format this build writes and reads.
@@ -494,6 +495,7 @@ pub fn decide(
     let intake = Intake {
         policy,
         rules: rules.as_ref(),
+        readers: OnceCell::new(),
         offset,
         timestamp_micros,
     };
@@ -509,6 +511,24 @@ pub fn decide(
 }
 
 impl Intake<'_> {
+    /// The first of `inputs` that `owner` may not read by admission's copy of
+    /// the tenant's rules: one that is no workload's stream, that the policy
+    /// does not share, and on which `owner` may hold no `stream.subscribe`, a
+    /// group's counted as held. A workload's stream is ruled by its owner, as
+    /// when the spec was decided. `None` without a copy, since nothing then
+    /// shows a grant was taken away.
+    fn unreadable_input<'i>(&self, owner: &str, inputs: &'i [String]) -> Option<&'i str> {
+        let rules = self.rules?;
+        // Once for all the items of a request: the tenant's rules are read
+        // whole to build it.
+        let readers: &Readers<'_> = self.readers.get_or_init(|| {
+            let index = Index::for_action(&rules.grants, &rules.assignments, SUBSCRIBE);
+            Readers::of(index)
+        });
+        let place = (rules.tenant.as_str(), rules.namespace.as_str());
+        readers.unreadable(self.policy, place, &readers.own(owner), inputs)
+    }
+
     /// Decides a workload request that `requester` made at `stamped`, in
     /// seconds since the epoch.
     fn workload(
@@ -565,9 +585,7 @@ impl Intake<'_> {
                 .iter()
                 .filter_map(|p| owners.cutoffs.get(*p))
                 .any(|cutoff| stamped <= *cutoff);
-            if revoked
-                && let Some(input) = unreadable_input(policy, self.rules, requester, &spec.inputs)
-            {
+            if revoked && let Some(input) = self.unreadable_input(requester, &spec.inputs) {
                 return Err((
                     Reason::NotReader,
                     format!("{requester} was revoked after asking, and may no longer read {input}"),
@@ -736,8 +754,9 @@ fn recheck(
     if revocation.principal != ALL {
         index = index.with_groups(&rules.grants);
     }
+    let readers = Readers::of(index);
     let place = (rules.tenant.as_str(), rules.namespace.as_str());
-    let mut readable: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut readable: BTreeMap<&str, Vec<Pattern>> = BTreeMap::new();
     let mut stopped = Vec::new();
     for (id, inputs) in &owners.inputs {
         let Some(owner) = owners.workloads.get(id) else {
@@ -751,8 +770,8 @@ fn recheck(
         }
         let patterns = readable
             .entry(owner.as_str())
-            .or_insert_with(|| index.objects(owner, SUBSCRIBE, true));
-        if let Some(input) = unreadable(policy, place, patterns, inputs) {
+            .or_insert_with(|| readers.own(owner));
+        if let Some(input) = readers.unreadable(policy, place, patterns, inputs) {
             stopped.push((id.clone(), format!("{owner} may no longer read {input}")));
         }
     }
@@ -777,44 +796,47 @@ fn recheck(
         .collect()
 }
 
-/// The first of `inputs` that `owner` may not read by admission's copy of
-/// the tenant's rules: one that is no workload's stream, that the policy
-/// does not share, and on which `owner` may hold no `stream.subscribe`, a
-/// group's counted as held. A workload's stream is ruled by its owner, as
-/// when the spec was decided. `None` without a copy, since nothing then
-/// shows a grant was taken away.
-fn unreadable_input<'a>(
-    policy: &Policy,
-    rules: Option<&Rules>,
-    owner: &str,
-    inputs: &'a [String],
-) -> Option<&'a str> {
-    let rules = rules?;
-    let index = Index::for_action(&rules.grants, &rules.assignments, SUBSCRIBE);
-    let patterns = index.objects(owner, SUBSCRIBE, true);
-    unreadable(policy, (&rules.tenant, &rules.namespace), &patterns, inputs)
+/// Who may read which streams by the tenant's rules, for many questions in one
+/// step. What a group may read counts as anyone's, since who is in it can't
+/// be told from here, and is read once.
+struct Readers<'a> {
+    index: Index<'a>,
+    groups: Vec<Pattern<'a>>,
 }
 
-/// The first of `inputs` none of `patterns`, an owner's `stream.subscribe`
-/// rules, reaches, in `place`'s tenant and namespace.
-fn unreadable<'a>(
-    policy: &Policy,
-    (tenant, namespace): (&str, &str),
-    patterns: &[&str],
-    inputs: &'a [String],
-) -> Option<&'a str> {
-    inputs
-        .iter()
-        .filter(|input| workload_of_stream(input).is_none())
-        .filter(|input| !policy.shared_inputs.contains(&input.as_str()))
-        .find(|input| {
-            let namespace = names::namespace_of(namespace, input);
-            let object = format!("stream:{tenant}/{namespace}/{input}");
-            !patterns
-                .iter()
-                .any(|pattern| crate::rules::object_matches(&object, pattern))
-        })
-        .map(String::as_str)
+impl<'a> Readers<'a> {
+    fn of(index: Index<'a>) -> Readers<'a> {
+        let groups = index.group_objects(SUBSCRIBE).map(Pattern::of).collect();
+        Readers { index, groups }
+    }
+
+    /// The `stream.subscribe` rules that reach `owner` by name or role.
+    fn own(&self, owner: &'a str) -> Vec<Pattern<'a>> {
+        let objects = self.index.objects(owner, SUBSCRIBE, false);
+        objects.into_iter().map(Pattern::of).collect()
+    }
+
+    /// The first of `inputs` that neither `own`, their owner's rules
+    /// ([`Self::own`]), nor a group's reaches, in `place`'s tenant and
+    /// namespace.
+    fn unreadable<'i>(
+        &self,
+        policy: &Policy,
+        (tenant, namespace): (&str, &str),
+        own: &[Pattern],
+        inputs: &'i [String],
+    ) -> Option<&'i str> {
+        inputs
+            .iter()
+            .filter(|input| workload_of_stream(input).is_none())
+            .filter(|input| !policy.shared_inputs.contains(&input.as_str()))
+            .find(|input| {
+                let namespace = names::namespace_of(namespace, input);
+                let object = format!("stream:{tenant}/{namespace}/{input}");
+                !own.iter().chain(&self.groups).any(|p| p.matches(&object))
+            })
+            .map(String::as_str)
+    }
 }
 
 /// The owner workload `id` has once `requester`'s request for it is

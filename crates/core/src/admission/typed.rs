@@ -2,13 +2,15 @@
 //! admission module's table decides one, and what admission keeps of what it
 //! accepted (docs/proposals/typed-requests.md).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DECISION_FORMAT, Decision, Outcome, Owners, Policy, Reason, Request, TYPED_FORMAT, unknown,
+    DECISION_FORMAT, Decision, Outcome, Owners, Policy, Readers, Reason, Request, TYPED_FORMAT,
+    unknown,
 };
 use crate::rules::{self, Index, Rules};
 use crate::{DecodeError, names, node};
@@ -227,6 +229,16 @@ impl Item {
         self
     }
 
+    /// How many streams it reads, if it is a workload.
+    fn reads(&self) -> usize {
+        let Ask::Workload(request) = &self.ask else {
+            return 0;
+        };
+        // A spec with one stream says `input`, and no list.
+        let inputs = request.pointer("/spec/inputs");
+        inputs.and_then(|i| i.as_array()).map_or(1, Vec::len)
+    }
+
     /// What a refusal calls it.
     fn name(&self) -> String {
         match &self.ask {
@@ -241,6 +253,10 @@ impl Item {
 
 /// The most items one request has, tried ones counted.
 pub const MAX_ITEMS: usize = 64;
+/// The most streams that the workloads among them read, one that two of them
+/// read counted twice. Each may be held against every rule of the tenant, in
+/// one step, and a step that runs out of fuel is the end of admission.
+pub const MAX_ITEM_INPUTS: usize = 256;
 
 /// What a type's rule accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -429,6 +445,9 @@ pub(super) struct Intake<'a> {
     /// Admission's copy of the tenant's rules, taken out of the state, which
     /// changes while it is read.
     pub(super) rules: Option<&'a Rules>,
+    /// Who may read which stream by those rules, built when the first
+    /// workload needs it.
+    pub(super) readers: OnceCell<Readers<'a>>,
     pub(super) offset: u64,
     pub(super) timestamp_micros: u64,
 }
@@ -474,6 +493,14 @@ impl Intake<'_> {
             return Err(Refusal::of(
                 Reason::OverLimit,
                 format!("{count} items is over {MAX_ITEMS}"),
+            ));
+        }
+        let items = allowed.items.iter().chain(&allowed.tried);
+        let reads: usize = items.map(Item::reads).sum();
+        if reads > MAX_ITEM_INPUTS {
+            return Err(Refusal::of(
+                Reason::OverLimit,
+                format!("workloads that read {reads} streams together is over {MAX_ITEM_INPUTS}"),
             ));
         }
         // Most requests have no items, and the state is as large as the
