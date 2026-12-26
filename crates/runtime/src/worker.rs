@@ -129,6 +129,9 @@ fn serve_with(
                             let fatal = match answer {
                                 Ok(Ok(answer)) => match send(&writer, call, &answer) {
                                     Ok(()) => None,
+                                    // The agent's end is closed, as when it
+                                    // is done, so nothing waits for this.
+                                    Err(error) if closed(&error) => return,
                                     Err(error) => Some(format!("{error:#}")),
                                 },
                                 Ok(Err(broken)) => Some(broken),
@@ -493,6 +496,14 @@ fn read_call(reader: &mut UnixStream) -> Result<Option<(u64, Call)>> {
 fn send(writer: &Mutex<UnixStream>, call: u64, answer: &Answer) -> Result<()> {
     let frame = worker::encode_answer(call, answer)?;
     lock(writer).write_all(&frame).context("writing an answer")
+}
+
+/// Whether `error` is from a channel whose other end is closed.
+fn closed(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), BrokenPipe | ConnectionReset))
 }
 
 #[cfg(test)]
