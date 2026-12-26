@@ -11,7 +11,7 @@ mod common;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{eventually, replication_factor, test_felix, test_felix_in};
-use felixd_agent::admin::{StreamKind, ensure_cache, ensure_stream};
+use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_core::names;
 use felixd_core::spec::SpecRecord;
 
@@ -31,23 +31,6 @@ async fn a_workload_of_another_namespace_runs_on_its_admissions_decision() {
     let kind = StreamKind {
         replication_factor: replication_factor(),
     };
-    // The namespace without an admission has the caches and streams a
-    // workload's namespace has, and no admission.
-    for cache in [
-        names::WORKLOADS,
-        names::MODULES,
-        names::CHUNKS,
-        names::LEASES,
-        names::EPOCHS,
-        names::NODES,
-        names::DRAINS,
-        names::VIEWS,
-    ] {
-        ensure_cache(&other.settings, cache, kind).await.unwrap();
-    }
-    for stream in [names::SPECS, names::FACTS] {
-        ensure_stream(&other.settings, stream, kind).await.unwrap();
-    }
     // Its own ids, since the namespace outlives a run.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -64,6 +47,7 @@ async fn a_workload_of_another_namespace_runs_on_its_admissions_decision() {
     let replicas = replication_factor().to_string();
     let status = t
         .felixd(&["init", "--replication-factor", &replicas])
+        .args(["--admission-for", OTHER])
         .arg(&admission)
         .status()
         .unwrap();

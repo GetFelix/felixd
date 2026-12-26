@@ -9,5 +9,9 @@ readme = "README.md"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Declares its snapshot's layout, so that another build of it can take over.
+declared = []
+
 [dependencies]
 wit-bindgen = { workspace = true }

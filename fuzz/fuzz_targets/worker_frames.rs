@@ -4,7 +4,9 @@
 //! get bytes past the agent that the agent did not read.
 #![no_main]
 
-use felixd_core::guest_names::GuestNames;
+use std::collections::BTreeMap;
+
+use felixd_core::guest_names::{Ask, Binding, Bound, GuestNames};
 use felixd_core::spec::{Effects, Limits, RunsUnder};
 use felixd_core::worker::{
     self, Answer, HEADER_BYTES, Header, InFlight, Kind, SnapshotPull, StepCheck,
@@ -62,18 +64,19 @@ fuzz_target!(|data: &[u8]| {
                 max_outstanding: Some(2),
             },
         };
-        let names = GuestNames::default();
-        for outstanding in [0, 1, 2, u64::MAX] {
-            for answers_outstanding in [false, true] {
-                let _ = worker::check_stepped(
-                    step,
-                    StepCheck {
-                        under: &under,
-                        names: &names,
-                        outstanding,
-                        answers_outstanding,
-                    },
-                );
+        for names in [GuestNames::default(), one_name()] {
+            for outstanding in [0, 1, 2, u64::MAX] {
+                for answers_outstanding in [false, true] {
+                    let _ = worker::check_stepped(
+                        step,
+                        StepCheck {
+                            under: &under,
+                            names: &names,
+                            outstanding,
+                            answers_outstanding,
+                        },
+                    );
+                }
             }
         }
         let _ = worker::record_bytes(&step.stepped);
@@ -82,3 +85,18 @@ fuzz_target!(|data: &[u8]| {
         let _ = SnapshotPull::new().next(&answer);
     }
 });
+
+/// A name that covers what lies below its target, so a request's target is
+/// read as well (#454).
+fn one_name() -> GuestNames {
+    let ask = Ask {
+        kind: "felixd:http/fetch@0.1.0".to_owned(),
+        target: Some("https://billing.example/v1/".to_owned()),
+        credential: Some("billing".to_owned()),
+    };
+    let binding = Binding {
+        to: Bound::Ask(ask),
+        from: None,
+    };
+    GuestNames::try_from(BTreeMap::from([("service".to_owned(), binding)])).expect("a valid name")
+}

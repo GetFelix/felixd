@@ -619,7 +619,18 @@ impl Projector {
         }
         let mut projector = Projector { places, next: 0 };
         for place in &mut projector.places {
-            let specs_tail = place.felix.tail(names::SPECS).await?;
+            let specs_tail = place
+                .felix
+                .tail(names::SPECS)
+                .await
+                .with_context(|| match &place.namespace {
+                    Some(namespace) => format!(
+                        "namespace {namespace} has no {} yet: `felixd init --admission-for \
+                         {namespace}` on admission's namespace makes it",
+                        names::SPECS
+                    ),
+                    None => format!("reading {}", names::SPECS),
+                })?;
             let mut recorded = place.read(specs_tail).await?;
             let decider = place.decider(felix);
             if let Some((decision, _)) = newest_of(&place.felix, decider, &mut recorded.all).await?
@@ -1190,7 +1201,7 @@ async fn module_reads(felix: &Felix, decisions: &str, tail: u64) -> Result<Optio
 const MAX_DECISION_WINDOW: u64 = 1024;
 
 /// Reads `stream` from `from` until `find` matches a record, or `deadline`.
-async fn wait_for<T>(
+pub(crate) async fn wait_for<T>(
     felix: &Felix,
     stream: &str,
     mut from: u64,
@@ -1233,6 +1244,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,

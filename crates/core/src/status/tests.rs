@@ -20,6 +20,7 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state,
         group: None,

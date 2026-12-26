@@ -13,6 +13,7 @@ fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
     Workload {
         names: Default::default(),
         owner: None,
+        changing: false,
         on: Default::default(),
         labels: Default::default(),
         reads: 0,
@@ -690,7 +691,7 @@ fn a_node_up_on_an_older_record_level_is_named() {
     assert!(
         printed.contains(&format!(
             "old: reads records up to level 0, below this build's {}: a spec with \
-             a start from another workload's state, answers, an alarm, names, settings, an archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
+             a change at the next input, a start from another workload's state, answers, an alarm, names, settings, an archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI switch, rendered snapshots, node labels, a group, an ABI pin, effect bindings or skipped inputs is \
              refused until it is upgraded\n",
             felixd_core::node::READS
         )),
@@ -699,7 +700,7 @@ fn a_node_up_on_an_older_record_level_is_named() {
     assert!(
         printed.contains(&format!(
             "last: reads records up to level 2, below this build's {}: a spec with \
-             a start from another workload's state, answers, an alarm, names, settings, an archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI \
+             a change at the next input, a start from another workload's state, answers, an alarm, names, settings, an archive tier, a view, an owner, an upgrade from the start, a provisional upgrade, an ABI \
              switch or rendered snapshots is refused until it is upgraded\n",
             felixd_core::node::READS
         )),
@@ -709,7 +710,7 @@ fn a_node_up_on_an_older_record_level_is_named() {
     assert!(
         printed.contains(&format!(
             "ten: reads records up to level 10, below this build's {}: a spec with \
-             a start from another workload's state, answers, an alarm, names, settings or an archive tier is refused until it is upgraded\n",
+             a change at the next input, a start from another workload's state, answers, an alarm, names, settings or an archive tier is refused until it is upgraded\n",
             felixd_core::node::READS
         )),
         "{printed}"
@@ -763,6 +764,24 @@ fn a_workload_with_an_owner_names_it() {
     let printed = render(&report);
     assert!(printed.contains("billing: owned by p:alice\n"), "{printed}");
     assert!(!printed.contains("plain: owned"), "{printed}");
+}
+
+#[test]
+fn a_workload_that_waits_on_a_change_says_so() {
+    let mut changing = workload("billing", State::Running, Some(Lease::held("n", 1)));
+    changing.changing = true;
+    let report = Report {
+        workloads: vec![changing, workload("plain", State::Waiting, None)],
+        nodes: vec![node("n", true, false, 1)],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+    let printed = render(&report);
+    assert!(
+        printed.contains("billing: waits on a change at its next input"),
+        "{printed}"
+    );
+    assert!(!printed.contains("plain: waits"), "{printed}");
 }
 
 #[test]

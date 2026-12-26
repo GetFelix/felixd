@@ -127,6 +127,42 @@ async fn a_copy_starts_from_the_sources_state_and_needs_nothing_of_it_after() {
     );
 }
 
+/// Before a copy's first input there is a state to carry over all the same, the
+/// seed's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_is_changed_before_its_first_input_keeps_its_seed() {
+    let Some(t) = test_felix().await else { return };
+    let module = t.submit("counter", &[]).await;
+    let _agent = t.start_agent();
+    let first = t.first_offset(INPUT).await;
+    t.publish_all(INPUT, (0..3).map(count)).await;
+    assert_eq!(totals(&t, OUTPUT, 3).await, [1, 2, 3]);
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    felixd_agent::admin::ensure_chunk_secret(&t.settings, &t.felix, kind)
+        .await
+        .unwrap();
+    ensure_stream(&t.settings, COPY_IN, kind).await.unwrap();
+    let from = format!("{ID}@{}", first + 2);
+    let start = ["--start-from", &from];
+    assert!(t.run(COPY, &module, COPY_IN, &start).success());
+
+    let next = ["--upgrade-at", "next"];
+    let other = felixd_testkit::padded(&module, module.len() + 100);
+    assert!(t.run(COPY, &other, COPY_IN, &next).success());
+    let spec = t.spec_of(COPY).await;
+    assert!(spec.start_from.is_some());
+    assert_eq!((spec.change, spec.upgrades[0].at), (None, 0));
+    t.publish_all(COPY_IN, (0..2).map(count)).await;
+    let copy_out = names::output_stream(COPY);
+    assert_eq!(totals(&t, &copy_out, 2).await, [4, 5]);
+    let (ok, report) = t.check(&["--id", COPY]);
+    assert!(ok, "{report}");
+    let (ok, report) = t.replay(&["--id", COPY, "--diff"]);
+    assert!(ok && report.contains("match"), "{report}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_must_run_the_module_its_seed_was_taken_with() {
     let Some(t) = test_felix().await else { return };

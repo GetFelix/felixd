@@ -97,14 +97,11 @@ pub fn module_of(key: &str) -> Option<&str> {
     (hex && chunk).then_some(module)
 }
 
-/// The modules `specs` name: each spec's module and its upgrades'.
+/// The modules `specs` name: each spec's module, its upgrades' and the one it
+/// should change to.
 pub fn named<'a>(specs: impl IntoIterator<Item = &'a WorkloadSpec>) -> BTreeSet<String> {
-    let mut named = BTreeSet::new();
-    for spec in specs {
-        named.insert(spec.module.clone());
-        named.extend(spec.upgrades.iter().map(|u| u.module.clone()));
-    }
-    named
+    let modules = specs.into_iter().flat_map(WorkloadSpec::modules);
+    modules.map(str::to_owned).collect()
 }
 
 /// Decides a run: of `unnamed`, the module and chunk keys no spec names with

@@ -47,6 +47,7 @@ fn spec(id: &str) -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,
@@ -622,6 +623,18 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
         from_start: false,
     });
     assert_eq!(decision.module_reads(&admission), None);
+}
+
+/// A holder would stop for it, and admission cannot settle it yet.
+#[test]
+fn a_request_with_a_change_at_the_next_input_is_refused() {
+    let mut asked = request("wl");
+    asked.spec.change = Some(crate::spec::NextChange {
+        module: "cd".repeat(32),
+        settings: None,
+        names: None,
+    });
+    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
 
 const BOB: &str = "p:bob";

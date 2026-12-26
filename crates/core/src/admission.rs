@@ -150,7 +150,7 @@ pub struct Decision {
 
 /// The record level from which a decision may name another namespace, and a
 /// spec record may name a decision in another namespace's admission (0036).
-pub const NAMESPACE_READS: u32 = 19;
+pub const NAMESPACE_READS: u32 = 20;
 
 /// The record level taken for a decision that says none: the level of every
 /// build from when levels came in until decisions said theirs. A module
@@ -1167,6 +1167,9 @@ fn check<'a>(
     crate::labels::validate_all(&spec.labels).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     if !spec.upgrades.is_empty() {
         return invalid("a request names no module upgrades; an operator upgrades a module");
+    }
+    if spec.change.is_some() {
+        return invalid("a request names no change; an operator changes what a workload runs");
     }
     if !spec.skips.is_empty() {
         return invalid("a request names no skipped inputs; an operator skips an input");

@@ -412,12 +412,15 @@ names none); felixd's own lists none. Then:
 - Every node of `default` runs with `--admission-namespace system`, and a token that reads
   `system`'s `wl.admission.out`. It runs a spec only if that decision accepted exactly it for
   `default`; a spec written straight into `default` needs an operator, as where admission runs.
-- `default` has no admission of its own: don't run `felixd init` with a module there. Its caches
-  and streams are made by the first spec recorded there, or by an operator's `felixd run`.
+- `default` has no admission of its own: don't run `felixd init` with a module there. Run
+  `felixd init --admission-for default` on `system` instead, which makes `default`'s caches,
+  `sys.specs` and `sys.facts`. Admission's projector reads every listed namespace's `sys.specs`
+  before it records anything, so until they exist nothing is admitted in `system` either, and
+  the node says which namespace lacks them. Running it again makes only what is missing.
 
 Owners, inputs, calls and `workload_grant` go by the workload's namespace: a workload in
 `default` and one of the same id in `system` are two, and the grant's key is `<namespace>.<id>`.
-Decisions that name a namespace need record level 19 on every node.
+Decisions that name a namespace need record level 20 on every node.
 
 ## Who may do what
 
@@ -503,8 +506,13 @@ place for a secret. To change one later, name the input it changes at; the other
 
 ```
 felixd replay --id boiler --what-if --set above=85
-felixd run --id boiler --input wl.boiler.in --upgrade-at 150000 --set above=85
+felixd run --id boiler --input wl.boiler.in --upgrade-at next --set above=85
 ```
+
+`next` is the next input the workload steps. The node that runs it stops there, tries the settings on
+the state it has, and `felixd run` prints the input the change starts at, or why the module refused it
+and that nothing changed. A number in its place, such as `--upgrade-at 150000`, names the input
+yourself; it has to be one the workload has not reached yet.
 
 This writes the spec directly, as every `--upgrade-at` does. Where admission runs, nodes run a
 workload only under a spec it accepted and a request cannot name an upgrade, so there the settings

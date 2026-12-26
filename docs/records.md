@@ -603,7 +603,7 @@ is left out when there are none, and by a module from before it. `namespace` nam
 the workload of an `accepted` or `stopped` decision runs in, where it isn't admission's own: an
 admission whose policy decides for other namespaces too (NineLives' decision 0036). Its spec is
 recorded there, and only that namespace's nodes run it. It is left out for admission's own, and
-needs level 19:
+needs level 20:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
@@ -716,7 +716,13 @@ claims nothing else whatever it is assigned, and a scheduler that does not read 
 user workloads there that other nodes claim once `--assignment-bound-ms` has passed. The
 scheduler reads neither `assignments`, `held_at` nor `cores`. Reading further into `wl.scheduler.out` alone does not make a node
 append a fact.
-An agent appends one every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
+A record on `sys.facts` with `format` 2 is a change fact: what the holder of a workload says about the
+`change` its spec asks for. Its `value` has `workload`, `record`, the `sys.specs` offset of the spec
+record with the change, `epoch`, the holder's, and either `ready`, the input the change can start at,
+which nothing steps before a later spec settles it, or `refused`, why it cannot, in at most 4 KiB. The
+holder appends it again every 10 s while it waits. The scheduler passes over it.
+
+An agent appends a node fact every `--facts-every-ms` while the `scheduler` workload runs (or while it has a group member to hold or claim), and within half
 a second of a change. The scheduler counts a node as gone once the latest `sys.facts` append time
 is more than three of the node's `every_ms` past its last fact, and forgets it after thirty. A gap
 in which no node's fact lands for longer than three intervals counts as silence, not toward
@@ -818,6 +824,8 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   is none, and either with a `from`, a path for people that nothing reads (#454,
   [contract.md](contract.md#names)). Each input then has exactly one `read` name and `effects` lists no kind
   and no credential. An upgrade that changes them has `names`, all of the ones in force from `at` on.
+  A spec that should change at the next input has `change`, with `module`, and `settings` and `names`
+  where it changes them, until a later spec settles it (see [Node facts and assignments](#node-facts-and-assignments)).
   A spec admission created has `owner`, the principal whose request for
   it admission first accepted, which admission sets and a request may not (#380); absent for a
   workload admission did not create or created before it recorded owners. A spec with a view has
@@ -913,10 +921,11 @@ without one is level 0.
 | 16 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
 | 17 | A spec's `answers`, whose answers are kept in cache `views` with a time to live, the calls stream `wl.<id>.calls` merged into its input, with its claim and copy records, and modules on workload contract 0.7, which take calls |
 | 18 | A spec's `start_from`, the seed of another workload's state it starts from, whose chunks are in the `chunks` cache (#480) |
-| 19 | An admission decision's `namespace`, for a workload of another namespace than admission's own (NineLives' decision 0036) |
+| 19 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
+| 20 | An admission decision's `namespace`, for a workload of another namespace than admission's own (NineLives' decision 0036) |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 20 when admission decided it for another namespace, level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

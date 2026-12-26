@@ -46,6 +46,32 @@ pub async fn ensure_namespace(settings: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// Creates what a namespace that runs workloads needs before anything is
+/// recorded there, as far as it does not exist yet: the namespace, the
+/// caches and `sys.specs` and `sys.facts`. Its own admission's streams are
+/// [`felixd init`]'s; a namespace whose workloads another namespace's
+/// admission decides (NineLives' decision 0036) has no others.
+///
+/// [`felixd init`]: https://github.com/GetFelix/felixd/blob/main/docs/operating.md
+pub async fn ensure_workload_namespace(settings: &Settings, kind: StreamKind) -> Result<()> {
+    ensure_namespace(settings).await?;
+    for cache in [
+        names::WORKLOADS,
+        names::MODULES,
+        names::CHUNKS,
+        names::LEASES,
+        names::EPOCHS,
+        names::NODES,
+        names::DRAINS,
+        names::VIEWS,
+    ] {
+        ensure_cache(settings, cache, kind).await?;
+    }
+    ensure_stream(settings, names::SPECS, kind).await?;
+    // The scheduler's other input. Nodes append to it only while one runs.
+    ensure_stream(settings, names::FACTS, kind).await
+}
+
 /// Creates a single-shard durable stream, if it does not exist. Fails when the
 /// control plane refuses the create, as it does for the name of a deleted
 /// stream before the cluster has finalized stream incarnations.

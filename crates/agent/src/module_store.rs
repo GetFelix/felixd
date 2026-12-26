@@ -71,8 +71,7 @@ pub async fn secret_for(felix: &Felix, module: &[u8]) -> Result<Option<Secret>> 
     let workloads = felix.entries(names::WORKLOADS).await?;
     let read_as_before = workloads.iter().any(|(_, value)| {
         WorkloadSpec::decode(value).is_ok_and(|spec| {
-            spec.reads < module::KEYED_READS
-                && (spec.module == hash || spec.upgrades.iter().any(|u| u.module == hash))
+            spec.reads < module::KEYED_READS && spec.modules().any(|module| *module == *hash)
         })
     });
     Ok((!read_as_before).then_some(secret))

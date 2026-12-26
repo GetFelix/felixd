@@ -1,7 +1,7 @@
 //! Taking a seed from a workload's state, and starting a copy from one
 //! (#480, [`felixd_core::seed`]).
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use felix_client::ConditionalWrite;
 use felixd_core::module::{self, ModuleInfo};
 use felixd_core::names;
@@ -12,6 +12,7 @@ use felixd_runtime::WorkloadError;
 
 use crate::engine::Instance;
 use crate::felix::Felix;
+use crate::runner::poison;
 use crate::snapshots::{self, ReadError, Snapshot};
 
 /// Restores `spec`'s seed into `workload`, a fresh instance of `module`,
@@ -46,11 +47,11 @@ pub(crate) async fn restore(
             )?,
         };
         if let Err(why) = module::can_restore(&recorded, &candidate) {
-            bail!(
+            // The same on every node, however often it is tried.
+            return Err(poison(format!(
                 "the workload starts from {}@{}, a state module {module} can't read: {why}",
-                seed.workload,
-                seed.at
-            );
+                seed.workload, seed.at
+            )));
         }
     }
     let chunks = chunks(felix, seed).await?;

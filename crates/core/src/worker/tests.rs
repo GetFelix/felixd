@@ -954,6 +954,7 @@ fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,

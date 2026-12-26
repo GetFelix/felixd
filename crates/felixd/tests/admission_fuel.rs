@@ -23,6 +23,7 @@ const RECORD_BYTES: usize = felixd_core::rules::PART_BYTES;
 
 fn spec(id: &str, input: &str) -> WorkloadSpec {
     WorkloadSpec {
+        change: None,
         start_from: None,
         names: Default::default(),
         settings: Default::default(),

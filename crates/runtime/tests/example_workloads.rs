@@ -188,6 +188,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
             archive_every: None,
             keep_archive: None,
             restart_intensity: None,
+            change: None,
             upgrades: Vec::new(),
             state,
             group: None,

@@ -49,6 +49,7 @@ fn bound_record(
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state,
         group,
@@ -2358,4 +2359,20 @@ fn a_node_that_claims_what_is_placed_on_its_labels_gets_only_that_tenant() {
     );
     let state = serde_json::to_string(&f.s).unwrap();
     assert!(state.contains(r#""claims":"labelled""#), "{state}");
+}
+
+/// A holder's word on a change is on the facts stream too. It is no node's
+/// fact, and places nothing.
+#[test]
+fn a_change_fact_is_passed_over() {
+    let fact = crate::spec::ChangeFact {
+        workload: "a".to_owned(),
+        record: 1,
+        epoch: 1,
+        found: crate::spec::ChangeFound::Ready(5),
+    };
+    let mut scheduler = Scheduler::default();
+    let found = scheduler.step(names::FACTS, 0, 1, &fact.encode());
+    assert_eq!(found, Ok(Vec::new()));
+    assert_eq!(scheduler, Scheduler::default());
 }

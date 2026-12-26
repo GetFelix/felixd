@@ -366,7 +366,10 @@ impl Asked<'_> {
         self.resources.get(resource)?.get(key)
     }
 
-    /// The principal that owns workload `id`, if admission created it.
+    /// The principal that owns workload `id`, if admission created it. A
+    /// workload of another namespace than admission's own is asked for as
+    /// `<namespace>.<id>` (NineLives' decision 0036); `id` alone is one of
+    /// admission's own.
     pub fn workload_owner(&self, id: &str) -> Option<&str> {
         self.workloads.get(id).map(String::as_str)
     }
