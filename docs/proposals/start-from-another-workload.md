@@ -1,9 +1,8 @@
-# Proposal: a workload that starts from another workload's state
+# Proposal: a workload that starts from another workload's state (#480)
 
-Status: proposed, 2026-12-26. No issue filed yet; the text for one is ready. It
-is what NineLives' copies of apps need of felixd (decision 0035,
-docs/components/copies-and-undo.md in ninelives, "What it needs that isn't
-there", first row).
+Status: proposed, 2026-12-26. It is what NineLives' copies of apps need of
+felixd (decision 0035, docs/components/copies-and-undo.md in ninelives, "What
+it needs that isn't there", first row).
 
 ## The problem
 
