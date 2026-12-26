@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- An admission policy can name a grant that makes whoever holds it on a workload one of its operators (`Policy::operator_grant`): it may change or stop that workload whoever owns it, as a listed operator may, so a second operator can manage the workloads the first one started without a new module. It is held as a typed request's grant is, `stream.publish` on `ask.<grant>=<workload id>` in the system namespace, by the principal or a role it is assigned and not through an IdP group, and may be written on some workloads only. Unlike a listed operator, its holder's own workloads read nothing more. `None`, the default, keeps the list alone.
+
 ## 0.2.0-preview.6 - 2026-12-25
 
 A preview on Felix 0.8.1, in which admission decides typed requests, such as those for a VM, a

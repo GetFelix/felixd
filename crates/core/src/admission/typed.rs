@@ -117,9 +117,9 @@ fn resource_of(kind: &str) -> Option<&str> {
 }
 
 /// The Felix action a type's grant is written as ([`TypedRequest::grant_rule`]).
-const ASK: &str = "stream.publish";
+pub(super) const ASK: &str = "stream.publish";
 
-fn ask_object(grant: &str, key: &str, tenant: &str, namespace: &str) -> String {
+pub(super) fn ask_object(grant: &str, key: &str, tenant: &str, namespace: &str) -> String {
     let system = names::system_namespace(namespace);
     format!("stream:{tenant}/{system}/{}", grant_object(grant, key))
 }
@@ -428,7 +428,7 @@ impl<'a> Grants<'a> {
 
 /// Whether `key` may name a typed resource: it is one path segment of a
 /// Felix object, and a `.` alone or doubled would read as a path.
-fn usable_key(key: &str) -> bool {
+pub(super) fn usable_key(key: &str) -> bool {
     (1..=128).contains(&key.len())
         && key.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')

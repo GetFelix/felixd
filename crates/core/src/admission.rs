@@ -374,6 +374,18 @@ pub struct Policy {
     /// it, exactly as the broker names them (#380). Empty means only each
     /// workload's owner may.
     pub operators: &'static [&'static str],
+    /// The grant that makes whoever holds it on a workload one of its
+    /// operators: it may change or stop that workload, whoever owns it, as
+    /// one of [`Policy::operators`] may. It is held as a typed request's grant
+    /// is ([`grant_object`]: `stream.publish` on `ask.<grant>=<id>` in the
+    /// system namespace) in admission's copy of the tenant's rules, by the
+    /// principal or a role it is assigned, not through an IdP group. So
+    /// operators can come and go without a new module, and one may hold it
+    /// on some workloads only (`ask.workload.operate=web-.*`, the rule's object
+    /// being Felix's `keyMatch2` pattern). Unlike a
+    /// listed operator, its holder's own workloads read nothing more, and a
+    /// revocation re-checks them as anybody's. `None`: the list alone.
+    pub operator_grant: Option<&'static str>,
     /// Streams any requester's workload may read, exactly as named in a
     /// spec. A workload stream (`wl.<id>.*`) is read only by workloads of
     /// the same owner unless it is listed here. Admission's decisions,
@@ -406,6 +418,7 @@ impl Default for Policy {
             credentials: &[],
             asks: &[],
             operators: &[],
+            operator_grant: None,
             shared_inputs: &[],
             listed_inputs_only: false,
             types: &[],
@@ -569,7 +582,7 @@ impl Intake<'_> {
     ) -> Result<(Outcome, Vec<String>), (Reason, String)> {
         let policy = self.policy;
         let requester = check(policy, requester, &request)?;
-        let owner = own(policy, owners, &request.id, requester)?;
+        let owner = own(policy, owners, self.rules, &request.id, requester)?;
         // Who owns a workload does not hang on what it reads: a creation
         // refused only for its inputs still makes its requester the owner.
         // Otherwise rebuilding the owners over history (`--from-start`)
@@ -867,12 +880,17 @@ impl<'a> Readers<'a> {
 fn own(
     policy: &Policy,
     owners: &Owners,
+    rules: Option<&Rules>,
     id: &str,
     requester: &str,
 ) -> Result<String, (Reason, String)> {
     match owners.owner(id) {
         None => Ok(requester.to_owned()),
-        Some(owner) if owner == requester || policy.operators.contains(&requester) => {
+        Some(owner)
+            if owner == requester
+                || policy.operators.contains(&requester)
+                || operates(policy, rules, requester, id) =>
+        {
             Ok(owner.to_owned())
         }
         Some(owner) => Err((
@@ -882,6 +900,20 @@ fn own(
             ),
         )),
     }
+}
+
+/// Whether `requester` holds the policy's operator grant on workload `id` in
+/// admission's copy of the tenant's rules ([`Policy::operator_grant`]).
+fn operates(policy: &Policy, rules: Option<&Rules>, requester: &str, id: &str) -> bool {
+    let (Some(grant), Some(rules)) = (policy.operator_grant, rules) else {
+        return false;
+    };
+    typed::usable_key(id)
+        && rules.holds(
+            requester,
+            typed::ASK,
+            &typed::ask_object(grant, id, &rules.tenant, &rules.namespace),
+        )
 }
 
 /// Checks that `requester` may have workload `request.id` read each of its
