@@ -88,7 +88,7 @@ impl Engine {
                         limits,
                         effects: Effects::default(),
                     },
-                    settings: Default::default(),
+                    given: Default::default(),
                 })? {
                     Answer::Instantiated => Ok(Instance::Worker(id)),
                     other => Err(format!("instantiate {module}: {other:?}")),
@@ -127,6 +127,7 @@ impl Engine {
                         worker::check_stepped(
                             &step,
                             StepCheck {
+                                names: &Default::default(),
                                 under: &under,
                                 outstanding: 0,
                                 answers_outstanding: false,

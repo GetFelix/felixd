@@ -23,7 +23,7 @@
 A node agent that runs programs across a cluster with
 [Felix](https://github.com/GetFelix/felix) as its only backend.
 
-> **Status:** 0.2.0-preview.3, on Felix 0.8.1. Milestones
+> **Status:** 0.2.0-preview.5, on Felix 0.8.1. Milestones
 > 0 to 3 are done and most of 4 and 5. Agents hold a lease per workload, spread
 > workloads across nodes, and take a dead node's workloads over within one
 > lease TTL. A new owner fences the output stream with a claim record, so a
@@ -33,7 +33,7 @@ A node agent that runs programs across a cluster with
 > and ends with `felixd check`. `felixd replay`
 > rebuilds a workload as of any input offset or time, and `--diff` checks a
 > replay, or a new module, against the recorded outputs. Workloads implement
-> [contract 0.5](docs/contract.md) (0.2 to 0.4 still run): settings, named and keyed outputs,
+> [contract 0.6](docs/contract.md) (0.2 to 0.5 still run): names, settings, named and keyed outputs,
 > rejections, chunked snapshots and the authenticated publisher of each input. Pipelines, where one workload reads another's output,
 > survive failover at every stage. Operations so far: `felixd ps`, `felixd
 > drain`, Prometheus metrics, and an optional scheduler, itself a felixd
@@ -48,8 +48,10 @@ A node agent that runs programs across a cluster with
 ## Install
 
 Each `v*` release has builds for Linux x86_64, Linux aarch64 and macOS aarch64
-(Apple silicon), a `SHA256SUMS` file and its Sigstore signature. Download the
-archive for your platform with those two files from the
+(Apple silicon), the nine [library workloads](workloads/README.md) as
+`threshold.wasm`, `summary.wasm` and so on, a `SHA256SUMS` file covering all of
+these and its Sigstore signature. Download the archive for your platform with
+those two files from the
 [releases page](https://github.com/GetFelix/felixd/releases), then check the
 signature, which proves the checksums came from this repository's release
 workflow, and the archive:
@@ -69,7 +71,9 @@ different directories and fails unless the archives match byte for byte, with
 a locked `Cargo.lock`, the pinned toolchain, `SOURCE_DATE_EPOCH` set to the
 commit time and build paths remapped. To check one yourself, check out the
 tag and run `scripts/release-build.sh <archive-name> out` with the same
-toolchain on the same platform, then compare the archive's hash.
+toolchain on the same platform, then compare the archive's hash. The modules
+are built the same way, twice and again on a clean runner:
+`scripts/release-modules.sh out` on Linux x86_64 rebuilds them.
 
 ## Try it
 
@@ -365,11 +369,14 @@ snapshot-every` facts (each about 150 bytes plus the ids of the workloads its
 node holds, so 3,000 facts and roughly 1 MB at `--keep-snapshots 3` with the
 defaults). [Retention](docs/design.md#retention) has the details, including
 what `felixd check` and `felixd replay` do afterwards.
-A workload is a Wasm component of [workload contract 0.5](docs/contract.md)
-(`wit/0.5/workload.wit`); components of 0.4, 0.3 and 0.2 run too. From 0.5 a
+A workload is a Wasm component of [workload contract 0.6](docs/contract.md)
+(`wit/0.6/workload.wit`); components of 0.5, 0.4, 0.3 and 0.2 run too. From 0.6
+a module reads streams and asks for effects by names of its own, and the spec
+binds each to a stream or to a service and its credential (`--names`); see
+`relay` in [workloads](workloads/README.md). From 0.5 a
 module takes settings, given with `--set name=value`, so one module serves many
-workloads that differ in a limit or a field name; see `threshold`, `summary`,
-`latest` and `route` in [workloads](workloads/README.md).
+workloads that differ in a limit or a field name; the eight in
+[workloads](workloads/README.md) are used as they are.
 Each step gets the input's stream, offset, append time, key, payload and, from
 0.3, the publisher: the identity the broker authenticated the write from, which
 is `none` unless the broker records publishers (see below). A step returns outputs, each with a name and an optional key, or

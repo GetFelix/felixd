@@ -1,1 +1,0 @@
-`felixd init` writes a viewer role, `role:felixd.<namespace>.viewer`, that reads every stream and every cache but the chunk secret and writes nothing, for `ps`, `check`, `replay` and `at`; `init` binds no principal to it (#452).

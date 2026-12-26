@@ -3,6 +3,7 @@ use crate::class::{ErrorClass, Failure};
 
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
+        names: Default::default(),
         settings: Default::default(),
         owner: None,
         on: Default::default(),
@@ -154,6 +155,7 @@ fn only_a_new_module_or_input_conflicts_with_written_history() {
 fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
     let mut old = spec();
     old.upgrades = vec![Upgrade {
+        names: None,
         settings: None,
         at: 20,
         module: "cd".repeat(32),
@@ -163,6 +165,7 @@ fn dropping_a_recorded_upgrade_conflicts_with_written_history() {
     }];
     let mut next = old.clone();
     next.upgrades.push(Upgrade {
+        names: None,
         settings: None,
         at: 40,
         module: "ef".repeat(32),
@@ -313,6 +316,37 @@ fn only_a_system_workload_reads_a_system_stream() {
     assert_eq!(validate_inputs("orders", &["wl.a.out".to_owned()]), Ok(()));
 }
 
+/// The name service reads its own requests and no other system stream; no
+/// other workload reads them (#465).
+#[test]
+fn a_system_program_reads_only_its_own_requests() {
+    let requests = names::system_input(names::NAME_SERVICE);
+    assert_eq!(requests, "sys.names.in");
+    assert_eq!(
+        validate_inputs(names::NAME_SERVICE, std::slice::from_ref(&requests)),
+        Ok(())
+    );
+    for other in [names::INTAKE, names::SPECS, names::FACTS, "sys.other.in"] {
+        assert_eq!(
+            validate_inputs(names::NAME_SERVICE, &[other.to_owned()]),
+            Err(InvalidInputs::System(other.to_owned())),
+            "{other}"
+        );
+    }
+    for id in ["orders", "names-2"] {
+        assert_eq!(
+            validate_inputs(id, std::slice::from_ref(&requests)),
+            Err(InvalidInputs::System(requests.clone())),
+            "{id}"
+        );
+        assert_eq!(
+            validate_inputs(id, &[names::system_input(id)]),
+            Err(InvalidInputs::System(names::system_input(id))),
+            "{id} has no requests stream of its own"
+        );
+    }
+}
+
 #[test]
 fn reordering_the_inputs_conflicts_with_written_history() {
     let mut next = joined();
@@ -340,6 +374,7 @@ fn upgraded(at: &[u64]) -> WorkloadSpec {
         upgrades: at
             .iter()
             .map(|&at| Upgrade {
+                names: None,
                 settings: None,
                 at,
                 module: format!("{at:02x}").repeat(32),
@@ -524,10 +559,9 @@ fn a_bound_on_outstanding_requests_is_at_least_1_and_needs_an_effect() {
         max_outstanding: Some(1),
         ..Effects::default()
     };
-    assert_eq!(
-        effects.validate(),
-        Err(crate::output::InvalidRequest::Bound)
-    );
+    let mut nothing = spec();
+    nothing.effects = effects.clone();
+    assert!(nothing.bindings_problem().unwrap().contains("outstanding"));
     effects.kinds = ["felixd:http/fetch@0.1.0".to_owned()].into();
     assert_eq!(effects.validate(), Ok(()));
     effects.max_outstanding = Some(0);
@@ -749,6 +783,7 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
     switched.abi = Some(a.to_owned());
     switched.upgrades = vec![
         Upgrade {
+            names: None,
             settings: None,
             at: 10,
             module: switched.module.clone(),
@@ -758,6 +793,7 @@ fn an_abi_switch_pins_the_inputs_from_its_offset() {
         },
         // A later module upgrade with no ABI keeps the one in force.
         Upgrade {
+            names: None,
             settings: None,
             at: 20,
             module: "cd".repeat(32),
@@ -803,6 +839,7 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
     switched.abi = Some(a.to_owned());
     switched.upgrades = vec![
         Upgrade {
+            names: None,
             settings: None,
             at: 10,
             module: switched.module.clone(),
@@ -812,6 +849,7 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
         },
         // A module upgrade inside B's range does not split it.
         Upgrade {
+            names: None,
             settings: None,
             at: 20,
             module: "cd".repeat(32),
@@ -820,6 +858,7 @@ fn a_replay_names_the_inputs_that_ran_under_another_abi() {
             from_start: false,
         },
         Upgrade {
+            names: None,
             settings: None,
             at: 30,
             module: "cd".repeat(32),
@@ -863,6 +902,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
     // An upgrade that only moves the ABI keeps the module it follows.
     let mut abi_only = upgraded(&[10]);
     abi_only.upgrades.push(Upgrade {
+        names: None,
         settings: None,
         at: 20,
         module: abi_only.upgrades[0].module.clone(),
@@ -877,6 +917,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
     // A rollback is itself an upgrade, so rolling it back goes forward again.
     let mut back = upgraded(&[10]);
     back.upgrades.push(Upgrade {
+        names: None,
         settings: None,
         at: 20,
         module: spec().module,
@@ -893,6 +934,7 @@ fn a_rollback_returns_to_the_module_before_the_last_one() {
 #[test]
 fn a_provisional_upgrade_may_be_confirmed_or_dropped_but_not_once_settled() {
     let upgrade = |at, provisional| Upgrade {
+        names: None,
         settings: None,
         at,
         module: "cd".repeat(32),
@@ -944,6 +986,7 @@ fn only_the_last_upgrade_may_be_provisional() {
 fn an_upgrade_from_the_start_needs_level_6_and_is_written_only_when_set() {
     let mut written = spec();
     written.upgrades = vec![Upgrade {
+        names: None,
         settings: None,
         at: 10,
         module: "cd".repeat(32),
@@ -1036,13 +1079,13 @@ fn a_rollback_returns_the_settings_too() {
     // The last upgrade changed the module and kept the settings.
     assert_eq!(
         spec.rolled_back(),
-        Some((spec.module.as_str(), &given(&[("limit", "40")])))
+        Some((spec.module.as_str(), given(&[("limit", "40")]).into()))
     );
     // One that changed the settings alone goes back to the ones before.
     spec.upgrades.pop();
     assert_eq!(
         spec.rolled_back(),
-        Some((spec.module.as_str(), &given(&[("limit", "30")])))
+        Some((spec.module.as_str(), given(&[("limit", "30")]).into()))
     );
 }
 
@@ -1091,4 +1134,109 @@ fn a_spec_without_settings_is_written_as_before() {
     assert!(!json.contains("settings"), "{json}");
     let back = WorkloadSpec::decode(&resettled().encode()).unwrap();
     assert_eq!(back, resettled());
+}
+
+const FETCH: &str = "felixd:http/fetch@0.1.0";
+
+/// `in` reads the spec's input, and each of `asks` is bound to its target.
+fn names(asks: &[(&str, &str)]) -> GuestNames {
+    let mut json = serde_json::json!({"in": {"read": "sensors"}});
+    for (name, target) in asks {
+        json[name] = serde_json::json!({"ask": {"kind": FETCH, "target": target}});
+    }
+    serde_json::from_value(json).unwrap()
+}
+
+/// Names from the start, others from input 10 with the same module, and
+/// another module from 20 that keeps them.
+fn renamed() -> WorkloadSpec {
+    let mut spec = upgraded(&[10, 20]);
+    spec.names = names(&[("api", "https://old.example/")]);
+    spec.upgrades[0].module = spec.module.clone();
+    spec.upgrades[0].names = Some(names(&[("api", "https://new.example/")]));
+    spec
+}
+
+#[test]
+fn names_hold_from_their_input_and_round_trip() {
+    let spec = renamed();
+    assert_eq!(WorkloadSpec::decode(&spec.encode()), Ok(spec.clone()));
+    for (at, target) in [(0, "old"), (9, "old"), (10, "new"), (20, "new")] {
+        let asked = spec.names_at(at).resolve("api", Some("x")).unwrap();
+        assert_eq!(asked.target, Some(format!("https://{target}.example/x")));
+    }
+    assert_eq!(spec.bindings_problem(), None);
+    assert_eq!(spec.reads_needed(), Some((NAMES_READS, "names")));
+    let (module, given) = spec.rolled_back().unwrap();
+    assert_eq!((module, &given.names), (&*spec.module, spec.names_at(10)));
+}
+
+/// Names that ask make the workload one that reads answers, and what they
+/// name is what a node has to serve.
+#[test]
+fn what_the_names_ask_for_is_what_the_spec_binds() {
+    let mut spec = spec();
+    spec.names = names(&[]);
+    assert!(!spec.asks() && !spec.merged());
+    spec.names = names(&[("api", "https://a.example/")]);
+    assert!(spec.asks() && spec.merged());
+    assert_eq!(spec.sources(), ["sensors", "wl.temp.resp"]);
+    assert_eq!(spec.bound_kinds(), BTreeSet::from([FETCH.to_owned()]));
+    assert!(!spec.served_by(&BTreeSet::new()));
+    // A kind only a later upgrade asks for counts as well.
+    let mut later = renamed();
+    let clock = r#"{"in":{"read":"sensors"},"clock":{"ask":{"kind":"felixd:time/now@0.1.0"}}}"#;
+    later.upgrades[1].names = Some(serde_json::from_str(clock).unwrap());
+    assert_eq!(later.bound_kinds().len(), 2);
+}
+
+#[test]
+fn bindings_that_do_not_hold_together_are_told() {
+    let problem = |change: &dyn Fn(&mut WorkloadSpec)| {
+        let mut spec = renamed();
+        change(&mut spec);
+        spec.bindings_problem().unwrap_or_default()
+    };
+    assert_eq!(problem(&|_| {}), "");
+    assert!(problem(&|s| s.inputs.push("more".into())).contains("no name reads"));
+    assert!(problem(&|s| s.inputs = vec!["other".into()]).contains("no name reads its input"));
+    assert!(problem(&|s| s.effects.kinds = [FETCH.to_owned()].into()).contains("beside its names"));
+    assert!(problem(&|s| s.upgrades[0].names = Some(names(&[]))).contains("ask for no effect"));
+    let moved = r#"{"in":{"read":"elsewhere"},"api":{"ask":{"kind":"felixd:time/now@0.1.0"}}}"#;
+    let moved: GuestNames = serde_json::from_str(moved).unwrap();
+    assert!(problem(&|s| s.upgrades[0].names = Some(moved.clone())).contains("sensors"));
+    assert_eq!(problem(&|s| s.effects.max_outstanding = Some(4)), "");
+    let mut quiet = spec();
+    quiet.names = names(&[]);
+    quiet.effects.max_outstanding = Some(4);
+    assert!(quiet.bindings_problem().is_some());
+    // The first effect cannot come with an upgrade either.
+    let mut first = spec();
+    first.upgrades = upgraded(&[10]).upgrades;
+    first.upgrades[0].names = Some(names(&[("api", "https://a.example/")]));
+    assert!(first.bindings_problem().unwrap().contains("asked for none"));
+    // Going over to names, the lists stay for the inputs already run.
+    first.effects.kinds.insert(FETCH.into());
+    assert_eq!(first.bindings_problem(), None);
+}
+
+#[test]
+fn names_already_run_under_are_history() {
+    let before = renamed();
+    let mut next = before.clone();
+    next.names = names(&[("api", "https://other.example/")]);
+    assert!(
+        before
+            .conflicts_with_history(&next)
+            .unwrap()
+            .contains("names")
+    );
+    let mut next = before.clone();
+    next.upgrades[0].names = None;
+    assert!(
+        before
+            .conflicts_with_history(&next)
+            .unwrap()
+            .contains("upgrade")
+    );
 }

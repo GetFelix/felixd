@@ -105,6 +105,12 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             // grants and assignments that reached each principal (#394).
             ("stream.subscribe", stream(&sys, names::REVOCATIONS)),
             ("stream.publish", stream(&sys, names::REVOCATIONS)),
+            // Copying the tenant's rules whenever they change, for admission
+            // to decide what a requester may do (typed requests).
+            ("stream.subscribe", stream(&sys, names::GRANTS)),
+            ("stream.publish", stream(&sys, names::GRANTS)),
+            // Handing both to admission, whose one input is sys.intake.
+            ("stream.publish", stream(&sys, names::INTAKE)),
             ("rbac.view", format!("tenant:{tenant}")),
             ("cache.read", cache(names::MODULES)),
             // The chunks of a module stored with keyed addresses (#77).
@@ -117,13 +123,20 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
         ],
         Role::Submitter => vec![
             ("stream.publish", stream(&sys, names::INTAKE)),
+            // Requests to the namespace's name service, as `fx bind` sends
+            // them (#465). One rule per stream: a rule on `sys.*` would reach
+            // `sys.specs`.
+            (
+                "stream.publish",
+                stream(&sys, &names::system_input(names::NAME_SERVICE)),
+            ),
             ("stream.subscribe", stream(&sys, names::SPECS)),
             ("stream.subscribe", stream(namespace, &decisions)),
             ("cache.write", cache(names::MODULES)),
             // Whether a module is in the cluster already, and its length, for
-            // a start that names a module it doesn't upload (#468). A key is
-            // the hash of its content, so this shows a module to whoever
-            // knows its hash, as a write of it would.
+            // a start that names a module it doesn't upload (#468). Specs name
+            // their modules' hashes, so a submitter can read every module of
+            // the namespace. None holds a workload's state.
             ("cache.read", cache(names::MODULES)),
             // A large module's chunks, under addresses keyed with the
             // namespace's chunk secret (#77).
@@ -194,7 +207,9 @@ pub struct Extras {
     pub trim: bool,
     /// `--grant-wide-publish`: [`wide_publish_policies`].
     pub wide_publish: bool,
-    /// `--grant-driver <plugin>`, once per plugin: [`driver_policies`].
+    /// `--grant-driver <plugin>[=<controller>[/<view>]]`, once per plugin:
+    /// [`driver_policies`], and [`driver_view_policies`] with a controller
+    /// ([`DriverGrant::parse`]).
     pub drivers: Vec<String>,
 }
 
@@ -218,6 +233,132 @@ pub fn validate_plugin(plugin: &str) -> Result<(), String> {
     }
 }
 
+/// The stream every host's driver of `plugin` writes its events to, keyed
+/// by resource. One per plugin, not per host: a controller's inputs are fixed
+/// once it has output, so a stream per host could not reach a machine that
+/// joins later. The broker records each event's publisher, the host's driver
+/// principal, and the controller checks it.
+pub fn driver_events(plugin: &str) -> String {
+    format!("obs.{plugin}")
+}
+
+/// What `felixd init --grant-driver` grants one plugin's drivers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverGrant {
+    pub plugin: String,
+    /// The workload whose view the drivers read their desired entries from,
+    /// and that view's output name. `None` reads cache `desired`.
+    pub view: Option<(String, String)>,
+}
+
+/// The output name a controller's view of desired state has unless the flag
+/// names another.
+pub const DESIRED_VIEW: &str = "desired";
+
+impl DriverGrant {
+    /// `<plugin>`, `<plugin>=<controller>` (view [`DESIRED_VIEW`]) or
+    /// `<plugin>=<controller>/<view>`.
+    pub fn parse(flag: &str) -> Result<DriverGrant, String> {
+        let (plugin, view) = match flag.split_once('=') {
+            None => (flag, None),
+            Some((plugin, place)) => {
+                let (controller, view) = place.split_once('/').unwrap_or((place, DESIRED_VIEW));
+                names::validate_id(controller).map_err(|_| {
+                    format!("controller {controller:?} in {flag:?} is not a workload id")
+                })?;
+                crate::output::validate_name(view)
+                    .map_err(|_| format!("view {view:?} in {flag:?} is not an output name"))?;
+                (plugin, Some((controller.to_owned(), view.to_owned())))
+            }
+        };
+        validate_plugin(plugin)?;
+        Ok(DriverGrant {
+            plugin: plugin.to_owned(),
+            view,
+        })
+    }
+}
+
+/// The rules of `plugin`'s drivers that read their desired entries from
+/// workload `controller`'s view named `view`: read the plugin's keys of that
+/// view in cache `views`, and the controller's output stream, which a driver
+/// reads an entry's output from when the payload is too large for the cache,
+/// and checks an entry against before a step it can't undo
+/// (crate::views: every node can write the cache, only the holder the
+/// stream).
+pub fn driver_view_policies(
+    tenant: &str,
+    namespace: &str,
+    plugin: &str,
+    controller: &str,
+    view: &str,
+) -> Vec<Policy> {
+    let subject = driver_subject(namespace, plugin);
+    [
+        (
+            "cache.read",
+            format!(
+                "cache:{tenant}/{namespace}/{}/{}{plugin}.*",
+                names::VIEWS,
+                crate::views::prefix(controller, view)
+            ),
+        ),
+        (
+            "stream.subscribe",
+            format!(
+                "stream:{tenant}/{namespace}/{}",
+                names::output_stream(controller)
+            ),
+        ),
+    ]
+    .into_iter()
+    .map(|(action, object)| Policy {
+        subject: subject.clone(),
+        object,
+        action: action.to_owned(),
+    })
+    .collect()
+}
+
+/// Whether `policy` is one of [`driver_view_policies`] for `plugin` and some
+/// controller and view: `audit` knows the roles, not which controller each
+/// plugin was granted.
+fn is_driver_view_policy(tenant: &str, namespace: &str, plugin: &str, policy: &Policy) -> bool {
+    let views = format!("cache:{tenant}/{namespace}/{}/", names::VIEWS);
+    let streams = format!("stream:{tenant}/{namespace}/");
+    match policy.action.as_str() {
+        "cache.read" => policy
+            .object
+            .strip_prefix(&views)
+            .and_then(|rest| rest.strip_suffix(&format!("/{plugin}.*")))
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(controller, view)| {
+                names::validate_id(controller).is_ok() && crate::output::validate_name(view).is_ok()
+            }),
+        "stream.subscribe" => policy
+            .object
+            .strip_prefix(&streams)
+            .and_then(|rest| rest.strip_prefix("wl."))
+            .and_then(|rest| rest.strip_suffix(".out"))
+            .is_some_and(|controller| names::validate_id(controller).is_ok()),
+        _ => false,
+    }
+}
+
+/// Driver rules an earlier `felixd init --grant-driver` wrote and this one no
+/// longer does: the host claim's template for `obs.<host>.<plugin>`, from
+/// before events moved to one stream per plugin. Holding it is fine.
+fn retired_driver_policies(tenant: &str, namespace: &str, plugin: &str) -> Vec<Policy> {
+    vec![Policy {
+        subject: driver_subject(namespace, plugin),
+        object: format!(
+            "stream:{tenant}/{namespace}/obs.{{{}}}",
+            names::DRIVER_HOSTS
+        ),
+        action: "stream.publish".to_owned(),
+    }]
+}
+
 /// The role of `plugin`'s drivers in `namespace`.
 pub fn driver_subject(namespace: &str, plugin: &str) -> String {
     format!("role:felixd.{namespace}.driver-{plugin}")
@@ -227,18 +368,18 @@ pub fn driver_subject(namespace: &str, plugin: &str) -> String {
 /// <plugin>` writes for role [`driver_subject`]: read and write the plugin's
 /// keys in the resource claim caches, `<plugin>.*`, and no other plugin's;
 /// read `driver-hosts` and `observed`; and the lease templates through which
-/// a host claim's token publishes to and reads `drv.<host>.<plugin>.actions`
-/// and publishes to `obs.<host>.<plugin>`, and a resource claim's token
-/// writes its entry in `observed`. A template grants nothing by itself, and
+/// a host claim's token publishes to and reads `drv.<host>.<plugin>.actions`,
+/// and a resource claim's token writes its entry in `observed`; and publish
+/// to the plugin's event stream, [`driver_events`]. A template grants
+/// nothing by itself, and
 /// what a host's driver may claim in `driver-hosts` is its own key alone,
 /// granted to its principal ([`driver_host_policies`]).
 pub fn driver_policies(tenant: &str, namespace: &str, plugin: &str) -> Vec<Policy> {
     let cache = |name: &str| format!("cache:{tenant}/{namespace}/{name}");
     let host = |kind: &str| {
         format!(
-            "stream:{tenant}/{namespace}/{kind}.{{{}}}{}",
-            names::DRIVER_HOSTS,
-            if kind == "drv" { ".actions" } else { "" }
+            "stream:{tenant}/{namespace}/{kind}.{{{}}}.actions",
+            names::DRIVER_HOSTS
         )
     };
     let mut rules: Vec<(&str, String)> = [names::DRIVER_LEASES, names::DRIVER_EPOCHS]
@@ -256,7 +397,10 @@ pub fn driver_policies(tenant: &str, namespace: &str, plugin: &str) -> Vec<Polic
         ),
         ("stream.publish", host("drv")),
         ("stream.subscribe", host("drv")),
-        ("stream.publish", host("obs")),
+        (
+            "stream.publish",
+            format!("stream:{tenant}/{namespace}/{}", driver_events(plugin)),
+        ),
         ("cache.read", cache(names::OBSERVED)),
         (
             "cache.write",
@@ -393,11 +537,14 @@ pub fn audit(
     let trim = trim_policies(tenant, namespace);
     let wide = wide_publish_policies(tenant, namespace);
     let retired = retired_policies(tenant, namespace);
-    let drivers = |subject: &str| {
-        driver_plugin(namespace, subject)
+    let driver_holds = |policy: &Policy| {
+        driver_plugin(namespace, &policy.subject)
             .filter(|plugin| validate_plugin(plugin).is_ok())
-            .map(|plugin| driver_policies(tenant, namespace, plugin))
-            .unwrap_or_default()
+            .is_some_and(|plugin| {
+                driver_policies(tenant, namespace, plugin).contains(policy)
+                    || retired_driver_policies(tenant, namespace, plugin).contains(policy)
+                    || is_driver_view_policy(tenant, namespace, plugin, policy)
+            })
     };
     for policy in held {
         if is_felixd_subject(namespace, &policy.subject)
@@ -405,7 +552,7 @@ pub fn audit(
             && !trim.contains(policy)
             && !wide.contains(policy)
             && !retired.contains(policy)
-            && !drivers(&policy.subject).contains(policy)
+            && !driver_holds(policy)
         {
             return Err(format!(
                 "{} holds {} on {}, which felixd does not grant it",
@@ -451,9 +598,18 @@ pub fn audit(
     if extras.trim {
         wanted.extend(trim);
     }
-    for plugin in &extras.drivers {
-        validate_plugin(plugin)?;
-        wanted.extend(driver_policies(tenant, namespace, plugin));
+    for flag in &extras.drivers {
+        let grant = DriverGrant::parse(flag)?;
+        wanted.extend(driver_policies(tenant, namespace, &grant.plugin));
+        if let Some((controller, view)) = &grant.view {
+            wanted.extend(driver_view_policies(
+                tenant,
+                namespace,
+                &grant.plugin,
+                controller,
+                view,
+            ));
+        }
     }
     Ok(wanted.into_iter().filter(|p| !held.contains(p)).collect())
 }

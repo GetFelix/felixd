@@ -126,6 +126,19 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
     format: u32,
     bytes: &[u8],
 ) -> Result<T, DecodeError> {
+    // One pass, with no tree of values, for a value of this format: inside a
+    // workload a step pays fuel for every byte of JSON read, and twice that
+    // through a tree. Anything else takes the long way, which says why.
+    #[derive(serde::Deserialize)]
+    struct Envelope<T> {
+        format: u32,
+        value: T,
+    }
+    if let Ok(envelope) = serde_json::from_slice::<Envelope<T>>(bytes)
+        && envelope.format == format
+    {
+        return Ok(envelope.value);
+    }
     let json = |e: serde_json::Error| DecodeError::Json(e.to_string());
     let mut value: serde_json::Value = serde_json::from_slice(bytes).map_err(json)?;
     if let Some(object) = value.as_object_mut()

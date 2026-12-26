@@ -20,13 +20,15 @@ cargo test --workspace --lib --bins        # unit
 cargo test --workspace --test '*'          # integration
 ```
 
-CI runs the same three as the jobs `lint`, `unit` and `integration`. The `integration` job includes the
-three-node failover test for 30 s; the `Soak` workflow runs it nightly for 10 minutes. The restart test in
-`integration` needs a Felix broker; the README says how to start one. Without `FELIX_BROKERS` set
-those tests skip, and CI sets `FELIXD_REQUIRE_FELIX` so a missing broker fails instead. The restart tests
-crash the agent at chosen points with `FELIXD_FAULTS`, described in `crates/agent/src/faults.rs`. Only the
-tests' build of the binary reads it: the `faults` feature is turned on by a dev-dependency, and
-`scripts/check-no-faults.sh` (run in `unit`) fails if a normal build still carries it.
+CI runs the same three as the jobs `lint`, `unit` and `integration`. The integration tests run in three
+shares side by side (`scripts/integration-shard.sh`), once as they are and once with Wasm in worker
+processes, and `integration` passes when all six do. They include the three-node failover test for 30 s;
+the `Soak` workflow runs it nightly for 10 minutes. The restart test in `integration` needs a Felix
+broker; the README says how to start one. Without `FELIX_BROKERS` set those tests skip, and CI sets
+`FELIXD_REQUIRE_FELIX` so a missing broker fails instead. The restart tests crash the agent at chosen
+points with `FELIXD_FAULTS`, described in `crates/agent/src/faults.rs`. Only the tests' build of the
+binary reads it: the `faults` feature is turned on by a dev-dependency, and `scripts/check-no-faults.sh`
+(run in `unit`) fails if a normal build still carries it.
 
 The `cluster` job runs `tests/cluster.rs` against three brokers with three-replica `Quorum` streams, and
 kills the broker that leads a workload's output stream. To run it locally:
