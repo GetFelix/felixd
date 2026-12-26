@@ -376,7 +376,9 @@ pub struct Policy {
     pub operators: &'static [&'static str],
     /// Streams any requester's workload may read, exactly as named in a
     /// spec. A workload stream (`wl.<id>.*`) is read only by workloads of
-    /// the same owner unless it is listed here.
+    /// the same owner unless it is listed here. Admission's decisions,
+    /// `wl.admission.out`, are read only where they are listed here, by an
+    /// operator's workload too, and say everything anybody asked for.
     pub shared_inputs: &'static [&'static str],
     /// Whether a stream that is no workload's (not `wl.<id>.*`) must be in
     /// [`Policy::shared_inputs`] to be read. Off by default, so a workload
@@ -1015,7 +1017,7 @@ fn check<'a>(
     validate_inputs(&request.id, &spec.inputs)
         .map_err(|e| (Reason::InvalidInputs, e.to_string()))?;
     for input in &spec.inputs {
-        if !input_allowed(input) {
+        if !input_allowed(policy, input) {
             return Err((
                 Reason::InvalidInputs,
                 format!("workload {} may not read {input}", request.id),
@@ -1198,12 +1200,17 @@ fn check<'a>(
     Ok(requester)
 }
 
-/// No admitted workload reads a system stream or one of admission's own.
-/// Reading admission's streams would let its trim records mark decisions
-/// trimmable, and a node needs every decision a live spec names.
-fn input_allowed(input: &str) -> bool {
-    let admissions = format!("wl.{}.", names::ADMISSION);
-    !input.starts_with("sys.") && !input.starts_with(&admissions)
+/// Whether an admitted workload may name `input` at all, whoever asks. No
+/// system stream, and of admission's own streams only its decisions, where
+/// the policy lists them as shared: a controller acts on accepted typed
+/// requests, which it reads there. A reader never gets a decision deleted,
+/// however far it has read ([`crate::readers::deletable_input`],
+/// [`names::keeps_output`]).
+fn input_allowed(policy: &Policy, input: &str) -> bool {
+    if input == names::output_stream(names::ADMISSION) {
+        return policy.shared_inputs.contains(&input);
+    }
+    !input.starts_with(names::SYSTEM_PREFIX) && workload_of_stream(input) != Some(names::ADMISSION)
 }
 
 fn is_module_hash(module: &str) -> bool {
