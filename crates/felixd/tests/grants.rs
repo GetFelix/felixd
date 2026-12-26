@@ -847,7 +847,7 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
             "--replication-factor",
             &replication_factor().to_string(),
             "--grant-driver",
-            "vm-qemu",
+            "vm-qemu=vm-placement",
         ])
         .arg(&module)
         .status()
@@ -857,10 +857,11 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
         ensure_stream(&t.settings, &actions::stream(host, "vm-qemu"), kind())
             .await
             .unwrap();
-        ensure_stream(&t.settings, &observed::events(host, "vm-qemu"), kind())
-            .await
-            .unwrap();
     }
+    // The controller's output stream, which its holder writes.
+    ensure_stream(&t.settings, &names::output_stream("vm-placement"), kind())
+        .await
+        .unwrap();
     // The driver's token, refreshed now that init has granted its role.
     let (access, next) = refreshed(&t.settings, &refresh);
     std::fs::write(&refresh, next).unwrap();
@@ -956,22 +957,16 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
     let refused = other.claim("ctr-runc.ctr.a").await.unwrap_err();
     assert!(forbidden(&refused), "{refused:#}");
 
-    // Observed state: the resource claim's token writes its entry, the host
-    // claim's token its event.
+    // Observed state: the resource claim's token writes its entry, and the
+    // driver its event on the plugin's one stream, which init made.
     let tenant = &t.settings.tenant;
     let reporter = Reporter {
         host: "h1".to_owned(),
-        events: observed::FelixEvents::under(&client, tenant, GRANTED, &host)
-            .await
-            .unwrap(),
+        events: observed::FelixEvents::of(&client, tenant, GRANTED, &host).unwrap(),
     };
     // The stream outlives a run against the same broker: only this run's
     // events count.
-    let before = t
-        .felix
-        .tail(&observed::events("h1", "vm-qemu"))
-        .await
-        .unwrap();
+    let before = t.felix.tail(&observed::events("vm-qemu")).await.unwrap();
     let entry = observed::Felix::under(&client, tenant, GRANTED, &vm)
         .await
         .unwrap();
@@ -986,7 +981,7 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
         1
     );
     let events = t
-        .read_readable(&observed::events("h1", "vm-qemu"))
+        .read_readable(&observed::events("vm-qemu"))
         .await
         .into_iter()
         .filter(|(at, _)| *at >= before)
@@ -1045,6 +1040,7 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
         client: client.clone(),
         tenant: tenant.clone(),
         namespace: GRANTED.to_owned(),
+        place: desired::Place::Cache,
     };
     t.felix
         .cache_delete(names::DESIRED, "vm-qemu.vm.a")
@@ -1090,8 +1086,116 @@ async fn a_hosts_driver_writes_its_own_action_log_through_its_host_claim() {
         .cache_delete(names::DESIRED, "vm-qemu.vm.a")
         .await
         .unwrap();
-    assert_eq!(next_desired(&mut watch).await, Desired::Deleted);
+    assert!(matches!(
+        next_desired(&mut watch).await,
+        Desired::Deleted { .. }
+    ));
     let refused = desired::Source::get(&source, "ctr-runc.ctr.a")
+        .await
+        .unwrap_err();
+    assert!(forbidden(&refused), "{refused:#}");
+
+    // A controller's view: the version is the output's offset, a deleted key
+    // is a delete at once, and no entry is nothing to act on. An entry is
+    // checked against the output it names.
+    let view = desired::Felix {
+        place: desired::Place::View {
+            controller: "vm-placement".to_owned(),
+            view: "desired".to_owned(),
+        },
+        ..source.clone()
+    };
+    let controller = names::output_stream("vm-placement");
+    let key = format!("vm-qemu.vm.{}", std::process::id());
+    let entry_key = felixd_core::views::entry_key("vm-placement", "desired", &key);
+    let output = |payload: &[u8]| {
+        felixd_core::output::encode_addressed(
+            felixd_core::output::OutputHeader {
+                input_offset: 0,
+                index: 0,
+            },
+            1,
+            felixd_core::output::Addressed {
+                name: "desired",
+                key: Some(key.as_bytes()),
+                payload,
+            },
+        )
+        .unwrap()
+    };
+    let put_entry = |at: u64, value: felixd_core::views::Value| {
+        let felix = &t.felix;
+        let entry_key = entry_key.clone();
+        async move {
+            felix
+                .cache_put(
+                    names::VIEWS,
+                    &entry_key,
+                    bytes::Bytes::from(felixd_core::views::Entry { at, value }.encode()),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        desired::Source::get(&view, &key).await.unwrap(),
+        desired::Found::NotYet
+    );
+    let mut watch = Watch::open(view.clone(), Tracker::new(&key)).await.unwrap();
+    let set_at = t.felix.tail(&controller).await.unwrap();
+    t.felix.publish(&controller, output(b"one")).await.unwrap();
+    put_entry(set_at, felixd_core::views::Value::Payload(b"one".to_vec())).await;
+    assert_eq!(
+        next_desired(&mut watch).await,
+        Desired::Set {
+            version: set_at,
+            value: b"one".to_vec()
+        }
+    );
+    let found = desired::Source::get(&view, &key).await.unwrap();
+    // An entry the controller never wrote, as any node of the namespace
+    // could put there, is never handed out: one that says other than its
+    // output, one naming an offset past the stream's end, and one naming a
+    // record that is not this resource's output.
+    put_entry(
+        set_at,
+        felixd_core::views::Value::Payload(b"forged".to_vec()),
+    )
+    .await;
+    assert_eq!(
+        desired::Source::get(&view, &key).await.unwrap(),
+        desired::Found::NotYet
+    );
+    put_entry(
+        u64::MAX,
+        felixd_core::views::Value::Payload(b"forged".to_vec()),
+    )
+    .await;
+    assert_eq!(
+        desired::Source::get(&view, &key).await.unwrap(),
+        desired::Found::NotYet
+    );
+    // Too large for the cache: read from the output it names.
+    put_entry(set_at, felixd_core::views::Value::Elsewhere).await;
+    assert_eq!(found, desired::Source::get(&view, &key).await.unwrap());
+    let deleted_at = t.felix.tail(&controller).await.unwrap();
+    t.felix.publish(&controller, output(b"")).await.unwrap();
+    put_entry(deleted_at, felixd_core::views::Value::Deleted).await;
+    assert_eq!(
+        next_desired(&mut watch).await,
+        Desired::Deleted {
+            version: Some(deleted_at)
+        }
+    );
+    let found = desired::Source::get(&view, &key).await.unwrap();
+    assert_eq!(
+        found,
+        desired::Found::Deleted {
+            version: deleted_at
+        }
+    );
+    // Not another plugin's keys of the view.
+    let refused = desired::Source::get(&view, "ctr-runc.ctr.a")
         .await
         .unwrap_err();
     assert!(forbidden(&refused), "{refused:#}");
