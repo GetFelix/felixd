@@ -122,12 +122,23 @@ module's, so a seed is kept as long as a copy names it.
 
 ## As built
 
-Steps 1 and 2, and gc's mark. Where it differs from the text above:
+All three steps. Where it differs from the text above:
 
-- **Outstanding requests** aren't carried yet: `felixd seed` refuses a step
-  after which the source has requests outstanding, so `outstanding` is always
-  empty. Answering them `unknown` in the copy needs their ids, which only the
-  source's output and merge logs together give; that is step 3.
+- **Outstanding requests** are named by a replay: those a step asked for and no
+  answer stepped before `at` gave. One asked before the snapshot the replay
+  starts from has no name there, so the replay then starts from the first
+  input, and the seed is refused if Felix no longer holds it. Each one's epoch
+  is read from its record on the source's `.out`; one no longer there is
+  refused too.
+- The `unknown` answers are written by `felixd run --start-from`, on the new
+  copy's `.resp` before its spec, at epoch 0, which no holder takes. So they
+  are written once: a later holder's executor reads them as answered, and the
+  trim deletes them once stepped, since `.out` never held their requests. A
+  copy whose seed carries requests must ask for effects, or the answers would
+  never be stepped.
+- A copy's holders take epochs above the greatest one the seed's requests
+  name, so none of the copy's own requests has the id of one the seed carries,
+  for its executor or for the program.
 - `felixd seed <id> --at <step>` takes the workload as an argument, as
   `felixd at` does.
 - The seed names each chunk by its sha256 and its keyed address, and is read
@@ -139,7 +150,10 @@ Steps 1 and 2, and gc's mark. Where it differs from the text above:
   one if another lands first.
 
 Tests: the seed's form and checks; the spec's level and that its start never
-changes; on a broker, a copy taken after a counter's third step goes on from 3
+changes; the trim passing a seed's answers; on a broker, a source frozen after
+starting a request: the copy is answered `unknown` for it once, its own request
+is asked at a later epoch and is the only one the target sees for it, and a
+copy that asks for nothing is refused; a copy taken after a counter's third step goes on from 3
 on its own input while the source goes on from 5, a second `--start-from` on
 the copy is refused, the copy's `check` and replay `--diff` pass, and a copy on
 another module is refused.

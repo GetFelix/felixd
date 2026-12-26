@@ -173,39 +173,45 @@ pub async fn replay(
 /// Takes a seed of workload `id`: its state after its step `at`, rebuilt as
 /// [`replay`] rebuilds it, with the chunks put in cache `chunks` under the
 /// namespace's keyed addresses (#480). A copy whose spec names it starts
-/// from that state. Refused for a step at which the workload has requests
-/// outstanding: their answers would never reach the copy.
+/// from that state. The requests the workload had outstanding after `at`
+/// are named in it, by their records on `.out`, and the copy is answered
+/// each `unknown`: it never performs them.
 pub async fn seed(settings: &Settings, id: &str, at: u64) -> Result<Seed> {
     let (felix, spec) = open(settings, id).await?;
     let secret = crate::module_store::chunk_secret(&felix).await?.context(
         "the namespace has no chunk secret to keep a seed under: run `felixd init` again",
     )?;
-    let mut feed = Feed::new(&felix, id, &spec);
+    let feed = Feed::new(&felix, id, &spec);
     let input_tail = felix.tail(feed.stream()).await?;
     let end = end_of(&felix, feed.stream(), Some(Target::Offset(at)), input_tail).await?;
     if spec.skips(at) {
         bail!("input {at} is skipped, so no state is after it: take the step before it");
     }
-    let (mut workload, start, kept, mut upgrades) =
-        start(&felix, id, &spec, Trial::default(), end, false).await?;
-    run_inputs(
-        &mut feed,
-        (&mut workload, &mut upgrades),
-        &spec.skips,
-        &[],
-        replay::first_input(start.snapshot()),
-        end,
-        |_, _| None::<()>,
-    )
-    .await
-    .map_err(|e| older_than_snapshots(e, &start, &kept, at, 0))?;
-    let outstanding = workload.outstanding();
-    if outstanding > 0 {
+    // The requests outstanding since before the snapshot it starts from are
+    // named only by a replay from the first input.
+    let (mut workload, open) = match replay_asking(&felix, id, &spec, at, end, false).await? {
+        (workload, Some(open)) => (workload, open),
+        (_, None) => match replay_asking(&felix, id, &spec, at, end, true).await {
+            Ok((workload, Some(open))) => (workload, open),
+            Ok((_, None)) => {
+                bail!("workload {id}'s outstanding requests after input {at} can't be named")
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "workload {id} had requests outstanding after input {at} that it asked \
+                     before its snapshot, which only a replay from its first input names"
+                )));
+            }
+        },
+    };
+    if open.len() as u64 != workload.outstanding() {
         bail!(
-            "workload {id} has {outstanding} requests outstanding after input {at}, whose \
-             answers would never reach a copy: take a seed at a step with none"
+            "workload {id} has {} requests outstanding after input {at}, but its replay named {}",
+            workload.outstanding(),
+            open.len()
         );
     }
+    let outstanding = epochs_of(&felix, &spec.output, &open).await?;
     let alarm = workload.alarm();
     let chunks = workload
         .snapshot()
@@ -226,7 +232,7 @@ pub async fn seed(settings: &Settings, id: &str, at: u64) -> Result<Seed> {
                 address: felixd_core::seed::hex(address),
             })
             .collect(),
-        outstanding: Vec::new(),
+        outstanding,
         alarm: alarm.map(|a| SeedAlarm {
             input_offset: a.request.input_offset,
             index: a.request.index,
@@ -235,6 +241,94 @@ pub async fn seed(settings: &Settings, id: &str, at: u64) -> Result<Seed> {
     };
     seed.validate(&seed.module)?;
     Ok(seed)
+}
+
+/// Replays workload `id` up to `end`, from its last snapshot before it or,
+/// with `from_start`, its first input, and names the requests outstanding
+/// after it: those asked and not answered on the way. `None` when some were
+/// asked before the replay started, which it can't name.
+async fn replay_asking(
+    felix: &Felix,
+    id: &str,
+    spec: &WorkloadSpec,
+    at: u64,
+    end: u64,
+    from_start: bool,
+) -> Result<(Instance, Option<BTreeSet<output::OutputHeader>>)> {
+    let mut feed = Feed::new(felix, id, spec);
+    let (mut workload, start, kept, mut upgrades) =
+        start(felix, id, spec, Trial::default(), end, from_start).await?;
+    let before = workload.outstanding();
+    let mut asked = BTreeSet::new();
+    let mut answered = BTreeSet::new();
+    run_admitted(
+        &mut feed,
+        (&mut workload, &mut upgrades),
+        &spec.skips,
+        &[],
+        (replay::first_input(start.snapshot()), end),
+        |_, response| {
+            if response.outcome.answers_outstanding() {
+                answered.insert(response.request.header);
+            }
+            true
+        },
+        |offset, produced| {
+            for (index, produced) in produced.iter().enumerate() {
+                if let Produced::Request { held: false, .. } = produced {
+                    asked.insert(output::OutputHeader {
+                        input_offset: offset,
+                        index: index as u32,
+                    });
+                }
+            }
+            None::<()>
+        },
+    )
+    .await
+    .map_err(|e| older_than_snapshots(e, &start, &kept, at, 0))?;
+    let earlier = answered.difference(&asked).count() as u64;
+    let open: BTreeSet<_> = asked.difference(&answered).copied().collect();
+    Ok((workload, (before <= earlier).then_some(open)))
+}
+
+/// The ids of the requests at `open`, by their records on `output`.
+async fn epochs_of(
+    felix: &Felix,
+    output: &str,
+    open: &BTreeSet<output::OutputHeader>,
+) -> Result<Vec<felixd_core::seed::SeedRequest>> {
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tail = felix.tail(output).await?;
+    let held = read_held(felix, output, tail).await?;
+    let mut epochs = std::collections::BTreeMap::new();
+    for record in &held.records {
+        if let Some((id, _)) = output::decode(&record.payload)
+            .ok()
+            .and_then(output::Record::request)
+            && open.contains(&id.header)
+        {
+            epochs.entry(id.header).or_insert(id.epoch);
+        }
+    }
+    open.iter()
+        .map(|header| {
+            let epoch = epochs.get(header).with_context(|| {
+                format!(
+                    "the request input {} asked at index {} is no longer on {output}, so its id \
+                     can't be named",
+                    header.input_offset, header.index
+                )
+            })?;
+            Ok(felixd_core::seed::SeedRequest {
+                input_offset: header.input_offset,
+                index: header.index,
+                epoch: *epoch,
+            })
+        })
+        .collect()
 }
 
 /// Replays workload `id` over inputs `from` up to `to`, or every input, and

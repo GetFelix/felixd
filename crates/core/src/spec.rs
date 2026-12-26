@@ -544,6 +544,18 @@ impl WorkloadSpec {
         if self.effects.max_outstanding.is_some() && !self.asks() {
             return Some(crate::output::InvalidRequest::Bound.to_string());
         }
+        if self
+            .start_from
+            .as_ref()
+            .is_some_and(|seed| !seed.outstanding.is_empty())
+            && !self.asks()
+        {
+            return Some(
+                "it starts from a state with requests outstanding, whose answers only a \
+                 workload that asks for effects is given"
+                    .to_owned(),
+            );
+        }
         let read: BTreeSet<&str> = self.inputs.iter().map(String::as_str).collect();
         for names in self.all_names().filter(|names| !names.is_empty()) {
             // No stream is read under two names, so equal sets pair them.

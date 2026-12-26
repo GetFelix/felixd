@@ -516,6 +516,7 @@ async fn write_or_plan(
     ready_for(&felix, &submission.id, needs).await?;
     // A new workload has nothing to conflict with, and its streams, just
     // created, may refuse reads until their leader has committed.
+    let new = previous.is_none();
     let written = match previous {
         None => None,
         Some(previous) => match specs::written_under(&felix, &submission.id).await? {
@@ -548,6 +549,9 @@ async fn write_or_plan(
         if faults::stop_after_upgrade_record() {
             bail!("injected: stopped before the spec record");
         }
+    }
+    if let Some(seed) = spec.start_from.as_ref().filter(|_| new) {
+        crate::seeds::answer(&felix, &submission.id, seed).await?;
     }
     let record = SpecRecord::new(&submission.id, spec.clone());
     let ours = specs::append(&felix, &record).await?;

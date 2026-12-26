@@ -81,7 +81,7 @@ pub enum InvalidSeed {
     Source(String),
     #[error("the seed's module is not a sha256 in hex: {0}")]
     Module(String),
-    #[error("the seed names {0} chunks, and at most {MAX_CHUNKS} and at least one may be named")]
+    #[error("the seed names {0} chunks, and at most {MAX_CHUNKS} may be named")]
     Chunks(usize),
     #[error("a seed chunk's {0} is not a sha256 in hex: {1}")]
     Chunk(&'static str, String),
@@ -107,7 +107,7 @@ impl Seed {
                 spec: module.to_owned(),
             });
         }
-        if self.chunks.is_empty() || self.chunks.len() > MAX_CHUNKS {
+        if self.chunks.len() > MAX_CHUNKS {
             return Err(InvalidSeed::Chunks(self.chunks.len()));
         }
         for chunk in &self.chunks {
@@ -174,6 +174,13 @@ impl Seed {
             },
             due: a.due,
         })
+    }
+
+    /// The greatest epoch the seed's requests name. A copy's holders take
+    /// epochs above it, so no request the copy asks has the id of one the
+    /// seed carries.
+    pub fn epoch_floor(&self) -> u64 {
+        self.outstanding.iter().map(|r| r.epoch).max().unwrap_or(0)
     }
 
     /// The requests the copy is answered `unknown`, in order.

@@ -1,8 +1,10 @@
 //! Taking a seed from a workload's state, and starting a copy from one
 //! (#480, [`felixd_core::seed`]).
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use felix_client::ConditionalWrite;
 use felixd_core::names;
+use felixd_core::response::{self, Outcome, Response};
 use felixd_core::seed::Seed;
 use felixd_core::spec::WorkloadSpec;
 use felixd_runtime::WorkloadError;
@@ -49,3 +51,57 @@ async fn chunks(felix: &Felix, seed: &Seed) -> Result<Vec<bytes::Bytes>> {
         })
         .context("the workload starts from another's state")
 }
+
+/// Answers `unknown`, on the response stream of `id`, a new workload, each
+/// request its seed carries as outstanding: the copy never performs the
+/// source's requests, so whether they were done is unknown to it, as it is
+/// of a request whose executor was lost. They are written once, at epoch 0,
+/// before the spec: no holder writes at epoch 0, so a later holder's
+/// executor reads them as answered and the trim knows `.out` never held
+/// them ([`response::floor`]). A submit run again finds them there.
+pub(crate) async fn answer(felix: &Felix, id: &str, seed: &Seed) -> Result<()> {
+    if seed.outstanding.is_empty() {
+        return Ok(());
+    }
+    let stream = names::response_stream(id);
+    let records: Vec<Vec<u8>> = seed
+        .requests()
+        .map(|request| {
+            response::encode(
+                SEEDED,
+                &Response {
+                    request,
+                    outcome: Outcome::Unknown,
+                },
+            )
+        })
+        .collect();
+    loop {
+        let tail = felix.tail(&stream).await?;
+        let held = felix
+            .read_range(&stream, felix.oldest_held(&stream).await?, tail)
+            .await?;
+        if held
+            .iter()
+            .any(|r| r.payload.as_ref() == records[0].as_slice())
+        {
+            return Ok(());
+        }
+        if let Some(record) = held.first() {
+            bail!(
+                "{stream} already holds {}:{}, so it isn't a new workload's to start from a seed",
+                stream,
+                record.offset
+            );
+        }
+        match felix.publish_if(&stream, records.clone(), tail).await? {
+            ConditionalWrite::Written { .. } => return Ok(()),
+            // Read again: what landed past the tail decides.
+            ConditionalWrite::Refused { .. } => {}
+        }
+    }
+}
+
+/// The epoch the answers to a seed's requests are written at, which no
+/// holder takes.
+pub(crate) const SEEDED: u64 = 0;

@@ -1296,4 +1296,17 @@ fn a_start_from_another_state_needs_its_level_and_stays() {
     assert!(copy.conflicts_with_history(&other).is_some());
     assert!(copy.conflicts_with_history(&spec()).is_some());
     assert_eq!(copy.conflicts_with_history(&copy.clone()), None);
+
+    // Answers to the source's outstanding requests reach only a copy that
+    // asks for effects.
+    copy.start_from.as_mut().unwrap().outstanding = vec![crate::seed::SeedRequest {
+        input_offset: 6,
+        index: 0,
+        epoch: 2,
+    }];
+    assert!(
+        copy.bindings_problem()
+            .is_some_and(|why| why.contains("outstanding"))
+    );
+    assert_eq!(copy.start_from.as_ref().unwrap().epoch_floor(), 2);
 }

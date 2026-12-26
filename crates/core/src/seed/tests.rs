@@ -66,7 +66,6 @@ fn a_seed_that_does_not_hold_together_is_refused() {
         refused(|s| s.module = "ABC".to_owned()),
         InvalidSeed::Module(_)
     ));
-    assert_eq!(refused(|s| s.chunks.clear()), InvalidSeed::Chunks(0));
     assert!(matches!(
         refused(|s| s.chunks[0].address = "2".repeat(63)),
         InvalidSeed::Chunk("address", _)

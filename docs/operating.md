@@ -327,8 +327,11 @@ request. The step is an offset on the source's input, or on its merge log when i
 runs the module the source ran at that step, with its own settings, names and inputs; it gets none
 of the source's credentials. Its holder, `felixd check` and `felixd replay` start it from the seed,
 kept in cache `chunks`, so the source can be trimmed or deleted afterwards. Taking a seed needs read
-on the source's snapshots and inputs and the namespace's chunk secret, and is refused at a step
-after which the source has requests outstanding. Every node needs record level 18.
+on the source's snapshots and inputs and the namespace's chunk secret. The calls the source was
+waiting on at that step are answered `unknown` in the copy, once, as a call whose executor was lost
+is: the copy never performs them, and the source still gets its own answers. Such a copy must bind
+effects, and taking its seed needs read on the source's output stream. Every node needs record
+level 18.
 
 ### Calls and answers
 

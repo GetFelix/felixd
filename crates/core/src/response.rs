@@ -28,6 +28,10 @@
 //!   request, so the next holder's executor answers a request started and
 //!   not answered `unknown` and does not perform it again.
 //!
+//! A response at epoch 0, which no holder takes, answers a request a copy's
+//! seed carries (#480): `felixd run --start-from` writes it before the
+//! copy's spec, and `.out` never held the request.
+//!
 //! The holder deletes the stream's head ([`floor`]) only below records
 //! about requests `.out` no longer holds, so the next executor, which reads
 //! both streams from their heads, neither performs a request again nor
@@ -334,8 +338,10 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
 /// does. A claim answers nothing, so it goes. A record about a request
 /// before `kept` goes too: that request is no longer on `.out`, so no
 /// executor reads it again, and `.out` was only deleted past requests the
-/// executor had answered. A record this build cannot decode stays, with all
-/// after it: a newer build may need it.
+/// executor had answered. So does a response at epoch 0, which answers a
+/// request a copy's seed carries (#480) and was never on `.out`. A record
+/// this build cannot decode stays, with all after it: a newer build may
+/// need it.
 pub fn floor<'a>(
     records: impl IntoIterator<Item = (u64, &'a [u8])>,
     kept: OutputHeader,
@@ -344,6 +350,9 @@ pub fn floor<'a>(
     records
         .into_iter()
         .find(|&(_, record)| match decode(record) {
+            // At epoch 0, the answer to a request a seed carries (#480),
+            // which `.out` never held.
+            Ok(Record::Response { epoch: 0, .. }) => false,
             Ok(Record::Response { response, .. }) => response.request.header >= kept,
             Ok(Record::Started { request, .. }) => request.header >= kept,
             Ok(Record::Claim { .. }) => false,
