@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use felixd_core::DecodeError;
+use felixd_core::names;
 use felixd_core::snapshot::{self, Manifest, Pending, Record, SnapshotHeader, Taken};
 use felixd_core::trim::Kept;
 
@@ -42,9 +43,12 @@ impl Snapshot {
     /// Whether the chunks it names are all on the stream from `first_held`,
     /// the first offset Felix still serves. A manifest can survive a trim that
     /// took a chunk it shares with an older snapshot.
+    /// A manifest whose chunks are in the `chunks` cache (#77) is
+    /// restorable as far as its stream says: a missing chunk is found when it
+    /// is read.
     pub(crate) fn restorable(&self, first_held: u64) -> bool {
         self.manifest()
-            .is_none_or(|m| m.chunks.iter().all(|c| c.offset >= first_held))
+            .is_none_or(|m| m.keyed() || m.chunks.iter().all(|c| c.offset >= first_held))
     }
 
     /// The manifest, for a chunked snapshot.
@@ -190,6 +194,9 @@ pub(crate) async fn chunks(
 ) -> Result<Vec<Bytes>, ReadError> {
     let manifest = match snapshot {
         Snapshot::Whole(_, state) => return Ok(vec![state.clone()]),
+        Snapshot::Chunked(manifest) if manifest.keyed() => {
+            return keyed_chunks(felix, stream, manifest).await;
+        }
         Snapshot::Chunked(manifest) => manifest,
     };
     // Chunks written together sit next to each other, so read runs of
@@ -224,6 +231,42 @@ pub(crate) async fn chunks(
         chunks.push(record.slice_ref(bytes));
     }
     Ok(chunks)
+}
+
+/// The chunks of a manifest whose chunks are in the `chunks` cache, each
+/// checked against the sha256 its manifest names.
+async fn keyed_chunks(
+    felix: &Felix,
+    stream: &str,
+    manifest: &snapshot::Manifest,
+) -> Result<Vec<Bytes>, ReadError> {
+    let mut chunks = Vec::with_capacity(manifest.chunks.len());
+    for (chunk, address) in manifest.chunks.iter().zip(&manifest.addresses) {
+        let address = hex(address);
+        let bytes = felix
+            .cache_get(names::CHUNKS, &address)
+            .await
+            .map_err(ReadError::Felix)?
+            .ok_or_else(|| {
+                ReadError::Bad(format!(
+                    "the snapshot on {stream} names chunk {address}, which is not in {}",
+                    names::CHUNKS
+                ))
+            })?;
+        if snapshot::sha256(&bytes) != chunk.sha256 {
+            return Err(ReadError::Bad(format!(
+                "chunk {address} in {} does not match the hash the snapshot on {stream} names",
+                names::CHUNKS
+            )));
+        }
+        chunks.push(bytes);
+    }
+    Ok(chunks)
+}
+
+/// `bytes` in lowercase hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Why a snapshot could not be read.

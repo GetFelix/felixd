@@ -14,6 +14,7 @@ fn manifest(epoch: u64, input_offset: u64) -> Vec<u8> {
         },
         chunks: Vec::new(),
         abi: None,
+        addresses: Vec::new(),
     })
 }
 

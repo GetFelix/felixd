@@ -39,7 +39,12 @@ impl Secret {
     /// The address of `bytes`: HMAC-SHA256 under the secret, in lowercase
     /// hex.
     pub fn address(&self, bytes: &[u8]) -> String {
-        hex(&hmac_sha256(&self.0, bytes))
+        hex(&self.address_bytes(bytes))
+    }
+
+    /// The address of `bytes` as the 32 bytes a snapshot manifest holds.
+    pub fn address_bytes(&self, bytes: &[u8]) -> [u8; 32] {
+        hmac_sha256(&self.0, bytes)
     }
 }
 

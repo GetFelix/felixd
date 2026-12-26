@@ -20,6 +20,7 @@ fn chunked(chunks: &[u64]) -> Snapshot {
             })
             .collect(),
         abi: None,
+        addresses: Vec::new(),
     })
 }
 
@@ -63,6 +64,7 @@ fn record(taken_step: u64, chunks: &[u64]) -> Bytes {
             })
             .collect(),
         abi: None,
+        addresses: Vec::new(),
     };
     Bytes::from(snapshot::encode_manifest(&manifest))
 }
