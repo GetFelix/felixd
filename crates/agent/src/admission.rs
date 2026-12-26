@@ -614,6 +614,21 @@ impl Projector {
             if spec.answers.is_some() {
                 admin::ensure_stream(settings, &names::calls_stream(&id), kind).await?;
             }
+            // A new workload that starts from another's state is answered
+            // `unknown` for what its seed was waiting on, before its spec
+            // is recorded, as a submit does: otherwise it waits on them for
+            // good. Once `workloads` names it, it isn't new.
+            if let Some(seed) = &spec.start_from
+                && felix.cache_get(names::WORKLOADS, &id).await?.is_none()
+            {
+                if !seed.outstanding.is_empty() {
+                    admin::ensure_stream(settings, &names::response_stream(&id), kind).await?;
+                }
+                if let Some(why) = crate::seeds::answer(felix, &id, seed).await? {
+                    tracing::error!(workload = %id, decision = at, %why, "skipping an accepted spec");
+                    record.skipped = true;
+                }
+            }
         }
         self.append_and_project(felix, at, &id, record, spec).await
     }

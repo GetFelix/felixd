@@ -80,10 +80,14 @@ async fn chunks(felix: &Felix, seed: &Seed) -> Result<Vec<bytes::Bytes>> {
 /// of a request whose executor was lost. They are written once, at epoch 0,
 /// before the spec: no holder writes at epoch 0, so a later holder's
 /// executor reads them as answered and the trim knows `.out` never held
-/// them ([`response::floor`]). A submit run again finds them there.
-pub(crate) async fn answer(felix: &Felix, id: &str, seed: &Seed) -> Result<()> {
+/// them ([`response::floor`]). A submit run again, or a projector after one
+/// that died, finds them there.
+///
+/// `Ok(Some(why))` when they can't be written for good: the stream already
+/// holds another's, so `id` isn't new. An error is Felix's, to try again.
+pub(crate) async fn answer(felix: &Felix, id: &str, seed: &Seed) -> Result<Option<String>> {
     if seed.outstanding.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let stream = names::response_stream(id);
     let records: Vec<Vec<u8>> = seed
@@ -107,17 +111,17 @@ pub(crate) async fn answer(felix: &Felix, id: &str, seed: &Seed) -> Result<()> {
             .iter()
             .any(|r| r.payload.as_ref() == records[0].as_slice())
         {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(record) = held.first() {
-            bail!(
-                "{stream} already holds {}:{}, so it isn't a new workload's to start from a seed",
-                stream,
+            return Ok(Some(format!(
+                "{stream} already holds {stream}:{}, so it isn't a new workload's to start from a \
+                 seed",
                 record.offset
-            );
+            )));
         }
         match felix.publish_if(&stream, records.clone(), tail).await? {
-            ConditionalWrite::Written { .. } => return Ok(()),
+            ConditionalWrite::Written { .. } => return Ok(None),
             // Read again: what landed past the tail decides.
             ConditionalWrite::Refused { .. } => {}
         }

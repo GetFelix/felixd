@@ -332,7 +332,9 @@ waiting on at that step are answered `unknown` in the copy, once, as a call whos
 is: the copy never performs them, and the source still gets its own answers. Such a copy must bind
 effects, and taking its seed needs read on the source's output stream. Every node needs record
 level 18. Admission takes `start_from` only from the requesters its policy names in `seeders`,
-since any requester reads a copy's spec; an operator's `felixd run` needs none. In a copy, a
+since any requester reads a copy's spec; an operator's `felixd run` needs none. Where admission
+runs, `felixd run --start-from` asks it, and admission's projector answers the seed's calls
+`unknown` before it records the copy's spec, as a run without admission does. In a copy, a
 firing of the alarm it started with names the source's step and index 4294967295, which no
 request of the copy's own can have.
 

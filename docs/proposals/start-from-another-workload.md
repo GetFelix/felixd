@@ -100,6 +100,13 @@ requesters it names, admission checks the copy's spec as any other. It doesn't
 check that the seed came from the source: `start_from` names its source so
 that a person can see where a copy came from, not as a grant.
 
+A copy admission accepts is recorded by its projector, which writes the
+seed's `unknown` answers on the copy's `.resp` before the spec record, as an
+operator's `felixd run` does, and only for a workload `workloads` doesn't
+name yet. A projector that dies between the two finds them there and goes
+on; a `.resp` that holds another's records is a skip record, not a copy that
+waits for good.
+
 ### Record level
 
 `start_from` is a new spec field that a build without it would ignore, starting

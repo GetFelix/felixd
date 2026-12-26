@@ -1611,6 +1611,17 @@ async fn felixd(cli: Cli) -> Result<()> {
                 let felix = Felix::connect(&settings).await?;
                 if admission::runs(&felix).await? {
                     let mut spec = admission::running(&id, &module::hash(&bytes), inputs);
+                    // Admission checks the seed against its policy's seeders,
+                    // and the projector answers its outstanding requests.
+                    if let Some((source, at)) = &start_from {
+                        let seed = felixd_agent::replay::seed(&settings, source, *at).await?;
+                        eprintln!(
+                            "workload {id}: starts from the state of {source} after step {at}, in \
+                             {} chunks",
+                            seed.chunks.len()
+                        );
+                        spec.start_from = Some(seed);
+                    }
                     // Not an upgrade, so nothing is kept.
                     let settings = named.over(None);
                     spec.snapshot_every = settings.snapshot_every;

@@ -3,6 +3,7 @@
 //! `test:bundle/make@1`, which makes things and workloads together. They exist
 //! so the tests can show a typed request decided against the tenant's rules
 //! that admission's copiers put on `sys.intake`, and one accepted with items.
+//! The tests' principal is a seeder, so a copy can be asked for through it.
 
 use felixd_core::admission::{Allowed, Asked, Change, Item, Policy, Refusal, TypeRule};
 
@@ -51,6 +52,11 @@ const TYPES: &[TypeRule] = &[
 fn policy() -> Policy {
     Policy {
         types: TYPES,
+        // The tests' own principal, so a copy may be started through
+        // admission from another workload's state, with the test target's
+        // effect, which a copy of a workload that asks binds.
+        seeders: &["p:dev"],
+        effect_kinds: &["felixd:test/actuate@0.1.0"],
         ..Policy::default()
     }
 }
