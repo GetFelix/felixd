@@ -37,6 +37,7 @@ pub mod calls;
 pub mod check;
 pub mod class;
 pub mod dead;
+pub mod gaps;
 pub mod grants;
 pub mod guest_names;
 pub mod guest_settings;
