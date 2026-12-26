@@ -617,6 +617,26 @@ impl Intake<'_> {
     }
 }
 
+/// Whether `publisher` is one of `copiers`: listed by name, or holding a
+/// role listed as `role:<name>` by admission's latest copy of the rules,
+/// assigned by name, not through a group, whose members admission can't
+/// see. A role outlives a machine: one that joins again under a new
+/// principal and is given the role copies as soon as a copy that says so is
+/// in, which a copier admission already takes has to bring. The first copy
+/// always comes from a principal listed by name.
+pub fn is_copier(copiers: &[String], rules: Option<&Rules>, publisher: &str) -> bool {
+    copiers.iter().any(|copier| {
+        copier == publisher
+            || (copier.starts_with("role:")
+                && rules.is_some_and(|rules| {
+                    rules
+                        .assignments
+                        .iter()
+                        .any(|a| a.user == publisher && a.role == *copier)
+                }))
+    })
+}
+
 /// Takes the record at `sys.intake` offset `offset`, appended at
 /// `timestamp_micros` and published by `publisher`, and returns the
 /// decisions it causes.
@@ -639,7 +659,7 @@ pub fn step(
     copiers: &[String],
 ) -> Vec<Decision> {
     if let Some(publisher) = publisher
-        && copiers.iter().any(|copier| copier == publisher)
+        && is_copier(copiers, owners.rules.as_ref(), publisher)
     {
         // Read as what it says it is, so a large record is read once.
         let revocation_first = payload.starts_with(br#"{"format":1,"value":{"seq":"#);

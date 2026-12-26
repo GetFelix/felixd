@@ -2133,3 +2133,48 @@ fn a_request_is_refused_if_its_key_changed_since() {
     let bobs = one(apps_decide(&mut owners, 8, "p:bob", &seen));
     assert_eq!(rejected(&bobs), Reason::NoGrant);
 }
+
+/// A copier named by a role: a machine that joins again under a new
+/// principal and is given the role copies once a copy from a copier
+/// admission already takes says so, and not before.
+#[test]
+fn a_copier_named_by_a_role_outlives_its_machine() {
+    use crate::revocations::Assignment;
+    const NEW: &str = "p:core-1-again";
+    let copiers = [COPIER.to_owned(), "role:t-admission".to_owned()];
+    let with_new = |at: u64, assigned: bool| {
+        let assignments = match assigned {
+            true => vec![Assignment {
+                user: NEW.to_owned(),
+                role: "role:t-admission".to_owned(),
+            }],
+            false => Vec::new(),
+        };
+        let mut rules = Rules::of("t", "ns", &[], &assignments);
+        rules.at = Some(at);
+        rules
+    };
+    let mut owners = Owners::default();
+    let put = |owners: &mut Owners, who: &str, rules: &Rules| {
+        step(
+            &typed_policy(),
+            owners,
+            1,
+            0,
+            Some(who),
+            &rules.encode(),
+            &copiers,
+        )
+    };
+    // Before any copy says it holds the role, its copy is a request.
+    let early = put(&mut owners, NEW, &with_new(1, true));
+    assert_eq!(rejected(&early[0]), Reason::Unreadable);
+    assert_eq!(put(&mut owners, COPIER, &with_new(2, true)), Vec::new());
+    assert_eq!(put(&mut owners, NEW, &with_new(3, false)), Vec::new());
+    assert_eq!(owners.rules, Some(with_new(3, false)));
+    // That copy took the role away, so its next is a request again.
+    let after = put(&mut owners, NEW, &with_new(4, true));
+    assert_eq!(rejected(&after[0]), Reason::Unreadable);
+    assert!(is_copier(&copiers, None, COPIER));
+    assert!(!is_copier(&copiers, None, NEW));
+}
