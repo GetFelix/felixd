@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- One admission for several namespaces (NineLives' decision 0036): `felixd init --admission-for <ns>` on admission's namespace gives each listed namespace its caches, streams, chunk secret, driver caches and its roles' rules, admission's role what it needs there, and the listed namespace's nodes the right to read admission's decisions. Every `felixd run` names its namespace, and admission takes its own from the new `namespace` setting, which `felixd init` writes; upgrading admission's module, give it `--set namespace=<its namespace>`. In a listed namespace a stream that is no workload's is read by whoever may read it there by the tenant's rules.
+
 ## 0.2.0-preview.5 - 2026-12-25
 
 A preview on Felix 0.8.1, with names a workload goes by, bound in its spec to the streams it

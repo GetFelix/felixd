@@ -561,6 +561,29 @@ pub fn decide(
     publisher: Option<&str>,
     payload: &[u8],
 ) -> Vec<Decision> {
+    decide_at(
+        policy,
+        owners,
+        offset,
+        timestamp_micros,
+        publisher,
+        payload,
+        None,
+    )
+}
+
+/// As [`decide`], by an admission that knows its own namespace, `home`, from
+/// its `namespace` setting: a request that names it is for admission's own
+/// namespace before any copy of the tenant's rules says so.
+pub fn decide_at(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    timestamp_micros: u64,
+    publisher: Option<&str>,
+    payload: &[u8],
+    home: Option<&str>,
+) -> Vec<Decision> {
     #[derive(Deserialize)]
     struct Format {
         format: u32,
@@ -569,6 +592,7 @@ pub fn decide(
     let intake = Intake {
         policy,
         rules: rules.as_ref(),
+        home,
         readers: OnceCell::new(),
         offset,
         timestamp_micros,
@@ -621,11 +645,25 @@ impl Intake<'_> {
         let Some(namespace) = request.namespace.as_deref().or(self.policy.unnamed) else {
             return Ok(None);
         };
-        if self.rules.is_some_and(|rules| rules.namespace == namespace) {
+        if self.rules.is_some_and(|rules| rules.namespace == namespace)
+            || self.home == Some(namespace)
+        {
             return Ok(None);
         }
         if self.policy.namespaces.contains(&namespace) {
             return Ok(Some(namespace));
+        }
+        if self.rules.is_none() && self.home.is_none() {
+            return Err((
+                Reason::NotPermitted,
+                format!(
+                    "workload {} names namespace {namespace}, and this admission can't yet tell \
+                     whether that is its own: it has no copy of the tenant's rules and no \
+                     `namespace` setting. Ask again once a copier has copied the rules, or \
+                     upgrade admission with --set namespace=<its namespace>",
+                    request.id
+                ),
+            ));
         }
         Err((
             Reason::NotPermitted,
@@ -701,7 +739,7 @@ impl Intake<'_> {
             .workloads
             .entry(key.clone())
             .or_insert_with(|| owner.clone());
-        let owned_inputs = readable(policy, owners, target, &request, requester)?;
+        let owned_inputs = readable(policy, owners, self.rules, target, &request, requester)?;
         let mut spec = request.spec;
         let runs = spec.state == WorkloadState::Running;
         if runs && !policy.operators.contains(&requester) {
@@ -763,6 +801,27 @@ pub fn step(
     payload: &[u8],
     copiers: &[String],
 ) -> Vec<Decision> {
+    step_at(
+        policy,
+        owners,
+        offset,
+        timestamp_micros,
+        (publisher, payload),
+        copiers,
+        None,
+    )
+}
+
+/// As [`step`], by an admission that knows its own namespace ([`decide_at`]).
+pub fn step_at(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    timestamp_micros: u64,
+    (publisher, payload): (Option<&str>, &[u8]),
+    copiers: &[String],
+    home: Option<&str>,
+) -> Vec<Decision> {
     if let Some(publisher) = publisher
         && copiers.iter().any(|copier| copier == publisher)
     {
@@ -793,7 +852,15 @@ pub fn step(
             return recheck(policy, owners, offset, publisher, &revocation);
         }
     }
-    decide(policy, owners, offset, timestamp_micros, publisher, payload)
+    decide_at(
+        policy,
+        owners,
+        offset,
+        timestamp_micros,
+        publisher,
+        payload,
+        home,
+    )
 }
 
 /// The fuel `felixd init` gives admission a step: four times a workload's
@@ -1020,6 +1087,7 @@ fn own(
 fn readable(
     policy: &Policy,
     owners: &Owners,
+    rules: Option<&Rules>,
     namespace: Option<&str>,
     request: &Request,
     requester: &str,
@@ -1043,16 +1111,26 @@ fn readable(
                 false
             }
             Some(_) => true,
-            None => policy.listed_inputs_only,
+            // In a namespace this admission decides for another (0036), a
+            // stream someone made there is read by whoever holds the right
+            // to read it there, as admission's copy of the rules has it: the
+            // policy's list is admission's own namespace's.
+            None => {
+                policy.listed_inputs_only
+                    && !namespace.is_some_and(|ns| subscribes(rules, owner, ns, input))
+            }
         };
         if refused {
+            let why = match namespace {
+                Some(ns) if workload_of_stream(input).is_none() => format!(
+                    "{owner} holds no stream.subscribe on it in {ns} by admission's copy of the \
+                     tenant's rules"
+                ),
+                _ => format!("it is not {owner}'s and the policy does not list it as shared"),
+            };
             return Err((
                 Reason::NotReader,
-                format!(
-                    "workload {} may not read {input}: it is not {owner}'s and the policy does not \
-                     list it as shared",
-                    request.id
-                ),
+                format!("workload {} may not read {input}: {why}", request.id),
             ));
         }
     }
@@ -1087,6 +1165,19 @@ fn readable(
         }
     }
     Ok(owned)
+}
+
+/// Whether `owner` holds `stream.subscribe` on `input` in `namespace` by
+/// admission's copy of the tenant's rules, itself or through a role, not
+/// through an IdP group, as for granting anything.
+fn subscribes(rules: Option<&Rules>, owner: &str, namespace: &str, input: &str) -> bool {
+    rules.is_some_and(|rules| {
+        rules.holds(
+            owner,
+            SUBSCRIBE,
+            &format!("stream:{}/{namespace}/{input}", rules.tenant),
+        )
+    })
 }
 
 /// The targets of every name, under any of the spec's names, bound to call

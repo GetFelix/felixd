@@ -4,16 +4,22 @@ const NONE: Extras = Extras {
     trim: false,
     wide_publish: false,
     drivers: Vec::new(),
+    admission_for: Vec::new(),
+    admitted_by: None,
 };
 const TRIM: Extras = Extras {
     trim: true,
     wide_publish: false,
     drivers: Vec::new(),
+    admission_for: Vec::new(),
+    admitted_by: None,
 };
 const WIDE: Extras = Extras {
     trim: false,
     wide_publish: true,
     drivers: Vec::new(),
+    admission_for: Vec::new(),
+    admitted_by: None,
 };
 
 fn holds(role: Role, action: &str, object: &str) -> bool {
@@ -354,6 +360,8 @@ fn the_wide_publish_grant_is_written_only_when_asked_and_kept_when_held() {
         trim: true,
         wide_publish: true,
         drivers: Vec::new(),
+        admission_for: Vec::new(),
+        admitted_by: None,
     };
     let mut everything = with_wide.clone();
     everything.extend(trim_policies("t", "prod"));
@@ -624,4 +632,77 @@ fn a_driver_reads_its_controllers_view() {
             "{wider:?}"
         );
     }
+}
+
+/// One admission deciding for another namespace (NineLives' 0036): its own
+/// namespace's init writes admission's rules in the listed one and that
+/// one's nodes' read of the decisions; the listed namespace's init, told who
+/// admits for it, takes that read as its own, and refuses it otherwise.
+#[test]
+fn one_admission_crosses_into_the_namespaces_it_decides_for() {
+    let listed = Extras {
+        admission_for: vec!["default".to_owned()],
+        ..Extras::default()
+    };
+    let across = across_policies("t", "system", &["default".to_owned()]);
+    let decisions = Policy {
+        subject: Role::Node.subject("default"),
+        object: "stream:t/system/wl.admission.out".to_owned(),
+        action: "stream.subscribe".to_owned(),
+    };
+    assert!(across.contains(&decisions));
+    assert!(across.contains(&Policy {
+        subject: Role::Admission.subject("system"),
+        object: "stream:t/default.sys/sys.specs".to_owned(),
+        action: "stream.publish".to_owned(),
+    }));
+    assert!(across.contains(&Policy {
+        subject: Role::Admission.subject("system"),
+        object: "stream:t/default/*".to_owned(),
+        action: "stream.manage".to_owned(),
+    }));
+    // Every rule is admission's of system or the listed nodes' one read.
+    assert!(
+        across
+            .iter()
+            .all(|p| p.subject == Role::Admission.subject("system") || *p == decisions)
+    );
+    let wanted = audit("t", "system", &[], &[], listed).unwrap();
+    assert!(across.iter().all(|p| wanted.contains(p)));
+    // Held, they are fine there, and refused without the flag.
+    let mut held = policies("t", "system");
+    held.extend(
+        across
+            .iter()
+            .filter(|p| p.subject != decisions.subject)
+            .cloned(),
+    );
+    assert!(audit("t", "system", &held, &[], Extras::default()).is_err());
+    assert_eq!(
+        audit(
+            "t",
+            "system",
+            &held,
+            &[],
+            Extras {
+                admission_for: vec!["default".to_owned()],
+                ..Extras::default()
+            }
+        )
+        .unwrap(),
+        vec![decisions.clone()]
+    );
+    // The listed namespace: its nodes' read is its own once it knows who
+    // admits for it.
+    let mut there = policies("t", "default");
+    there.push(decisions.clone());
+    assert!(audit("t", "default", &there, &[], Extras::default()).is_err());
+    let by_system = Extras {
+        admitted_by: Some("system".to_owned()),
+        ..Extras::default()
+    };
+    assert_eq!(
+        audit("t", "default", &there, &[], by_system).unwrap(),
+        vec![]
+    );
 }

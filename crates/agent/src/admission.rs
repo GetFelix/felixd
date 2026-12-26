@@ -1068,10 +1068,10 @@ pub async fn request_of(
              module to this build first"
         );
     }
-    let mut request = Request::new(id, spec, module.len() as u64, replication_factor);
-    if elsewhere {
-        request = request.in_namespace(felix.namespace());
-    }
+    // Named always, admission's own too: an admission that decides for
+    // another namespace may run a request that names none there (0036).
+    let request = Request::new(id, spec, module.len() as u64, replication_factor)
+        .in_namespace(felix.namespace());
     module_store::put_with(felix, &module, secret.as_ref()).await?;
     let payload = request.encode();
     let mut tail = admission.tail(names::INTAKE).await?;
