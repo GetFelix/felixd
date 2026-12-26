@@ -7,8 +7,8 @@ described in [`../docs/contract.md`](../docs/contract.md). Both write every outp
 on purpose: felixd runs both contract versions, and these never need the publisher. `admission` and
 the `faulty` fixture are built against 0.3 ([`../wit/0.3/workload.wit`](../wit/0.3/workload.wit)),
 which adds the publisher of each input record. The eight below that take settings
-are on 0.5 ([`../wit/0.5/workload.wit`](../wit/0.5/workload.wit)), and `relay` is on 0.6
-([`../wit/0.6/workload.wit`](../wit/0.6/workload.wit)), which has it go by names.
+are on 0.5 ([`../wit/0.5/workload.wit`](../wit/0.5/workload.wit)), and `relay`, `join` and
+`alert` are on 0.6 ([`../wit/0.6/workload.wit`](../wit/0.6/workload.wit)), which has them go by names.
 
 | Workload | What it does |
 |---|---|
@@ -40,6 +40,15 @@ its own names for both, which the spec binds (`felixd run --names`). It is teste
 [`join`](join/README.md) is a ninth, on 0.6 because it reads two streams and goes by their names: it adds
 to each record what a slower stream last said of the same thing. It is tested in
 `crates/runtime/tests/join.rs`.
+
+[`alert`](alert/README.md) posts each record it reads to a webhook through `felixd-http` (#455),
+and writes down what came of each post. It is tested on a broker in `crates/felixd/tests/alert.rs`.
+
+`accounts` is written with [`felixd-sdk`](../crates/sdk) (#458), on 0.5: an account per key, each
+with its own balance, that takes deposits and withdrawals one call at a time and waits for the
+executor's time on each. It is the SDK's
+example, tested in the SDK's harness and on a broker in `crates/felixd/tests/sdk.rs`, where
+`felixd call` calls it too (`--answers-keep-s`, #457).
 
 `scheduler` is the placement scheduler, which felixd runs as an ordinary workload. It reads spec
 records and node facts and writes assignments; see [scheduler/README.md](scheduler/README.md).

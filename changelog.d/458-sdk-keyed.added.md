@@ -1,0 +1,1 @@
+`felixd-sdk`, the first slice of the Rust SDK (#458): a workload written as things kept by key, each with its own state and one call at a time, its state in 1,024 groups so a snapshot writes only the groups that changed, and a test harness that restores every step into a new instance and fails when the two differ. `workloads/accounts` is its example.

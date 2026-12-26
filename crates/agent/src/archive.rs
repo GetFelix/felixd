@@ -8,23 +8,34 @@
 //! snapshot holds every chunk it names, so it stands alone and the stream is
 //! trimmed at its head like any other.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use felix_client::ConditionalWrite;
+use felixd_core::keyed::Secret;
 use felixd_core::snapshot::{self, Record, Taken};
 use felixd_core::trim::Kept;
 use felixd_core::{MAX_WRITE_BYTES, names};
+use tokio::task::JoinSet;
 
+use crate::faults;
 use crate::felix::Felix;
 use crate::lease::Fence;
+use crate::module_store;
 use crate::runner::LostLease;
 use crate::snapshots;
+
+/// How many chunks of a keyed copy are written at once.
+const PARALLEL: usize = 4;
 
 /// What a holder knows of its workload's archive.
 pub(crate) struct Archive {
     stream: String,
+    /// The namespace's chunk secret, read on the first copy: with it, and
+    /// every node that is up reading [`snapshot::KEYED_MANIFEST_READS`], a
+    /// copy keeps its chunks in the `chunks` cache (#77).
+    secret: Option<Option<Secret>>,
     /// The stream's next offset as far as this holder knows; read on first
     /// use.
     tail: Option<u64>,
@@ -36,6 +47,7 @@ impl Archive {
     pub(crate) fn new(id: &str) -> Archive {
         Archive {
             stream: names::archive_stream(id),
+            secret: None,
             tail: None,
             since: 0,
         }
@@ -95,6 +107,30 @@ impl Archive {
         stamp: Option<u64>,
     ) -> Result<()> {
         self.since = 0;
+        if let Some(secret) = self.keyed(felix).await {
+            match put_keyed(felix, chunks, &secret).await {
+                Ok((refs, addresses)) => {
+                    let manifest = snapshot::Manifest {
+                        taken,
+                        chunks: refs,
+                        abi: abi.map(str::to_owned),
+                        addresses,
+                    };
+                    let last = last_records(&manifest, rendering, stamp);
+                    self.write(felix, fence, &last).await?;
+                    return Ok(());
+                }
+                // As in a namespace whose node role does not write `chunks`
+                // yet: the archive still gets its snapshot, whole. Chunks
+                // that were written are collected.
+                Err(error) => tracing::warn!(
+                    archive = self.stream,
+                    error = %format!("{error:#}"),
+                    "could not write a snapshot's chunks to cache chunks, so the archive holds them; \
+                     if the node may not write that cache, run felixd init again"
+                ),
+            }
+        }
         let mut planner = snapshot::Planner::new(None);
         let mut written_at = Vec::new();
         let mut batch: Vec<Vec<u8>> = Vec::new();
@@ -120,19 +156,34 @@ impl Archive {
         let manifest = planner
             .manifest(taken, abi, &written_at)
             .context("one offset per archived chunk")?;
-        let input = taken.header.input_offset;
-        let stamp = stamp.map(|micros| snapshot::encode_stamp(taken.epoch, input, micros));
-        let mut last = vec![snapshot::encode_manifest(&manifest)];
-        let stamp_len = stamp.as_ref().map_or(0, Vec::len);
-        if let Some(text) = rendering {
-            let record = snapshot::encode_rendering(taken.epoch, input, text);
-            if last[0].len() + record.len() + stamp_len <= MAX_WRITE_BYTES {
-                last.push(record);
+        self.write(felix, fence, &last_records(&manifest, rendering, stamp))
+            .await?;
+        Ok(())
+    }
+
+    /// The secret to keep a copy's chunks in the `chunks` cache with: the
+    /// namespace has one, and every node that is up reads a manifest that
+    /// names them there. Otherwise, or when either cannot be read, the copy
+    /// holds its chunks on the archive, which every build reads.
+    async fn keyed(&mut self, felix: &Felix) -> Option<Secret> {
+        if self.secret.is_none() {
+            match module_store::chunk_secret(felix).await {
+                Ok(secret) => self.secret = Some(secret),
+                Err(error) => {
+                    tracing::debug!(error = %format!("{error:#}"), "could not read the chunk secret");
+                    return None;
+                }
             }
         }
-        last.extend(stamp);
-        self.write(felix, fence, &last).await?;
-        Ok(())
+        let secret = self.secret.clone().flatten()?;
+        let entries = felix.entries(names::NODES).await.ok()?;
+        let behind = felixd_core::node::behind(
+            entries
+                .iter()
+                .map(|(id, value)| (id.as_str(), value.as_ref())),
+            snapshot::KEYED_MANIFEST_READS,
+        );
+        behind.is_empty().then_some(secret)
     }
 
     /// Writes `batch` at the tail, again at the new tail after a refusal,
@@ -174,6 +225,68 @@ impl Archive {
         }
         Ok(())
     }
+}
+
+/// Puts `chunks` in the `chunks` cache under their keyed addresses (#77), a
+/// chunk that comes twice once, and returns what a manifest names them by.
+pub(crate) async fn put_keyed(
+    felix: &Felix,
+    chunks: &[Bytes],
+    secret: &Secret,
+) -> Result<(Vec<snapshot::ChunkRef>, Vec<snapshot::Hash>)> {
+    if faults::chunks_refused() {
+        bail!("injected: the write was refused");
+    }
+    let mut addresses = Vec::with_capacity(chunks.len());
+    let mut refs = Vec::with_capacity(chunks.len());
+    let mut writes = JoinSet::new();
+    let mut written = HashSet::new();
+    for chunk in chunks {
+        let address = secret.address_bytes(chunk);
+        addresses.push(address);
+        refs.push(snapshot::ChunkRef {
+            sha256: snapshot::sha256(chunk),
+            offset: 0,
+        });
+        if !written.insert(address) {
+            continue;
+        }
+        while writes.len() >= PARALLEL {
+            if let Some(done) = writes.join_next().await {
+                done??;
+            }
+        }
+        let felix = felix.clone();
+        let (key, chunk) = (snapshots::hex(&address), chunk.clone());
+        writes.spawn(async move { felix.cache_put(names::CHUNKS, &key, chunk).await });
+    }
+    while let Some(done) = writes.join_next().await {
+        done??;
+    }
+    Ok((refs, addresses))
+}
+
+/// The records written last for an archived snapshot, in one write: its
+/// manifest, its rendering when it fits, and the time its last input was
+/// appended.
+fn last_records(
+    manifest: &snapshot::Manifest,
+    rendering: Option<&str>,
+    stamp: Option<u64>,
+) -> Vec<Vec<u8>> {
+    let taken = manifest.taken;
+    let input = taken.header.input_offset;
+    let stamp = stamp.map(|micros| snapshot::encode_stamp(taken.epoch, input, micros));
+    let mut last = vec![snapshot::encode_manifest(manifest)];
+    let stamp_len = stamp.as_ref().map_or(0, Vec::len);
+    if let Some(text) = rendering {
+        let record = snapshot::encode_rendering(taken.epoch, input, text);
+        if last[0].len() + record.len() + stamp_len <= MAX_WRITE_BYTES {
+            last.push(record);
+        }
+    }
+    last.extend(stamp);
+    last
 }
 
 /// How often the workload snapshots, as its spec says.

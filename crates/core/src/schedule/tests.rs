@@ -32,6 +32,7 @@ fn bound_record(
         ..Default::default()
     };
     let spec = WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -60,6 +61,7 @@ fn bound_record(
         abi: abi.map(str::to_owned),
         record: None,
         view: None,
+        answers: None,
     };
     SpecRecord::new(id, spec).encode()
 }

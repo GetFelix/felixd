@@ -11,6 +11,7 @@ fn workload(id: &str, state: State) -> Workload {
     Workload {
         names: Default::default(),
         owner: None,
+        changing: false,
         on: Default::default(),
         labels: Default::default(),
         reads: 0,

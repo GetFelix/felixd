@@ -171,6 +171,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
     };
     let spec = |id: &str, state| {
         let spec = WorkloadSpec {
+            start_from: None,
             names: Default::default(),
             settings: Default::default(),
             owner: None,
@@ -199,6 +200,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
             abi: None,
             record: None,
             view: None,
+            answers: None,
         };
         SpecRecord::new(id, spec).encode()
     };
@@ -238,6 +240,7 @@ fn scheduler_input<'a>((stream, offset, at, payload): &'a (&str, u64, u64, Vec<u
         payload,
         publisher: None,
         response: None,
+        asker: None,
     }
 }
 

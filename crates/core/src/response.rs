@@ -13,10 +13,13 @@
 //!   request epoch (8) | outcome (1) | outcome body`. The first three are
 //!   the [`EffectId`] of the request it answers. The outcomes are `ok` (0)
 //!   with the result's bytes, `error` (1) with `code (4) | detail`,
-//!   `timeout` (2), `unknown` (3), `backpressure` (4) and `held` (5), the
-//!   last four with nothing after them. `held` answers a request the step
-//!   asked for at the spec's bound on outstanding requests; the workload
-//!   reads it as `backpressure`.
+//!   `timeout` (2), `unknown` (3), `backpressure` (4), `held` (5), the
+//!   last four with nothing after them, and `fired` (6) with `at (8)`.
+//!   `held` answers a request the step asked for at the spec's bound on
+//!   outstanding requests; the workload reads it as `backpressure`. `fired`
+//!   answers the request that set the workload's alarm (#456), when it came
+//!   due; the workload reads it as `ok` with `at`, and a build below
+//!   [`crate::alarm::READS`] does not read it.
 //! - A claim, kind 1: the node id. An executor appends one before it
 //!   answers anything, and every append after it is a `publish_if` at the
 //!   tail, so a stale holder's executor cannot add to the stream.
@@ -24,6 +27,10 @@
 //!   request epoch (8)`. An executor appends one before it performs the
 //!   request, so the next holder's executor answers a request started and
 //!   not answered `unknown` and does not perform it again.
+//!
+//! A response at epoch 0, which no holder takes, answers a request a copy's
+//! seed carries (#480): `felixd run --start-from` writes it before the
+//! copy's spec, and `.out` never held the request.
 //!
 //! The holder deletes the stream's head ([`floor`]) only below records
 //! about requests `.out` no longer holds, so the next executor, which reads
@@ -52,6 +59,7 @@ const TIMEOUT: u8 = 2;
 const UNKNOWN: u8 = 3;
 const BACKPRESSURE: u8 = 4;
 const HELD: u8 = 5;
+const FIRED: u8 = 6;
 
 /// How an effect ended, as the workload contract's `outcome` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,13 +80,20 @@ pub enum Outcome {
     /// it as `backpressure`. Unlike any other outcome, it does not count as
     /// an answer to an outstanding request, since a held one never was.
     Held,
+    /// The workload's alarm came due at `at`, in microseconds since the
+    /// Unix epoch, never before the time it asked for (#456). The workload
+    /// reads it as `ok` with `at` as 8 bytes big endian, as `now` answers.
+    /// An alarm is not an outstanding request, so this answers none, and a
+    /// firing of an alarm that is no longer in force is not stepped
+    /// ([`crate::alarm::passes_over`]).
+    Fired { at: u64 },
 }
 
 impl Outcome {
     /// Whether this answers a request that counted as outstanding: every
-    /// outcome but [`Outcome::Held`].
+    /// outcome but [`Outcome::Held`] and [`Outcome::Fired`].
     pub fn answers_outstanding(&self) -> bool {
-        !matches!(self, Outcome::Held)
+        !matches!(self, Outcome::Held | Outcome::Fired { .. })
     }
 }
 
@@ -159,6 +174,10 @@ pub fn encode(epoch: u64, response: &Response) -> Vec<u8> {
         Outcome::Unknown => out.push(UNKNOWN),
         Outcome::Backpressure => out.push(BACKPRESSURE),
         Outcome::Held => out.push(HELD),
+        Outcome::Fired { at } => {
+            out.push(FIRED);
+            out.extend(at.to_be_bytes());
+        }
     }
     out
 }
@@ -226,6 +245,7 @@ fn outcome_len(outcome: &Outcome) -> usize {
         Outcome::Ok(result) => result.len(),
         Outcome::Error { detail, .. } => 4 + detail.len(),
         Outcome::Timeout | Outcome::Unknown | Outcome::Backpressure | Outcome::Held => 0,
+        Outcome::Fired { .. } => 8,
     }
 }
 
@@ -299,6 +319,7 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
         UNKNOWN => Outcome::Unknown,
         BACKPRESSURE => Outcome::Backpressure,
         HELD => Outcome::Held,
+        FIRED => Outcome::Fired { at: r.u64()? },
         _ => return Err(DecodeError::InvalidResponse),
     };
     if r.remaining() > 0 {
@@ -317,8 +338,10 @@ pub fn decode(record: &[u8]) -> Result<Record, DecodeError> {
 /// does. A claim answers nothing, so it goes. A record about a request
 /// before `kept` goes too: that request is no longer on `.out`, so no
 /// executor reads it again, and `.out` was only deleted past requests the
-/// executor had answered. A record this build cannot decode stays, with all
-/// after it: a newer build may need it.
+/// executor had answered. So does a response at epoch 0, which answers a
+/// request a copy's seed carries (#480) and was never on `.out`. A record
+/// this build cannot decode stays, with all after it: a newer build may
+/// need it.
 pub fn floor<'a>(
     records: impl IntoIterator<Item = (u64, &'a [u8])>,
     kept: OutputHeader,
@@ -327,6 +350,9 @@ pub fn floor<'a>(
     records
         .into_iter()
         .find(|&(_, record)| match decode(record) {
+            // At epoch 0, the answer to a request a seed carries (#480),
+            // which `.out` never held.
+            Ok(Record::Response { epoch: 0, .. }) => false,
             Ok(Record::Response { response, .. }) => response.request.header >= kept,
             Ok(Record::Started { request, .. }) => request.header >= kept,
             Ok(Record::Claim { .. }) => false,

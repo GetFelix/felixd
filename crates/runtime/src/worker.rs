@@ -365,6 +365,7 @@ impl State {
                     payload: &input.payload,
                     publisher: input.publisher.as_deref(),
                     response: input.response.as_ref(),
+                    asker: input.asker.as_deref(),
                 });
                 match stepped {
                     Ok(stepped) => {

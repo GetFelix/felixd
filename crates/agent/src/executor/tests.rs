@@ -61,7 +61,14 @@ fn a_kind_no_executor_performs_or_a_credential_now_takes_none_of_is_an_error() {
             ..
         }
     ));
-    assert_eq!(SERVED, [NOW]);
+    assert_eq!(
+        SERVED,
+        [
+            NOW,
+            felixd_core::alarm::KIND,
+            felixd_core::calls::copies::KIND
+        ]
+    );
 }
 
 #[test]
@@ -78,10 +85,13 @@ fn how_far_the_executor_has_answered_only_goes_up() {
 }
 
 #[test]
-fn now_is_safe_to_perform_again_and_nothing_else_is() {
+fn now_a_web_get_and_a_call_are_safe_to_do_again_and_nothing_else_is() {
     assert!(retry_safe(NOW));
-    assert!(!retry_safe("felixd:http/fetch@0.1.0"));
-    assert!(RETRY_SAFE.iter().all(|kind| SERVED.contains(kind)));
+    assert!(retry_safe(felixd_core::web::GET));
+    // A call to another workload only waits for its answer (#457).
+    assert!(retry_safe(felixd_core::calls::copies::KIND));
+    assert!(!retry_safe(felixd_core::web::FETCH));
+    assert_eq!(RETRY_SAFE.len(), 3);
 }
 
 #[test]
@@ -112,4 +122,24 @@ fn a_result_too_large_for_one_record_is_answered_as_an_error() {
         other => panic!("answered {other:?}"),
     }
     assert_eq!(record, response::encode(3, &answered));
+}
+
+/// A get lost with its service is asked again, but not for ever: the third
+/// loss in a row is answered, so one call a service always fails on can't
+/// stop the workload's effects (#455).
+#[test]
+fn a_request_lost_with_its_service_is_answered_on_the_third_loss() {
+    let lost = std::sync::Mutex::default();
+    let lose = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "gone");
+    let kind = felixd_core::web::GET;
+    assert!(lost_again(&lost, &id(), kind, lose()).is_err());
+    assert!(lost_again(&lost, &id(), kind, lose()).is_err());
+    let Ok(Outcome::Error { code, detail }) = lost_again(&lost, &id(), kind, lose()) else {
+        panic!("the third loss was not answered")
+    };
+    assert_eq!(code, LOST_AGAIN);
+    assert!(detail.contains("3 times"), "{detail}");
+    // The count starts again for the next call, and is kept per request.
+    assert!(lost_again(&lost, &id(), kind, lose()).is_err());
+    assert_eq!(lost.lock().unwrap().len(), 1);
 }

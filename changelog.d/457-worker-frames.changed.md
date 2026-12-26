@@ -1,0 +1,1 @@
+- The worker frame protocol is 5: a step's input carries the workload that asked, for a call copied to the calls stream (#457). Agent and workers of one build always match.

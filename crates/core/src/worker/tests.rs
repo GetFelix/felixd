@@ -32,6 +32,7 @@ fn input() -> Input {
         payload: b"payload".to_vec(),
         publisher: Some("tenant-a".to_owned()),
         response: None,
+        asker: Some("desk".to_owned()),
     }
 }
 
@@ -936,6 +937,7 @@ fn every_frame_this_build_writes_is_read_back_exactly() {
 fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
     use crate::spec::{WorkloadSpec, WorkloadState};
     WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: owner.map(str::to_owned),
@@ -964,6 +966,7 @@ fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     }
 }
 

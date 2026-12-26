@@ -76,8 +76,22 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
-  integration:
+  # The integration tests in three shares, each with a broker of its own, so a
+  # pull request waits for the longest share and not for all of them in turn.
+  # They run twice: once as they are, and once with every agent running Wasm in
+  # sandboxed worker processes (#379), so workers stay as correct as the
+  # default. With `required` an agent refuses to start unless each worker
+  # applies no_new_privs, seccomp and Landlock, so a call the filter misses
+  # fails the run.
+  integration-tests:
+    name: integration tests (${{ matrix.agent }}, ${{ matrix.share }})
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: [in-process, workers]
+        share: ["1/3", "2/3", "3/3"]
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     env:
       FELIXD_REQUIRE_FELIX: "1"
       FELIX_BROKERS: 127.0.0.1:5000
@@ -93,50 +107,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # One cache for the six: they build the same tests.
+          shared-key: integration-tests
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.agent == 'in-process' && matrix.share == '1/3' }}
       - name: Pull Felix
         run: scripts/retry-pull.sh docker compose -f tests/felix/compose.yaml pull
       - name: Start Felix
         run: |
           docker compose -f tests/felix/compose.yaml up -d --wait
           tests/felix/credentials.sh /tmp/felix
-      - run: cargo test --workspace --test '*' --locked -- --test-threads=1
+      - if: matrix.agent == 'workers'
+        run: echo FELIXD_WORKERS=required >> "$GITHUB_ENV"
+      - run: scripts/integration-shard.sh ${{ matrix.share }}
       - name: Felix logs
         if: failure()
         run: docker compose -f tests/felix/compose.yaml logs --no-color
 
-  # The integration suite again with every agent running Wasm in sandboxed
-  # worker processes (#379), so workers stay as correct as the default. With
-  # `required` an agent refuses to start unless each worker applies
-  # no_new_privs, seccomp and Landlock, so a call the filter misses fails
-  # the run.
-  integration-workers:
+  # The one check a pull request needs from the six above. It runs whatever
+  # became of them, since a skipped check would count as passed.
+  integration:
+    needs: integration-tests
+    if: always()
     runs-on: ubuntu-latest
-    env:
-      FELIXD_REQUIRE_FELIX: "1"
-      FELIXD_WORKERS: "required"
-      FELIX_BROKERS: 127.0.0.1:5000
-      FELIX_AUTH_TENANT: dev
-      FELIX_AUTH_TOKEN_FILE: /tmp/felix/client.jwt
-      FELIX_CA_FILE: /tmp/felix/broker-cert.pem
-      FELIX_CONTROLPLANE_URL: http://127.0.0.1:8443
-      FELIX_CONTROLPLANE_TOKEN_FILE: /tmp/felix/controlplane.jwt
-      FELIXD_RESTRICTED_TOKEN_FILE: /tmp/felix/restricted-node.jwt
-      FELIXD_GRANTS_DIR: /tmp/felix
-      FELIXD_SECRETS_ADMISSION_TOKEN_FILE: /tmp/felix/admission-client.jwt
-      FELIXD_TEST_REFRESH_TOKEN_FILE: /tmp/felix/felixd-refresher-refresh.jwt
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Pull Felix
-        run: scripts/retry-pull.sh docker compose -f tests/felix/compose.yaml pull
-      - name: Start Felix
-        run: |
-          docker compose -f tests/felix/compose.yaml up -d --wait
-          tests/felix/credentials.sh /tmp/felix
-      - run: cargo test --workspace --test '*' --locked -- --test-threads=1
-      - name: Felix logs
-        if: failure()
-        run: docker compose -f tests/felix/compose.yaml logs --no-color
+      - run: test "${{ needs.integration-tests.result }}" = success
 
   # Three brokers and three-replica Quorum streams, so failover and Felix's
   # generation-start records are exercised.
@@ -266,7 +262,9 @@ jobs:
           java-version: "21"
       - run: TLA_MODULE=FelixdMerge TLC_WORKERS=4 scripts/check_tla.sh
 
-  # specs/FelixdActuation.tla, an effect's target fenced at the holder's epoch.
+  # specs/FelixdActuation.tla, an effect's target fenced at the holder's
+  # epoch, and specs/FelixdAlarm.tla, a workload's alarm. Both are small, so
+  # they share a job.
   tla-actuation:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -277,6 +275,7 @@ jobs:
           distribution: temurin
           java-version: "21"
       - run: TLA_MODULE=FelixdActuation TLC_WORKERS=4 scripts/check_tla.sh
+      - run: TLA_MODULE=FelixdAlarm TLC_WORKERS=4 scripts/check_tla.sh
 
   # specs/FelixdAdmission.tla, admission's projection and the gate.
   tla-admission:

@@ -22,6 +22,9 @@ fn every_outcome() -> Vec<Outcome> {
         Outcome::Unknown,
         Outcome::Backpressure,
         Outcome::Held,
+        Outcome::Fired {
+            at: 1_700_000_000_000_000,
+        },
     ]
 }
 
@@ -78,7 +81,7 @@ fn an_unknown_version_kind_or_outcome_is_refused() {
     kind[1] = 4;
     assert_eq!(decode(&kind), Err(DecodeError::UnknownKind(4)));
     let mut outcome = good.clone();
-    *outcome.last_mut().unwrap() = 6;
+    *outcome.last_mut().unwrap() = 7;
     assert_eq!(decode(&outcome), Err(DecodeError::InvalidResponse));
     let mut trailing = good.clone();
     trailing.push(0);
@@ -161,8 +164,24 @@ fn a_held_answer_is_one_byte_and_answers_no_outstanding_request() {
     assert_eq!(record.len(), 2 + 8 + 8 + 4 + 8 + 1);
     assert!(!Outcome::Held.answers_outstanding());
     for outcome in every_outcome() {
-        assert_eq!(outcome.answers_outstanding(), outcome != Outcome::Held);
+        assert_eq!(
+            outcome.answers_outstanding(),
+            !matches!(outcome, Outcome::Held | Outcome::Fired { .. })
+        );
     }
+}
+
+#[test]
+fn a_firing_is_its_time_and_answers_no_outstanding_request() {
+    let record = encode(
+        9,
+        &Response {
+            request: id(),
+            outcome: Outcome::Fired { at: 7 },
+        },
+    );
+    assert_eq!(&record[record.len() - 9..], &[6, 0, 0, 0, 0, 0, 0, 0, 7]);
+    assert!(!Outcome::Fired { at: 7 }.answers_outstanding());
 }
 
 fn request_at(input_offset: u64) -> EffectId {
@@ -227,6 +246,32 @@ fn a_record_this_build_cannot_read_stays_with_all_after_it() {
     let records = [(0, answer(1)), (1, unknown), (2, answer(2))];
     let read = records.iter().map(|(o, r)| (*o, &r[..]));
     assert_eq!(floor(read, kept, 3), 1);
+}
+
+#[test]
+fn an_answer_to_a_seeds_request_goes_whatever_its_header() {
+    let kept = OutputHeader {
+        input_offset: 9,
+        index: 0,
+    };
+    // A copy's seed carried a request the source asked at 40 (#480), whose
+    // answer is written at epoch 0.
+    let seeded = encode(
+        0,
+        &Response {
+            request: EffectId {
+                header: OutputHeader {
+                    input_offset: 40,
+                    index: 0,
+                },
+                epoch: 3,
+            },
+            outcome: Outcome::Unknown,
+        },
+    );
+    let records = [(0, seeded), (1, answer(2)), (2, answer(10))];
+    let read = records.iter().map(|(o, r)| (*o, &r[..]));
+    assert_eq!(floor(read, kept, 3), 2);
 }
 
 #[test]

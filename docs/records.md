@@ -4,7 +4,7 @@ The formats live in `felixd-core`, which does no I/O. Binary records start with 
 reader refuses a version it does not know, so an older felixd fails a workload whose stream holds a
 newer record instead of misreading it. Integers are big endian.
 
-The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`, `sys.revocations`) live in the namespace
+The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`, `sys.revocations`, `sys.grants`) live in the namespace
 `<namespace>.sys`; every other stream and every cache in the workload namespace.
 
 ## Output stream records
@@ -387,6 +387,7 @@ snapshot holds, so the archive is trimmed at its head with nothing else to check
 | 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it, then the effect requests outstanding (8) when there are any or an ABI follows, then for a pinned workload the determinism ABI's length (1) and bytes |
 | 3, rendering | input offset (8), then what the workload's `inspect` returned for that state, as UTF-8 |
 | 4, stamp | input offset (8), then when that input was appended (8), in microseconds since the Unix epoch |
+| 5, keyed manifest | as a manifest, but per chunk its sha256 (32) and its keyed address (32) in the `chunks` cache instead of an offset. Only on the archive |
 
 The input offset is the last input the state includes, and the output tail is the output stream's
 next offset when the snapshot was taken. The count of effect requests outstanding (#71), asked for,
@@ -417,6 +418,15 @@ the state includes was appended, so `felixd at --to` a time can be answered from
 Felix has deleted the inputs that showed it. A snapshot whose holder had no time for its last input
 has none. A stamp is not a snapshot and is passed over like a chunk. It needs record level 11, as
 the archive does.
+
+A keyed manifest (#77) is a snapshot like a manifest, written only on the archive. Its chunks are
+not on the stream but in the namespace's `chunks` cache, each under its HMAC-SHA256 address keyed
+with the namespace's chunk secret, so the archive holds only manifests, renderings and stamps, and a
+chunk two archived snapshots share is stored once. A reader fetches each chunk by its address and
+checks it against the sha256 the manifest names. The holder writes one only when the namespace has
+a chunk secret and every node that is up reads record level 15; otherwise it copies the chunks onto
+the archive as before. `felixd gc --modules` keeps a chunk while a manifest on a workload's archive
+names it.
 
 A version 2 record is a whole snapshot and reads as one chunk:
 
@@ -492,9 +502,14 @@ effect requests. Each record is `version (1) | kind (1) | epoch (8) | body`, ver
 The first three fields are the request's id: the header and epoch of the request record (kind 10 on
 `.out`). The outcomes are `ok` (0) with the result's bytes to the end of the record, `error` (1)
 with a code (4) and UTF-8 detail to the end, `timeout` (2), `unknown` (3), `backpressure` (4) and
-`held` (5), the last four with nothing after them. `held` answers a held request (kind 12 on `.out`)
-and is given to the workload as `backpressure`. Unlike every other outcome it answers no outstanding
-request, so it frees no place under the bound. A reader refuses another version or kind, and an agent that
+`held` (5), the last four with nothing after them, and `fired` (6) with a time (8). `held` answers a
+held request (kind 12 on `.out`) and is given to the workload as `backpressure`. Unlike the other
+outcomes it answers no outstanding request, so it frees no place under the bound. `fired` answers the
+request that set the workload's alarm (#456) once it came due, with the time it fired in microseconds
+since the Unix epoch, and is given to the workload as `ok` with that time as 8 bytes big endian. An
+alarm is never outstanding, so `fired` frees no place either. A step at a firing whose request is not
+the one that set the alarm in force is no step: the firing crossed a step that replaced or cleared
+the alarm. A build below level 16 does not read `fired`. A reader refuses another version or kind, and an agent that
 finds one records the workload as needing an operator (reason 7); an unknown outcome or detail that
 is not UTF-8 is poison.
 
@@ -568,6 +583,14 @@ admission reads it from the record's publisher, the principal the broker authent
 from, which a broker stores only when it is set to (`FELIX_RECORD_PUBLISHERS=true`, or the
 `publisher_principal` fleet feature in a cluster).
 
+A typed request is JSON too: `format` (2), `type`, `publisher:resource/action@major` such as
+`ninelives:vm/create@1`, `key`, the resource it is about, and `body`, which the type's rule in the
+admission module reads ([typed requests](proposals/typed-requests.md)). `if` is left out, or holds
+the `request` of the latest decision about the key that the person asking had seen: the request is
+then refused as `changed_since` when a later one about the key was accepted. A copy of the tenant's
+rules ([The tenant's rules](#the-tenants-rules)) or a revocation ([Revocations](#revocations))
+may be on `sys.intake` too; admission takes them only from a copier it is told to trust.
+
 Admission's outputs on `wl.admission.out` are ordinary output records under the name `out`, keyed
 by the workload id (no key for a request that did not decode). Each payload is JSON: `format` (1),
 `request`, the `sys.intake` offset it answers, `id`, `requester`, the request's publisher, `reads`,
@@ -579,19 +602,42 @@ the spec's owner, which the node checks against the recorded owners before recor
 is left out when there are none, and by a module from before it:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
-- `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
+- `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
+  `<resource>/<key>`, and the output is keyed by it. A type's rule may accept a request with
+  items, such as the workloads of an app: after the request's own decision comes one for each, in
+  order, `accepted` or `granted` as if it had been asked for alone, with the same `request`. A
+  reader of such a decision needs to know nothing of the request it came with.
+- `stopped`, a running workload stopped because a revocation took away a grant its owner needs
+  to read an input (#394), with `principal`, the principal revoked or `*`, `seq`, the
+  revocation's position in Felix's feed, and `detail`, for people. `request` is the `sys.intake`
+  offset of the revocation's last record, and `requester` the copier that put it there. One
+  revocation can stop several workloads, one decision each. The projector records the
+  workload's spec in force with state `stopped`, naming the decision, which admits only a
+  stopped spec of that workload.
+- `rejected`, with `reason`, `detail`, for people, and, where the reason is `refused`, `word`: what
+  the type's rule calls it, such as `exists`, for programs. A request is refused if one of its
+  items would be, with the item's reason and word and its name in `detail`, and then none of the
+  items is decided. A request has at most 64 items, whose workloads read at most 256 streams
+  together. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
   `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list),
   `not_owner` (11, the workload is owned by another principal and the requester is not an
   operator the policy lists), `not_reader` (12, the spec reads a stream its owner may not have
-  it read: another principal's workload stream, or one the policy does not list as shared) and
+  it read: another principal's workload stream, or one the policy does not list as shared),
   `name_not_allowed` (13, a name of the spec is bound to a target or a credential the policy does not
-  list with that kind).
+  list with that kind), `unknown_type` (14, a typed request of a type the module has no rule for),
+  `no_grant` (15, the requester does not hold the type's grant on the request's object in
+  admission's copy of the tenant's rules, or admission has no copy) and `refused` (16, the type's
+  rule refused it).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
-Every request gets exactly one decision. A reader refuses another format.
+Every request gets a decision, the first one with its offset, and only an accepted request with
+items gets more. A copy of the rules or a revocation from a copier gets
+none, or a `stopped` decision for each workload it stops. A reader refuses another format. A
+felixd before typed requests cannot read a `granted` or `stopped` decision, and its projector stops
+at one, so nodes are upgraded before admission's module.
 
 ## Revocations
 
@@ -604,6 +650,22 @@ reached it by, each with `user` and `role`. When these do not fit 4 MiB they are
 records that repeat the rest, `part` 1 to `parts`; one that fits is `part` 1 of 1. After a set cut
 short, the next holder writes the whole set again from `part` 1, and the part it had counts for
 nothing.
+
+## The tenant's rules
+
+Copies of the tenant's Felix rules are on `sys.grants`, one shard, written by the node holding
+admission's lease whenever they differ from the last whole copy there. Each record is JSON:
+`format` (1), `tenant` and `namespace`, which a rule's object names, `hash`, the sha256 of the
+whole copy in hex, the same in each of its records, `grants`, each with `subject`, `object` and
+`action`, and `assignments`, each with `user` and `role`, both sorted and without repeats. A copy
+that does not fit 64 KiB is split, `part` 1 to `parts`; one cut short is written again whole.
+
+The copier hands each copy to admission on `sys.intake` after it is on `sys.grants`, with `at`,
+the offset its last part landed at there (left out on `sys.grants` itself, and not part of
+`hash`). Admission puts together the parts of each copy, named by `hash` and `at`, though records
+of up to four copies interleave, and keeps a whole copy only if its `at` is later than the one it
+has. Revocations it is handed are split at 64 KiB too, so admission reads any record within a
+step.
 
 ## Node facts and assignments
 
@@ -764,7 +826,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   it admission first accepted, which admission sets and a request may not (#380); absent for a
   workload admission did not create or created before it recorded owners. A spec with a view has
   `view`, the name of the outputs its holder folds into cache `views` (see below); absent when it
-  keeps none. A spec that needs a record level has
+  keeps none. A spec whose workload takes calls has `answers`, `{"keep_s": n}`, how long its holder
+  keeps each answer there, 1 to 86400 seconds (#457); absent when it takes none. Its `view`, if any,
+  can't be `answer`. A spec that needs a record level has
   `reads`, the level, which `felixd run` writes as the highest that any of its fields needs (see
   [Record levels](#record-levels)); absent when it needs none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
@@ -814,6 +878,17 @@ offset, and moves the cursor only forward, each conditional on the version it re
 again, or two holders folding at once, leaves the same entries. Entries outlive the workload; an
 operator removes them.
 
+A workload whose spec has `answers` has its outputs named `answer` folded the same way, under
+`<id>/answer/<caller>/<call id>`, each entry written with a time to live of `keep_s` (the cursor
+has none), so answers leave the cache by themselves and a new holder that folds one again keeps it
+that long again (#457). A call is a record on the workload's input: a 4-byte big-endian length,
+that many bytes of JSON, `{"call": 1, "id", "what", "key"?, "by", "as"?, "as_groups"?, "web"?}`
+(`by` in microseconds since the Unix epoch; `web` is `{"method", "path", "query"?, "headers"?}`,
+from a gateway), then the body. An answer's payload has the same form, with
+`{"outcome": "answered"}`, `{"outcome": "refused", "code", "detail"}`, `{"outcome": "expired"}`
+or `{"outcome": "unknown", "detail"}`. The caller is `p/` and the publisher the broker recorded, or `w/` and a workload's id,
+with `/` and `%` percent-encoded (`felixd_core::calls`).
+
 ## Record levels
 
 A build reads records up to a level, a number in the core crate raised by hand whenever a build
@@ -838,10 +913,14 @@ without one is level 0.
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 | 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
 | 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
-| 15 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
+| 15 | Manifests whose chunks are in the `chunks` cache (kind 5) on the archive `wl.<id>.arch` (#77). A holder writes one only while every node that is up reads this level |
+| 16 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
+| 17 | A spec's `answers`, whose answers are kept in cache `views` with a time to live, the calls stream `wl.<id>.calls` merged into its input, with its claim and copy records, and modules on workload contract 0.7, which take calls |
+| 18 | A spec's `start_from`, the seed of another workload's state it starts from, whose chunks are in the `chunks` cache (#480) |
+| 19 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 15 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 14 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

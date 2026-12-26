@@ -155,6 +155,16 @@ pub struct WorkloadSpec {
     /// ([`crate::views`]). Unset keeps none, as every spec before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
+    /// That the workload takes calls (#457), and how long its holder keeps
+    /// each answer in cache `views` ([`crate::calls`]). Unset keeps none, as
+    /// every spec before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<crate::calls::Answers>,
+    /// The state the workload starts from instead of its module's initial
+    /// one: another workload's, taken once (#480, [`crate::seed`]). Unset
+    /// starts from the initial state, as every spec before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_from: Option<crate::seed::Seed>,
     /// Who owns the workload: the requester of the first request admission
     /// accepted for it, which only that principal or an operator may change
     /// (#380). Admission sets it in the spec it accepts; a request may not.
@@ -397,14 +407,21 @@ pub const SETTINGS_READS: u32 = 12;
 /// on workload contract 0.6, which takes them (#454).
 pub const NAMES_READS: u32 = 14;
 
+/// The record level of a spec whose workload takes calls (#457), and of
+/// answers folded with a time to live.
+pub const ANSWERS_READS: u32 = 17;
+
 /// The record level a spec with a change at the next input needs
 /// ([`WorkloadSpec::change`]).
-pub const CHANGE_READS: u32 = 15;
+pub const CHANGE_READS: u32 = 19;
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 15] = [
+pub const LEVELLED: [(u32, &str); 18] = [
     (CHANGE_READS, "a change at the next input"),
+    (crate::seed::READS, "a start from another workload's state"),
+    (ANSWERS_READS, "answers"),
+    (crate::alarm::READS, "an alarm"),
     (NAMES_READS, "names"),
     (SETTINGS_READS, "settings"),
     (11, "an archive tier"),
@@ -518,6 +535,9 @@ impl WorkloadSpec {
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
             self.change.is_some() || self.changed_twice(),
+            self.start_from.is_some(),
+            self.answers.is_some(),
+            self.bound_kinds().contains(crate::alarm::KIND),
             !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),
@@ -564,7 +584,7 @@ impl WorkloadSpec {
     /// Whether the workload steps more than one stream, and so has a merge
     /// log: several inputs, or effects whose responses it reads.
     pub fn merged(&self) -> bool {
-        self.inputs.len() > 1 || self.asks()
+        self.sources().len() > 1
     }
 
     /// Whether the workload may ask for effects, whose answers are merged
@@ -609,6 +629,18 @@ impl WorkloadSpec {
         }
         if self.effects.max_outstanding.is_some() && !self.asks() {
             return Some(crate::output::InvalidRequest::Bound.to_string());
+        }
+        if self
+            .start_from
+            .as_ref()
+            .is_some_and(|seed| !seed.outstanding.is_empty())
+            && !self.asks()
+        {
+            return Some(
+                "it starts from a state with requests outstanding, whose answers only a \
+                 workload that asks for effects is given"
+                    .to_owned(),
+            );
         }
         let read: BTreeSet<&str> = self.inputs.iter().map(String::as_str).collect();
         for names in self.all_names().filter(|names| !names.is_empty()) {
@@ -655,13 +687,18 @@ impl WorkloadSpec {
 
     /// The streams the workload steps, in the order merge entries number
     /// them: its inputs, then its response stream when it binds effects
-    /// (#71), whose records are the answers to its requests.
+    /// (#71), whose records are the answers to its requests, then its calls
+    /// stream when it takes calls (#457), whose records are the calls other
+    /// workloads asked of it.
     pub fn sources(&self) -> Vec<String> {
         let mut sources = self.inputs.clone();
-        if self.asks()
-            && let Some(id) = names::output_of(&self.output)
-        {
-            sources.push(names::response_stream(id));
+        if let Some(id) = names::output_of(&self.output) {
+            if self.asks() {
+                sources.push(names::response_stream(id));
+            }
+            if self.answers.is_some() {
+                sources.push(names::calls_stream(id));
+            }
         }
         sources
     }
@@ -691,6 +728,18 @@ impl WorkloadSpec {
                     .to_owned()
             } else {
                 "it binds effects, whose responses are merged into the input".to_owned()
+            })
+        } else if self.start_from != next.start_from {
+            // Every step from the first ran from that state.
+            Some("it started from another state".to_owned())
+        } else if self.answers.is_some() != next.answers.is_some() {
+            // Calls from other workloads are merged in, so taking calls or
+            // no longer taking them changes what numbers its steps.
+            Some(if self.answers.is_none() {
+                "it takes no calls, and taking them merges the calls stream into the input"
+                    .to_owned()
+            } else {
+                "it takes calls, which are merged into the input".to_owned()
             })
         } else if !self.skips.is_subset(&next.skips) {
             // The workload ran on past a skipped step without it.

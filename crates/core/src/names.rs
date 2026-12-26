@@ -85,6 +85,11 @@ pub const INTAKE: &str = "sys.intake";
 /// ([`crate::revocations`], #394).
 pub const REVOCATIONS: &str = "sys.revocations";
 
+/// Stream of copies of the tenant's Felix rules, which the node holding
+/// admission's lease writes whenever they change, for admission to decide
+/// what a requester may do ([`crate::rules`]).
+pub const GRANTS: &str = "sys.grants";
+
 /// The system streams as they were named before they moved to the system
 /// namespace, where `felixd init` and the agent look for leftovers.
 pub const LEGACY_SYSTEM_STREAMS: [&str; 3] = [SPECS, INTAKE, FACTS];
@@ -224,6 +229,20 @@ pub fn response_stream(id: &str) -> String {
     format!("wl.{id}.resp")
 }
 
+/// The stream a workload's holder copies the calls other workloads ask of
+/// it to ([`crate::calls::copies`], #457), merged into its input.
+pub fn calls_stream(id: &str) -> String {
+    format!("wl.{id}.calls")
+}
+
+/// Whether `stream` is a workload's calls stream, by its name.
+pub fn is_calls_stream(stream: &str) -> bool {
+    stream
+        .strip_prefix("wl.")
+        .and_then(|s| s.strip_suffix(".calls"))
+        .is_some_and(|id| validate_id(id).is_ok())
+}
+
 /// The stream the inputs an operator skips are copied to ([`crate::dead`],
 /// #98).
 pub fn dead_letter_stream(id: &str) -> String {
@@ -259,10 +278,11 @@ pub fn archive_stream(id: &str) -> String {
 /// writes: its outputs, merge log, placement records, snapshots, effect
 /// responses and archived snapshots. A lease token grants publish on exactly
 /// these (#74).
-pub const HELD_STREAM_KINDS: [&str; 6] = ["out", "merge", "placed", "snap", "resp", "arch"];
+pub const HELD_STREAM_KINDS: [&str; 7] =
+    ["out", "merge", "placed", "snap", "resp", "arch", "calls"];
 
 /// The streams `id`'s holder writes ([`HELD_STREAM_KINDS`]).
-pub fn held_streams(id: &str) -> [String; 6] {
+pub fn held_streams(id: &str) -> [String; 7] {
     HELD_STREAM_KINDS.map(|kind| format!("wl.{id}.{kind}"))
 }
 

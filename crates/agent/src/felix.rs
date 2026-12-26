@@ -68,7 +68,7 @@ pub struct Felix {
 struct Holder {
     /// The held workload's streams ([`names::held_streams`]), in the workload
     /// namespace.
-    streams: [String; 6],
+    streams: [String; 7],
     /// The newest token the holder's renewals were given.
     tokens: Arc<Minted>,
     /// The client its writes go through, and when the token it opened its
@@ -794,6 +794,25 @@ impl Felix {
     /// A broker still opening the cache's shard, as after its leader moved,
     /// refuses the watch for now; that is waited out like a write's.
     pub async fn entries(&self, cache: &str) -> Result<Vec<(String, Bytes)>> {
+        self.retained(cache, |key, value| (key, value), |entry| &entry.0)
+            .await
+    }
+
+    /// Every live key of `cache`, sorted, or none when the cache does not
+    /// exist. Felix lists keys only with their values, so all of them are
+    /// sent, but each value is dropped as it arrives: for a cache too large
+    /// to hold, such as `chunks`.
+    pub async fn keys(&self, cache: &str) -> Result<Vec<String>> {
+        self.retained(cache, |key, _| key, |key| key).await
+    }
+
+    /// `keep` of every live entry of `cache`, sorted by `key`.
+    async fn retained<T>(
+        &self,
+        cache: &str,
+        keep: impl Fn(String, Bytes) -> T,
+        key: impl Fn(&T) -> &String,
+    ) -> Result<Vec<T>> {
         let watch = until(unavailable, || self.watch_retained(cache)).await;
         let mut watch = match watch {
             Ok(watch) => watch,
@@ -808,13 +827,13 @@ impl Felix {
             match watch.recv().await {
                 Some(felix_client::CacheWatchItem::Change(change)) => {
                     if let Some(value) = change.value {
-                        entries.push((change.key, value));
+                        entries.push(keep(change.key, value));
                     }
                 }
                 _ => bail!("the {cache} watch ended early"),
             }
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by(|a, b| key(a).cmp(key(b)));
         Ok(entries)
     }
 }

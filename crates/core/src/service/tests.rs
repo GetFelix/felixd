@@ -11,6 +11,7 @@ fn perform() -> Perform {
         target: Some("bmc/rack3-u12".to_owned()),
         deadline: 1_766_000_000_000_000,
         body: b"{\"on\":true}".to_vec(),
+        answer_by: None,
     }
 }
 
@@ -39,6 +40,15 @@ fn calls_read_back_as_written() {
     for call in calls {
         assert_eq!(Call::decode(&call.encode()), Ok(call));
     }
+    // A perform that says how long the agent waits has a tag of its own,
+    // which an older service refuses rather than misread.
+    let waits = Call::Perform(Perform {
+        answer_by: Some(600_000_000),
+        ..perform()
+    });
+    let encoded = waits.encode();
+    assert_eq!(encoded[1], PERFORM_BY);
+    assert_eq!(Call::decode(&encoded), Ok(waits));
 }
 
 #[test]

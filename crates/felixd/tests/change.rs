@@ -16,7 +16,7 @@ use common::{replication_factor, test_felix};
 use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_core::guest_settings::GuestSettings;
 use felixd_core::spec::{ChangeFact, ChangeFound, NextChange};
-use felixd_core::{module, names, output};
+use felixd_core::{alarm, module, names, output, response};
 
 /// The workload's own input stream, made with it.
 const INPUT: &str = "wl.wl.in";
@@ -320,6 +320,85 @@ async fn a_change_nobody_settles_waits_until_it_is_taken_back() {
     assert!(ok, "{text}");
     assert_eq!(t.spec().await.change, None);
     assert_eq!(alerts(&t, 2).await[1].1, "ok 60.0");
+    agent.kill();
+    let (ok, report) = t.check(&["--id", ID, "--complete"]);
+    assert!(ok, "felixd check found problems:\n{report}");
+}
+
+/// An alarm that comes due while the workload waits on a change waits with it,
+/// as an input does. The module that takes over is answered once, for the alarm
+/// the one before it set.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_waits_behind_a_change_and_fires_into_what_takes_over() {
+    let Some(t) = test_felix().await else { return };
+    let first = felixd_testkit::workload_with("faulty", &["declared"]);
+    // Another module, which behaves the same.
+    let second = felixd_testkit::padded(&first, first.len() + 100);
+    let effect = ["--effect", alarm::KIND];
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    ensure_stream(&t.settings, INPUT, kind).await.unwrap();
+    assert!(t.run(ID, &first, INPUT, &effect).success());
+    // Only so that the module is on Felix.
+    assert!(t.run("other", &second, INPUT, &effect).success());
+    let settled = t.spec().await;
+    let mut agent = t.start_agent();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let due = u64::try_from(now.unwrap().as_micros()).unwrap() + 5_000_000;
+    let ask = format!("request:{}::", alarm::KIND).into_bytes();
+    t.publish_all(INPUT, [[ask, due.to_be_bytes().to_vec()].concat()])
+        .await;
+    let within = Duration::from_secs(60);
+    eventually("the alarm's request", within, || async {
+        (!t.outputs(OUTPUT).await.is_empty()).then_some(())
+    })
+    .await;
+
+    let mut spec = settled;
+    spec.change = Some(NextChange {
+        module: module::hash(&second),
+        settings: None,
+        names: None,
+    });
+    spec.say_reads();
+    t.put_spec(&spec).await;
+    eventually("the alarm's firing", within, || async {
+        let answers = t.read_readable(&names::response_stream(ID)).await;
+        let fired = answers.iter().any(|(_, r)| {
+            matches!(response::decode(r), Ok(response::Record::Response { response, .. })
+                if matches!(response.outcome, response::Outcome::Fired { .. }))
+        });
+        fired.then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(t.outputs(OUTPUT).await.len(), 1, "it steps nothing");
+    let mut ps = t.felixd(&["ps", "--id", ID]);
+    let ps = ps.stdout(Stdio::piped()).output().unwrap().stdout;
+    let ps = String::from_utf8_lossy(&ps);
+    assert!(ps.contains("wl: waits on a change"), "{ps}");
+
+    // What asked is gone, so it is asked again.
+    let next = [&effect[..], &["--upgrade-at", "next"]].concat();
+    assert!(t.run(ID, &second, INPUT, &next).success());
+    let spec = t.spec().await;
+    assert_eq!((spec.change, spec.upgrades.len()), (None, 1));
+    let records = eventually("the answer", within, || async {
+        let records = t.outputs(OUTPUT).await;
+        (records.len() >= 2).then_some(records)
+    })
+    .await;
+    let (header, out) = output::decode(&records[1].1).unwrap().output().unwrap();
+    assert!(header.header.input_offset >= spec.upgrades[0].at);
+    let payload = String::from_utf8_lossy(out.payload);
+    let at = payload.rsplit_once(":ok:").unwrap().1;
+    assert!(u64::from_str_radix(at, 16).unwrap() >= due, "{payload}");
+    t.publish_all(INPUT, [b"after".to_vec()]).await;
+    eventually("the next output", within, || async {
+        (t.outputs(OUTPUT).await.len() == 3).then_some(())
+    })
+    .await;
     agent.kill();
     let (ok, report) = t.check(&["--id", ID, "--complete"]);
     assert!(ok, "felixd check found problems:\n{report}");

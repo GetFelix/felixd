@@ -11,8 +11,8 @@ use felixd_core::labels::Labels;
 use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
-    ChangeFact, ChangeFound, DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits, NextChange,
-    RestartIntensity, SETTINGS_READS, SpecRecord, Upgrade, WorkloadSpec, WorkloadState,
+    ANSWERS_READS, ChangeFact, ChangeFound, DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits,
+    NextChange, RestartIntensity, SETTINGS_READS, SpecRecord, Upgrade, WorkloadSpec, WorkloadState,
     validate_abi, validate_group, validate_inputs,
 };
 use felixd_core::{module, names, node, output};
@@ -37,6 +37,9 @@ pub const DEFAULT_REPLICATION_FACTOR: u32 = 3;
 pub struct Submission {
     pub id: String,
     pub module: Vec<u8>,
+    /// The state a new workload starts from: another's, taken with
+    /// [`crate::replay::seed`] (#480). `None` keeps the spec's.
+    pub start_from: Option<felixd_core::seed::Seed>,
     /// One stream, or several merged through a merge log.
     pub inputs: Vec<String>,
     /// The spec's settings, as far as the submission names them.
@@ -117,6 +120,7 @@ impl Submission {
 
     pub fn new(id: &str, module: Vec<u8>, input: &str) -> Submission {
         Submission {
+            start_from: None,
             id: id.to_owned(),
             module,
             inputs: vec![input.to_owned()],
@@ -178,6 +182,10 @@ pub struct Named {
     /// ([`felixd_core::views`]). `None` was not asked for: a run keeps no
     /// view, and an upgrade keeps the spec's.
     pub view: Option<String>,
+    /// That the workload takes calls, and how long answers are kept (#457).
+    /// `None` was not asked for: a run takes none, and an upgrade keeps the
+    /// spec's.
+    pub answers: Option<felixd_core::calls::Answers>,
 }
 
 /// The settings a spec gets from a submission.
@@ -198,6 +206,7 @@ pub struct Resolved {
     pub labels: Labels,
     pub render: bool,
     pub view: Option<String>,
+    pub answers: Option<felixd_core::calls::Answers>,
 }
 
 impl Named {
@@ -259,6 +268,7 @@ impl Named {
                 .view
                 .clone()
                 .or_else(|| kept.and_then(|k| k.view.clone())),
+            answers: self.answers.or_else(|| kept.and_then(|k| k.answers)),
         }
     }
 }
@@ -409,6 +419,14 @@ async fn write_or_plan(
     if let Some(view) = &named.view {
         felixd_core::output::validate_name(view)
             .map_err(|_| anyhow!("a view names outputs: 1 to 64 bytes of a-z, 0-9 and '-'"))?;
+        anyhow::ensure!(
+            view != felixd_core::calls::ANSWER,
+            "{} is the name of answers, which --answers-keep-s keeps",
+            felixd_core::calls::ANSWER
+        );
+    }
+    if let Some(answers) = &named.answers {
+        answers.validate()?;
     }
     if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
         bail!("skip an input and upgrade the module in two runs");
@@ -538,7 +556,23 @@ async fn write_or_plan(
         admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
         admin::ensure_stream(settings, &names::response_stream(&submission.id), kind).await?;
     }
+    if write == Write::Yes && resolved.answers.is_some() {
+        // The calls other workloads ask of it are merged in too (#457).
+        admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
+        admin::ensure_stream(settings, &names::calls_stream(&submission.id), kind).await?;
+    }
+    let start_from = match (&previous, submission.start_from) {
+        (Some(previous), Some(seed)) if previous.start_from.as_ref() != Some(&seed) => bail!(
+            "workload {} exists, and only a new workload starts from another's state",
+            submission.id
+        ),
+        (previous, seed) => seed.or_else(|| previous.as_ref().and_then(|p| p.start_from.clone())),
+    };
+    if let Some(seed) = &start_from {
+        seed.validate(&module)?;
+    }
     let mut spec = WorkloadSpec {
+        start_from,
         // An operator's change keeps whoever owns the workload (#380).
         owner: previous.as_ref().and_then(|p| p.owner.clone()),
         module,
@@ -573,6 +607,7 @@ async fn write_or_plan(
         render: resolved.render,
         record: None,
         view: resolved.view,
+        answers: resolved.answers,
     };
     if let Some(why) = spec.bindings_problem() {
         bail!("workload {}: {why}", submission.id);
@@ -591,6 +626,7 @@ async fn write_or_plan(
     ready_for(&felix, &submission.id, needs).await?;
     // A new workload has nothing to conflict with, and its streams, just
     // created, may refuse reads until their leader has committed.
+    let new = previous.is_none();
     let written = match previous {
         None => None,
         Some(previous) => match specs::written_under(&felix, &submission.id).await? {
@@ -623,6 +659,9 @@ async fn write_or_plan(
         if faults::stop_after_upgrade_record() {
             bail!("injected: stopped before the spec record");
         }
+    }
+    if let Some(seed) = spec.start_from.as_ref().filter(|_| new) {
+        crate::seeds::answer(&felix, &submission.id, seed).await?;
     }
     let record = SpecRecord::new(&submission.id, spec.clone());
     let ours = specs::append(&felix, &record).await?;
@@ -663,8 +702,10 @@ async fn ensure_streams(
     // The scheduler's other input. Nodes append to it only while one runs.
     admin::ensure_stream(settings, names::FACTS, kind).await?;
     admin::ensure_stream(settings, names::INTAKE, kind).await?;
-    // Felix's revocations, which admission's holder copies there (#394).
+    // Felix's revocations and the tenant's rules, which admission's holder
+    // copies there (#394, typed requests).
     admin::ensure_stream(settings, names::REVOCATIONS, kind).await?;
+    admin::ensure_stream(settings, names::GRANTS, kind).await?;
     let own = names::input_stream(&submission.id);
     if submission.inputs.contains(&own) {
         admin::ensure_stream(settings, &own, kind).await?;
@@ -710,7 +751,8 @@ pub fn configured(module: &[u8], limits: Limits, given: &Given) -> Result<String
 /// workload contract `contract` (#65): [`WorkloadSpec::reads_needed`], or
 /// level 10 for a module on 0.4 that binds effects, whose requests may name a
 /// target or key (#382), or [`SETTINGS_READS`] for one on 0.5, which a build
-/// below it does not know, or [`module::KEYED_READS`] when `keyed`, for a
+/// below it does not know, or [`ANSWERS_READS`] for one on 0.7, which takes
+/// calls from other workloads (#457), or [`module::KEYED_READS`] when `keyed`, for a
 /// module stored in chunks under keyed addresses (#77).
 pub(crate) fn needs_for(
     spec: &WorkloadSpec,
@@ -720,6 +762,9 @@ pub(crate) fn needs_for(
     let mut needs = spec.reads_needed();
     if contract == "0.5.0" && needs.is_none_or(|(level, _)| level < SETTINGS_READS) {
         needs = Some((SETTINGS_READS, "a module on workload contract 0.5"));
+    }
+    if contract == "0.7.0" && needs.is_none_or(|(level, _)| level < ANSWERS_READS) {
+        needs = Some((ANSWERS_READS, "a module on workload contract 0.7"));
     }
     if contract == "0.4.0"
         && !spec.effects.is_empty()
@@ -923,6 +968,14 @@ async fn takes_over(felix: &Felix, running: &str, module: &[u8]) -> Result<()> {
 /// may delete the inputs below the ones they keep before every holder has
 /// rebuilt.
 async fn from_start_allowed(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
+    if let Some(seed) = &spec.start_from {
+        bail!(
+            "workload {id} started from the state of {} at {}, so it can't be upgraded from the \
+             start: a later upgrade hands its state over",
+            seed.workload,
+            seed.at
+        );
+    }
     if spec.asks() {
         bail!(
             "workload {id} binds effects, so an upgrade from the start would replay responses \

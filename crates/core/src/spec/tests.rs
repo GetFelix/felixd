@@ -3,6 +3,7 @@ use crate::class::{ErrorClass, Failure};
 
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -35,6 +36,7 @@ fn spec() -> WorkloadSpec {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     }
 }
 
@@ -1336,4 +1338,72 @@ fn names_already_run_under_are_history() {
             .unwrap()
             .contains("upgrade")
     );
+}
+
+/// The alarm needs its level whether the spec binds its kind among its
+/// effects or by a name (#456).
+#[test]
+fn an_alarm_bound_by_a_name_needs_the_alarm_level() {
+    let alarm = (crate::alarm::READS, "an alarm");
+    let mut effects = spec();
+    effects.effects.kinds.insert(crate::alarm::KIND.to_owned());
+    assert_eq!(effects.reads_needed(), Some(alarm));
+    let mut named = spec();
+    named.names = serde_json::from_value(serde_json::json!({
+        "wake": {"ask": {"kind": crate::alarm::KIND}},
+    }))
+    .unwrap();
+    assert_eq!(named.reads_needed(), Some(alarm));
+}
+
+/// A spec that starts from another workload's state needs the seed's level,
+/// and keeps that start for good (#480).
+#[test]
+fn a_start_from_another_state_needs_its_level_and_stays() {
+    let seed = crate::seed::Seed {
+        workload: "orders".to_owned(),
+        at: 7,
+        module: "11".repeat(32),
+        chunks: vec![crate::seed::SeedChunk {
+            sha256: "22".repeat(32),
+            address: "33".repeat(32),
+        }],
+        outstanding: Vec::new(),
+        alarm: None,
+    };
+    let mut copy = spec();
+    copy.start_from = Some(seed.clone());
+    assert_eq!(
+        copy.reads_needed(),
+        Some((crate::seed::READS, "a start from another workload's state"))
+    );
+    let json = serde_json::to_string(&copy).unwrap();
+    assert!(
+        json.contains(r#""start_from":{"workload":"orders""#),
+        "{json}"
+    );
+    assert_eq!(WorkloadSpec::decode(json.as_bytes()).unwrap(), copy);
+    assert!(
+        !serde_json::to_string(&spec())
+            .unwrap()
+            .contains("start_from")
+    );
+    let mut other = copy.clone();
+    other.start_from.as_mut().unwrap().at = 8;
+    assert!(copy.conflicts_with_history(&other).is_some());
+    assert!(copy.conflicts_with_history(&spec()).is_some());
+    assert_eq!(copy.conflicts_with_history(&copy.clone()), None);
+
+    // Answers to the source's outstanding requests reach only a copy that
+    // asks for effects.
+    copy.start_from.as_mut().unwrap().outstanding = vec![crate::seed::SeedRequest {
+        input_offset: 6,
+        index: 0,
+        epoch: 2,
+    }];
+    assert!(
+        copy.bindings_problem()
+            .is_some_and(|why| why.contains("outstanding"))
+    );
+    assert_eq!(copy.start_from.as_ref().unwrap().epoch_floor(), 2);
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["counter", "window", "faulty", "scheduler", "admission", "admission-strict", "admission-requesters", "numeric", "keyed", "stream-kit", "threshold", "summary", "latest", "route", "relay", "dedupe", "changes", "mask", "validate", "join"]
+members = ["counter", "window", "faulty", "scheduler", "admission", "admission-strict", "admission-requesters", "admission-types", "numeric", "keyed", "stream-kit", "threshold", "summary", "latest", "route", "relay", "dedupe", "changes", "mask", "validate", "join", "alert", "echo-calls", "accounts"]
 
 [workspace.package]
 version = "0.0.0"

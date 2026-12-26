@@ -31,6 +31,14 @@
 //! its epoch for the workload ([`fencing::Targets::fence`]). A stale holder's request then
 //! reaches a target that refuses it.
 //!
+//! The workload's alarm (#456) is not performed from `.out`: the holder
+//! hands the executor the alarm in force, as the fold has it, once it has
+//! resumed, and the executor answers the request that set it with a firing
+//! once it is due ([`alarm::fires`]), unless the response stream answers it
+//! already. A firing that crosses a step that replaced the alarm is passed
+//! over by the step, so the executor needs no lock with the holder, and a
+//! request for an alarm on `.out` counts as answered as soon as it is read.
+//!
 //! The holder deletes the head of `.out` no further than the executor has
 //! answered ([`Answered`]): a request deleted before it is answered would
 //! never be answered, by this holder or the next. It deletes the head of the
@@ -46,9 +54,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use felix_client::ConditionalWrite;
+use felixd_core::alarm::{self, Alarm};
 use felixd_core::names;
-use felixd_core::output::{self, EffectId, Record, Requested};
+use felixd_core::output::{self, EffectId, OutputHeader, Record, Requested};
 use felixd_core::response::{self, Outcome, Response};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::faults;
@@ -57,6 +67,7 @@ use crate::lease::Fence;
 use crate::metrics::{self, WorkloadMetrics};
 use crate::runner::{LostLease, Superseded};
 
+pub mod asking;
 pub mod fencing;
 pub mod services;
 
@@ -69,13 +80,16 @@ use fencing::{Fenced, Targets, Token};
 pub const NOW: &str = "felixd:time/now@0.1.0";
 
 /// The kinds this build's executor performs. A node with a fenced test
-/// target also performs [`fencing::TEST_ACTUATE`].
-pub const SERVED: [&str; 1] = [NOW];
+/// target also performs [`fencing::TEST_ACTUATE`]. A call to another
+/// workload (#457) only waits for its answer ([`asking`]), beside the
+/// other requests.
+pub const SERVED: [&str; 3] = [NOW, alarm::KIND, felixd_core::calls::copies::KIND];
 
 /// The kinds safe to perform again, which the executor performs with no
 /// start before them: one whose executor was lost before its answer was
-/// written is performed again by the next, never answered `unknown`.
-pub const RETRY_SAFE: [&str; 1] = [NOW];
+/// written is performed again by the next, never answered `unknown`. A web
+/// `get` reads and never writes (#455), wherever it is performed.
+pub const RETRY_SAFE: [&str; 3] = [NOW, felixd_core::web::GET, felixd_core::calls::copies::KIND];
 
 /// Whether a request of `kind` is performed with no start, and again when
 /// its executor was lost before it answered.
@@ -114,6 +128,18 @@ fn bounded(epoch: u64, response: Response) -> (Vec<u8>, Response) {
         },
     };
     (response::encode(epoch, &response), response)
+}
+
+/// What the holder tells its executor of the workload's alarm (#456).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Watched {
+    /// The alarm in force after the last step, once the holder has resumed:
+    /// none before, so an alarm a step it has yet to run again replaced is
+    /// not fired.
+    pub(crate) alarm: Option<Alarm>,
+    /// The latest append time the holder has read on the workload's
+    /// streams, in microseconds since the Unix epoch.
+    pub(crate) newest: u64,
 }
 
 /// How long the executor waits before it starts again after an error.
@@ -168,6 +194,7 @@ pub(crate) fn start(
     id: String,
     fence: Fence,
     workload: Option<Arc<WorkloadMetrics>>,
+    alarms: watch::Receiver<Watched>,
 ) -> Executor {
     let targets = faults::targets(felix.namespace());
     let token = Token {
@@ -180,6 +207,7 @@ pub(crate) fn start(
     let answered = Answered::default();
     let reached = answered.clone();
     let serving = tokio::spawn(async move {
+        let lost = std::sync::Mutex::default();
         loop {
             let serving = Serving {
                 felix: &felix,
@@ -188,6 +216,8 @@ pub(crate) fn start(
                 targets: &targets,
                 services: services::configured(),
                 token: &token,
+                alarms: alarms.clone(),
+                lost: &lost,
             };
             match serve(&serving, workload.as_deref(), &reached).await {
                 Ok(()) => return,
@@ -239,6 +269,48 @@ struct Serving<'a> {
     /// The node's executor services, if it has any.
     services: Option<&'a services::Services>,
     token: &'a Token,
+    /// The holder's word on the workload's alarm.
+    alarms: watch::Receiver<Watched>,
+    /// How many times in a row each request safe to perform again was lost
+    /// with its service, which was reachable each time.
+    lost: &'a std::sync::Mutex<HashMap<EffectId, u32>>,
+}
+
+/// The longest an alarm waits without looking at the wall clock again.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+
+/// Waits until the alarm in force is due and returns it with the time to
+/// answer. An alarm whose request is `done`, fired or answered already, is
+/// not waited for. Dropping it loses nothing.
+async fn ringing(
+    alarms: &mut watch::Receiver<Watched>,
+    done: Option<OutputHeader>,
+) -> (Alarm, u64) {
+    loop {
+        let Watched { alarm, newest } = *alarms.borrow_and_update();
+        let Some(alarm) = alarm.filter(|a| Some(a.request) != done) else {
+            if alarms.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            continue;
+        };
+        let now = services::now_micros();
+        if let Some(at) = alarm::fires(alarm.due, now, newest) {
+            return (alarm, at);
+        }
+        // Looked at again at least once a minute: the sleep runs on the
+        // monotonic clock, which a step of the wall clock or a suspended
+        // machine leaves behind, and the alarm is due by the wall clock.
+        let wait = Duration::from_micros(alarm.due - now).min(LOOK_AGAIN);
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            changed = alarms.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
 }
 
 async fn serve(
@@ -269,38 +341,90 @@ async fn serve(
     // there waits for an answer from this executor.
     answered.reach(from);
     let mut events = felix.subscribe_from(&output, from).await?;
+    let mut alarms = serving.alarms.clone();
+    // The alarm already fired or answered, so not waited for again.
+    let mut done: Option<OutputHeader> = None;
+    // The last alarm request read on `.out` and its epoch, so a firing
+    // names its request whole when it can. Otherwise it names it by this
+    // holder's epoch: a step matches a firing by the request's header.
+    let mut last_alarm: Option<(OutputHeader, u64)> = None;
+    // Calls to other workloads, waited on beside the rest, by their offset
+    // on `.out`. Every request below the first of them is answered.
+    let mut waits = tokio::task::JoinSet::new();
+    let mut waiting = BTreeSet::new();
+    let mut read_to = from;
     loop {
-        let event = events
-            .next_event()
-            .await?
-            .context("the output stream closed")?;
+        let event = tokio::select! {
+            event = events.next_event() => event?.context("the output stream closed")?,
+            (ringing, at) = ringing(&mut alarms, done) => {
+                done = Some(ringing.request);
+                if writer.answered.iter().any(|r| r.header == ringing.request) {
+                    continue;
+                }
+                let request = EffectId {
+                    header: ringing.request,
+                    epoch: last_alarm
+                        .filter(|(header, _)| *header == ringing.request)
+                        .map_or(fence.epoch(), |(_, epoch)| epoch),
+                };
+                let outcome = Outcome::Fired { at };
+                let response = Response { request, outcome };
+                writer
+                    .append(response::encode(fence.epoch(), &response), request)
+                    .await?;
+                // For an alarm, the time it took is how late it fired.
+                let late = Duration::from_micros(at.saturating_sub(ringing.due));
+                metrics::effect(alarm::KIND, &response.outcome, Some(late));
+                continue;
+            }
+            Some(waited) = waits.join_next(), if !waits.is_empty() => {
+                let (at, request, kind, began, outcome): (u64, EffectId, String, Instant, Result<Outcome>) =
+                    waited.context("waiting for a workload's answer")?;
+                let (record, response) = bounded(fence.epoch(), Response { request, outcome: outcome? });
+                writer.append(record, request).await?;
+                metrics::effect(&kind, &response.outcome, Some(began.elapsed()));
+                waiting.remove(&at);
+                answered.reach(waiting.first().copied().unwrap_or(read_to).min(read_to));
+                continue;
+            }
+        };
         if let (Some(w), Some(offset)) = (workload, event.offset) {
             w.effect_read(offset + 1);
         }
         // Once the record is dealt with, every request up to it is
         // answered: they are read in order and each is answered before the
-        // next is read.
+        // next is read, but for the calls still waited on.
         let done = event.offset.map(|offset| offset + 1);
-        let reach = || {
+        if let Some(next) = done {
+            read_to = next;
+        }
+        let reach = |waiting: &BTreeSet<u64>| {
             if let Some(next) = done {
-                answered.reach(next);
+                answered.reach(waiting.first().copied().unwrap_or(next).min(next));
             }
         };
         let Ok(Record::Request(written, requested)) = output::decode(&event.payload) else {
-            reach();
+            reach(&waiting);
             continue;
         };
         let request = EffectId {
             header: written.header,
             epoch: written.epoch,
         };
+        // The alarm is answered when it is due, not from here: its request
+        // counts as answered once read.
+        if requested.kind == alarm::KIND {
+            last_alarm = Some((written.header, written.epoch));
+            reach(&waiting);
+            continue;
+        }
         // A request started and not answered was answered on the claim. It
         // is counted now, when its kind is known.
         if writer.answered.contains(&request) {
             if let Some(outcome) = writer.lost.remove(&request) {
                 metrics::effect(requested.kind, &outcome, None);
             }
-            reach();
+            reach(&waiting);
             continue;
         }
         // A request held at the spec's bound is never performed: it is
@@ -314,7 +438,28 @@ async fn serve(
                 .append(response::encode(fence.epoch(), &response), request)
                 .await?;
             metrics::effect(requested.kind, &response.outcome, None);
-            reach();
+            reach(&waiting);
+            continue;
+        }
+        // A call to another workload waits beside the rest (#457).
+        if requested.kind == felixd_core::calls::copies::KIND
+            && let Some(at) = event.offset
+        {
+            let ask = asking::Ask::new(request, event.timestamp_micros, &requested);
+            let (felix, asker) = (felix.clone(), id.to_owned());
+            waiting.insert(at);
+            waits.spawn(async move {
+                let began = Instant::now();
+                let outcome = asking::wait(&felix, &asker, &ask).await;
+                (
+                    at,
+                    ask.request,
+                    felixd_core::calls::copies::KIND.to_owned(),
+                    began,
+                    outcome,
+                )
+            });
+            reach(&waiting);
             continue;
         }
         faults::before_effect().await;
@@ -357,19 +502,53 @@ async fn serve(
         }
         let began = Instant::now();
         let outcome = match connection {
-            Some((services, stream, deadline)) => {
-                services
-                    .perform(stream, &requested, serving.token, &request, deadline)
-                    .await
-            }
+            Some((services, stream, deadline)) => match services
+                .perform(stream, &requested, serving.token, &request, deadline)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => lost_again(serving.lost, &request, requested.kind, error)?,
+            },
             None => perform(&requested, serving.token, serving.targets, &request),
         };
         faults::after_effect_performed();
         let (record, response) = bounded(fence.epoch(), Response { request, outcome });
         writer.append(record, request).await?;
         metrics::effect(requested.kind, &response.outcome, Some(began.elapsed()));
-        reach();
+        reach(&waiting);
     }
+}
+
+/// How many times in a row a request safe to perform again may be lost with
+/// its service before it is answered `error` [`LOST_AGAIN`] instead of asked
+/// again: a service that fails on one call each time would otherwise stop the
+/// workload's effects for good.
+pub const LOSSES: u32 = 3;
+
+/// The `error` code for a request safe to perform again whose service was
+/// lost with it [`LOSSES`] times in a row (#455); the same as a web call's
+/// `incomplete`.
+pub const LOST_AGAIN: u32 = felixd_core::web::INCOMPLETE;
+
+/// Counts a loss of request `id` with its service: an error, so the executor
+/// starts again and asks again, until the [`LOSSES`]th, which is answered.
+fn lost_again(
+    lost: &std::sync::Mutex<HashMap<EffectId, u32>>,
+    id: &EffectId,
+    kind: &str,
+    error: std::io::Error,
+) -> Result<Outcome> {
+    let mut lost = lost.lock().unwrap_or_else(|e| e.into_inner());
+    let times = lost.entry(*id).or_default();
+    *times += 1;
+    if *times < LOSSES {
+        return Err(anyhow::Error::new(error).context(format!("performing {kind}")));
+    }
+    lost.remove(id);
+    Ok(Outcome::Error {
+        code: LOST_AGAIN,
+        detail: format!("the service for {kind} was lost with this call {LOSSES} times: {error}"),
+    })
 }
 
 /// Performs `requested`, the request `id`, under `token`, and returns how

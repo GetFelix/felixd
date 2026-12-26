@@ -41,6 +41,7 @@ pub mod admission;
 pub mod agent;
 pub mod assignments;
 pub mod at;
+pub mod call;
 pub mod check;
 pub mod drain;
 pub mod executor;
@@ -76,6 +77,7 @@ pub fn commands_run_wasm(workers: agent::Workers) {
 
 mod archive;
 mod as_of;
+mod calling;
 mod engine;
 mod faults;
 mod input;
@@ -91,6 +93,7 @@ mod resources;
 mod retention;
 mod revocations;
 mod runner;
+mod seeds;
 mod skip;
 mod snapshots;
 mod specs;

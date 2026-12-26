@@ -180,6 +180,18 @@ enum Command {
             value_parser = clap::value_parser!(u64).range(1..)
         )]
         executor_service_limit_ms: u64,
+        /// How long, in milliseconds, the executor waits for a service's reply
+        /// past a call's start deadline: 30000 to 600000. Above 30000, for a
+        /// service whose calls take minutes, each call tells the service so,
+        /// and only a service built with `felixd-service` from this release on
+        /// reads it.
+        #[arg(
+            long,
+            env = "FELIXD_EXECUTOR_SERVICE_FINISH_MS",
+            default_value_t = 30_000,
+            value_parser = clap::value_parser!(u64).range(30_000..=600_000)
+        )]
+        executor_service_finish_ms: u64,
     },
     /// Check output streams: replay each workload's module over its input and
     /// report gaps, duplicates, records out of order, epoch regressions and
@@ -400,6 +412,19 @@ enum Command {
         /// The node, by the id it runs with.
         node: String,
     },
+    /// Take a seed of a workload (#480): its state after step STEP, rebuilt
+    /// as `replay --to` rebuilds it, with its chunks put in cache `chunks`.
+    /// Prints the `start_from` a copy's spec names it by, as JSON. Refused at a
+    /// step after which the workload has requests outstanding.
+    Seed {
+        #[command(flatten)]
+        connection: Connection,
+        /// The workload's name.
+        id: String,
+        /// The step, on its input or merge log.
+        #[arg(long)]
+        at: u64,
+    },
     /// Print a workload's state as of a snapshot, as its `inspect` returned
     /// it when the snapshot was written, for a workload run with `--render`.
     /// Reads the snapshot stream only: no module, no runtime and no replay,
@@ -418,6 +443,49 @@ enum Command {
         /// compared with when entries were merged.
         #[arg(long, value_name = "OFFSET|TIME", value_parser = parse_target)]
         to: Option<Target>,
+    },
+    /// Call a workload and wait for its answer (#457): publish a call to its
+    /// input, read the answer its holder keeps in cache `views` under this
+    /// token's principal, and send the same call again while none has come.
+    /// The body goes to stdout; the outcome to stderr. Exits 0 for an
+    /// answer, 2 for a refusal, 3 when the call came too late, 4 when it may
+    /// or may not have happened, and 1 when nothing came back, in which case
+    /// the workload may still have taken it.
+    Call {
+        #[command(flatten)]
+        connection: Connection,
+        /// The workload's name. Its spec must take calls (`--answers-keep-s`).
+        workload: String,
+        /// The interface and the function, such as receipts:desk/file@1.
+        what: String,
+        /// Which of the workload's things the call is about.
+        #[arg(long)]
+        key: Option<String>,
+        /// The body, as text.
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// The body, from a file.
+        #[arg(long, value_name = "PATH")]
+        body_file: Option<PathBuf>,
+        /// The call's id: the same as an earlier call's to ask for that one
+        /// again, with its --by. A new one by default. An answered call is
+        /// read, not sent again.
+        #[arg(long)]
+        id: Option<String>,
+        /// The call's by, in microseconds since the Unix epoch, as printed
+        /// when it was first sent: the same id needs the same by, or a
+        /// workload refuses it as another call.
+        #[arg(long, requires = "id")]
+        by: Option<u64>,
+        /// How long the call may still be taken up.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+        within_secs: u64,
+        /// How often the same call is sent again while no answer has come.
+        #[arg(long, value_name = "SECONDS", default_value_t = 5)]
+        again_secs: u64,
+        /// The stream to publish to: the workload's first input by default.
+        #[arg(long)]
+        input: Option<String>,
     },
     /// Bring admission up: create the namespace and its system namespace,
     /// write the grants of felixd's roles there (see docs/design.md,
@@ -450,15 +518,26 @@ enum Command {
         #[arg(long)]
         grant_wide_publish: bool,
         /// Set up for the drivers of PLUGIN, such as a VM driver
-        /// (docs/driver-workloads.md): create the claim caches and `observed`,
-        /// and grant role `role:felixd.<namespace>.driver-PLUGIN` the plugin's
-        /// keys in the resource claim caches and the lease templates through
-        /// which a claim's token writes the host's action log and events, or
-        /// the resource's observed entry. Each host's driver principal holds
-        /// that role and no other, and its own host key, which whoever makes
-        /// the principal grants. Repeat it for more plugins.
-        #[arg(long = "grant-driver", value_name = "PLUGIN")]
+        /// (docs/driver-workloads.md): create the claim caches, `observed`
+        /// and the plugin's event stream `obs.PLUGIN`, and grant role
+        /// `role:felixd.<namespace>.driver-PLUGIN` the plugin's keys in the
+        /// resource claim caches, publish on its event stream, and the lease
+        /// templates through which a claim's token writes the host's action
+        /// log or the resource's observed entry. Each host's driver principal
+        /// holds that role and no other, and its own host key, which whoever
+        /// makes the principal grants. PLUGIN=CONTROLLER reads desired entries
+        /// from workload CONTROLLER's view `desired` instead of cache
+        /// `desired`, and PLUGIN=CONTROLLER/VIEW from its view VIEW: the
+        /// plugin's keys there, and the controller's output stream. Repeat it
+        /// for more plugins.
+        #[arg(long = "grant-driver", value_name = "PLUGIN[=CONTROLLER[/VIEW]]")]
         grant_drivers: Vec<String>,
+        /// A principal whose copies of the tenant's rules and revocations
+        /// admission takes from `sys.intake`: the one its holder publishes
+        /// with. Repeatable. Without it, the principals the control plane
+        /// assigns to admission's role.
+        #[arg(long = "copier", value_name = "PRINCIPAL")]
+        copiers: Vec<String>,
         /// The admission workload, a WebAssembly component.
         module: PathBuf,
     },
@@ -616,6 +695,20 @@ enum Command {
         /// first: admission refuses it while a node cannot read it.
         #[arg(long, value_name = "NAME")]
         view: Option<String>,
+        /// Take calls (#457): keep each answer, the outputs named `answer`,
+        /// in cache `views` for SECONDS (1 to 86400) under
+        /// `<id>/answer/<caller>/<call id>`, where a caller reads it. An
+        /// upgrade that names none keeps the spec's. Upgrade every node
+        /// first: admission refuses it while a node cannot read it.
+        #[arg(long, value_name = "SECONDS")]
+        answers_keep_s: Option<u32>,
+        /// Start a new workload from another's state (#480): `SOURCE@STEP`,
+        /// the state of workload SOURCE after its step STEP, on its input
+        /// or merge log, as `felixd seed` takes it. The module must be the
+        /// one SOURCE ran at STEP. Settings, names and inputs are this run's;
+        /// none of SOURCE's credentials go along. Upgrade every node first.
+        #[arg(long, value_name = "SOURCE@STEP", value_parser = parse_start_from)]
+        start_from: Option<(String, u64)>,
         /// A setting the module is given, as `name=value`; repeatable. The
         /// name is 1 to 64 characters of a-z, 0-9 and '-', the value any text
         /// up to 4 KiB. The module must be on workload contract 0.5 or later, and one
@@ -905,6 +998,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             workers,
             executor_services,
             executor_service_limit_ms,
+            executor_service_finish_ms,
         } => {
             let admission_token = admission_token_file
                 .map(TokenSource::from_file)
@@ -957,6 +1051,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     configure_services(
                         executor_services,
                         executor_service_limit_ms,
+                        executor_service_finish_ms,
                         &settings.tenant,
                     )?;
                     felixd_agent::agent::run(&settings, config, shutdown).await
@@ -1079,6 +1174,72 @@ async fn felixd(cli: Cli) -> Result<()> {
                 }
                 println!("{n} drained: {}", stage.join(", "));
             }
+            Ok(())
+        }
+        Command::Call {
+            connection,
+            workload,
+            what,
+            key,
+            body,
+            body_file,
+            id,
+            by,
+            within_secs,
+            again_secs,
+            input,
+        } => {
+            let body = match (body, body_file) {
+                (Some(text), _) => text.into_bytes(),
+                (None, Some(path)) => {
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+                }
+                (None, None) => Vec::new(),
+            };
+            anyhow::ensure!(within_secs > 0, "--within-secs must be above 0");
+            let asked = felixd_agent::call::Asked {
+                workload,
+                what,
+                key,
+                body,
+                id,
+                by,
+                within: Duration::from_secs(within_secs),
+                again: Duration::from_secs(again_secs.max(1)),
+                input,
+            };
+            let answered = felixd_agent::call::call(&connection.settings()?, &asked).await?;
+            use std::io::Write as _;
+            std::io::stdout().write_all(&answered.body)?;
+            let code = match &answered.answer {
+                felixd_core::calls::Answer::Answered => {
+                    eprintln!("call {}: answered", answered.id);
+                    0
+                }
+                felixd_core::calls::Answer::Refused { code, detail } => {
+                    eprintln!("call {}: refused ({code}): {detail}", answered.id);
+                    2
+                }
+                felixd_core::calls::Answer::Expired => {
+                    eprintln!(
+                        "call {}: it came after its time, and nothing was done",
+                        answered.id
+                    );
+                    3
+                }
+                felixd_core::calls::Answer::Unknown { detail } => {
+                    eprintln!(
+                        "call {}: it was taken up and may or may not have happened: {detail}",
+                        answered.id
+                    );
+                    4
+                }
+            };
+            std::process::exit(code);
+        }
+        Command::Seed { connection, id, at } => {
+            let seed = felixd_agent::replay::seed(&connection.settings()?, &id, at).await?;
+            println!("{}", serde_json::to_string(&seed)?);
             Ok(())
         }
         Command::At { connection, id, to } => {
@@ -1326,6 +1487,8 @@ async fn felixd(cli: Cli) -> Result<()> {
             labels,
             render,
             view,
+            answers_keep_s,
+            start_from,
             set,
             names,
             unset,
@@ -1442,6 +1605,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 labels: (!labels.is_empty()).then(|| labels.into_iter().collect()),
                 render: render.then_some(true),
                 view,
+                answers: answers_keep_s.map(|keep_s| felixd_core::calls::Answers { keep_s }),
             };
             if let Some(effects) = &named.effects {
                 effects.validate()?;
@@ -1510,6 +1674,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     spec.labels = settings.labels;
                     spec.render = settings.render;
                     spec.view = settings.view;
+                    spec.answers = settings.answers;
                     let Wanted::Changed(change) = &wanted else {
                         unreachable!("a rollback does not go through admission");
                     };
@@ -1612,6 +1777,14 @@ async fn felixd(cli: Cli) -> Result<()> {
             submission.settle = settle;
             submission.settings = wanted;
             submission.names.clone_from(&names);
+            if let Some((source, at)) = &start_from {
+                let seed = felixd_agent::replay::seed(&settings, source, *at).await?;
+                eprintln!(
+                    "workload {id}: starts from the state of {source} after step {at}, in {} chunks",
+                    seed.chunks.len()
+                );
+                submission.start_from = Some(seed);
+            }
             submission.at_next = at_next;
             if dry_run {
                 let spec = plan(&settings, submission).await?;
@@ -1724,6 +1897,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             grant_trim,
             grant_wide_publish,
             grant_drivers,
+            copiers,
             module,
         } => {
             // Runs once at startup, before any serving task exists.
@@ -1775,7 +1949,26 @@ async fn felixd(cli: Cli) -> Result<()> {
                     )
                     .await?;
                 }
+                for flag in &grant_drivers {
+                    // Parsed already by the grants above.
+                    let grant = felixd_core::grants::DriverGrant::parse(flag)
+                        .map_err(anyhow::Error::msg)?;
+                    felixd_agent::admin::ensure_stream(
+                        &settings,
+                        &felixd_core::grants::driver_events(&grant.plugin),
+                        felixd_agent::admin::StreamKind { replication_factor },
+                    )
+                    .await?;
+                }
             }
+            // Admission takes the tenant's rules and revocations on
+            // sys.intake only from the principals of its own role.
+            let copiers = if copiers.is_empty() {
+                felixd_agent::admin::admission_principals(&settings).await?
+            } else {
+                copiers
+            };
+            let wanted = admission_settings(&copiers)?;
             if let Lookup::Value(Some(found)) = felix
                 .cache_lookup(names::WORKLOADS, names::ADMISSION)
                 .await?
@@ -1790,15 +1983,45 @@ async fn felixd(cli: Cli) -> Result<()> {
                     .is_none()
             {
                 println!("admission already runs module {hash}");
+                if *current.settings_at(u64::MAX) != wanted {
+                    // Settings change at an input, as a module does, so an
+                    // operator picks it.
+                    eprintln!(
+                        "warning: admission's copiers are not the principals of its role ({}). \
+                         Give it them at an input with felixd run admission --upgrade-at <input> \
+                         --set copiers={}",
+                        if copiers.is_empty() { "none" } else { "listed" },
+                        copiers.join(",")
+                    );
+                }
                 return Ok(());
+            }
+            if copiers.is_empty() {
+                eprintln!(
+                    "warning: no principal holds admission's role, so admission takes no copy of \
+                     the tenant's rules: it refuses every typed request and a revocation stops \
+                     nothing. Assign the role, then run felixd init again"
+                );
             }
             let mut submission = Submission::new(names::ADMISSION, bytes, names::INTAKE);
             submission.replication_factor = replication_factor;
+            submission.named.fuel_per_call = Some(felixd_core::admission::FUEL_PER_CALL);
+            submission.settings = felixd_agent::submit::Wanted::Exactly(wanted);
             submit(&settings, submission).await?;
             println!("admission running module {hash}; felixd run now submits through it");
             Ok(())
         }
     }
+}
+
+/// Admission's settings for `copiers`: none when there are none, so a module
+/// from before settings, which takes none, still runs.
+fn admission_settings(copiers: &[String]) -> Result<GuestSettings> {
+    let mut settings = std::collections::BTreeMap::new();
+    if !copiers.is_empty() {
+        settings.insert("copiers".to_owned(), copiers.join(","));
+    }
+    Ok(GuestSettings::try_from(settings)?)
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM, which is what `docker stop` and
@@ -1851,6 +2074,17 @@ fn rfc3339(micros: u64) -> String {
                 .ok()
         })
         .unwrap_or_else(|| format!("{micros} microseconds after the Unix epoch"))
+}
+
+fn parse_start_from(text: &str) -> Result<(String, u64), String> {
+    let (source, at) = text
+        .rsplit_once('@')
+        .ok_or("give the source workload and its step as SOURCE@STEP")?;
+    felixd_core::names::validate_id(source).map_err(|e| e.to_string())?;
+    let at = at
+        .parse()
+        .map_err(|_| format!("{at} is not a step offset"))?;
+    Ok((source.to_owned(), at))
 }
 
 fn parse_target(to: &str) -> Result<Target, String> {
@@ -2009,6 +2243,7 @@ fn parse_service(arg: &str) -> Result<(String, PathBuf), String> {
 fn configure_services(
     services: Vec<(String, PathBuf)>,
     limit_ms: u64,
+    finish_ms: u64,
     tenant: &str,
 ) -> anyhow::Result<()> {
     if services.is_empty() {
@@ -2021,9 +2256,12 @@ fn configure_services(
             "--executor-service names {kind} twice"
         );
     }
-    felixd_agent::executor::services::configure(felixd_agent::executor::services::Services::new(
-        sockets,
-        Duration::from_millis(limit_ms),
-        tenant,
-    )?)
+    felixd_agent::executor::services::configure(
+        felixd_agent::executor::services::Services::new(
+            sockets,
+            Duration::from_millis(limit_ms),
+            tenant,
+        )?
+        .with_finish(Duration::from_millis(finish_ms))?,
+    )
 }

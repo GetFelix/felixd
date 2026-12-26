@@ -264,6 +264,7 @@ fn the_guest_sees_the_metadata_it_is_given() {
         payload: b"meta",
         publisher: None,
         response: None,
+        asker: None,
     };
     let got = outputs(wl.step(meta).unwrap());
     assert_eq!(

@@ -99,6 +99,7 @@ fn input(offset: u64, payload: &[u8]) -> Input {
         payload: payload.to_vec(),
         publisher: None,
         response: None,
+        asker: None,
     }
 }
 
@@ -154,6 +155,7 @@ fn a_worker_steps_snapshots_and_restores_as_the_runtime_does() {
                 payload: &i.payload,
                 publisher: None,
                 response: None,
+                asker: None,
             })
             .unwrap();
     }

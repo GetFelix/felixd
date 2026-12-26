@@ -1,6 +1,6 @@
 # relay
 
-An example of a workload that goes by names (contract 0.6, #454). It never
+An example of a workload that goes by names (contract 0.7, #454) and takes calls (#457). It never
 sees which stream it reads or which service it asks: the spec binds its names,
 so the same module runs against a test service and the real one.
 
@@ -14,6 +14,11 @@ name for, and takes no settings.
 - Any other record is written out under `read`, keyed by the workload's own
   name for the stream it came from.
 - An answer is written out under `answer`: the result, or what went wrong.
+- A record `call@<name> <id> <by> <body>` calls the workload `name` is bound
+  to (#457): a call with that id and `by`, in microseconds since the Unix
+  epoch, and the body. Its answer comes back as any other.
+- A call another workload asks of it is answered with its own body, under the
+  key `w/<asker>/<id>`, when its spec takes calls.
 
 ```sh
 cat > names.json <<'JSON'

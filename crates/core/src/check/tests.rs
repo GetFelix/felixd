@@ -248,6 +248,7 @@ fn snap(input_offset: u64, output_tail: u64) -> Vec<u8> {
             input_offset,
             output_tail,
             outstanding: 0,
+            alarm: None,
         },
         1,
         b"state",
@@ -295,6 +296,7 @@ fn a_snapshot_tail_past_the_stream_is_a_finding() {
                 input_offset: 0,
                 output_tail: 2,
                 outstanding: 0,
+                alarm: None,
             },
             from: 1,
             to: 1,
@@ -490,11 +492,13 @@ fn manifests_are_checked_and_chunks_are_not_snapshots() {
                     input_offset: 0,
                     output_tail,
                     outstanding: 0,
+                    alarm: None,
                 },
                 epoch: 1,
             },
             chunks: vec![],
             abi: None,
+            addresses: Vec::new(),
         })
     };
     let good = manifest(1);
@@ -588,6 +592,7 @@ fn a_claim_below_a_refused_claims_floor_is_passed_over() {
 fn a_refused_new_module_never_decides_what_a_check_runs() {
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |module: &str, fuel: u64| WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -619,6 +624,7 @@ fn a_refused_new_module_never_decides_what_a_check_runs() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let (a, b) = (spec("aa", 100), spec("bb", 1));
     let claimed = HashMap::from([(0, a.clone()), (1, b.clone())]);
@@ -644,6 +650,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
     use crate::class::OperatorReason;
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |input: &str, fuel: u64| WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -675,6 +682,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let (r1, r2) = (spec("in", 100), spec("other", 1));
     let claimed = HashMap::from([(1, r1.clone())]);
@@ -699,6 +707,7 @@ fn a_needs_operator_record_before_the_first_claim_is_passed_over() {
 fn a_degraded_record_before_the_first_claim_is_passed_over() {
     use crate::spec::{WorkloadSpec, WorkloadState};
     let spec = |input: &str| WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -727,6 +736,7 @@ fn a_degraded_record_before_the_first_claim_is_passed_over() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
     let records = [
@@ -1065,6 +1075,7 @@ fn a_trim_record_names_the_spec_when_the_first_claim_is_gone() {
 fn a_check_judges_a_cut_stream_under_the_spec_its_trim_carries() {
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |module: &str, fuel: u64| WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -1096,6 +1107,7 @@ fn a_check_judges_a_cut_stream_under_the_spec_its_trim_carries() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let (written, refused) = (spec("aa", 100), spec("bb", 1));
     let claimed = HashMap::from([(3, written.clone())]);
@@ -1237,6 +1249,7 @@ fn divergence_record(epoch: u64, spec: u64) -> Vec<u8> {
 fn a_divergence_record_before_the_first_claim_is_passed_over() {
     use crate::spec::{WorkloadSpec, WorkloadState};
     let spec = |input: &str| WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -1265,6 +1278,7 @@ fn a_divergence_record_before_the_first_claim_is_passed_over() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let claimed = HashMap::from([(1, spec("in"))]);
     let records = [
@@ -1320,6 +1334,7 @@ fn a_divergence_record_between_outputs_is_not_a_finding() {
 fn the_latest_spec_that_ran_decides_the_upgrades() {
     use crate::spec::{Limits, Upgrade, WorkloadSpec, WorkloadState};
     let spec = |upgrades: Vec<Upgrade>| WorkloadSpec {
+        start_from: None,
         change: None,
         names: Default::default(),
         settings: Default::default(),
@@ -1348,6 +1363,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let upgraded = spec(vec![Upgrade {
         names: None,
@@ -1379,6 +1395,7 @@ fn the_latest_spec_that_ran_decides_the_upgrades() {
 fn the_latest_spec_that_ran_decides_the_skips() {
     use crate::spec::{Limits, WorkloadSpec, WorkloadState};
     let spec = |skips: &[u64]| WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -1407,6 +1424,7 @@ fn the_latest_spec_that_ran_decides_the_skips() {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     };
     let claimed = HashMap::from([(0, spec(&[])), (1, spec(&[1]))]);
     let records = [

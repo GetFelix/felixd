@@ -190,6 +190,12 @@ async fn check_one(
         }
         None => None,
     };
+    if start.is_none() {
+        // From the start: a copy's is its seed (#480).
+        crate::seeds::restore(felix, &spec, (module, None), &mut workload)
+            .await?
+            .map_err(|e| anyhow::anyhow!("restoring the seed: {e}"))?;
+    }
     if let (Some(error), Some(header)) = (&trimmed, &start) {
         covered(error, header)?;
     }
@@ -239,7 +245,7 @@ async fn check_one(
             let Some(input) = read else {
                 continue;
             };
-            let Ok(stepped) = workload.step(input).await? else {
+            let Ok(stepped) = workload.step(step.at, input).await? else {
                 break 'steps;
             };
             for (index, produced) in input::produced(stepped).into_iter().enumerate() {

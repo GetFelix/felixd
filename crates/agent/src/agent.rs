@@ -26,6 +26,7 @@ use felixd_core::placement::{
     PlacementRecord, Scheduled, Turn,
 };
 use felixd_core::schedule::{FORGET_INTERVALS, HeldClaim, NodeFact};
+use felixd_core::seed::Seed;
 use felixd_core::spec::{Group, WorkloadSpec, WorkloadState};
 use felixd_core::{names, output, snapshot, status};
 use tokio::sync::futures::Notified;
@@ -1485,7 +1486,13 @@ async fn own(
         }
         faults::after_drain_read().await;
         let output_tail = std::sync::Mutex::new(None);
-        let floor = written_epoch(&node.felix, &id, &spec.output, &output_tail);
+        // A copy's epochs are above those of its seed's requests (#480).
+        let seeded = spec.start_from.as_ref().map_or(0, Seed::epoch_floor);
+        let floor = async {
+            written_epoch(&node.felix, &id, &spec.output, &output_tail)
+                .await
+                .map(|epoch| epoch.max(seeded))
+        };
         let tokens = node.timing.ttl >= lease::TOKENS_FROM_TTL;
         let claimed =
             lease::claim(&node.felix, &node.node_id, &id, node.timing, tokens, floor).await;
@@ -2398,6 +2405,17 @@ async fn run_held(
             id.to_owned(),
             view.clone(),
             spec.output.clone(),
+            None,
+        )))
+    });
+    // Answers, each kept for the spec's `keep_s` (#457).
+    let _answers = spec.answers.map(|answers| {
+        AbortOnDrop(tokio::spawn(views::fold(
+            node.felix.clone(),
+            id.to_owned(),
+            felixd_core::calls::ANSWER.to_owned(),
+            spec.output.clone(),
+            Some(answers.ttl_ms()),
         )))
     });
     let progress = Progress::default();

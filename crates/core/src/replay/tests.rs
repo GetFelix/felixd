@@ -8,6 +8,7 @@ fn at(input_offset: u64) -> SnapshotHeader {
         input_offset,
         output_tail: input_offset + 1,
         outstanding: 0,
+        alarm: None,
     }
 }
 

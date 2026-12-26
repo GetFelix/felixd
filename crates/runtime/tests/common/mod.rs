@@ -18,6 +18,7 @@ pub(crate) fn input(offset: u64, payload: &[u8]) -> Input<'_> {
         payload,
         publisher: None,
         response: None,
+        asker: None,
     }
 }
 

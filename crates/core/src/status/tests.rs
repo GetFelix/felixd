@@ -3,6 +3,7 @@ use crate::class::ErrorClass;
 
 fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
     WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -31,6 +32,7 @@ fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
         abi: None,
         record,
         view: None,
+        answers: None,
     }
 }
 
@@ -118,6 +120,7 @@ fn the_next_step_is_past_the_later_of_the_last_output_and_the_snapshot() {
         input_offset,
         output_tail: 0,
         outstanding: 0,
+        alarm: None,
     };
     assert_eq!(next_step(None, None), 0);
     assert_eq!(next_step(Some(written(4)), None), 5);

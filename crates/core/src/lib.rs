@@ -2,6 +2,7 @@
 //! Does no I/O.
 //!
 //! - [`admission`]: requests on `sys.intake` and admission's decisions.
+//! - [`calls`]: calls to a workload and the answers that belong to them.
 //! - [`names`]: the caches and streams felixd uses, and how a workload id maps
 //!   to its streams.
 //! - [`grants`]: the Felix grants each felixd role holds.
@@ -28,8 +29,11 @@
 //! - [`workload`]: what a step produces, and why a workload or a module
 //!   fails.
 //! - [`worker`]: the frames between the agent and a worker process.
+//! - [`web`]: the kinds that call the web, and their requests and answers.
 
 pub mod admission;
+pub mod alarm;
+pub mod calls;
 pub mod check;
 pub mod class;
 pub mod dead;
@@ -51,13 +55,16 @@ pub mod replay;
 pub mod response;
 pub mod resume;
 pub mod revocations;
+pub mod rules;
 pub mod schedule;
+pub mod seed;
 pub mod service;
 pub mod snapshot;
 pub mod spec;
 pub mod status;
 pub mod trim;
 pub mod views;
+pub mod web;
 pub mod whatif;
 pub mod worker;
 pub mod workload;
