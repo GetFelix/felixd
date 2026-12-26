@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "felixd"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-agent"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-core"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-driver"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "anyhow",
  "bytes",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-http"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-runtime"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "anyhow",
  "felixd-core",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-service"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "felixd-core",
  "rustix",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-testkit"
-version = "0.2.0-preview.5"
+version = "0.2.0-preview.6"
 dependencies = [
  "wat",
  "wit-component 0.262.0",
