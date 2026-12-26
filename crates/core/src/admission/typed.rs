@@ -602,19 +602,20 @@ impl Intake<'_> {
             grants,
             also: rule.also,
         };
-        if let Some(seen) = request.seen {
-            let key = &request.key;
-            let detail = match asked.held() {
-                Some(held) if held.at <= seen => None,
-                Some(held) => Some(format!(
-                    "{key} was changed by the request at {}, after the one at {seen}",
-                    held.at
-                )),
-                None => Some(format!("{key} is no longer there")),
-            };
-            if let Some(detail) = detail {
-                return Err(Refusal::new("changed_since", detail));
-            }
+        // A key admission keeps nothing of was deleted since, or its type
+        // keeps none: the rule, or what acts on the decision, says whether
+        // it exists.
+        if let Some(seen) = request.seen
+            && let Some(held) = asked.held()
+            && held.at > seen
+        {
+            return Err(Refusal::new(
+                "changed_since",
+                format!(
+                    "{} was changed by the request at {}, after the one at {seen}",
+                    request.key, held.at
+                ),
+            ));
         }
         (rule.check)(&asked)
     }

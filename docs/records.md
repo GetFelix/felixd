@@ -572,8 +572,7 @@ A typed request is JSON too: `format` (2), `type`, `publisher:resource/action@ma
 `ninelives:vm/create@1`, `key`, the resource it is about, and `body`, which the type's rule in the
 admission module reads ([typed requests](proposals/typed-requests.md)). `if` is left out, or holds
 the `request` of the latest decision about the key that the person asking had seen: the request is
-then refused as `changed_since` when a later one about the key was accepted, or the key is gone. A
-copy of the tenant's
+then refused as `changed_since` when a later one about the key was accepted. A copy of the tenant's
 rules ([The tenant's rules](#the-tenants-rules)) or a revocation ([Revocations](#revocations))
 may be on `sys.intake` too; admission takes them only from a copier it is told to trust.
 

@@ -2016,9 +2016,11 @@ fn a_request_is_refused_if_its_key_changed_since() {
     let vm = |kind: &str| TypedRequest::new(kind, "a", serde_json::json!({"vcpus": 1}));
     let create = vm("ninelives:vm/create@1");
     let start = vm("ninelives:vm/start@1");
+    // What admission keeps nothing of is the rule's to refuse.
     let unmade = start.clone().unless_changed_since(4);
-    let gone = one(apps_decide(&mut owners, 4, ALICE, &unmade));
-    assert_eq!(word(&gone), Some("changed_since"));
+    let unknown = one(apps_decide(&mut owners, 4, ALICE, &unmade));
+    assert!(matches!(unknown.outcome, Outcome::Granted { .. }));
+    assert!(owners.resources.is_empty());
 
     let made = one(apps_decide(&mut owners, 5, ALICE, &create));
     assert!(matches!(made.outcome, Outcome::Granted { .. }));
