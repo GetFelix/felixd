@@ -636,9 +636,32 @@ impl Intake<'_> {
         put_back(owners, after);
         if let Err(refusal) = done {
             put_back(owners, before);
+            if refusal.reason == Reason::NotReader {
+                self.claim(owners, requester, &allowed.items);
+            }
             return Err(refusal);
         }
         Ok(decisions)
+    }
+
+    /// Makes the requester the owner of each workload among `items` that has
+    /// none, as a workload refused only for its inputs does by itself
+    /// ([`Intake::workload_allowed`]). An older policy may have accepted them
+    /// whole, and over history they must not become anyone's to take.
+    fn claim(&self, owners: &mut Owners, requester: &str, items: &[Item]) {
+        for item in items {
+            let Ask::Workload(request) = &item.ask else {
+                continue;
+            };
+            let requester = item.requester.as_deref().unwrap_or(requester);
+            let Ok(request) = Request::from_value(request) else {
+                continue;
+            };
+            if super::check(self.policy, Some(requester), &request).is_ok() {
+                let owner = owners.workloads.entry(request.id);
+                owner.or_insert_with(|| requester.to_owned());
+            }
+        }
     }
 
     /// Decides one item of an accepted request.

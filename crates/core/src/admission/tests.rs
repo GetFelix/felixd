@@ -1923,6 +1923,37 @@ fn an_item_refused_refuses_the_whole() {
     }
 }
 
+/// An app an older policy accepted whole, over history under one that shares
+/// less: its workloads stay their owner's, as one refused by itself does.
+#[test]
+fn an_app_refused_for_its_inputs_leaves_its_workloads_to_its_requester() {
+    let policy = Policy {
+        types: APP_POLICY_TYPES,
+        shared_inputs: &["orders"],
+        listed_inputs_only: true,
+        ..Policy::default()
+    };
+    let decide = |owners: &mut Owners, at: u64, who: &str, payload: &[u8]| {
+        super::decide(&policy, owners, at, at * 1_000_000, Some(who), payload)
+    };
+    let mut owners = apps_owners();
+    let body = serde_json::json!({"items": [
+        {"workload": reading("shop-a", &["orders"])},
+        {"workload": reading("shop-b", &["prices"])},
+        vm_item("shop-db", 1),
+        {"workload": reading("shop-c", &["orders"])},
+    ]});
+    let refused = one(decide(&mut owners, 7, ALICE, &start("shop", body).encode()));
+    assert_eq!(rejected(&refused), Reason::NotReader);
+    for id in ["shop-a", "shop-b", "shop-c"] {
+        assert_eq!(owners.owner(id), Some(ALICE), "{id}");
+        let taken = decide(&mut owners, 8, BOB, &reading(id, &["orders"]).encode());
+        assert_eq!(rejected(&one(taken)), Reason::NotOwner, "{id}");
+    }
+    // Nothing else of it is kept, and none of them runs.
+    assert!(owners.resources.is_empty() && owners.inputs.is_empty());
+}
+
 /// What is only tried is decided after the items and leaves nothing.
 #[test]
 fn tried_items_are_undone() {
