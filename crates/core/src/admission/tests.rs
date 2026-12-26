@@ -431,6 +431,40 @@ fn a_request_cannot_name_module_upgrades() {
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
 
+/// An owner stops a workload an operator upgraded or skipped an input of
+/// (#483): the stop carries them, so its spec keeps what the history ran
+/// under. Whether they are the workload's own is the projector's to check.
+#[test]
+fn a_stop_may_carry_the_workloads_upgrades_and_skips() {
+    let upgrade = crate::spec::Upgrade {
+        names: None,
+        settings: None,
+        at: 5,
+        module: "cd".repeat(32),
+        abi: None,
+        provisional: false,
+        from_start: false,
+    };
+    let mut stop = request("wl");
+    stop.spec.state = WorkloadState::Stopped;
+    stop.spec.upgrades = vec![upgrade.clone()];
+    stop.spec.skips.insert(3);
+    assert!(decided(&stop).accepted().is_some());
+
+    let mut current = stop.spec.clone();
+    current.state = WorkloadState::Running;
+    assert_eq!(stop_keeps_history(Some(&current), &stop.spec), Ok(()));
+    let mut other = current.clone();
+    other.skips.insert(4);
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    let mut other = current.clone();
+    other.upgrades.clear();
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    assert!(stop_keeps_history(None, &stop.spec).is_err());
+    // A stop with neither is recorded as it always was.
+    assert_eq!(stop_keeps_history(None, &request("wl").spec), Ok(()));
+}
+
 #[test]
 fn operator_labels_are_accepted_as_asked_and_checked_like_a_node_s() {
     let mut asked = request("wl");
@@ -2180,4 +2214,49 @@ fn a_workload_calls_its_owners_other_workloads_and_shared_ones_only() {
     );
     assert!(decisions[1].accepted().is_some(), "{:?}", decisions[1]);
     assert!(decisions[1].owned_inputs.is_empty());
+}
+
+/// A copier named by a role: a machine that joins again under a new
+/// principal and is given the role copies once a copy from a copier
+/// admission already takes says so, and not before.
+#[test]
+fn a_copier_named_by_a_role_outlives_its_machine() {
+    use crate::revocations::Assignment;
+    const NEW: &str = "p:core-1-again";
+    let copiers = [COPIER.to_owned(), "role:t-admission".to_owned()];
+    let with_new = |at: u64, assigned: bool| {
+        let assignments = match assigned {
+            true => vec![Assignment {
+                user: NEW.to_owned(),
+                role: "role:t-admission".to_owned(),
+            }],
+            false => Vec::new(),
+        };
+        let mut rules = Rules::of("t", "ns", &[], &assignments);
+        rules.at = Some(at);
+        rules
+    };
+    let mut owners = Owners::default();
+    let put = |owners: &mut Owners, who: &str, rules: &Rules| {
+        step(
+            &typed_policy(),
+            owners,
+            1,
+            0,
+            Some(who),
+            &rules.encode(),
+            &copiers,
+        )
+    };
+    // Before any copy says it holds the role, its copy is a request.
+    let early = put(&mut owners, NEW, &with_new(1, true));
+    assert_eq!(rejected(&early[0]), Reason::Unreadable);
+    assert_eq!(put(&mut owners, COPIER, &with_new(2, true)), Vec::new());
+    assert_eq!(put(&mut owners, NEW, &with_new(3, false)), Vec::new());
+    assert_eq!(owners.rules, Some(with_new(3, false)));
+    // That copy took the role away, so its next is a request again.
+    let after = put(&mut owners, NEW, &with_new(4, true));
+    assert_eq!(rejected(&after[0]), Reason::Unreadable);
+    assert!(is_copier(&copiers, None, COPIER));
+    assert!(!is_copier(&copiers, None, NEW));
 }
