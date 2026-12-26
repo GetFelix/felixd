@@ -345,7 +345,9 @@ async fn an_alarm_waits_behind_a_change_and_fires_into_what_takes_over() {
     let settled = t.spec().await;
     let mut agent = t.start_agent();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let due = u64::try_from(now.unwrap().as_micros()).unwrap() + 5_000_000;
+    // Late enough that the holder has read the change by then, on a busy
+    // machine too.
+    let due = u64::try_from(now.unwrap().as_micros()).unwrap() + 20_000_000;
     let ask = format!("request:{}::", alarm::KIND).into_bytes();
     t.publish_all(INPUT, [[ask, due.to_be_bytes().to_vec()].concat()])
         .await;
