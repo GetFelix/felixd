@@ -97,6 +97,14 @@ grants its owner still has.
    person or a role. Taking away is the other way round: a group's grant may
    still reach anyone, so a re-check counts it as held.
 
+   A workload request can need a grant the same way. A policy that sets
+   `workload_grant` (say `workload.run`) accepts a workload, alone or as an
+   item of a typed request, only from a requester who holds that grant on its
+   id (`ask.workload.run=<id>`), so a namespace whose nodes are a cluster's
+   core machines runs only the code its operators allow. felixd's own policy
+   sets none. A grant taken away later stops nothing that runs: as with a
+   type's grant, it decides the request.
+
 4. **The decision.** An accepted typed request is a decision like a
    workload's, with the type, the key and the body. A system program for the
    type (`vm-placement` for VMs) reads accepted decisions from

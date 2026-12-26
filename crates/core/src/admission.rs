@@ -35,11 +35,11 @@ use crate::{DecodeError, module, names, node};
 
 mod typed;
 
-use typed::Intake;
 pub use typed::{
     Allowed, Ask as ItemAsk, Asked, Change, Held, Item, MAX_ITEM_INPUTS, MAX_ITEMS, Refusal,
     Resources, TypeRule, TypedRequest, grant_object, overlapping_grants,
 };
+use typed::{Grants, Intake};
 
 /// The request format this build writes and reads.
 const REQUEST_FORMAT: u32 = 1;
@@ -396,6 +396,13 @@ pub struct Policy {
     /// anyone allowed could name another workload's seed and read its state
     /// through a module of their own.
     pub seeders: &'static [&'static str],
+    /// The grant a requester needs on a workload's id to ask for it, as a
+    /// type's grant is asked for (`ask.<grant>=<id>`), or `None`, as in
+    /// felixd's own admission, where the policy's other checks decide. A
+    /// workload an item of a typed request asks for needs it too, so no
+    /// type's rule hands a workload past it. For a namespace where only some
+    /// may run code, such as one whose nodes are a cluster's core machines.
+    pub workload_grant: Option<&'static str>,
 }
 
 impl Default for Policy {
@@ -416,6 +423,7 @@ impl Default for Policy {
             listed_inputs_only: false,
             types: &[],
             seeders: &[],
+            workload_grant: None,
         }
     }
 }
@@ -576,6 +584,11 @@ impl Intake<'_> {
     ) -> Result<(Outcome, Vec<String>), (Reason, String)> {
         let policy = self.policy;
         let requester = check(policy, requester, &request)?;
+        if let Some(grant) = policy.workload_grant {
+            Grants::of(self.rules)
+                .need(requester, grant, &request.id)
+                .map_err(|refusal| (refusal.reason, refusal.detail))?;
+        }
         let owner = own(policy, owners, &request.id, requester)?;
         // Who owns a workload does not hang on what it reads: a creation
         // refused only for its inputs still makes its requester the owner.
