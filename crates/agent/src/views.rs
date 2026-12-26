@@ -15,11 +15,6 @@ use crate::felix::{Felix, Lookup, TooLarge, Trimmed};
 const POLL: Duration = Duration::from_millis(200);
 /// How long a fold that failed waits before it tries again.
 const ERROR_WAIT: Duration = Duration::from_secs(5);
-/// The most output records one pass reads. It takes one page of Felix's, which
-/// is bounded in bytes too, so memory stays bounded however far behind the view
-/// is and however large its outputs are.
-const PAGE_RECORDS: u64 = 256;
-
 /// Folds workload `id`'s outputs named `view`, on stream `output`, into
 /// cache `views`, until dropped. Each entry is kept `ttl_ms` past its write
 /// when that is set, as answers are (#457); the cursor is kept for good. A
@@ -57,8 +52,11 @@ pub(crate) async fn fold(
     }
 }
 
-/// Folds up to [`PAGE_RECORDS`] outputs past the view's cursor and moves the cursor
-/// past them. `true` once the view has every output the stream holds.
+/// Folds one page of Felix's of the outputs past the view's cursor and moves
+/// the cursor past them. A page is bounded in records and bytes, so memory
+/// stays bounded however far behind the view is, and it passes over offsets
+/// with no record at once, a million of which a shard formed again leaves.
+/// `true` once the view has every output the stream holds.
 async fn pass(store: &mut impl Store, id: &str, view: &str) -> Result<bool> {
     let cursor_key = views::cursor_key(id, view);
     let (cursor, version) = match store.get(&cursor_key).await? {
@@ -71,8 +69,7 @@ async fn pass(store: &mut impl Store, id: &str, view: &str) -> Result<bool> {
     if cursor.next >= tail {
         return Ok(true);
     }
-    let end = tail.min(cursor.next.saturating_add(PAGE_RECORDS));
-    let (records, next) = store.read(cursor.next, end).await?;
+    let (records, next) = store.read(cursor.next, tail).await?;
     for (offset, record) in records {
         match views::fold(view, offset, &record) {
             Folded::Nothing => {}
@@ -137,8 +134,8 @@ trait Store {
     async fn put_if(&mut self, key: &str, value: Vec<u8>, version: Option<u64>) -> Result<bool>;
     /// The output stream's tail.
     async fn tail(&mut self) -> Result<u64>;
-    /// The first of the output records in `[from, end)`, with their offsets,
-    /// and the offset to read on from, past `from`.
+    /// The first of the output records in `[from, end)`, as many as a page
+    /// holds, with their offsets, and the offset to read on from, past `from`.
     async fn read(&mut self, from: u64, end: u64) -> Result<Page>;
 }
 
