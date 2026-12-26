@@ -72,16 +72,7 @@ impl TypedRequest {
     /// The resource of its type: `vm` in `ninelives:vm/create@1`. `None` for
     /// a type not of that shape.
     pub fn resource(&self) -> Option<&str> {
-        let (publisher, rest) = self.kind.split_once(':')?;
-        let (resource, rest) = rest.split_once('/')?;
-        let (action, major) = rest.split_once('@')?;
-        let word = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        };
-        (word(publisher) && word(resource) && word(action) && major.parse::<u32>().is_ok())
-            .then_some(resource)
+        resource_of(&self.kind)
     }
 
     /// What a decision about it is keyed by: `vm/a1`, or nothing for a type
@@ -107,6 +98,20 @@ impl TypedRequest {
     pub fn grant_rule(&self, grant: &str, tenant: &str, namespace: &str) -> (&'static str, String) {
         (ASK, ask_object(grant, &self.key, tenant, namespace))
     }
+}
+
+/// The resource of the type `kind` ([`TypedRequest::resource`]).
+fn resource_of(kind: &str) -> Option<&str> {
+    let (publisher, rest) = kind.split_once(':')?;
+    let (resource, rest) = rest.split_once('/')?;
+    let (action, major) = rest.split_once('@')?;
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    (word(publisher) && word(resource) && word(action) && major.parse::<u32>().is_ok())
+        .then_some(resource)
 }
 
 /// The Felix action a type's grant is written as ([`TypedRequest::grant_rule`]).
@@ -423,6 +428,114 @@ fn unusable(key: &str) -> Refusal {
     )
 }
 
+/// What a request or an item is about, which is all that deciding it changes
+/// of the state.
+enum About {
+    Workload(String),
+    Resource(String, String),
+    /// Something without a name, which is refused.
+    Nothing,
+}
+
+impl From<&TypedRequest> for About {
+    fn from(request: &TypedRequest) -> About {
+        match request.resource() {
+            Some(resource) => About::Resource(resource.to_owned(), request.key.clone()),
+            None => About::Nothing,
+        }
+    }
+}
+
+impl From<&Item> for About {
+    fn from(item: &Item) -> About {
+        match &item.ask {
+            Ask::Workload(request) => match request.get("id").and_then(|id| id.as_str()) {
+                Some(id) => About::Workload(id.to_owned()),
+                None => About::Nothing,
+            },
+            Ask::Typed { kind, key, .. } => match resource_of(kind) {
+                Some(resource) => About::Resource(resource.to_owned(), key.clone()),
+                None => About::Nothing,
+            },
+        }
+    }
+}
+
+/// What the state held of one thing.
+enum Before {
+    Workload {
+        id: String,
+        owner: Option<String>,
+        inputs: Option<Vec<String>>,
+    },
+    Resource {
+        resource: String,
+        key: String,
+        held: Option<Held>,
+    },
+    Nothing,
+}
+
+impl Before {
+    fn of(owners: &Owners, about: &About) -> Before {
+        match about {
+            About::Workload(id) => Before::Workload {
+                id: id.clone(),
+                owner: owners.workloads.get(id).cloned(),
+                inputs: owners.inputs.get(id).cloned(),
+            },
+            About::Resource(resource, key) => Before::Resource {
+                resource: resource.clone(),
+                key: key.clone(),
+                held: owners
+                    .resources
+                    .get(resource)
+                    .and_then(|keys| keys.get(key))
+                    .cloned(),
+            },
+            About::Nothing => Before::Nothing,
+        }
+    }
+
+    fn put_back(self, owners: &mut Owners) {
+        match self {
+            Before::Workload { id, owner, inputs } => {
+                match owner {
+                    Some(owner) => owners.workloads.insert(id.clone(), owner),
+                    None => owners.workloads.remove(&id),
+                };
+                match inputs {
+                    Some(inputs) => owners.inputs.insert(id, inputs),
+                    None => owners.inputs.remove(&id),
+                };
+            }
+            Before::Resource {
+                resource,
+                key,
+                held,
+            } => {
+                let keys = owners.resources.entry(resource.clone()).or_default();
+                match held {
+                    Some(held) => keys.insert(key, held),
+                    None => keys.remove(&key),
+                };
+                if keys.is_empty() {
+                    owners.resources.remove(&resource);
+                }
+            }
+            Before::Nothing => {}
+        }
+    }
+}
+
+/// Puts back all of `before`, the last first: two items can be about one
+/// thing.
+fn put_back(owners: &mut Owners, before: Vec<Before>) {
+    for one in before.into_iter().rev() {
+        one.put_back(owners);
+    }
+}
+
 /// One record of `sys.intake`, with what deciding it reads beside the state.
 pub(super) struct Intake<'a> {
     pub(super) policy: &'a Policy,
@@ -476,27 +589,26 @@ impl Intake<'_> {
                 format!("{count} items is over {MAX_ITEMS}"),
             ));
         }
-        // Most requests have no items, and the state is as large as the
-        // tenant, so it is copied only for one that has.
-        let before = (count > 0).then(|| owners.clone());
+        // What each item is about is noted before it is decided, to be put
+        // back. A copy of the state would take more of a step with every
+        // workload there is.
+        let mut before = vec![Before::of(owners, &About::from(&request))];
         let mut decisions = vec![self.accept(owners, requester, request, allowed.change)];
-        let Some(before) = before else {
-            return Ok(decisions);
-        };
-        let each = |owners: &mut Owners, items: &[Item], decisions: &mut Vec<Decision>| {
-            items.iter().try_for_each(|item| {
-                decisions.push(self.item(owners, &grants, requester, item)?);
-                Ok::<(), Refusal>(())
-            })
-        };
-        let done = each(owners, &allowed.items, &mut decisions).and_then(|()| {
-            if allowed.tried.is_empty() {
-                return Ok(());
-            }
-            each(&mut owners.clone(), &allowed.tried, &mut Vec::new())
+        let done = allowed.items.iter().try_for_each(|item| {
+            before.push(Before::of(owners, &About::from(item)));
+            decisions.push(self.item(owners, &grants, requester, item)?);
+            Ok(())
         });
+        let mut after = Vec::new();
+        let done = done.and_then(|()| {
+            allowed.tried.iter().try_for_each(|item| {
+                after.push(Before::of(owners, &About::from(item)));
+                self.item(owners, &grants, requester, item).map(drop)
+            })
+        });
+        put_back(owners, after);
         if let Err(refusal) = done {
-            *owners = before;
+            put_back(owners, before);
             return Err(refusal);
         }
         Ok(decisions)
