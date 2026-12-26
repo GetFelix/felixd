@@ -87,9 +87,8 @@ fn reporter() -> Reporter<Stream> {
 }
 
 #[test]
-fn names_follow_the_host_claim() {
-    assert_eq!(events("h1", "vm-qemu"), "obs.h1.vm-qemu");
-    assert_eq!(events_of("rack3.h1.vm-qemu"), "obs.rack3.h1.vm-qemu");
+fn every_host_of_a_plugin_writes_one_stream() {
+    assert_eq!(events("vm-qemu"), "obs.vm-qemu");
 }
 
 #[test]
