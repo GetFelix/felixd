@@ -937,6 +937,7 @@ fn every_frame_this_build_writes_is_read_back_exactly() {
 fn spec(owner: Option<&str>, inputs: &[&str]) -> crate::spec::WorkloadSpec {
     use crate::spec::{WorkloadSpec, WorkloadState};
     WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: owner.map(str::to_owned),

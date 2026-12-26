@@ -908,9 +908,10 @@ without one is level 0.
 | 15 | Manifests whose chunks are in the `chunks` cache (kind 5) on the archive `wl.<id>.arch` (#77). A holder writes one only while every node that is up reads this level |
 | 16 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
 | 17 | A spec's `answers`, whose answers are kept in cache `views` with a time to live, the calls stream `wl.<id>.calls` merged into its input, with its claim and copy records, and modules on workload contract 0.7, which take calls |
+| 18 | A spec's `start_from`, the seed of another workload's state it starts from, whose chunks are in the `chunks` cache (#480) |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

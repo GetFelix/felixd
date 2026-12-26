@@ -36,6 +36,9 @@ pub const DEFAULT_REPLICATION_FACTOR: u32 = 3;
 pub struct Submission {
     pub id: String,
     pub module: Vec<u8>,
+    /// The state a new workload starts from: another's, taken with
+    /// [`crate::replay::seed`] (#480). `None` keeps the spec's.
+    pub start_from: Option<felixd_core::seed::Seed>,
     /// One stream, or several merged through a merge log.
     pub inputs: Vec<String>,
     /// The spec's settings, as far as the submission names them.
@@ -106,6 +109,7 @@ pub enum Settle {
 impl Submission {
     pub fn new(id: &str, module: Vec<u8>, input: &str) -> Submission {
         Submission {
+            start_from: None,
             id: id.to_owned(),
             module,
             inputs: vec![input.to_owned()],
@@ -448,7 +452,18 @@ async fn write_or_plan(
         admin::ensure_stream(settings, &names::merge_stream(&submission.id), kind).await?;
         admin::ensure_stream(settings, &names::calls_stream(&submission.id), kind).await?;
     }
+    let start_from = match (&previous, submission.start_from) {
+        (Some(previous), Some(seed)) if previous.start_from.as_ref() != Some(&seed) => bail!(
+            "workload {} exists, and only a new workload starts from another's state",
+            submission.id
+        ),
+        (previous, seed) => seed.or_else(|| previous.as_ref().and_then(|p| p.start_from.clone())),
+    };
+    if let Some(seed) = &start_from {
+        seed.validate(&module)?;
+    }
     let mut spec = WorkloadSpec {
+        start_from,
         // An operator's change keeps whoever owns the workload (#380).
         owner: previous.as_ref().and_then(|p| p.owner.clone()),
         module,
@@ -804,6 +819,13 @@ async fn modules_for(
 /// may delete the inputs below the ones they keep before every holder has
 /// rebuilt.
 async fn from_start_allowed(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
+    if let Some(seed) = &spec.start_from {
+        bail!(
+            "workload {id} started from the state of {} at {}, which only its first module can              read, so another module can't run from the start",
+            seed.workload,
+            seed.at
+        );
+    }
     if spec.asks() {
         bail!(
             "workload {id} binds effects, so an upgrade from the start would replay responses \

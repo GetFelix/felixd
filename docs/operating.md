@@ -313,6 +313,23 @@ input's place, so the same alert asked again is the same post to a webhook that 
 happened, and `unknown` under `unknown`: the webhook may have taken it. A replay reads the recorded
 answers and needs no service.
 
+### Starting from another workload's state
+
+A new workload can start where another one is (#480), as a copy to try something on:
+
+```sh
+felixd seed orders --at 4812               # the state after step 4812, printed as JSON
+felixd run --id orders-try --input orders-try-in --start-from orders@4812 orders.wasm
+```
+
+`--start-from` takes the seed itself, so `felixd seed` is only for seeing one or putting it in a
+request. The step is an offset on the source's input, or on its merge log when it has one. The copy
+runs the module the source ran at that step, with its own settings, names and inputs; it gets none
+of the source's credentials. Its holder, `felixd check` and `felixd replay` start it from the seed,
+kept in cache `chunks`, so the source can be trimmed or deleted afterwards. Taking a seed needs read
+on the source's snapshots and inputs and the namespace's chunk secret, and is refused at a step
+after which the source has requests outstanding. Every node needs record level 18.
+
 ### Calls and answers
 
 A workload that takes calls (#457) is run with `--answers-keep-s SECONDS`, which keeps each

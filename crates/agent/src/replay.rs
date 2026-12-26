@@ -21,6 +21,7 @@ use felixd_core::schedule::{
     self,
     placements::{self, Moved, Placements},
 };
+use felixd_core::seed::{Seed, SeedAlarm, SeedChunk};
 use felixd_core::snapshot::SnapshotHeader;
 use felixd_core::spec::{Limits, RunsUnder, WorkloadSpec};
 use felixd_core::whatif::{Decisions, Tracker, WhatIf};
@@ -167,6 +168,73 @@ pub async fn replay(
         state,
         other_abis,
     })
+}
+
+/// Takes a seed of workload `id`: its state after its step `at`, rebuilt as
+/// [`replay`] rebuilds it, with the chunks put in cache `chunks` under the
+/// namespace's keyed addresses (#480). A copy whose spec names it starts
+/// from that state. Refused for a step at which the workload has requests
+/// outstanding: their answers would never reach the copy.
+pub async fn seed(settings: &Settings, id: &str, at: u64) -> Result<Seed> {
+    let (felix, spec) = open(settings, id).await?;
+    let secret = crate::module_store::chunk_secret(&felix).await?.context(
+        "the namespace has no chunk secret to keep a seed under: run `felixd init` again",
+    )?;
+    let mut feed = Feed::new(&felix, id, &spec);
+    let input_tail = felix.tail(feed.stream()).await?;
+    let end = end_of(&felix, feed.stream(), Some(Target::Offset(at)), input_tail).await?;
+    if spec.skips(at) {
+        bail!("input {at} is skipped, so no state is after it: take the step before it");
+    }
+    let (mut workload, start, kept, mut upgrades) =
+        start(&felix, id, &spec, Trial::default(), end, false).await?;
+    run_inputs(
+        &mut feed,
+        (&mut workload, &mut upgrades),
+        &spec.skips,
+        &[],
+        replay::first_input(start.snapshot()),
+        end,
+        |_, _| None::<()>,
+    )
+    .await
+    .map_err(|e| older_than_snapshots(e, &start, &kept, at, 0))?;
+    let outstanding = workload.outstanding();
+    if outstanding > 0 {
+        bail!(
+            "workload {id} has {outstanding} requests outstanding after input {at}, whose \
+             answers would never reach a copy: take a seed at a step with none"
+        );
+    }
+    let alarm = workload.alarm();
+    let chunks = workload
+        .snapshot()
+        .await?
+        .map_err(|e| anyhow!("the workload couldn't take its state: {e}"))?
+        .all()
+        .await?;
+    let (refs, addresses) = crate::archive::put_keyed(&felix, &chunks, &secret).await?;
+    let seed = Seed {
+        workload: id.to_owned(),
+        at,
+        module: spec.module_at(at).to_owned(),
+        chunks: refs
+            .iter()
+            .zip(&addresses)
+            .map(|(chunk, address)| SeedChunk {
+                sha256: felixd_core::seed::hex(&chunk.sha256),
+                address: felixd_core::seed::hex(address),
+            })
+            .collect(),
+        outstanding: Vec::new(),
+        alarm: alarm.map(|a| SeedAlarm {
+            input_offset: a.request.input_offset,
+            index: a.request.index,
+            due: a.due,
+        }),
+    };
+    seed.validate(&seed.module)?;
+    Ok(seed)
 }
 
 /// Replays workload `id` over inputs `from` up to `to`, or every input, and
@@ -827,7 +895,10 @@ async fn start<'a>(
         Ok::<_, anyhow::Error>((workload, hash, bytes, recorded))
     };
     if from_start {
-        let (workload, ..) = load(None).await?;
+        let (mut workload, hash, ..) = load(None).await?;
+        crate::seeds::restore(felix, spec, &hash, &mut workload)
+            .await?
+            .map_err(|e| anyhow!("restoring the seed: {e}"))?;
         let upgrades = upgrades(None).await?;
         return Ok((
             workload,
@@ -866,7 +937,10 @@ async fn start<'a>(
     let headers = found.iter().map(|(_, s)| s.taken().header);
     let kept: Vec<u64> = headers.clone().map(|h| h.input_offset).collect();
     let Some(index) = replay::nearest_snapshot(headers, before) else {
-        let (workload, ..) = load(None).await?;
+        let (mut workload, hash, ..) = load(None).await?;
+        crate::seeds::restore(felix, spec, &hash, &mut workload)
+            .await?
+            .map_err(|e| anyhow!("restoring the seed: {e}"))?;
         let upgrades = upgrades(None).await?;
         return Ok((
             workload,
@@ -880,7 +954,10 @@ async fn start<'a>(
     let (mut workload, hash, bytes, recorded) = load(Some(taken)).await?;
     let swapped = hash != recorded;
     if swapped && let Some(why) = unreadable(felix, &recorded, &bytes).await? {
-        let (workload, ..) = load(None).await?;
+        let (mut workload, hash, ..) = load(None).await?;
+        crate::seeds::restore(felix, spec, &hash, &mut workload)
+            .await?
+            .map_err(|e| anyhow!("restoring the seed: {e}"))?;
         let upgrades = upgrades(None).await?;
         return Ok((
             workload,

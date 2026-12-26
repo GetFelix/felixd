@@ -862,6 +862,11 @@ async fn run(
             .into(),
             error => failed(error),
         })?;
+    } else if spec.start_from.is_some() {
+        // No snapshot of its own yet: a copy starts from its seed (#480).
+        crate::seeds::restore(felix, spec, spec.module_at(0), &mut workload)
+            .await?
+            .map_err(failed)?;
     }
     tracing::info!(workload = id, from = resume.next_input, "resumed");
     let input = &spec.inputs[0];

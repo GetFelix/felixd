@@ -190,6 +190,12 @@ async fn check_one(
         }
         None => None,
     };
+    if start.is_none() {
+        // From the start: a copy's is its seed (#480).
+        crate::seeds::restore(felix, &spec, module, &mut workload)
+            .await?
+            .map_err(|e| anyhow::anyhow!("restoring the seed: {e}"))?;
+    }
     if let (Some(error), Some(header)) = (&trimmed, &start) {
         covered(error, header)?;
     }

@@ -119,3 +119,27 @@ module's, so a seed is kept as long as a copy names it.
    from the seed (runner, `check`, `replay`, `at`).
 2. `felixd seed` and `felixd run --start-from`.
 3. The outstanding requests answered `unknown`, and gc's mark.
+
+## As built
+
+Steps 1 and 2, and gc's mark. Where it differs from the text above:
+
+- **Outstanding requests** aren't carried yet: `felixd seed` refuses a step
+  after which the source has requests outstanding, so `outstanding` is always
+  empty. Answering them `unknown` in the copy needs their ids, which only the
+  source's output and merge logs together give; that is step 3.
+- `felixd seed <id> --at <step>` takes the workload as an argument, as
+  `felixd at` does.
+- The seed names each chunk by its sha256 and its keyed address, and is read
+  as an archived snapshot whose chunks are in `chunks` is. Taking one needs the
+  namespace's chunk secret.
+- A copy can't be upgraded from the start: a new module would have no state to
+  start from. A later upgrade hands the state over as any upgrade does.
+- Record level 18 on the branch, after answers (17); it moves to the next free
+  one if another lands first.
+
+Tests: the seed's form and checks; the spec's level and that its start never
+changes; on a broker, a copy taken after a counter's third step goes on from 3
+on its own input while the source goes on from 5, a second `--start-from` on
+the copy is refused, the copy's `check` and replay `--diff` pass, and a copy on
+another module is refused.

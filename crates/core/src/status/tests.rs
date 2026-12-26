@@ -3,6 +3,7 @@ use crate::class::ErrorClass;
 
 fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
     WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,

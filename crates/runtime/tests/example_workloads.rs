@@ -171,6 +171,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
     };
     let spec = |id: &str, state| {
         let spec = WorkloadSpec {
+            start_from: None,
             names: Default::default(),
             settings: Default::default(),
             owner: None,

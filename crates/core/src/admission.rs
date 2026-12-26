@@ -1104,6 +1104,17 @@ fn check<'a>(
             .validate()
             .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     }
+    if let Some(seed) = &spec.start_from {
+        seed.validate(&spec.module)
+            .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+        if spec.upgrades.iter().any(|u| u.from_start) {
+            return Err((
+                Reason::InvalidSpec,
+                "a workload that starts from another's state can't be upgraded from the start"
+                    .to_owned(),
+            ));
+        }
+    }
     if spec.view.as_deref() == Some(crate::calls::ANSWER) {
         return Err((
             Reason::InvalidSpec,

@@ -412,6 +412,19 @@ enum Command {
         /// The node, by the id it runs with.
         node: String,
     },
+    /// Take a seed of a workload (#480): its state after step STEP, rebuilt
+    /// as `replay --to` rebuilds it, with its chunks put in cache `chunks`.
+    /// Prints the `start_from` a copy's spec names it by, as JSON. Refused at a
+    /// step after which the workload has requests outstanding.
+    Seed {
+        #[command(flatten)]
+        connection: Connection,
+        /// The workload's name.
+        id: String,
+        /// The step, on its input or merge log.
+        #[arg(long)]
+        at: u64,
+    },
     /// Print a workload's state as of a snapshot, as its `inspect` returned
     /// it when the snapshot was written, for a workload run with `--render`.
     /// Reads the snapshot stream only: no module, no runtime and no replay,
@@ -689,6 +702,13 @@ enum Command {
         /// first: admission refuses it while a node cannot read it.
         #[arg(long, value_name = "SECONDS")]
         answers_keep_s: Option<u32>,
+        /// Start a new workload from another's state (#480): `SOURCE@STEP`,
+        /// the state of workload SOURCE after its step STEP, on its input
+        /// or merge log, as `felixd seed` takes it. The module must be the
+        /// one SOURCE ran at STEP. Settings, names and inputs are this run's;
+        /// none of SOURCE's credentials go along. Upgrade every node first.
+        #[arg(long, value_name = "SOURCE@STEP", value_parser = parse_start_from)]
+        start_from: Option<(String, u64)>,
         /// A setting the module is given, as `name=value`; repeatable. The
         /// name is 1 to 64 characters of a-z, 0-9 and '-', the value any text
         /// up to 4 KiB. The module must be on workload contract 0.5 or later, and one
@@ -1188,6 +1208,11 @@ async fn felixd(cli: Cli) -> Result<()> {
             };
             std::process::exit(code);
         }
+        Command::Seed { connection, id, at } => {
+            let seed = felixd_agent::replay::seed(&connection.settings()?, &id, at).await?;
+            println!("{}", serde_json::to_string(&seed)?);
+            Ok(())
+        }
         Command::At { connection, id, to } => {
             let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, to).await?;
             eprintln!(
@@ -1434,6 +1459,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             render,
             view,
             answers_keep_s,
+            start_from,
             set,
             names,
             unset,
@@ -1705,6 +1731,14 @@ async fn felixd(cli: Cli) -> Result<()> {
             submission.settle = settle;
             submission.settings = wanted;
             submission.names.clone_from(&names);
+            if let Some((source, at)) = &start_from {
+                let seed = felixd_agent::replay::seed(&settings, source, *at).await?;
+                eprintln!(
+                    "workload {id}: starts from the state of {source} after step {at}, in {} chunks",
+                    seed.chunks.len()
+                );
+                submission.start_from = Some(seed);
+            }
             if dry_run {
                 let spec = plan(&settings, submission).await?;
                 eprintln!("workload {id}: a dry run; every check passed and nothing was written");
@@ -1987,6 +2021,17 @@ fn rfc3339(micros: u64) -> String {
                 .ok()
         })
         .unwrap_or_else(|| format!("{micros} microseconds after the Unix epoch"))
+}
+
+fn parse_start_from(text: &str) -> Result<(String, u64), String> {
+    let (source, at) = text
+        .rsplit_once('@')
+        .ok_or("give the source workload and its step as SOURCE@STEP")?;
+    felixd_core::names::validate_id(source).map_err(|e| e.to_string())?;
+    let at = at
+        .parse()
+        .map_err(|_| format!("{at} is not a step offset"))?;
+    Ok((source.to_owned(), at))
 }
 
 fn parse_target(to: &str) -> Result<Target, String> {

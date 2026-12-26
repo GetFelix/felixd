@@ -1026,6 +1026,7 @@ async fn wait_for<T>(
 /// stream derived from the id.
 pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
     WorkloadSpec {
+        start_from: None,
         owner: None,
         module: module.to_owned(),
         inputs,

@@ -6,8 +6,9 @@
 //! What is live is found by marking, not counted: every spec in `workloads`,
 //! and in each request still waiting in `sys.intake`, names its module and
 //! the module of each upgrade, a chunk in `modules` is live when its module
-//! is, and a chunk in `chunks` when the manifest of a live module, or a
-//! manifest on a live workload's archive, names its address (#77). A Felix
+//! is, and a chunk in `chunks` when the manifest of a live module, a
+//! manifest on a live workload's archive, or the seed a live spec starts
+//! from names its address (#77, #480). A Felix
 //! cache cannot update a count in the same step as a write to another key,
 //! and a mark is wrong only by keeping too much.
 //!
@@ -191,6 +192,13 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
         // it came with a put, which changed it.
         if let Some(found) = felix.cache_get_versioned(names::MODULES, &key).await? {
             unnamed.insert(key, found.version);
+        }
+    }
+    // The chunks of the seeds live specs and waiting requests start from
+    // (#480).
+    for spec in &specs {
+        if let Some(seed) = &spec.start_from {
+            addresses.extend(seed.chunks.iter().map(|c| c.address.clone()));
         }
     }
     // The chunks the archived snapshots of each workload name (#77).

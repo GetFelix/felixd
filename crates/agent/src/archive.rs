@@ -229,7 +229,7 @@ impl Archive {
 
 /// Puts `chunks` in the `chunks` cache under their keyed addresses (#77), a
 /// chunk that comes twice once, and returns what a manifest names them by.
-async fn put_keyed(
+pub(crate) async fn put_keyed(
     felix: &Felix,
     chunks: &[Bytes],
     secret: &Secret,

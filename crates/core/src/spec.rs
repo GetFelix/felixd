@@ -153,6 +153,11 @@ pub struct WorkloadSpec {
     /// every spec before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<crate::calls::Answers>,
+    /// The state the workload starts from instead of its module's initial
+    /// one: another workload's, taken once (#480, [`crate::seed`]). Unset
+    /// starts from the initial state, as every spec before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_from: Option<crate::seed::Seed>,
     /// Who owns the workload: the requester of the first request admission
     /// accepted for it, which only that principal or an operator may change
     /// (#380). Admission sets it in the spec it accepts; a request may not.
@@ -340,7 +345,8 @@ pub const ANSWERS_READS: u32 = 17;
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 16] = [
+pub const LEVELLED: [(u32, &str); 17] = [
+    (crate::seed::READS, "a start from another workload's state"),
     (ANSWERS_READS, "answers"),
     (crate::alarm::READS, "an alarm"),
     (NAMES_READS, "names"),
@@ -455,6 +461,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.start_from.is_some(),
             self.answers.is_some(),
             self.bound_kinds().contains(crate::alarm::KIND),
             !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
@@ -617,6 +624,9 @@ impl WorkloadSpec {
             } else {
                 "it binds effects, whose responses are merged into the input".to_owned()
             })
+        } else if self.start_from != next.start_from {
+            // Every step from the first ran from that state.
+            Some("it started from another state".to_owned())
         } else if self.answers.is_some() != next.answers.is_some() {
             // Calls from other workloads are merged in, so taking calls or
             // no longer taking them changes what numbers its steps.
