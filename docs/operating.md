@@ -324,7 +324,7 @@ that command: the operator's for `init`, the node's for `agent`, the submitter's
 | Principal | Used by | May |
 |---|---|---|
 | Node | `felixd agent` | Read every stream and cache of the namespace and its system namespace; publish to `sys.facts`, and to a workload's streams with the lease token of a workload it holds ([Lease tokens](#lease-tokens)); write `leases`, `epochs`, `nodes` and `views`, the outputs of a held workload whose spec has a view |
-| Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
+| Admission | the one node that runs admission, with `--admission-token-file` and a control plane token | The only role that writes `sys.specs`; creates the streams of accepted workloads; copies the tenant's revocations from Felix to `sys.revocations`, and the tenant's rules to `sys.grants` when they change, for which it reads the whole tenant's policies (`rbac.view` on `tenant:<tenant>`). On a namespace set up before this, run `felixd init` again, and mint the control plane token with `rbac.view` if the token names its actions |
 | Submitter | `felixd run` through admission | Put modules, and a large module's chunks in `chunks` under addresses keyed with the namespace's secret, which it reads in `secrets`; publish requests on `sys.intake`, read decisions and specs |
 | Driver of a plugin | a driver process, such as a VM driver ([driver workloads](driver-workloads.md)) | With `felixd init --grant-driver <plugin>` only: claim the plugin's resources, and its own host's key, which whoever makes the principal grants it; through a claim's lease token, write that host's action log, or that resource's entry in `observed`; publish the plugin's events on `obs.<plugin>`. With `--grant-driver <plugin>=<controller>[/<view>]`, read its desired entries from that workload's view (`desired` unless named) and the workload's output stream, which it checks each entry against. Don't trim a controller's output stream past what its view names: a driver waits on an entry whose record is gone. One principal per host and plugin, holding no other felixd role |
 | Viewer | `felixd ps`, `check`, `replay`, `at`, and tools that only look | Read every stream and every cache but `secrets`, and nothing else: `check` and `replay` append no records, and ask a stream's tail with a read. `init` writes the role. It reads every workload's inputs, outputs and snapshots, so give it only to someone who may see all of them, never as a status-only role |
@@ -343,7 +343,11 @@ submit anything:
    live, out of reach of a node's grant on the workload streams), writes the policies of four
    roles, `role:felixd.<namespace>.node`, `.admission`, `.submitter` and `.viewer`, makes the
    namespace's chunk secret, and writes admission's spec. Running it again adds what an earlier
-   `init` did not write, and changes nothing else.
+   `init` did not write, and changes nothing else. Name admission's principal with
+   `--copier p:admission`: admission takes the tenant's rules and revocations on `sys.intake`
+   only from it, and without them refuses every typed request and stops nothing when a grant is
+   revoked. Without `--copier`, `init` names the principals already assigned to admission's role,
+   and says when there are none.
 3. Assign each principal to its role with `felixctl`, using a control plane token with
    `rbac.policy.manage`. Every principal gets one role; the admission principal must not also be a
    node. `felixctl` is Felix's command line and takes its connection settings the same way.

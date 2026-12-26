@@ -1070,6 +1070,12 @@ async fn claiming_an_operator_s_workload_does_not_let_a_requester_read_it() {
 /// Removes, as the operator, a policy for `principal`, which Felix records as
 /// a revocation of it. The policy is added first if it is not there.
 fn revoke_by_removing_a_policy(t: &TestFelix, principal: &str) {
+    change_a_policy(t, principal, true, true);
+}
+
+/// Adds, removes or both, as the operator, `principal`'s policy to read
+/// the input stream.
+fn change_a_policy(t: &TestFelix, principal: &str, add: bool, remove: bool) {
     let url = format!(
         "{}/v1/tenants/{}/rbac/policies",
         t.settings.controlplane_url.trim_end_matches('/'),
@@ -1082,18 +1088,22 @@ fn revoke_by_removing_a_policy(t: &TestFelix, principal: &str) {
         "object": format!("stream:{}/{}/{INPUT}", t.settings.tenant, t.settings.namespace),
         "action": "stream.subscribe",
     });
-    let added = ureq::post(&url)
-        .header("Authorization", &bearer)
-        .send_json(&policy);
-    assert!(
-        added.is_ok() || matches!(added, Err(ureq::Error::StatusCode(409))),
-        "adding a policy: {added:?}"
-    );
-    ureq::delete(&url)
-        .header("Authorization", &bearer)
-        .force_send_body()
-        .send_json(&policy)
-        .expect("removing a policy");
+    if add {
+        let added = ureq::post(&url)
+            .header("Authorization", &bearer)
+            .send_json(&policy);
+        assert!(
+            added.is_ok() || matches!(added, Err(ureq::Error::StatusCode(409))),
+            "adding a policy: {added:?}"
+        );
+    }
+    if remove {
+        ureq::delete(&url)
+            .header("Authorization", &bearer)
+            .force_send_body()
+            .send_json(&policy)
+            .expect("removing a policy");
+    }
 }
 
 /// The revocations on `sys.revocations` of `principal`.
@@ -1133,6 +1143,230 @@ async fn a_revocation_in_felix_is_copied_once_with_the_rules_that_reached_it() {
     // The copier reads Felix's feed every 2 s.
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(revocations_of(&t, &principal).await.len(), 1);
+}
+
+/// The whole copies of the tenant's rules on `sys.grants`.
+async fn rule_copies(t: &TestFelix) -> Vec<felixd_core::rules::Rules> {
+    let mut assembler = felixd_core::rules::Assembler::default();
+    t.read_all(names::GRANTS)
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| felixd_core::rules::Rules::decode(&r).ok())
+        .filter_map(|r| assembler.push(r))
+        .collect()
+}
+
+/// The holder of admission's lease copies the tenant's rules to
+/// `sys.grants` when they change, and a new holder copies them no second
+/// time while they stay the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tenants_rules_are_copied_when_they_change() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let mut a = t.start_agent();
+    admission_held_by(&t, &a.node_id).await;
+    let principal = format!("p:copied-{}", t.settings.namespace);
+    let object = format!(
+        "stream:{}/{}/{INPUT}",
+        t.settings.tenant, t.settings.namespace
+    );
+    let holds =
+        |copy: &felixd_core::rules::Rules| copy.holds(&principal, "stream.subscribe", &object);
+    let first = eventually("the rules copied", Duration::from_secs(60), || async {
+        rule_copies(&t).await.pop()
+    })
+    .await;
+    assert_eq!(first.tenant, t.settings.tenant);
+    assert_eq!(first.namespace, t.settings.namespace);
+    assert!(!holds(&first));
+
+    // A policy added, then removed: a copy with it, then one without.
+    change_a_policy(&t, &principal, true, false);
+    eventually(
+        "the added policy copied",
+        Duration::from_secs(60),
+        || async {
+            rule_copies(&t)
+                .await
+                .last()
+                .filter(|c| holds(c))
+                .map(|_| ())
+        },
+    )
+    .await;
+    change_a_policy(&t, &principal, false, true);
+    eventually("the removal copied", Duration::from_secs(60), || async {
+        rule_copies(&t)
+            .await
+            .last()
+            .filter(|c| !holds(c))
+            .map(|_| ())
+    })
+    .await;
+
+    // Another node takes admission over and writes no copy of the same rules.
+    let copies = rule_copies(&t).await.len();
+    let b = t.start_agent();
+    a.kill();
+    admission_held_by(&t, &b.node_id).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(rule_copies(&t).await.len(), copies);
+}
+
+/// felixd's own admission decides a typed request too, refusing it as a type
+/// it has no rule for, and the projector, which records workload specs,
+/// passes over the decision and goes on to the next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_request_is_answered_and_passed_over_by_the_projector() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let _a = t.start_agent();
+    let typed = felixd_core::admission::TypedRequest::new(
+        "ninelives:vm/create@1",
+        "a1",
+        serde_json::json!({"vcpus": 2}),
+    );
+    t.publish_all(names::INTAKE, [typed.encode()]).await;
+    let decided = eventually(
+        "the typed request decided",
+        Duration::from_secs(60),
+        || async { decisions_for(&t, "vm/a1").await.pop() },
+    )
+    .await;
+    match &decided.1.outcome {
+        Outcome::Rejected { reason, .. } => assert_eq!(*reason, Reason::UnknownType),
+        other => panic!("decided {other:?}"),
+    }
+    // A workload request after it is decided and recorded as before.
+    let counter = felixd_testkit::workload("counter");
+    assert!(t.run("after-typed", &counter, INPUT, &[]).success());
+}
+
+/// Calls the control plane's RBAC API as the operator.
+fn rbac(t: &TestFelix, method: &str, what: &str, body: serde_json::Value) {
+    let url = format!(
+        "{}/v1/tenants/{}/rbac/{what}",
+        t.settings.controlplane_url.trim_end_matches('/'),
+        t.settings.tenant
+    );
+    let token = t.settings.controlplane_token.as_ref().unwrap().current();
+    let bearer = format!("Bearer {}", token.expose());
+    let sent = match method {
+        "POST" => ureq::post(&url)
+            .header("Authorization", &bearer)
+            .send_json(&body),
+        _ => ureq::delete(&url)
+            .header("Authorization", &bearer)
+            .force_send_body()
+            .send_json(&body),
+    };
+    assert!(
+        sent.is_ok() || matches!(sent, Err(ureq::Error::StatusCode(409))),
+        "{method} rbac/{what}: {sent:?}"
+    );
+}
+
+/// `felixd init --copier` names admission's copiers in its settings. The copier hands the tenant's rules to admission on
+/// `sys.intake`, and a typed request is decided by them: granted once the
+/// requester holds the type's grant on its key, refused for a key the grant
+/// does not cover, and refused by the type's rule for a thing that exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_request_is_decided_by_the_rules_the_copier_hands_admission() {
+    let Some(t) = test_felix().await else { return };
+    ensure_stream(&t.settings, INPUT, kind()).await.unwrap();
+    // The tests' agents hold admission with the operator's credential.
+    let me = "p:dev";
+    let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("admission-types.wasm");
+    std::fs::write(&path, felixd_testkit::workload("admission-types")).unwrap();
+    let replicas = replication_factor().to_string();
+    let status = t
+        .felixd(&["init", "--replication-factor", &replicas, "--copier", me])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "felixd init failed");
+    let spec = WorkloadSpec::decode(
+        &t.felix
+            .cache_get(names::WORKLOADS, names::ADMISSION)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spec.settings.get("copiers"), Some(me));
+
+    let a = t.start_agent();
+    admission_held_by(&t, &a.node_id).await;
+    let grant = serde_json::json!({
+        "subject": me,
+        "object": format!(
+            "stream:{}/{}.sys/ask.thing.make=one-.*",
+            t.settings.tenant, t.settings.namespace
+        ),
+        "action": "stream.publish",
+    });
+    rbac(&t, "POST", "policies", grant.clone());
+    let ask = |key: &str| {
+        felixd_core::admission::TypedRequest::new("test:thing/make@1", key, serde_json::json!({}))
+    };
+    let decided = |key: &'static str| {
+        let t = &t;
+        async move {
+            eventually(
+                "the typed request decided",
+                Duration::from_secs(60),
+                || async { decisions_for(t, &format!("thing/{key}")).await.pop() },
+            )
+            .await
+            .1
+        }
+    };
+    // Until the copy with the grant is in, the request is refused; ask until
+    // it is granted.
+    let mut granted = None;
+    for attempt in 0..30 {
+        let key: &'static str = Box::leak(format!("one-{attempt}").into_boxed_str());
+        t.publish_all(names::INTAKE, [ask(key).encode()]).await;
+        let decision = decided(key).await;
+        if matches!(decision.outcome, Outcome::Granted { .. }) {
+            granted = Some(decision);
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let granted = granted.expect("granted once the copy with the grant is in");
+    assert_eq!(granted.requester.as_deref(), Some(me));
+
+    // A key the grant does not cover is refused, and one it does, once
+    // made, by the type's rule.
+    t.publish_all(names::INTAKE, [ask("two").encode()]).await;
+    match decided("two").await.outcome {
+        Outcome::Rejected { reason, .. } => assert_eq!(reason, Reason::NoGrant),
+        other => panic!("{other:?}"),
+    }
+    let made: &'static str = Box::leak(
+        granted
+            .id
+            .strip_prefix("thing/")
+            .unwrap()
+            .to_owned()
+            .into_boxed_str(),
+    );
+    t.publish_all(names::INTAKE, [ask(made).encode()]).await;
+    let again = eventually("asked again", Duration::from_secs(60), || async {
+        let found = decisions_for(&t, &format!("thing/{made}")).await;
+        (found.len() == 2).then(|| found[1].1.clone())
+    })
+    .await;
+    match again.outcome {
+        Outcome::Rejected { reason, .. } => assert_eq!(reason, Reason::Refused),
+        other => panic!("{other:?}"),
+    }
+    // Removing a grant is not tried here: it would revoke the operator's
+    // credential this test and its agent use. The copier's test covers a
+    // removal reaching the copy.
 }
 
 /// The name service is a system workload an operator runs: it reads its own
