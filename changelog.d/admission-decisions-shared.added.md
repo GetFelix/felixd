@@ -1,0 +1,1 @@
+An admission policy can list `wl.admission.out` in `shared_inputs`, so that a controller that is a workload reads admission's decisions and acts on the typed requests it accepted. Without that no workload reads them, as before, and admission's other streams stay unreadable.
