@@ -660,8 +660,10 @@ async fn write_or_plan(
             bail!("injected: stopped before the spec record");
         }
     }
-    if let Some(seed) = spec.start_from.as_ref().filter(|_| new) {
-        crate::seeds::answer(&felix, &submission.id, seed).await?;
+    if let Some(seed) = spec.start_from.as_ref().filter(|_| new)
+        && let Some(why) = crate::seeds::answer(&felix, &submission.id, seed).await?
+    {
+        bail!("{why}");
     }
     let record = SpecRecord::new(&submission.id, spec.clone());
     let ours = specs::append(&felix, &record).await?;

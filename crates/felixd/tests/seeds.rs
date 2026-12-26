@@ -208,6 +208,19 @@ async fn a_copy_must_run_the_module_its_seed_was_taken_with() {
 /// performs it, and its own requests are asked at later epochs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_is_answered_unknown_for_what_the_source_was_waiting_on() {
+    answered_unknown(false).await;
+}
+
+/// The same, with the copy asked of admission by a seeder: admission's
+/// projector answers the seed's requests before it records the spec, as
+/// `felixd run` does for an operator, or the copy would wait on them for
+/// good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_admission_accepts_is_answered_unknown_too() {
+    answered_unknown(true).await;
+}
+
+async fn answered_unknown(through_admission: bool) {
     use felixd_agent::executor::fencing::{Entry, TEST_ACTUATE, TestTarget};
     use felixd_core::output::EffectId;
 
@@ -259,6 +272,25 @@ async fn a_copy_is_answered_unknown_for_what_the_source_was_waiting_on() {
     let seeded: felixd_core::seed::Seed = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(seeded.requests().collect::<Vec<_>>(), [request]);
 
+    // Admission, with the tests' principal as a seeder, once the source's
+    // holder is gone; `felixd run` then asks it for the copy.
+    let _agent = if through_admission {
+        let dir = std::env::temp_dir().join(format!("felixd-{}", t.settings.namespace));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("admission-types.wasm");
+        std::fs::write(&path, felixd_testkit::workload("admission-types")).unwrap();
+        let replicas = replication_factor().to_string();
+        let status = t
+            .felixd(&["init", "--replication-factor", &replicas])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "felixd init failed");
+        Some(t.start_agent_with_faults("test-target=1"))
+    } else {
+        None
+    };
+
     // A copy that asks for nothing would never be given the answer.
     ensure_stream(&t.settings, COPY_IN, kind).await.unwrap();
     let from = format!("{ID}@{at}");
@@ -275,7 +307,16 @@ async fn a_copy_is_answered_unknown_for_what_the_source_was_waiting_on() {
         )
         .success()
     );
-    let _agent = t.start_agent_with_faults("test-target=1");
+    if through_admission {
+        let decided = t
+            .read_all(&names::output_stream(names::ADMISSION))
+            .await
+            .into_iter()
+            .filter_map(|(_, r)| felixd_agent::admission::decision_of(&r).ok())
+            .any(|d| d.id == COPY && d.accepted().is_some_and(|s| s.start_from.is_some()));
+        assert!(decided, "admission accepted no copy with its seed");
+    }
+    let _agent = _agent.unwrap_or_else(|| t.start_agent_with_faults("test-target=1"));
     t.publish_all(COPY_IN, [b"b".to_vec(), ask.into_bytes()])
         .await;
     let copy_out = names::output_stream(COPY);
