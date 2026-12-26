@@ -331,7 +331,10 @@ on the source's snapshots and inputs and the namespace's chunk secret. The calls
 waiting on at that step are answered `unknown` in the copy, once, as a call whose executor was lost
 is: the copy never performs them, and the source still gets its own answers. Such a copy must bind
 effects, and taking its seed needs read on the source's output stream. Every node needs record
-level 18.
+level 18. Admission takes `start_from` only from the requesters its policy names in `seeders`,
+since any requester reads a copy's spec; an operator's `felixd run` needs none. In a copy, a
+firing of the alarm it started with names the source's step and index 4294967295, which no
+request of the copy's own can have.
 
 ### Calls and answers
 

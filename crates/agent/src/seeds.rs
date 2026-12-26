@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use felix_client::ConditionalWrite;
+use felixd_core::module::{self, ModuleInfo};
 use felixd_core::names;
 use felixd_core::response::{self, Outcome, Response};
 use felixd_core::seed::Seed;
@@ -13,23 +14,44 @@ use crate::engine::Instance;
 use crate::felix::Felix;
 use crate::snapshots::{self, ReadError, Snapshot};
 
-/// Restores `spec`'s seed into `workload`, a fresh instance of the module
-/// that took it, when the spec starts from one. Every start from the
-/// initial state goes through it, so a holder, `check` and `replay` begin
-/// alike. The inner error is the workload's own, that it can't restore it.
+/// Restores `spec`'s seed into `workload`, a fresh instance of `module`,
+/// when the spec starts from one. Every start from the initial state goes
+/// through it, so a holder, `check` and `replay` begin alike. A module other
+/// than the seed's, as a trial's, restores it only where it declares it reads
+/// the seed module's layout ([`module::can_restore`]), as with a snapshot,
+/// and is refused in words otherwise: from its own initial state it would
+/// be compared with a copy that began elsewhere. `bytes` are `module`'s when
+/// it may not be in the store. The inner error is the workload's own, that
+/// it can't restore it.
 pub(crate) async fn restore(
     felix: &Felix,
     spec: &WorkloadSpec,
-    module: &str,
+    (module, bytes): (&str, Option<&[u8]>),
     workload: &mut Instance,
 ) -> Result<Result<(), WorkloadError>> {
     let Some(seed) = &spec.start_from else {
         return Ok(Ok(()));
     };
-    // A module other than the seed's, as a trial's, starts from its own
-    // initial state: it can't read another module's state.
     if seed.module != module {
-        return Ok(Ok(()));
+        let info = |what: String, bytes: &[u8]| {
+            ModuleInfo::of(bytes).map_err(|e| anyhow!("{what} can't be read: {e}"))
+        };
+        let recorded = crate::check::module_bytes(felix, &seed.module).await?;
+        let recorded = info(format!("the seed's module {}", seed.module), &recorded)?;
+        let candidate = match bytes {
+            Some(bytes) => info(format!("module {module}"), bytes)?,
+            None => info(
+                format!("module {module}"),
+                &crate::check::module_bytes(felix, module).await?,
+            )?,
+        };
+        if let Err(why) = module::can_restore(&recorded, &candidate) {
+            bail!(
+                "the workload starts from {}@{}, a state module {module} can't read: {why}",
+                seed.workload,
+                seed.at
+            );
+        }
     }
     let chunks = chunks(felix, seed).await?;
     workload

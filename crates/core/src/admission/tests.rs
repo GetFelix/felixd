@@ -322,6 +322,39 @@ fn nothing_in_the_payload_names_the_requester() {
 }
 
 #[test]
+fn only_a_seeder_may_start_a_workload_from_another_s_state() {
+    // Any requester reads a copy's spec, and with it the seed's chunks.
+    let mut copy = request("copy");
+    copy.spec.start_from = Some(crate::seed::Seed {
+        workload: "orders".to_owned(),
+        at: 7,
+        module: copy.spec.module.clone(),
+        chunks: vec![crate::seed::SeedChunk {
+            sha256: "22".repeat(32),
+            address: "33".repeat(32),
+        }],
+        outstanding: Vec::new(),
+        alarm: None,
+    });
+    let bytes = copy.encode();
+    let refused = decide(&Policy::default(), 1, Some(ALICE), &bytes);
+    assert_eq!(rejected(&refused), Reason::NotPermitted);
+    let policy = Policy {
+        seeders: &["p:copier"],
+        ..Policy::default()
+    };
+    assert_eq!(
+        rejected(&decide(&policy, 1, Some(ALICE), &bytes)),
+        Reason::NotPermitted
+    );
+    assert!(
+        decide(&policy, 1, Some("p:copier"), &bytes)
+            .accepted()
+            .is_some()
+    );
+}
+
+#[test]
 fn a_policy_that_lists_requesters_admits_only_them() {
     let policy = Policy {
         requesters: &[ALICE, "p:bob"],

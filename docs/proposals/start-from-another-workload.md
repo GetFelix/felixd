@@ -90,10 +90,14 @@ put into the copy's request. That is NineLives' to place.
 
 ### Admission
 
-Admission checks the copy's spec as any other, and that every address in
-`start_from` is in `chunks`. It doesn't check that the seed came from the
-source: a requester who could forge a seed could as well write a module with
-that state built in, and the copy is theirs. `start_from` names its source so
+Admission refuses `start_from` by default, as it refuses upgrades: a policy
+names the requesters who may give one (`Policy::seeders`), and NineLives' names
+only the program that makes copies. Every requester reads the specs, and with
+them each copy's seed, chunk addresses included; one allowed to give a seed
+could name another workload's and read its state through a module of their
+own, which is what keeping `chunks` from requesters (#468) is for. For the
+requesters it names, admission checks the copy's spec as any other. It doesn't
+check that the seed came from the source: `start_from` names its source so
 that a person can see where a copy came from, not as a grant.
 
 ### Record level
@@ -139,6 +143,17 @@ All three steps. Where it differs from the text above:
 - A copy's holders take epochs above the greatest one the seed's requests
   name, so none of the copy's own requests has the id of one the seed carries,
   for its executor or for the program.
+- **The alarm** in the copy goes by the source's step and index 4294967295
+  (`seed::ALARM_INDEX`), which no step's request can have, so neither its
+  firing nor one of an alarm the copy sets is taken for the other. The seed
+  keeps the source's index, for people.
+- **Admission** refuses `start_from` from any requester `Policy::seeders`
+  doesn't name; felixd's own admission names none.
+- **Another module** from the start of a copy, as `replay --diff --module` or a
+  shadow tries, restores the seed where it declares it reads the seed
+  module's layout, as with a snapshot, and is refused in words where it
+  doesn't. An upgrade from the start of a copy stays refused.
+- **At most 256 chunks**, so a spec stays near 40 KB.
 - `felixd seed <id> --at <step>` takes the workload as an argument, as
   `felixd at` does.
 - The seed names each chunk by its sha256 and its keyed address, and is read

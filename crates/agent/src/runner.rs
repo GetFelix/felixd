@@ -864,7 +864,7 @@ async fn run(
         })?;
     } else if spec.start_from.is_some() {
         // No snapshot of its own yet: a copy starts from its seed (#480).
-        crate::seeds::restore(felix, spec, spec.module_at(0), &mut workload)
+        crate::seeds::restore(felix, spec, (spec.module_at(0), None), &mut workload)
             .await?
             .map_err(failed)?;
     }

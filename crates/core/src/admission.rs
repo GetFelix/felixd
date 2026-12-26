@@ -388,6 +388,12 @@ pub struct Policy {
     /// felixd's own admission module, rejects every typed request as
     /// [`Reason::UnknownType`].
     pub types: &'static [TypeRule],
+    /// The principals that may ask for a workload that starts from another's
+    /// state (#480), exactly as the broker names them. Empty, as in felixd's
+    /// own admission module, allows none: every requester reads the specs, so
+    /// anyone allowed could name another workload's seed and read its state
+    /// through a module of their own.
+    pub seeders: &'static [&'static str],
 }
 
 impl Default for Policy {
@@ -407,6 +413,7 @@ impl Default for Policy {
             shared_inputs: &[],
             listed_inputs_only: false,
             types: &[],
+            seeders: &[],
         }
     }
 }
@@ -1105,6 +1112,12 @@ fn check<'a>(
             .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     }
     if let Some(seed) = &spec.start_from {
+        if !policy.seeders.contains(&requester) {
+            return Err((
+                Reason::NotPermitted,
+                format!("{requester} may not start a workload from another's state"),
+            ));
+        }
         seed.validate(&spec.module)
             .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
         if spec.upgrades.iter().any(|u| u.from_start) {

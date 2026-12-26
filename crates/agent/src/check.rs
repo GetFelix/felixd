@@ -192,7 +192,7 @@ async fn check_one(
     };
     if start.is_none() {
         // From the start: a copy's is its seed (#480).
-        crate::seeds::restore(felix, &spec, module, &mut workload)
+        crate::seeds::restore(felix, &spec, (module, None), &mut workload)
             .await?
             .map_err(|e| anyhow::anyhow!("restoring the seed: {e}"))?;
     }

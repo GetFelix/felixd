@@ -275,7 +275,12 @@ async fn replay_asking(
         },
         |offset, produced| {
             for (index, produced) in produced.iter().enumerate() {
-                if let Produced::Request { held: false, .. } = produced {
+                // An alarm is never outstanding (#456): the seed carries it apart.
+                if let Produced::Request {
+                    held: false, kind, ..
+                } = produced
+                    && kind != felixd_core::alarm::KIND
+                {
                     asked.insert(output::OutputHeader {
                         input_offset: offset,
                         index: index as u32,
@@ -989,8 +994,8 @@ async fn start<'a>(
         Ok::<_, anyhow::Error>((workload, hash, bytes, recorded))
     };
     if from_start {
-        let (mut workload, hash, ..) = load(None).await?;
-        crate::seeds::restore(felix, spec, &hash, &mut workload)
+        let (mut workload, hash, bytes, _) = load(None).await?;
+        crate::seeds::restore(felix, spec, (&hash, Some(&bytes)), &mut workload)
             .await?
             .map_err(|e| anyhow!("restoring the seed: {e}"))?;
         let upgrades = upgrades(None).await?;
@@ -1031,8 +1036,8 @@ async fn start<'a>(
     let headers = found.iter().map(|(_, s)| s.taken().header);
     let kept: Vec<u64> = headers.clone().map(|h| h.input_offset).collect();
     let Some(index) = replay::nearest_snapshot(headers, before) else {
-        let (mut workload, hash, ..) = load(None).await?;
-        crate::seeds::restore(felix, spec, &hash, &mut workload)
+        let (mut workload, hash, bytes, _) = load(None).await?;
+        crate::seeds::restore(felix, spec, (&hash, Some(&bytes)), &mut workload)
             .await?
             .map_err(|e| anyhow!("restoring the seed: {e}"))?;
         let upgrades = upgrades(None).await?;
@@ -1048,8 +1053,8 @@ async fn start<'a>(
     let (mut workload, hash, bytes, recorded) = load(Some(taken)).await?;
     let swapped = hash != recorded;
     if swapped && let Some(why) = unreadable(felix, &recorded, &bytes).await? {
-        let (mut workload, hash, ..) = load(None).await?;
-        crate::seeds::restore(felix, spec, &hash, &mut workload)
+        let (mut workload, hash, bytes, _) = load(None).await?;
+        crate::seeds::restore(felix, spec, (&hash, Some(&bytes)), &mut workload)
             .await?
             .map_err(|e| anyhow!("restoring the seed: {e}"))?;
         let upgrades = upgrades(None).await?;

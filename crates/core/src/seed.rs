@@ -17,10 +17,16 @@ use crate::snapshot::{ChunkRef, Hash, Manifest, SnapshotHeader, Taken};
 /// would start the copy from an empty state.
 pub const READS: u32 = 18;
 
-/// The most chunks a seed names. At the chunk size a snapshot is cut into,
-/// that is far past any state a workload may hold, and it keeps a spec
-/// record small.
-pub const MAX_CHUNKS: usize = 4096;
+/// The most chunks a seed names: a state of up to 1 GiB at
+/// [`crate::snapshot::MAX_CHUNK_BYTES`] a chunk, in a spec record of about
+/// 40 KB, which every node, admission and the scheduler read whole.
+pub const MAX_CHUNKS: usize = 256;
+
+/// The index the seed's alarm goes by in the copy. A step's outputs are at
+/// most one write, of which no record takes less than 20 bytes, so no step
+/// has this many.
+pub const ALARM_INDEX: u32 = u32::MAX;
+const _: () = assert!(crate::MAX_WRITE_BYTES / 20 < ALARM_INDEX as usize);
 
 /// The most requests a seed carries as outstanding.
 pub const MAX_OUTSTANDING: usize = 1024;
@@ -165,12 +171,16 @@ impl Seed {
         }
     }
 
-    /// The alarm in force at `at`, as the copy's instance holds one.
+    /// The alarm in force at `at`, as the copy's instance holds one. It goes
+    /// by the source's step with [`ALARM_INDEX`], an id no step of the copy's
+    /// can give a request, so a firing of it is never taken for one of an
+    /// alarm the copy sets, nor the other way round. `index` in the seed is
+    /// the source's, for people.
     pub fn alarm(&self) -> Option<Alarm> {
         self.alarm.map(|a| Alarm {
             request: OutputHeader {
                 input_offset: a.input_offset,
-                index: a.index,
+                index: ALARM_INDEX,
             },
             due: a.due,
         })

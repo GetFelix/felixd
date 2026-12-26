@@ -106,6 +106,25 @@ async fn a_copy_starts_from_the_sources_state_and_needs_nothing_of_it_after() {
     assert!(ok, "{report}");
     let (ok, report) = t.replay(&["--id", COPY, "--diff"]);
     assert!(ok && report.contains("match"), "{report}");
+
+    // A trial on a module that can't read the seed is refused in words, not
+    // run from its own empty state.
+    let other = felixd_testkit::workload("window");
+    let path = std::env::temp_dir().join(format!("felixd-{}-trial.wasm", t.settings.namespace));
+    std::fs::write(&path, &other).unwrap();
+    let trial = t
+        .felixd(&["replay", "--id", COPY, "--diff", "--module"])
+        .arg(&path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&trial.stderr);
+    assert!(!trial.status.success(), "{said}");
+    assert!(
+        said.contains("a state module") && said.contains("can't read"),
+        "{said}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -290,4 +309,139 @@ async fn payloads_of(t: &common::TestFelix, stream: &str) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The source set an alarm before the seed was taken. The copy's alarm from
+/// the seed fires, then the copy's own step at the same offset and index
+/// sets another, which fires as well: the seed's goes by an index no step
+/// of the copy's has, so neither firing is taken for the other's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeds_alarm_and_the_copys_own_both_fire() {
+    use felixd_core::alarm::KIND;
+    use felixd_core::output::EffectId;
+    use felixd_core::response;
+
+    fn alarm_at(due: u64) -> Vec<u8> {
+        let mut payload = format!("request:{KIND}::").into_bytes();
+        payload.extend(due.to_be_bytes());
+        payload
+    }
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64
+    }
+    async fn firings(t: &common::TestFelix, id: &str) -> Vec<EffectId> {
+        t.read_readable(&names::response_stream(id))
+            .await
+            .into_iter()
+            .filter_map(|(_, r)| match response::decode(&r) {
+                Ok(response::Record::Response { response, .. })
+                    if matches!(response.outcome, response::Outcome::Fired { .. }) =>
+                {
+                    Some(response.request)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    let Some(t) = test_felix().await else { return };
+    let module = t
+        .submit("faulty", &["--snapshot-every", "1000", "--effect", KIND])
+        .await;
+    // Due once the copy runs; the source's holder is gone before then.
+    let mut agent = t.start_agent();
+    t.publish_all(INPUT, [b"a".to_vec(), alarm_at(now() + 15_000_000)])
+        .await;
+    let request: EffectId = eventually("the alarm's request", Duration::from_secs(60), || async {
+        t.outputs(OUTPUT)
+            .await
+            .iter()
+            .find_map(|(_, r)| output::decode(r).ok()?.request().map(|(id, _)| id))
+    })
+    .await;
+    agent.kill();
+
+    let kind = StreamKind {
+        replication_factor: replication_factor(),
+    };
+    felixd_agent::admin::ensure_chunk_secret(&t.settings, &t.felix, kind)
+        .await
+        .unwrap();
+    let at = request.header.input_offset;
+    let out = t
+        .felixd(&["seed", ID, "--at", &at.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seeded: felixd_core::seed::Seed = serde_json::from_slice(&out.stdout).unwrap();
+    let alarm = seeded.alarm.expect("the alarm in force");
+    assert_eq!(
+        (alarm.input_offset, alarm.index),
+        (request.header.input_offset, request.header.index)
+    );
+
+    ensure_stream(&t.settings, COPY_IN, kind).await.unwrap();
+    let from = format!("{ID}@{at}");
+    assert!(
+        t.run(
+            COPY,
+            &module,
+            COPY_IN,
+            &["--effect", KIND, "--start-from", &from]
+        )
+        .success()
+    );
+    let _agent = t.start_agent();
+    let first = eventually("the seed's alarm", Duration::from_secs(60), || async {
+        let fired = firings(&t, COPY).await;
+        (!fired.is_empty()).then_some(fired)
+    })
+    .await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(
+        first[0].header,
+        felixd_core::output::OutputHeader {
+            input_offset: at,
+            index: felixd_core::seed::ALARM_INDEX
+        }
+    );
+    // Wait for the copy to step the firing, then put its own alarm at the
+    // seed's offset, where its steps allow.
+    let merge = names::merge_stream(COPY);
+    eventually("the firing stepped", Duration::from_secs(60), || async {
+        (!t.outputs(&names::output_stream(COPY)).await.is_empty()).then_some(())
+    })
+    .await;
+    let tail = t.felix.tail(&merge).await.unwrap();
+    let pads = at.saturating_sub(tail);
+    t.publish_all(
+        COPY_IN,
+        (0..pads)
+            .map(|_| b"pad".to_vec())
+            .chain([alarm_at(now() + 1_000_000)]),
+    )
+    .await;
+    let second = eventually("the copy's own alarm", Duration::from_secs(60), || async {
+        let fired = firings(&t, COPY).await;
+        (fired.len() >= 2).then_some(fired)
+    })
+    .await;
+    assert_eq!(second.len(), 2, "{second:?}");
+    assert_ne!(second[1].header, second[0].header);
+    if tail <= at {
+        assert_eq!(second[1].header.input_offset, at, "the same step offset");
+    }
+    let (ok, report) = t.check(&["--id", COPY]);
+    assert!(ok, "{report}");
+    let (ok, report) = t.replay(&["--id", COPY, "--diff"]);
+    assert!(ok && report.contains("match"), "{report}");
 }

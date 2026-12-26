@@ -825,7 +825,8 @@ async fn modules_for(
 async fn from_start_allowed(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<()> {
     if let Some(seed) = &spec.start_from {
         bail!(
-            "workload {id} started from the state of {} at {}, which only its first module can              read, so another module can't run from the start",
+            "workload {id} started from the state of {} at {}, so it can't be upgraded from the \
+             start: a later upgrade hands its state over",
             seed.workload,
             seed.at
         );
