@@ -925,6 +925,7 @@ async fn a_request_waits_for_admission_to_read_its_level() {
         outcome: Outcome::Rejected {
             reason: Reason::Unreadable,
             detail: String::new(),
+            word: None,
         },
     };
     append_decision(&t, &decided).await;
@@ -1361,9 +1362,67 @@ async fn a_typed_request_is_decided_by_the_rules_the_copier_hands_admission() {
     })
     .await;
     match again.outcome {
-        Outcome::Rejected { reason, .. } => assert_eq!(reason, Reason::Refused),
+        Outcome::Rejected { reason, word, .. } => {
+            assert_eq!((reason, word.as_deref()), (Reason::Refused, Some("exists")));
+        }
         other => panic!("{other:?}"),
     }
+
+    // A request with items starts its workloads, each on a decision of its
+    // own. One with an item that is refused starts none of them.
+    let counter = felixd_testkit::workload("counter");
+    let module = module_store::put(&t.felix, &counter).await.unwrap().key;
+    let workload = |id: &str| {
+        let spec = admission::running(id, &module, vec![INPUT.to_owned()]);
+        let request = Request::new(id, spec, counter.len() as u64, replication_factor());
+        serde_json::to_value(request).unwrap()
+    };
+    let bundle = |key: &str, workloads: &[&str], thing: &str| {
+        let workloads: Vec<_> = workloads.iter().map(|id| workload(id)).collect();
+        let body = serde_json::json!({"things": [thing], "workloads": workloads});
+        felixd_core::admission::TypedRequest::new("test:bundle/make@1", key, body).encode()
+    };
+    t.publish_all(
+        names::INTAKE,
+        [
+            bundle("one-bad", &["left", ID], made),
+            bundle("one-good", &["right", ID], "one-in"),
+        ],
+    )
+    .await;
+    let good = eventually("the bundle decided", Duration::from_secs(60), || async {
+        decisions_for(&t, "thing/one-in").await.pop()
+    })
+    .await
+    .1;
+    let [(_, bad)] = &decisions_for(&t, "bundle/one-bad").await[..] else {
+        panic!("not one decision for the refused bundle");
+    };
+    match &bad.outcome {
+        Outcome::Rejected { reason, detail, .. } => {
+            assert_eq!(*reason, Reason::Refused);
+            assert!(detail.contains(&format!("{made} exists")), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(decisions_for(&t, "left").await.is_empty());
+    for id in ["bundle/one-good", "right", ID] {
+        let [(_, decision)] = &decisions_for(&t, id).await[..] else {
+            panic!("not one decision for {id}");
+        };
+        assert_eq!(decision.request, good.request, "{id}");
+        assert_eq!(decision.requester.as_deref(), Some(me), "{id}");
+    }
+    t.publish_all(INPUT, (0..5).map(count)).await;
+    assert_uninterrupted(&t, &counter, 5).await;
+    let right = names::output_stream("right");
+    eventually("the other workload", Duration::from_secs(60), || async {
+        (t.outputs(&right).await.len() >= 5).then_some(())
+    })
+    .await;
+    assert!(records(&t).await.iter().all(|(_, r)| r.id != "left"));
+    let (ok, report) = t.replay(&["--id", names::ADMISSION, "--diff"]);
+    assert!(ok, "admission's replay diverged: {report}");
     // Removing a grant is not tried here: it would revoke the operator's
     // credential this test and its agent use. The copier's test covers a
     // removal reaching the copy.

@@ -3719,7 +3719,7 @@ now:
 
 Built (#114): `sys.intake`, the admission workload and `felixd init`, and
 `felixd run` submitting through intake wherever admission runs. Admission
-outputs one decision per request on `wl.admission.out`, written once under
+outputs a decision per request, and one per item a typed request has, on `wl.admission.out`, written once under
 its lease and fence; the node holding its lease records each accepted one on
 `sys.specs` as a spec record naming the decision, after checking the module's
 hash and length in `modules` and creating the streams. Rejections stay on

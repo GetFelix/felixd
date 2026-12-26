@@ -3,7 +3,7 @@
 //! everyone at that input. No broker: the module runs in the runtime as a
 //! node runs it.
 
-use felixd_core::admission::Request;
+use felixd_core::admission::{MAX_ITEMS, Request, TypedRequest};
 use felixd_core::guest_settings::GuestSettings;
 use felixd_core::names;
 use felixd_core::revocations::{ALL, Assignment, Grant, Revocation};
@@ -89,13 +89,13 @@ struct Admission {
 }
 
 impl Admission {
-    fn new() -> Admission {
+    fn new(module: &str) -> Admission {
         let settings: GuestSettings =
             serde_json::from_value(serde_json::json!({ "copiers": COPIER })).unwrap();
         let workload = Runtime::new()
             .unwrap()
             .load_with(
-                &felixd_testkit::workload("admission"),
+                &felixd_testkit::workload(module),
                 Limits {
                     fuel_per_call: FUEL,
                     ..Limits::default()
@@ -139,7 +139,7 @@ fn outputs(stepped: Stepped) -> usize {
 
 #[test]
 fn a_revocation_of_everyone_rechecks_a_thousand_workloads_within_a_step() {
-    let mut admission = Admission::new();
+    let mut admission = Admission::new("admission");
     let (all, assignments) = grants(true);
     let mut copy = Rules::of("t", "ns", &all, &assignments);
     copy.at = Some(1);
@@ -186,4 +186,46 @@ fn a_revocation_of_everyone_rechecks_a_thousand_workloads_within_a_step() {
         "a step took {} of {FUEL}: too close to the limit",
         admission.most
     );
+}
+
+/// The largest typed request, one with as many workloads as it may have, in
+/// a tenant of a thousand of them.
+#[test]
+fn a_request_with_the_most_items_is_decided_within_a_step() {
+    const WHO: &str = "p:maker";
+    let mut admission = Admission::new("admission-types");
+    let (mut all, assignments) = grants(true);
+    all.push(Grant {
+        subject: WHO.to_owned(),
+        object: "stream:t/ns.sys/ask.thing.make=.*".to_owned(),
+        action: "stream.publish".to_owned(),
+    });
+    let mut copy = Rules::of("t", "ns", &all, &assignments);
+    copy.at = Some(1);
+    for part in copy.split(RECORD_BYTES) {
+        admission.step(COPIER, &part.encode());
+    }
+    let request = |id: &str| Request::new(id, spec(id, "in"), 1000, 1);
+    for i in 0..WORKLOADS {
+        let request = request(&format!("wl-{i}"));
+        admission.step(&format!("p:owner-{i}"), &request.encode());
+    }
+    let bundle = |key: &str, last: &str| {
+        let ids = (1..MAX_ITEMS).map(|i| format!("{key}-{i}"));
+        let workloads: Vec<_> = ids
+            .chain([last.to_owned()])
+            .map(|id| serde_json::to_value(request(&id)).unwrap())
+            .collect();
+        let body = serde_json::json!({"workloads": workloads});
+        TypedRequest::new("test:bundle/make@1", key, body).encode()
+    };
+    admission.most = 0;
+    // The last is someone else's, so all the others are undone.
+    assert_eq!(outputs(admission.step(WHO, &bundle("bad", "wl-7"))), 1);
+    assert_eq!(
+        outputs(admission.step(WHO, &bundle("good", "good-0"))),
+        MAX_ITEMS + 1
+    );
+    eprintln!("most fuel for the items: {} of {FUEL}", admission.most);
+    assert!(admission.most < FUEL / 4, "{} of {FUEL}", admission.most);
 }

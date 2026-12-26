@@ -13,7 +13,7 @@ it: `felixd init` writes it.
   `felixd init` sets it. A copy from anyone else is a request that does not read. Without it,
   every typed request is refused as `no_grant`, and a revocation stops nothing.
 - **Typed requests:** `felixd_core::admission::Policy::types` holds a rule per type; this module
-  has none, so it refuses each as `unknown_type`. `admission-types` has one, for the tests.
+  has none, so it refuses each as `unknown_type`. `admission-types` has two, for the tests.
 - **Revocations (#394):** a revocation from a copier stops each running workload whose owner may
   no longer read one of its inputs by the latest copy of the rules, one `stopped` decision each.
 
@@ -24,7 +24,7 @@ it: `felixd init` writes it.
   publish can fill with anything. It needs a broker that records publishers: `FELIX_RECORD_PUBLISHERS=true`
   on a single broker, or the `publisher_principal` fleet feature finalized in a cluster. Without
   that, every request is rejected as `no_requester`.
-- **Output:** one decision per request under the name `out`, keyed by the workload id, accepting
+- **Output:** one decision per workload request under the name `out`, keyed by the workload id, accepting
   the spec or rejecting it with a reason code, and recording the requester. Formats are in
   [docs/records.md](../../docs/records.md#requests-and-decisions).
 - **Policy:** the request has a recorded requester (a request with none is rejected as
