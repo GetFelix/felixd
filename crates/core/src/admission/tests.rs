@@ -430,6 +430,40 @@ fn a_request_cannot_name_module_upgrades() {
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
 
+/// An owner stops a workload an operator upgraded or skipped an input of
+/// (#483): the stop carries them, so its spec keeps what the history ran
+/// under. Whether they are the workload's own is the projector's to check.
+#[test]
+fn a_stop_may_carry_the_workloads_upgrades_and_skips() {
+    let upgrade = crate::spec::Upgrade {
+        names: None,
+        settings: None,
+        at: 5,
+        module: "cd".repeat(32),
+        abi: None,
+        provisional: false,
+        from_start: false,
+    };
+    let mut stop = request("wl");
+    stop.spec.state = WorkloadState::Stopped;
+    stop.spec.upgrades = vec![upgrade.clone()];
+    stop.spec.skips.insert(3);
+    assert!(decided(&stop).accepted().is_some());
+
+    let mut current = stop.spec.clone();
+    current.state = WorkloadState::Running;
+    assert_eq!(stop_keeps_history(Some(&current), &stop.spec), Ok(()));
+    let mut other = current.clone();
+    other.skips.insert(4);
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    let mut other = current.clone();
+    other.upgrades.clear();
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    assert!(stop_keeps_history(None, &stop.spec).is_err());
+    // A stop with neither is recorded as it always was.
+    assert_eq!(stop_keeps_history(None, &request("wl").spec), Ok(()));
+}
+
 #[test]
 fn operator_labels_are_accepted_as_asked_and_checked_like_a_node_s() {
     let mut asked = request("wl");

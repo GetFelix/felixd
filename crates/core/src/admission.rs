@@ -987,10 +987,15 @@ fn check<'a>(
     // The operator's own labels decide nothing, but stay as well formed as
     // a node's (#101).
     crate::labels::validate_all(&spec.labels).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
-    if !spec.upgrades.is_empty() {
+    // A stop may carry the upgrades and skips an operator gave the workload,
+    // since its spec must keep what its history ran under (#483). The
+    // projector records it only if they are the workload's own
+    // ([`stop_keeps_history`]): admission doesn't read `workloads`.
+    let stops = spec.state == WorkloadState::Stopped;
+    if !spec.upgrades.is_empty() && !stops {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }
-    if !spec.skips.is_empty() {
+    if !spec.skips.is_empty() && !stops {
         return invalid("a request names no skipped inputs; an operator skips an input");
     }
     if spec.record.is_some() || spec.failure.is_some() {
@@ -1155,6 +1160,30 @@ pub fn admits(output: &[u8], id: &str, spec: &WorkloadSpec) -> Result<(), String
         Outcome::Stopped { .. } if spec.state == WorkloadState::Stopped => Ok(()),
         Outcome::Stopped { .. } => Err("it stopped the workload".to_owned()),
     }
+}
+
+/// Why a stop accepted with the upgrades or skips in `stop` may not be
+/// recorded over `current`, the spec in force, if it may not (#483). A
+/// request can't give a workload upgrades or skips, so a stop that carries
+/// some must carry exactly the workload's own: it stops the workload, and
+/// changes nothing its history ran under.
+pub fn stop_keeps_history(
+    current: Option<&WorkloadSpec>,
+    stop: &WorkloadSpec,
+) -> Result<(), String> {
+    if stop.upgrades.is_empty() && stop.skips.is_empty() {
+        return Ok(());
+    }
+    let Some(current) = current else {
+        return Err("a stop names upgrades or skips, and the workload has no spec".to_owned());
+    };
+    if current.upgrades != stop.upgrades {
+        return Err("a stop names other module upgrades than the workload's own".to_owned());
+    }
+    if current.skips != stop.skips {
+        return Err("a stop names other skipped inputs than the workload's own".to_owned());
+    }
+    Ok(())
 }
 
 /// Whether a spec record of workload `id` must name an accepting decision,
