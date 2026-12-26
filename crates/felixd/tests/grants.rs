@@ -748,7 +748,10 @@ async fn admission_is_refused_in_the_system_namespace() {
     let error = created.expect_err("admission created a stream in the system namespace");
     assert!(format!("{error:#}").contains("HTTP 403"), "{error:#}");
     let felix = Felix::connect(&admission).await.unwrap();
-    for stream in [names::INTAKE, names::FACTS] {
+    // It publishes to sys.intake, where it hands itself the tenant's rules
+    // and revocations, and nowhere else there. A request it published would
+    // be decided like any other; it writes sys.specs itself anyway.
+    for stream in [names::FACTS] {
         let error = felix
             .publish(stream, vec![0])
             .await

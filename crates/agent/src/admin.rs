@@ -141,6 +141,22 @@ pub async fn cache_exists(settings: &Settings, cache: &str) -> Result<bool> {
     }
 }
 
+/// The principals the control plane assigns to admission's role in this
+/// namespace: those admission takes the tenant's rules and revocations from
+/// on `sys.intake` (docs/proposals/typed-requests.md). Sorted.
+pub async fn admission_principals(settings: &Settings) -> Result<Vec<String>> {
+    let groupings: Vec<Grouping> = list(settings, "rbac/groupings").await?;
+    let role = grants::Role::Admission.subject(&settings.namespace);
+    let mut principals: Vec<String> = groupings
+        .into_iter()
+        .filter(|g| g.role == role)
+        .map(|g| g.user)
+        .collect();
+    principals.sort();
+    principals.dedup();
+    Ok(principals)
+}
+
 /// Writes every rule of [`grants::policies`] the control plane does not hold,
 /// and the node's [`grants::trim_policies`] and
 /// [`grants::wide_publish_policies`] when `extras` asks, so running it again

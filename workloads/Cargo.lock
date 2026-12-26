@@ -27,6 +27,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "admission-types"
+version = "0.0.0"
+dependencies = [
+ "felixd-core",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "alert"
 version = "0.0.0"
 dependencies = [

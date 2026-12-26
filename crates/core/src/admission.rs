@@ -10,6 +10,12 @@
 //! the same requests decides the same way, and a replay of another module shows which past
 //! requests a policy change would decide differently.
 //!
+//! Beside workload requests, admission decides typed requests
+//! ([`TypedRequest`]), such as a VM to create, by a rule per type that the
+//! admission module is built with ([`TypeRule`]), and against the grants in
+//! the latest copy of the tenant's Felix rules that one of its copiers put on
+//! `sys.intake` (docs/proposals/typed-requests.md).
+//!
 //! The node holding admission's lease then projects each accepted decision
 //! to `sys.specs` as a spec record naming the decision. Once admission's own
 //! record is there, agents run a spec record of any other workload only if
@@ -20,11 +26,15 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::guest_names::{Ask, Bound, within};
+use crate::revocations::{ALL, Revocation};
+use crate::rules::{Assembler, Index, Rules};
 use crate::spec::{WorkloadSpec, WorkloadState, validate_abi, validate_group, validate_inputs};
 use crate::{DecodeError, module, names, node};
 
 /// The request format this build writes and reads.
 const REQUEST_FORMAT: u32 = 1;
+/// The format of a typed request.
+pub const TYPED_FORMAT: u32 = 2;
 /// The decision format this build writes and reads.
 const DECISION_FORMAT: u32 = 1;
 
@@ -71,6 +81,154 @@ impl Request {
         Ok(request)
     }
 }
+
+/// A typed request on `sys.intake`: something other than a workload, such as
+/// a VM to create, which admission decides by the [`TypeRule`] for its type
+/// and the requester's grants. Like a workload request, it names no
+/// requester: that is who published it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedRequest {
+    pub format: u32,
+    /// `publisher:resource/action@major`, such as `ninelives:vm/create@1`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The resource the request is about, unique among the publisher's
+    /// resources of its kind.
+    pub key: String,
+    /// What the type's schema says; admission's rule reads it, felixd does
+    /// not.
+    pub body: serde_json::Value,
+}
+
+impl TypedRequest {
+    pub fn new(kind: &str, key: &str, body: serde_json::Value) -> TypedRequest {
+        TypedRequest {
+            format: TYPED_FORMAT,
+            kind: kind.to_owned(),
+            key: key.to_owned(),
+            body,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a request is always valid JSON")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<TypedRequest, DecodeError> {
+        let request: TypedRequest =
+            serde_json::from_slice(bytes).map_err(|e| DecodeError::Json(e.to_string()))?;
+        if request.format != TYPED_FORMAT {
+            return Err(unknown(request.format));
+        }
+        Ok(request)
+    }
+
+    /// The resource of its type: `vm` in `ninelives:vm/create@1`. `None` for
+    /// a type not of that shape.
+    pub fn resource(&self) -> Option<&str> {
+        let (publisher, rest) = self.kind.split_once(':')?;
+        let (resource, rest) = rest.split_once('/')?;
+        let (action, major) = rest.split_once('@')?;
+        let word = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        (word(publisher) && word(resource) && word(action) && major.parse::<u32>().is_ok())
+            .then_some(resource)
+    }
+
+    /// The Felix rule that holds `grant`, such as `vm.create`, for this
+    /// request's key in `tenant`'s `namespace`: its action and object.
+    ///
+    /// Felix knows only its own actions, so a type's grant is written as one
+    /// of them: `stream.publish` on a name in the system namespace that no
+    /// stream has, `ask.<grant>=<key>`. A rule on `ask.vm.create=.*` lets its
+    /// holder create any VM, and one on `ask.vm.create=web-1` that one VM.
+    /// The `=` is in neither a grant's name nor a key, and is itself in a
+    /// `keyMatch2` pattern, so `ask.vm.create=.*` reaches no grant whose name
+    /// only starts with `vm.create`. In a pattern `.` is any one character
+    /// and `*` repeats what is before it: `web-.*` is every key starting
+    /// `web-`, and `web-*` is not.
+    pub fn grant_rule(&self, grant: &str, tenant: &str, namespace: &str) -> (&'static str, String) {
+        let system = names::system_namespace(namespace);
+        (
+            "stream.publish",
+            format!(
+                "stream:{tenant}/{system}/{}",
+                grant_object(grant, &self.key)
+            ),
+        )
+    }
+}
+
+/// The name the Felix rule for `grant` on `key` is written on, in the
+/// system namespace ([`TypedRequest::grant_rule`]).
+pub fn grant_object(grant: &str, key: &str) -> String {
+    format!("ask.{grant}={key}")
+}
+
+/// Why a policy's types can't be told apart by their grants: two grants of
+/// which one's rule, as a `keyMatch2` pattern, would also reach the other's.
+/// `.` in a pattern is any one character, so `vm.create` reaches
+/// `vm-create`. An admission module checks its table with this once.
+pub fn overlapping_grants(types: &[TypeRule]) -> Result<(), String> {
+    for (i, a) in types.iter().enumerate() {
+        for b in &types[i + 1..] {
+            if a.grant == b.grant {
+                continue;
+            }
+            let reaches = |x: &str, y: &str| {
+                crate::rules::object_matches(&grant_object(y, "k"), &grant_object(x, ".*"))
+            };
+            if reaches(a.grant, b.grant) || reaches(b.grant, a.grant) {
+                return Err(format!(
+                    "grants {:?} and {:?} can't be told apart in a rule",
+                    a.grant, b.grant
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What admission has accepted of each kind of typed resource: the resource
+/// (`vm`) to each key to the body of the last request that put it.
+pub type Resources = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
+
+/// What an accepted typed request does to [`Resources`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The key now holds the request's body.
+    Put,
+    /// The key no longer exists.
+    Delete,
+    /// Nothing that later requests need to know.
+    Keep,
+}
+
+/// How admission decides one request type. Built into the admission module
+/// with the [`Policy`], so a rule change is a module change, which `felixd
+/// replay --diff --module` tries on past requests.
+#[derive(Clone, Copy, Debug)]
+pub struct TypeRule {
+    /// The request type, such as `ninelives:vm/create@1`.
+    pub kind: &'static str,
+    /// The Felix action the requester must hold on the request's object,
+    /// such as `vm.create`.
+    pub grant: &'static str,
+    /// Checks the request against what admission has accepted: its
+    /// [`Change`], or why not, for people.
+    pub check: fn(&TypedRequest, &Resources) -> Result<Change, String>,
+}
+
+impl PartialEq for TypeRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.grant == other.grant
+    }
+}
+
+impl Eq for TypeRule {}
 
 /// Admission's answer to one request, an output on `wl.admission.out`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +282,24 @@ pub enum Outcome {
         /// For people. Programs compare `reason`.
         detail: String,
     },
+    /// A running workload stopped because a revocation took away a grant
+    /// its owner needs to read one of its inputs (#394). The projector
+    /// records the workload's spec with state `stopped`.
+    Stopped {
+        /// The principal revoked, or `*` for every principal.
+        principal: String,
+        /// The revocation's position in Felix's feed.
+        seq: u64,
+        /// For people: the input it may no longer read.
+        detail: String,
+    },
+    /// A typed request accepted, with what it asked.
+    Granted {
+        #[serde(rename = "type")]
+        kind: String,
+        key: String,
+        body: serde_json::Value,
+    },
 }
 
 /// Why a request was rejected.
@@ -165,6 +341,14 @@ pub enum Reason {
     /// A name of the spec is bound to an effect the policy does not allow as
     /// a whole: its kind on that target with that credential (#454).
     NameNotAllowed,
+    /// A typed request of a type the admission module has no rule for, or of
+    /// a type not of the shape `publisher:resource/action@major`.
+    UnknownType,
+    /// The requester does not hold the type's grant on the request's object
+    /// in admission's copy of the tenant's rules, or admission has no copy.
+    NoGrant,
+    /// The type's rule refused the request.
+    Refused,
     /// A reason a newer build wrote. Readers of an older build see the
     /// rejection and not an error.
     #[serde(other)]
@@ -188,6 +372,9 @@ impl Reason {
             Reason::NotOwner => 11,
             Reason::NotReader => 12,
             Reason::NameNotAllowed => 13,
+            Reason::UnknownType => 14,
+            Reason::NoGrant => 15,
+            Reason::Refused => 16,
             Reason::Unknown => 0,
         }
     }
@@ -209,6 +396,9 @@ impl std::fmt::Display for Reason {
             Reason::NotOwner => "not_owner",
             Reason::NotReader => "not_reader",
             Reason::NameNotAllowed => "name_not_allowed",
+            Reason::UnknownType => "unknown_type",
+            Reason::NoGrant => "no_grant",
+            Reason::Refused => "refused",
             Reason::Unknown => "unknown",
         })
     }
@@ -241,8 +431,14 @@ impl Decision {
     pub fn accepted(&self) -> Option<&WorkloadSpec> {
         match &self.outcome {
             Outcome::Accepted { spec, .. } => Some(spec),
-            Outcome::Rejected { .. } => None,
+            Outcome::Rejected { .. } | Outcome::Granted { .. } | Outcome::Stopped { .. } => None,
         }
+    }
+
+    /// Whether this decision answers the request at `sys.intake` offset
+    /// `request`, of the kind a workload request gets.
+    pub fn answers(&self, request: u64) -> bool {
+        self.request == request
     }
 }
 
@@ -312,6 +508,10 @@ pub struct Policy {
     /// not read each other's streams, since the agent reads every input with
     /// the node's grant on the whole namespace, not the requester's.
     pub listed_inputs_only: bool,
+    /// The typed requests admission decides, one rule per type. Empty, as in
+    /// felixd's own admission module, rejects every typed request as
+    /// [`Reason::UnknownType`].
+    pub types: &'static [TypeRule],
 }
 
 impl Default for Policy {
@@ -330,6 +530,7 @@ impl Default for Policy {
             operators: &[],
             shared_inputs: &[],
             listed_inputs_only: false,
+            types: &[],
         }
     }
 }
@@ -341,6 +542,33 @@ impl Default for Policy {
 pub struct Owners {
     /// Workload id to the principal that owns it.
     pub workloads: BTreeMap<String, String>,
+    /// The latest whole copy of the tenant's Felix rules a copier put on
+    /// `sys.intake`. Absent until one arrives, and in the state of an
+    /// admission from before typed requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Rules>,
+    /// The parts of a copy still arriving.
+    #[serde(default, skip_serializing_if = "assembler_empty")]
+    pub assembling: Assembler,
+    /// What admission has accepted of each kind of typed resource.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resources: Resources,
+    /// The inputs of each running workload admission accepted, which a
+    /// revocation re-checks (#394). Absent for a workload accepted before
+    /// admission kept them, which is checked from its next request on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, Vec<String>>,
+    /// The latest cutoff, in seconds since the epoch, of each principal a
+    /// copier's revocation named, `*` among them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cutoffs: BTreeMap<String, i64>,
+    /// The parts of a revocation still arriving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoking: Option<Revocation>,
+}
+
+fn assembler_empty(assembler: &Assembler) -> bool {
+    *assembler == Assembler::default()
 }
 
 /// The snapshot layout of [`Owners`], which a stateful admission module
@@ -376,6 +604,13 @@ pub fn decide(
     publisher: Option<&str>,
     payload: &[u8],
 ) -> Decision {
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
+    if serde_json::from_slice::<Format>(payload).is_ok_and(|f| f.format == TYPED_FORMAT) {
+        return decide_typed(policy, owners, offset, publisher, payload);
+    }
     let mut owned_inputs = Vec::new();
     let (id, outcome) = match Request::decode(payload) {
         Ok(request) => {
@@ -403,6 +638,13 @@ pub fn decide(
                     spec.say_reads();
                     spec.reads = spec.reads.max(asked);
                     owners.workloads.insert(request.id.clone(), owner);
+                    if spec.state == WorkloadState::Running {
+                        owners
+                            .inputs
+                            .insert(request.id.clone(), spec.inputs.clone());
+                    } else {
+                        owners.inputs.remove(&request.id);
+                    }
                     Outcome::Accepted {
                         spec,
                         module_bytes: request.module_bytes,
@@ -429,10 +671,415 @@ pub fn decide(
         reads: Some(node::READS),
         owned_inputs: match outcome {
             Outcome::Accepted { .. } => owned_inputs,
-            Outcome::Rejected { .. } => Vec::new(),
+            Outcome::Rejected { .. } | Outcome::Granted { .. } | Outcome::Stopped { .. } => {
+                Vec::new()
+            }
         },
         outcome,
     }
+}
+
+/// Takes the record at `sys.intake` offset `offset`, appended at
+/// `timestamp_micros` and published by `publisher`, and returns the
+/// decisions it causes.
+///
+/// From one of `copiers`, a part of a copy of the tenant's rules is kept,
+/// and the whole copy, once every part is in, replaces the one before. A
+/// revocation, once whole, stops each running workload of the principal
+/// revoked (every owner for `*`) whose owner may no longer read one of its
+/// inputs by that copy ([`Outcome::Stopped`], #394). Neither is a request.
+/// From anyone else they are requests that do not decode, and are rejected.
+///
+/// Anything else is a request, which [`decide`] answers. A request accepted
+/// for a running workload whose requester's revocation came at or after it
+/// was appended, and so is decided after the revocation though its token was
+/// issued before, gets the same check, and is rejected as [`Reason::NotReader`]
+/// if it fails.
+pub fn step(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    timestamp_micros: u64,
+    publisher: Option<&str>,
+    payload: &[u8],
+    copiers: &[String],
+) -> Vec<Decision> {
+    if let Some(publisher) = publisher
+        && copiers.iter().any(|copier| copier == publisher)
+    {
+        // Read as what it says it is, so a large record is read once.
+        let revocation_first = payload.starts_with(br#"{"format":1,"value":{"seq":"#);
+        let rules = if revocation_first {
+            None
+        } else {
+            Rules::decode(payload).ok()
+        };
+        if let Some(part) = rules {
+            if let Some(whole) = owners.assembling.push(part)
+                && newer(&whole, owners.rules.as_ref())
+            {
+                owners.rules = Some(whole);
+            }
+            return Vec::new();
+        }
+        if let Ok(part) = Revocation::decode(payload) {
+            let Some(revocation) = assemble_revocation(owners, part) else {
+                return Vec::new();
+            };
+            let cutoff = owners
+                .cutoffs
+                .entry(revocation.principal.clone())
+                .or_insert(i64::MIN);
+            *cutoff = (*cutoff).max(revocation.revoked_at);
+            return recheck(policy, owners, offset, publisher, &revocation);
+        }
+    }
+    // The inputs the workload ran with before, kept if the check below
+    // refuses the change.
+    let before = Request::decode(payload)
+        .ok()
+        .and_then(|request| owners.inputs.get(&request.id).cloned());
+    let mut decision = decide(policy, owners, offset, publisher, payload);
+    if let (Some(requester), Outcome::Accepted { spec, .. }) = (publisher, &decision.outcome)
+        && spec.state == WorkloadState::Running
+        && !policy.operators.contains(&requester)
+    {
+        let stamped = i64::try_from(timestamp_micros / 1_000_000).unwrap_or(i64::MAX);
+        let revoked = [requester, ALL]
+            .iter()
+            .filter_map(|p| owners.cutoffs.get(*p))
+            .any(|cutoff| stamped <= *cutoff);
+        if revoked && let Some(input) = unreadable_input(policy, owners, requester, &spec.inputs) {
+            let id = decision.id.clone();
+            // Undo what accepting it did: the owner a creation set stays, as
+            // for any creation refused for what it reads.
+            match before {
+                Some(inputs) => owners.inputs.insert(id, inputs),
+                None => owners.inputs.remove(&id),
+            };
+            decision.outcome = Outcome::Rejected {
+                reason: Reason::NotReader,
+                detail: format!(
+                    "{requester} was revoked after asking, and may no longer read {input}"
+                ),
+            };
+            decision.owned_inputs = Vec::new();
+        }
+    }
+    vec![decision]
+}
+
+/// The fuel `felixd init` gives admission a step: four times a workload's
+/// default. Admission's steps grow with the tenant, not with one request: a
+/// revocation of everybody re-checks every running workload against every
+/// rule that reaches its owner. At 1,000 workloads and 5,000 rules that takes
+/// under a quarter of this (`tests/admission_fuel.rs`), and a step that ran
+/// out would stop admission for everybody at that input.
+pub const FUEL_PER_CALL: u64 = 4 * crate::spec::DEFAULT_FUEL_PER_CALL;
+
+/// The Felix action that lets a principal read a stream.
+const SUBSCRIBE: &str = "stream.subscribe";
+
+/// Whether `copy` may take the place of `had`: it is from later in the
+/// copier's ledger. A copy that names no place is one from before copies did,
+/// and is taken only over none or another such.
+fn newer(copy: &Rules, had: Option<&Rules>) -> bool {
+    match (copy.at, had.and_then(|had| had.at)) {
+        (_, None) => copy.at.is_some() || had.is_none_or(|had| had.at.is_none()),
+        (Some(at), Some(had)) => at > had,
+        (None, Some(_)) => false,
+    }
+}
+
+/// Takes the next part of a revocation: the whole revocation when it is the
+/// last. A part out of order, or of another row, starts over, as a copier
+/// that stopped part way writes the row again whole.
+fn assemble_revocation(owners: &mut Owners, part: Revocation) -> Option<Revocation> {
+    let follows = owners
+        .revoking
+        .as_ref()
+        .is_some_and(|had| had.seq == part.seq && had.part + 1 == part.part);
+    let mut whole = if part.part == 1 {
+        part
+    } else if follows {
+        let mut had = owners.revoking.take()?;
+        had.grants.extend(part.grants);
+        had.assignments.extend(part.assignments);
+        (had.part, had.parts) = (part.part, part.parts);
+        had
+    } else {
+        owners.revoking = None;
+        return None;
+    };
+    if !whole.is_last() {
+        owners.revoking = Some(whole);
+        return None;
+    }
+    owners.revoking = None;
+    (whole.part, whole.parts) = (1, 1);
+    Some(whole)
+}
+
+/// The stop decisions revocation `revocation`, whole at `sys.intake` offset
+/// `offset`, causes. Each is checked against the grants the revocation
+/// carries, which the copier read after the feed row: admission's copy of
+/// the tenant's rules can be older than the revocation, and a grant taken
+/// away between the two would otherwise be read as still held.
+fn recheck(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    publisher: &str,
+    revocation: &Revocation,
+) -> Vec<Decision> {
+    let Some(rules) = &owners.rules else {
+        return Vec::new();
+    };
+    // A revocation of one principal carries what reaches it by name and by
+    // role. What reaches anyone through a group may still reach it, so the
+    // copy's group rules count too; one of everybody carries them all.
+    let owners_of: Vec<&str> = owners
+        .inputs
+        .keys()
+        .filter_map(|id| owners.workloads.get(id))
+        .filter(|owner| revocation.principal == ALL || **owner == revocation.principal)
+        .map(String::as_str)
+        .collect();
+    let mut index = Index::for_principals(
+        &revocation.grants,
+        &revocation.assignments,
+        SUBSCRIBE,
+        owners_of.iter().copied(),
+    );
+    if revocation.principal != ALL {
+        index = index.with_groups(&rules.grants);
+    }
+    let place = (rules.tenant.as_str(), rules.namespace.as_str());
+    let mut readable: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut stopped = Vec::new();
+    for (id, inputs) in &owners.inputs {
+        let Some(owner) = owners.workloads.get(id) else {
+            continue;
+        };
+        if revocation.principal != ALL && *owner != revocation.principal {
+            continue;
+        }
+        if policy.operators.contains(&owner.as_str()) {
+            continue;
+        }
+        let patterns = readable
+            .entry(owner.as_str())
+            .or_insert_with(|| index.objects(owner, SUBSCRIBE, true));
+        if let Some(input) = unreadable(policy, place, patterns, inputs) {
+            stopped.push((id.clone(), format!("{owner} may no longer read {input}")));
+        }
+    }
+    stopped
+        .into_iter()
+        .map(|(id, detail)| {
+            owners.inputs.remove(&id);
+            Decision {
+                format: DECISION_FORMAT,
+                request: offset,
+                id,
+                requester: Some(publisher.to_owned()),
+                reads: Some(node::READS),
+                owned_inputs: Vec::new(),
+                outcome: Outcome::Stopped {
+                    principal: revocation.principal.clone(),
+                    seq: revocation.seq,
+                    detail,
+                },
+            }
+        })
+        .collect()
+}
+
+/// The first of `inputs` that `owner` may not read by admission's copy of
+/// the tenant's rules: one that is no workload's stream, that the policy
+/// does not share, and on which `owner` may hold no `stream.subscribe`, a
+/// group's counted as held. A workload's stream is ruled by its owner, as
+/// when the spec was decided. `None` without a copy, since nothing then
+/// shows a grant was taken away.
+fn unreadable_input<'a>(
+    policy: &Policy,
+    owners: &Owners,
+    owner: &str,
+    inputs: &'a [String],
+) -> Option<&'a str> {
+    let rules = owners.rules.as_ref()?;
+    let index = Index::for_action(&rules.grants, &rules.assignments, SUBSCRIBE);
+    let patterns = index.objects(owner, SUBSCRIBE, true);
+    unreadable(policy, (&rules.tenant, &rules.namespace), &patterns, inputs)
+}
+
+/// The first of `inputs` none of `patterns`, an owner's `stream.subscribe`
+/// rules, reaches, in `place`'s tenant and namespace.
+fn unreadable<'a>(
+    policy: &Policy,
+    (tenant, namespace): (&str, &str),
+    patterns: &[&str],
+    inputs: &'a [String],
+) -> Option<&'a str> {
+    inputs
+        .iter()
+        .filter(|input| workload_of_stream(input).is_none())
+        .filter(|input| !policy.shared_inputs.contains(&input.as_str()))
+        .find(|input| {
+            let namespace = names::namespace_of(namespace, input);
+            let object = format!("stream:{tenant}/{namespace}/{input}");
+            !patterns
+                .iter()
+                .any(|pattern| crate::rules::object_matches(&object, pattern))
+        })
+        .map(String::as_str)
+}
+
+/// Decides typed request `payload` ([`decide`]).
+fn decide_typed(
+    policy: &Policy,
+    owners: &mut Owners,
+    offset: u64,
+    publisher: Option<&str>,
+    payload: &[u8],
+) -> Decision {
+    let decision = |id: String, outcome: Outcome| Decision {
+        format: DECISION_FORMAT,
+        request: offset,
+        id,
+        requester: publisher.map(str::to_owned),
+        reads: Some(node::READS),
+        owned_inputs: Vec::new(),
+        outcome,
+    };
+    let rejected = |reason: Reason, detail: String| Outcome::Rejected { reason, detail };
+    let request = match TypedRequest::decode(payload) {
+        Ok(request) => request,
+        Err(error) => {
+            return decision(
+                String::new(),
+                rejected(Reason::Unreadable, error.to_string()),
+            );
+        }
+    };
+    let id = match request.resource() {
+        Some(resource) => format!("{resource}/{}", request.key),
+        None => String::new(),
+    };
+    let outcome = match typed_check(policy, owners, publisher, &request) {
+        Ok(change) => {
+            if let Some(resource) = request.resource() {
+                let keys = owners.resources.entry(resource.to_owned()).or_default();
+                match change {
+                    Change::Put => {
+                        keys.insert(request.key.clone(), request.body.clone());
+                    }
+                    Change::Delete => {
+                        keys.remove(&request.key);
+                    }
+                    Change::Keep => {}
+                }
+                if keys.is_empty() {
+                    owners.resources.remove(resource);
+                }
+            }
+            Outcome::Granted {
+                kind: request.kind,
+                key: request.key,
+                body: request.body,
+            }
+        }
+        Err((reason, detail)) => rejected(reason, detail),
+    };
+    decision(id, outcome)
+}
+
+/// Whether `publisher` may have typed request `request`: the policy lets it
+/// ask, the type has a rule, its key is a usable name, it holds the type's
+/// grant on the request's object in admission's copy of the tenant's rules,
+/// and the rule accepts it.
+fn typed_check(
+    policy: &Policy,
+    owners: &Owners,
+    publisher: Option<&str>,
+    request: &TypedRequest,
+) -> Result<Change, (Reason, String)> {
+    let Some(requester) = publisher else {
+        return Err((
+            Reason::NoRequester,
+            "the broker recorded no publisher for the request".to_owned(),
+        ));
+    };
+    if !policy.requesters.is_empty() && !policy.requesters.contains(&requester) {
+        return Err((
+            Reason::NotPermitted,
+            format!("{requester} is not among the requesters the policy allows"),
+        ));
+    }
+    let Some(rule) = policy.types.iter().find(|rule| rule.kind == request.kind) else {
+        return Err((
+            Reason::UnknownType,
+            format!(
+                "admission has no rule for requests of type {:?}",
+                request.kind
+            ),
+        ));
+    };
+    if request.resource().is_none() {
+        return Err((
+            Reason::UnknownType,
+            format!(
+                "type {:?} is not of the shape publisher:resource/action@major",
+                request.kind
+            ),
+        ));
+    }
+    if !usable_key(&request.key) {
+        return Err((
+            Reason::InvalidId,
+            format!(
+                "key {:?} is not 1 to 128 lowercase letters, digits, '-', '_' and '.'",
+                request.key
+            ),
+        ));
+    }
+    let Some(rules) = &owners.rules else {
+        return Err((
+            Reason::NoGrant,
+            "admission has no copy of the tenant's rules yet".to_owned(),
+        ));
+    };
+    let (action, object) = request.grant_rule(rule.grant, &rules.tenant, &rules.namespace);
+    let index = Index::of(rules);
+    if !index.holds(requester, action, &object, false) {
+        let through_group = index.holds(requester, action, &object, true);
+        return Err((
+            Reason::NoGrant,
+            if through_group {
+                format!(
+                    "{requester} holds {} on {} only if an IdP group gives it, and admission can't tell who is in a group: assign the grant to {requester} or to a role it holds",
+                    rule.grant, request.key
+                )
+            } else {
+                format!(
+                    "{requester} does not hold {} on {}: {action} on {object}",
+                    rule.grant, request.key
+                )
+            },
+        ));
+    }
+    (rule.check)(request, &owners.resources).map_err(|detail| (Reason::Refused, detail))
+}
+
+/// Whether `key` may name a typed resource: it is one path segment of a
+/// Felix object, and a `.` alone or doubled would read as a path.
+fn usable_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+        && key != "."
+        && key != ".."
 }
 
 /// The owner workload `id` has once `requester`'s request for it is
@@ -738,6 +1385,11 @@ pub fn admits(output: &[u8], id: &str, spec: &WorkloadSpec) -> Result<(), String
         Outcome::Accepted { spec: accepted, .. } if accepted == spec => Ok(()),
         Outcome::Accepted { .. } => Err("it accepted another spec".to_owned()),
         Outcome::Rejected { reason, .. } => Err(format!("it rejected the request: {reason}")),
+        Outcome::Granted { .. } => Err("it decided a typed request".to_owned()),
+        // A stop decision names the workload, not a spec: the projector
+        // records the spec it found with state `stopped`.
+        Outcome::Stopped { .. } if spec.state == WorkloadState::Stopped => Ok(()),
+        Outcome::Stopped { .. } => Err("it stopped the workload".to_owned()),
     }
 }
 

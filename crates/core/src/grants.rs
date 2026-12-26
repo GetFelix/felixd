@@ -109,6 +109,12 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             // grants and assignments that reached each principal (#394).
             ("stream.subscribe", stream(&sys, names::REVOCATIONS)),
             ("stream.publish", stream(&sys, names::REVOCATIONS)),
+            // Copying the tenant's rules whenever they change, for admission
+            // to decide what a requester may do (typed requests).
+            ("stream.subscribe", stream(&sys, names::GRANTS)),
+            ("stream.publish", stream(&sys, names::GRANTS)),
+            // Handing both to admission, whose one input is sys.intake.
+            ("stream.publish", stream(&sys, names::INTAKE)),
             ("rbac.view", format!("tenant:{tenant}")),
             ("cache.read", cache(names::MODULES)),
             // The chunks of a module stored with keyed addresses (#77).

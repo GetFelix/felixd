@@ -2,10 +2,20 @@
 
 Admission (#114). It is a felixd workload like any other, so its decisions are written exactly
 once, fail over and replay. The policy is `felixd_core::admission`; this crate wraps it as a
-[contract 0.3](../../docs/contract.md) component, which is what lets it see who asked. Its spec is the one spec not submitted through
+[contract 0.5](../../docs/contract.md) component, which is what lets it see who asked and take
+its settings. Its spec is the one spec not submitted through
 it: `felixd init` writes it.
 
 ## What it does
+
+- **Setting `copiers`:** the principals, separated by commas, whose copies of the tenant's Felix
+  rules and revocations on `sys.intake` it takes ([typed requests](../../docs/proposals/typed-requests.md)).
+  `felixd init` sets it. A copy from anyone else is a request that does not read. Without it,
+  every typed request is refused as `no_grant`, and a revocation stops nothing.
+- **Typed requests:** `felixd_core::admission::Policy::types` holds a rule per type; this module
+  has none, so it refuses each as `unknown_type`. `admission-types` has one, for the tests.
+- **Revocations (#394):** a revocation from a copier stops each running workload whose owner may
+  no longer read one of its inputs by the latest copy of the rules, one `stopped` decision each.
 
 - **Input:** `sys.intake`, where `felixd run` publishes requests: a workload id, the spec it
   asks for (state `running` or `stopped`), the module's length and the replication factor.

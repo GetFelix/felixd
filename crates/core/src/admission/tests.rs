@@ -58,9 +58,9 @@ fn decided(request: &Request) -> Decision {
 }
 
 fn rejected(decision: &Decision) -> Reason {
-    match decision.outcome {
-        Outcome::Rejected { reason, .. } => reason,
-        Outcome::Accepted { .. } => panic!("accepted {decision:?}"),
+    match &decision.outcome {
+        Outcome::Rejected { reason, .. } => *reason,
+        other => panic!("not rejected: {other:?}"),
     }
 }
 
@@ -678,7 +678,7 @@ fn reading(id: &str, inputs: &[&str]) -> Request {
 fn detail(decision: &Decision) -> &str {
     match &decision.outcome {
         Outcome::Rejected { detail, .. } => detail,
-        Outcome::Accepted { .. } => panic!("accepted {decision:?}"),
+        other => panic!("not rejected: {other:?}"),
     }
 }
 
@@ -912,6 +912,450 @@ fn a_requested_level_above_what_the_spec_needs_is_kept() {
     assert!(plain.reads < 10);
 }
 
+const COPIER: &str = "p:felixd-admission";
+
+/// A VM's create: refused for a VM that exists, and taking up the key.
+fn create(request: &TypedRequest, held: &Resources) -> Result<Change, String> {
+    if request
+        .body
+        .get("vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        > 8
+    {
+        return Err("at most 8 vcpus".to_owned());
+    }
+    match held.get("vm").and_then(|vms| vms.get(&request.key)) {
+        Some(_) => Err(format!("vm {} exists", request.key)),
+        None => Ok(Change::Put),
+    }
+}
+
+fn delete(_: &TypedRequest, _: &Resources) -> Result<Change, String> {
+    Ok(Change::Delete)
+}
+
+const TYPES: &[TypeRule] = &[
+    TypeRule {
+        kind: "ninelives:vm/create@1",
+        grant: "vm.create",
+        check: create,
+    },
+    TypeRule {
+        kind: "ninelives:vm/delete@1",
+        grant: "vm.delete",
+        check: delete,
+    },
+];
+
+fn typed_policy() -> Policy {
+    Policy {
+        types: TYPES,
+        ..Policy::default()
+    }
+}
+
+/// The tenant's rules as a copier puts them on `sys.intake`: Alice may
+/// create VMs, through a role, and nobody may delete them.
+fn copy() -> Rules {
+    use crate::revocations::{Assignment, Grant};
+    Rules::of(
+        "t",
+        "ns",
+        &[Grant {
+            subject: "role:vm-maker".to_owned(),
+            object: "stream:t/ns.sys/ask.vm.create=.*".to_owned(),
+            action: "stream.publish".to_owned(),
+        }],
+        &[Assignment {
+            user: ALICE.to_owned(),
+            role: "role:vm-maker".to_owned(),
+        }],
+    )
+}
+
+fn ask(owners: &mut Owners, offset: u64, who: &str, kind: &str, key: &str) -> Decision {
+    let request = TypedRequest::new(kind, key, serde_json::json!({"vcpus": 2}));
+    let copiers = [COPIER.to_owned()];
+    let mut decided = step(
+        &typed_policy(),
+        owners,
+        offset,
+        0,
+        Some(who),
+        &request.encode(),
+        &copiers,
+    );
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    decided.remove(0)
+}
+
+/// A copy of the rules from a copier gets no decision and is kept; the same
+/// bytes from anyone else are a request that does not read.
+#[test]
+fn rules_are_taken_from_copiers_only() {
+    let copiers = [COPIER.to_owned()];
+    let mut owners = Owners::default();
+    let forged = step(
+        &typed_policy(),
+        &mut owners,
+        1,
+        0,
+        Some(ALICE),
+        &copy().encode(),
+        &copiers,
+    )
+    .pop()
+    .expect("a forged copy is answered");
+    assert_eq!(rejected(&forged), Reason::Unreadable);
+    assert_eq!(owners.rules, None);
+    assert_eq!(
+        step(
+            &typed_policy(),
+            &mut owners,
+            2,
+            0,
+            Some(COPIER),
+            &copy().encode(),
+            &copiers
+        ),
+        Vec::new()
+    );
+    assert_eq!(owners.rules, Some(copy()));
+}
+
+#[test]
+fn a_typed_request_needs_its_types_grant_on_its_object() {
+    let mut owners = Owners::default();
+    // No copy yet: nobody holds anything.
+    let early = ask(&mut owners, 1, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(rejected(&early), Reason::NoGrant);
+    assert_eq!(early.id, "vm/a1");
+
+    let copiers = [COPIER.to_owned()];
+    step(
+        &typed_policy(),
+        &mut owners,
+        2,
+        0,
+        Some(COPIER),
+        &copy().encode(),
+        &copiers,
+    );
+    let made = ask(&mut owners, 3, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(
+        made.outcome,
+        Outcome::Granted {
+            kind: "ninelives:vm/create@1".to_owned(),
+            key: "a1".to_owned(),
+            body: serde_json::json!({"vcpus": 2}),
+        }
+    );
+    assert_eq!((made.request, made.requester.as_deref()), (3, Some(ALICE)));
+    assert_eq!(
+        owners.resources["vm"]["a1"],
+        serde_json::json!({"vcpus": 2})
+    );
+    // Decisions read back as they were written.
+    assert_eq!(Decision::decode(&made.encode()).unwrap(), made);
+
+    // Bob holds nothing, Alice nothing to delete with.
+    let bobs = ask(&mut owners, 4, "p:bob", "ninelives:vm/create@1", "b1");
+    assert_eq!(rejected(&bobs), Reason::NoGrant);
+    let deleted = ask(&mut owners, 5, ALICE, "ninelives:vm/delete@1", "a1");
+    assert_eq!(rejected(&deleted), Reason::NoGrant);
+    assert!(
+        detail(&deleted).contains("stream.publish on stream:t/ns.sys/ask.vm.delete=a1"),
+        "{deleted:?}"
+    );
+}
+
+#[test]
+fn the_types_rule_decides_against_what_admission_accepted() {
+    let mut owners = Owners {
+        rules: Some(copy()),
+        ..Owners::default()
+    };
+    assert!(matches!(
+        ask(&mut owners, 1, ALICE, "ninelives:vm/create@1", "a1").outcome,
+        Outcome::Granted { .. }
+    ));
+    let again = ask(&mut owners, 2, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(rejected(&again), Reason::Refused);
+    assert_eq!(detail(&again), "vm a1 exists");
+}
+
+#[test]
+fn an_unknown_type_or_a_bad_key_is_refused() {
+    let mut owners = Owners {
+        rules: Some(copy()),
+        ..Owners::default()
+    };
+    let unknown = ask(&mut owners, 1, ALICE, "ninelives:vm/resize@1", "a1");
+    assert_eq!(rejected(&unknown), Reason::UnknownType);
+    // felixd's own admission has no types.
+    let request = TypedRequest::new("ninelives:vm/create@1", "a1", serde_json::json!({}));
+    let none = super::decide(
+        &Policy::default(),
+        &mut owners,
+        2,
+        Some(ALICE),
+        &request.encode(),
+    );
+    assert_eq!(rejected(&none), Reason::UnknownType);
+    for key in ["", "A1", "a/1", "..", &"a".repeat(129)] {
+        let bad = ask(&mut owners, 3, ALICE, "ninelives:vm/create@1", key);
+        assert_eq!(rejected(&bad), Reason::InvalidId, "{key:?}");
+    }
+    assert!(owners.resources.is_empty());
+}
+
+#[test]
+fn a_type_names_its_resource() {
+    let typed = |kind: &str| TypedRequest::new(kind, "k", serde_json::json!(null));
+    assert_eq!(typed("ninelives:vm/create@1").resource(), Some("vm"));
+    assert_eq!(typed("acme-dns:record/put@12").resource(), Some("record"));
+    for bad in [
+        "vm/create@1",
+        "ninelives:vm@1",
+        "ninelives:vm/create",
+        "ninelives:Vm/create@1",
+        "ninelives:vm/create@x",
+    ] {
+        assert_eq!(typed(bad).resource(), None, "{bad}");
+    }
+}
+
+/// Admission's state from before typed requests reads, and reads back the same.
+#[test]
+fn owners_from_before_typed_requests_read() {
+    let old = br#"{"workloads":{"w":"p:alice"}}"#;
+    let owners = Owners::decode(old).unwrap();
+    assert_eq!(owners.workloads["w"], ALICE);
+    assert_eq!(owners.encode(), old.to_vec());
+}
+
+/// The tenant's rules where Alice may read `in`, Bob `prices`, and the
+/// group `ops` `ops`.
+fn tenant_rules(alice_reads_in: bool) -> Rules {
+    use crate::revocations::Grant;
+    let mut grants = vec![
+        Grant {
+            subject: "p:bob".to_owned(),
+            object: "stream:t/ns/prices".to_owned(),
+            action: "stream.subscribe".to_owned(),
+        },
+        Grant {
+            subject: "group:ops".to_owned(),
+            object: "stream:t/ns/ops".to_owned(),
+            action: "stream.subscribe".to_owned(),
+        },
+    ];
+    if alice_reads_in {
+        grants.push(Grant {
+            subject: ALICE.to_owned(),
+            object: "stream:t/ns/in".to_owned(),
+            action: "stream.subscribe".to_owned(),
+        });
+    }
+    Rules::of("t", "ns", &grants, &[])
+}
+
+/// A revocation as the copier writes it, with the rules it read after the
+/// feed row: Alice no longer reads `in`.
+fn revocation(seq: u64, principal: &str, revoked_at: i64) -> Revocation {
+    let rules = tenant_rules(false);
+    Revocation::of(
+        seq,
+        principal,
+        revoked_at,
+        &rules.grants,
+        &rules.assignments,
+    )
+}
+
+/// Steps `payload` from `who` at `offset`, appended at second `at`.
+fn at(owners: &mut Owners, offset: u64, at: u64, who: &str, payload: &[u8]) -> Vec<Decision> {
+    let copiers = [COPIER.to_owned()];
+    step(
+        &Policy::default(),
+        owners,
+        offset,
+        at * 1_000_000,
+        Some(who),
+        payload,
+        &copiers,
+    )
+}
+
+fn reads(id: &str, input: &str) -> Vec<u8> {
+    let mut request = request(id);
+    request.spec.inputs = vec![input.to_owned()];
+    request.encode()
+}
+
+/// A revocation stops each running workload of the principal whose owner
+/// may no longer read an input, and nothing else.
+#[test]
+fn a_revocation_stops_the_workloads_that_lost_an_input() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    for (offset, (who, id, input)) in [
+        (ALICE, "a-in", "in"),
+        (ALICE, "a-own", "wl.a-in.out"),
+        ("p:bob", "b-prices", "prices"),
+        (ALICE, "a-ops", "ops"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let decided = at(&mut owners, 2 + offset as u64, 10, who, &reads(id, input));
+        assert!(decided[0].accepted().is_some(), "{decided:?}");
+    }
+    // Alice loses `in`: her workload reading it stops, the one reading her
+    // own output and the one reading through a group do not, nor Bob's.
+    at(&mut owners, 10, 20, COPIER, &tenant_rules(false).encode());
+    let stopped = at(
+        &mut owners,
+        11,
+        20,
+        COPIER,
+        &revocation(7, ALICE, 20).encode(),
+    );
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].id, "a-in");
+    assert_eq!(
+        (stopped[0].request, stopped[0].requester.as_deref()),
+        (11, Some(COPIER))
+    );
+    match &stopped[0].outcome {
+        Outcome::Stopped {
+            principal,
+            seq,
+            detail,
+        } => {
+            assert_eq!((principal.as_str(), *seq), (ALICE, 7));
+            assert!(detail.contains("in"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(Decision::decode(&stopped[0].encode()).unwrap(), stopped[0]);
+    // A stopped workload is not stopped again.
+    assert!(
+        at(
+            &mut owners,
+            12,
+            21,
+            COPIER,
+            &revocation(8, "*", 21).encode()
+        )
+        .is_empty()
+    );
+    // The stop admits a stopped spec record of the workload, and nothing else.
+    let output = output_of(&stopped[0]);
+    let mut stopped_spec = spec("a-in");
+    stopped_spec.state = WorkloadState::Stopped;
+    assert_eq!(admits(&output, "a-in", &stopped_spec), Ok(()));
+    assert!(admits(&output, "a-in", &spec("a-in")).is_err());
+    assert!(admits(&output, "b-prices", &stopped_spec).is_err());
+}
+
+fn output_of(decision: &Decision) -> Vec<u8> {
+    let payload = decision.encode();
+    output::encode_addressed(
+        OutputHeader {
+            input_offset: decision.request,
+            index: 0,
+        },
+        1,
+        Addressed {
+            name: "out",
+            key: Some(decision.id.as_bytes()),
+            payload: &payload,
+        },
+    )
+    .unwrap()
+}
+
+/// A revocation of everyone re-checks every owner; one from anyone but a
+/// copier is a request that does not read.
+#[test]
+fn a_revocation_of_everyone_rechecks_every_owner_and_only_copiers_revoke() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    at(&mut owners, 2, 10, ALICE, &reads("a-in", "in"));
+    at(&mut owners, 3, 10, "p:bob", &reads("b-prices", "prices"));
+    at(&mut owners, 4, 20, COPIER, &tenant_rules(false).encode());
+    let forged = at(&mut owners, 5, 20, ALICE, &revocation(7, "*", 20).encode());
+    assert_eq!(rejected(&forged[0]), Reason::Unreadable);
+    let stopped = at(&mut owners, 6, 20, COPIER, &revocation(7, "*", 20).encode());
+    let ids: Vec<&str> = stopped.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["a-in"]);
+}
+
+/// A request appended before its requester's revocation and decided after it
+/// gets the same check; one appended after the cutoff does not.
+#[test]
+fn a_request_from_before_its_requesters_revocation_is_checked() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(false).encode());
+    at(
+        &mut owners,
+        2,
+        30,
+        COPIER,
+        &revocation(7, ALICE, 20).encode(),
+    );
+    let late = at(&mut owners, 3, 15, ALICE, &reads("a-in", "in"));
+    assert_eq!(rejected(&late[0]), Reason::NotReader);
+    assert!(!owners.inputs.contains_key("a-in"));
+    // Her token now is from after the cutoff, with the grants she has.
+    let after = at(&mut owners, 4, 25, ALICE, &reads("a-in", "in"));
+    assert!(after[0].accepted().is_some(), "{after:?}");
+    // A stop is never refused for what it reads.
+    let mut stop = request("a-in");
+    stop.spec.state = WorkloadState::Stopped;
+    let stopped = at(&mut owners, 5, 15, ALICE, &stop.encode());
+    assert!(stopped[0].accepted().is_some(), "{stopped:?}");
+    assert!(!owners.inputs.contains_key("a-in"));
+}
+
+/// Without a copy of the tenant's rules nothing shows a grant was taken
+/// away, so a revocation stops nothing.
+#[test]
+fn without_a_copy_of_the_rules_a_revocation_stops_nothing() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, ALICE, &reads("a-in", "in"));
+    assert!(
+        at(
+            &mut owners,
+            2,
+            20,
+            COPIER,
+            &revocation(7, ALICE, 20).encode()
+        )
+        .is_empty()
+    );
+    assert_eq!(owners.cutoffs[ALICE], 20);
+}
+
+/// A revocation split over records counts once its last part is in, and a
+/// part out of order starts over.
+#[test]
+fn a_split_revocation_counts_once_whole() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    at(&mut owners, 2, 10, ALICE, &reads("a-in", "in"));
+    at(&mut owners, 3, 20, COPIER, &tenant_rules(false).encode());
+    let mut first = revocation(7, ALICE, 20);
+    (first.part, first.parts) = (1, 2);
+    let mut second = first.clone();
+    second.part = 2;
+    assert!(at(&mut owners, 4, 20, COPIER, &second.encode()).is_empty());
+    assert!(at(&mut owners, 5, 20, COPIER, &first.encode()).is_empty());
+    assert_eq!(at(&mut owners, 6, 20, COPIER, &second.encode()).len(), 1);
+}
+
 #[test]
 fn settings_are_accepted_as_asked_at_the_level_they_need() {
     let mut asked = request("wl");
@@ -979,6 +1423,7 @@ fn a_policy_allows_a_kind_a_target_and_a_credential_together() {
         match decision.outcome {
             Outcome::Accepted { .. } => None,
             Outcome::Rejected { reason, .. } => Some(reason),
+            other => panic!("{other:?}"),
         }
     };
     let key = Some("model-key");
@@ -1027,4 +1472,141 @@ fn a_policy_allows_a_kind_a_target_and_a_credential_together() {
     named.spec.inputs = vec!["another".to_owned()];
     let decision = decide(&policy, 7, Some(ALICE), &named.encode());
     assert_eq!(rejected(&decision), Reason::InvalidSpec);
+}
+
+/// A grant given to an IdP group gives a typed request nothing: who is in
+/// the group can't be told, and the refusal says so.
+#[test]
+fn a_typed_request_is_not_granted_through_a_group() {
+    use crate::revocations::Grant;
+    let mut owners = Owners::default();
+    let group = Rules::of(
+        "t",
+        "ns",
+        &[Grant {
+            subject: "group:vm-makers".to_owned(),
+            object: "stream:t/ns.sys/ask.vm.create=.*".to_owned(),
+            action: "stream.publish".to_owned(),
+        }],
+        &[],
+    );
+    let copiers = [COPIER.to_owned()];
+    step(
+        &typed_policy(),
+        &mut owners,
+        1,
+        0,
+        Some(COPIER),
+        &group.encode(),
+        &copiers,
+    );
+    let asked = ask(&mut owners, 2, "p:bob", "ninelives:vm/create@1", "b1");
+    assert_eq!(rejected(&asked), Reason::NoGrant);
+    assert!(detail(&asked).contains("group"), "{asked:?}");
+}
+
+/// A copy from earlier in the copier's ledger than the one admission has,
+/// as a holder that stalled and lost its lease hands over, is not taken.
+#[test]
+fn an_older_copy_does_not_put_old_rules_back() {
+    let copiers = [COPIER.to_owned()];
+    let mut owners = Owners::default();
+    let mut newer = copy();
+    newer.grants.clear();
+    let mut newer = Rules::of("t", "ns", &newer.grants, &newer.assignments);
+    newer.at = Some(9);
+    let mut older = copy();
+    older.at = Some(4);
+    let mut hand = |offset: u64, rules: &Rules| {
+        step(
+            &typed_policy(),
+            &mut owners,
+            offset,
+            0,
+            Some(COPIER),
+            &rules.encode(),
+            &copiers,
+        )
+    };
+    hand(1, &newer);
+    hand(2, &older);
+    assert_eq!(owners.rules.as_ref().map(|r| r.at), Some(Some(9)));
+    let asked = ask(&mut owners, 3, ALICE, "ninelives:vm/create@1", "a1");
+    assert_eq!(rejected(&asked), Reason::NoGrant);
+    // A later one is.
+    let mut later = copy();
+    later.at = Some(12);
+    step(
+        &typed_policy(),
+        &mut owners,
+        4,
+        0,
+        Some(COPIER),
+        &later.encode(),
+        &copiers,
+    );
+    let asked = ask(&mut owners, 5, ALICE, "ninelives:vm/create@1", "a1");
+    assert!(
+        matches!(asked.outcome, Outcome::Granted { .. }),
+        "{asked:?}"
+    );
+}
+
+/// A revocation is checked against the grants it carries, read after the
+/// feed row, not against an older copy of the rules that still has them.
+#[test]
+fn a_revocation_is_checked_against_its_own_grants() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    at(&mut owners, 2, 10, ALICE, &reads("a-in", "in"));
+    at(&mut owners, 3, 10, ALICE, &reads("a-ops", "ops"));
+    // No new copy has arrived: the copy still says Alice reads `in`.
+    let stopped = at(
+        &mut owners,
+        4,
+        20,
+        COPIER,
+        &revocation(7, ALICE, 20).encode(),
+    );
+    let ids: Vec<&str> = stopped.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["a-in"], "the group's `ops` may still reach her");
+}
+
+/// `=` keeps one grant's rule off another whose name only starts the same,
+/// and a policy whose grants a `.` would mix is refused.
+#[test]
+fn grants_are_told_apart_in_rules() {
+    use crate::rules::object_matches;
+    let any = format!("stream:t/ns.sys/{}", grant_object("vm.create", ".*"));
+    let object = |grant: &str, key: &str| format!("stream:t/ns.sys/{}", grant_object(grant, key));
+    assert!(object_matches(&object("vm.create", "web-1"), &any));
+    assert!(!object_matches(
+        &object("vm.create-from-backup", "web-1"),
+        &any
+    ));
+    assert!(!object_matches(
+        &object("vm.create", "x"),
+        &object("vm.create", "web-.*")
+    ));
+    assert!(object_matches(
+        &object("vm.create", "web-1"),
+        &object("vm.create", "web-.*")
+    ));
+    // `web-*` is `web` and any number of `-`, not a prefix.
+    assert!(!object_matches(
+        &object("vm.create", "web-1"),
+        &object("vm.create", "web-*")
+    ));
+
+    let rule = |grant: &'static str| TypeRule {
+        kind: "ninelives:vm/create@1",
+        grant,
+        check: create,
+    };
+    assert_eq!(overlapping_grants(TYPES), Ok(()));
+    assert_eq!(
+        overlapping_grants(&[rule("vm.create"), rule("vm.create-from-backup")]),
+        Ok(())
+    );
+    assert!(overlapping_grants(&[rule("vm.create"), rule("vm-create")]).is_err());
 }
