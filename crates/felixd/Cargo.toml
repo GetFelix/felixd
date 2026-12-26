@@ -28,6 +28,7 @@ bytes = { workspace = true }
 felixd-testkit = { workspace = true }
 felixd-driver = { path = "../driver" }
 felixd-service = { workspace = true }
+felixd-sdk = { path = "../sdk" }
 rustix = { workspace = true }
 ureq = { workspace = true }
 time = { workspace = true, features = ["formatting"] }

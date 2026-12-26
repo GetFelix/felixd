@@ -105,16 +105,22 @@ impl Steps<'_> {
             rule::output_floor(need, &self.spec.output, known),
             self.answered.as_ref().map(executor::Answered::below),
         );
-        let floor = match &self.spec.view {
-            Some(view) => match views::folded_to(self.felix, id, view).await {
-                Ok(folded) => floor.min(folded),
+        let mut floor = floor;
+        let folds = self
+            .spec
+            .view
+            .iter()
+            .map(String::as_str)
+            .chain(self.spec.answers.map(|_| felixd_core::calls::ANSWER));
+        for view in folds {
+            match views::folded_to(self.felix, id, view).await {
+                Ok(folded) => floor = floor.min(folded),
                 Err(error) => {
                     tracing::warn!(workload = id, %error, "finding how far the view has got failed, keeping .out");
                     return Deletion::Later;
                 }
-            },
-            None => floor,
-        };
+            }
+        }
         if floor <= self.deleted.out_floor {
             return Deletion::Done { landed: None };
         }

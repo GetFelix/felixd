@@ -818,7 +818,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   it admission first accepted, which admission sets and a request may not (#380); absent for a
   workload admission did not create or created before it recorded owners. A spec with a view has
   `view`, the name of the outputs its holder folds into cache `views` (see below); absent when it
-  keeps none. A spec that needs a record level has
+  keeps none. A spec whose workload takes calls has `answers`, `{"keep_s": n}`, how long its holder
+  keeps each answer there, 1 to 86400 seconds (#457); absent when it takes none. Its `view`, if any,
+  can't be `answer`. A spec that needs a record level has
   `reads`, the level, which `felixd run` writes as the highest that any of its fields needs (see
   [Record levels](#record-levels)); absent when it needs none. A spec that drops a skip its predecessor had conflicts with the
   workload's history, and admission rejects a request that names any. A failed spec
@@ -868,6 +870,17 @@ offset, and moves the cursor only forward, each conditional on the version it re
 again, or two holders folding at once, leaves the same entries. Entries outlive the workload; an
 operator removes them.
 
+A workload whose spec has `answers` has its outputs named `answer` folded the same way, under
+`<id>/answer/<caller>/<call id>`, each entry written with a time to live of `keep_s` (the cursor
+has none), so answers leave the cache by themselves and a new holder that folds one again keeps it
+that long again (#457). A call is a record on the workload's input: a 4-byte big-endian length,
+that many bytes of JSON, `{"call": 1, "id", "what", "key"?, "by", "as"?, "as_groups"?, "web"?}`
+(`by` in microseconds since the Unix epoch; `web` is `{"method", "path", "query"?, "headers"?}`,
+from a gateway), then the body. An answer's payload has the same form, with
+`{"outcome": "answered"}`, `{"outcome": "refused", "code", "detail"}`, `{"outcome": "expired"}`
+or `{"outcome": "unknown", "detail"}`. The caller is `p/` and the publisher the broker recorded, or `w/` and a workload's id,
+with `/` and `%` percent-encoded (`felixd_core::calls`).
+
 ## Record levels
 
 A build reads records up to a level, a number in the core crate raised by hand whenever a build
@@ -894,9 +907,10 @@ without one is level 0.
 | 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
 | 15 | Manifests whose chunks are in the `chunks` cache (kind 5) on the archive `wl.<id>.arch` (#77). A holder writes one only while every node that is up reads this level |
 | 16 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
+| 17 | A spec's `answers`, whose answers are kept in cache `views` with a time to live |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

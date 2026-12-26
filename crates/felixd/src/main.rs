@@ -438,6 +438,49 @@ enum Command {
         #[arg(long, value_name = "OFFSET|TIME", value_parser = parse_target)]
         to: Option<Target>,
     },
+    /// Call a workload and wait for its answer (#457): publish a call to its
+    /// input, read the answer its holder keeps in cache `views` under this
+    /// token's principal, and send the same call again while none has come.
+    /// The body goes to stdout; the outcome to stderr. Exits 0 for an
+    /// answer, 2 for a refusal, 3 when the call came too late, 4 when it may
+    /// or may not have happened, and 1 when nothing came back, in which case
+    /// the workload may still have taken it.
+    Call {
+        #[command(flatten)]
+        connection: Connection,
+        /// The workload's name. Its spec must take calls (`--answers-keep-s`).
+        workload: String,
+        /// The interface and the function, such as receipts:desk/file@1.
+        what: String,
+        /// Which of the workload's things the call is about.
+        #[arg(long)]
+        key: Option<String>,
+        /// The body, as text.
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// The body, from a file.
+        #[arg(long, value_name = "PATH")]
+        body_file: Option<PathBuf>,
+        /// The call's id: the same as an earlier call's to ask for that one
+        /// again, with its --by. A new one by default. An answered call is
+        /// read, not sent again.
+        #[arg(long)]
+        id: Option<String>,
+        /// The call's by, in microseconds since the Unix epoch, as printed
+        /// when it was first sent: the same id needs the same by, or a
+        /// workload refuses it as another call.
+        #[arg(long, requires = "id")]
+        by: Option<u64>,
+        /// How long the call may still be taken up.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+        within_secs: u64,
+        /// How often the same call is sent again while no answer has come.
+        #[arg(long, value_name = "SECONDS", default_value_t = 5)]
+        again_secs: u64,
+        /// The stream to publish to: the workload's first input by default.
+        #[arg(long)]
+        input: Option<String>,
+    },
     /// Bring admission up: create the namespace and its system namespace,
     /// write the grants of felixd's roles there (see docs/design.md,
     /// "Grants"), and write admission's spec directly, the one spec not
@@ -649,6 +692,13 @@ enum Command {
         /// first: admission refuses it while a node cannot read it.
         #[arg(long, value_name = "NAME")]
         view: Option<String>,
+        /// Take calls (#457): keep each answer, the outputs named `answer`,
+        /// in cache `views` for SECONDS (1 to 86400) under
+        /// `<id>/answer/<caller>/<call id>`, where a caller reads it. An
+        /// upgrade that names none keeps the spec's. Upgrade every node
+        /// first: admission refuses it while a node cannot read it.
+        #[arg(long, value_name = "SECONDS")]
+        answers_keep_s: Option<u32>,
         /// A setting the module is given, as `name=value`; repeatable. The
         /// name is 1 to 64 characters of a-z, 0-9 and '-', the value any text
         /// up to 4 KiB. The module must be on workload contract 0.5 or later, and one
@@ -1089,6 +1139,67 @@ async fn felixd(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Call {
+            connection,
+            workload,
+            what,
+            key,
+            body,
+            body_file,
+            id,
+            by,
+            within_secs,
+            again_secs,
+            input,
+        } => {
+            let body = match (body, body_file) {
+                (Some(text), _) => text.into_bytes(),
+                (None, Some(path)) => {
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+                }
+                (None, None) => Vec::new(),
+            };
+            anyhow::ensure!(within_secs > 0, "--within-secs must be above 0");
+            let asked = felixd_agent::call::Asked {
+                workload,
+                what,
+                key,
+                body,
+                id,
+                by,
+                within: Duration::from_secs(within_secs),
+                again: Duration::from_secs(again_secs.max(1)),
+                input,
+            };
+            let answered = felixd_agent::call::call(&connection.settings()?, &asked).await?;
+            use std::io::Write as _;
+            std::io::stdout().write_all(&answered.body)?;
+            let code = match &answered.answer {
+                felixd_core::calls::Answer::Answered => {
+                    eprintln!("call {}: answered", answered.id);
+                    0
+                }
+                felixd_core::calls::Answer::Refused { code, detail } => {
+                    eprintln!("call {}: refused ({code}): {detail}", answered.id);
+                    2
+                }
+                felixd_core::calls::Answer::Expired => {
+                    eprintln!(
+                        "call {}: it came after its time, and nothing was done",
+                        answered.id
+                    );
+                    3
+                }
+                felixd_core::calls::Answer::Unknown { detail } => {
+                    eprintln!(
+                        "call {}: it was taken up and may or may not have happened: {detail}",
+                        answered.id
+                    );
+                    4
+                }
+            };
+            std::process::exit(code);
+        }
         Command::At { connection, id, to } => {
             let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, to).await?;
             eprintln!(
@@ -1334,6 +1445,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             labels,
             render,
             view,
+            answers_keep_s,
             set,
             names,
             unset,
@@ -1439,6 +1551,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 labels: (!labels.is_empty()).then(|| labels.into_iter().collect()),
                 render: render.then_some(true),
                 view,
+                answers: answers_keep_s.map(|keep_s| felixd_core::calls::Answers { keep_s }),
             };
             if let Some(effects) = &named.effects {
                 effects.validate()?;
@@ -1501,6 +1614,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     spec.labels = settings.labels;
                     spec.render = settings.render;
                     spec.view = settings.view;
+                    spec.answers = settings.answers;
                     let Wanted::Changed(change) = &wanted else {
                         unreachable!("a rollback does not go through admission");
                     };

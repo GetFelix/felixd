@@ -1086,6 +1086,17 @@ fn check<'a>(
     spec.effects
         .validate()
         .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+    if let Some(answers) = &spec.answers {
+        answers
+            .validate()
+            .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+    }
+    if spec.view.as_deref() == Some(crate::calls::ANSWER) {
+        return Err((
+            Reason::InvalidSpec,
+            "a view can't name answers, which `answers` keeps".to_owned(),
+        ));
+    }
     if let Some(view) = &spec.view
         && crate::output::validate_name(view).is_err()
     {

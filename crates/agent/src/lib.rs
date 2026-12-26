@@ -41,6 +41,7 @@ pub mod admission;
 pub mod agent;
 pub mod assignments;
 pub mod at;
+pub mod call;
 pub mod check;
 pub mod drain;
 pub mod executor;

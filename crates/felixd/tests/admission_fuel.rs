@@ -50,6 +50,7 @@ fn spec(id: &str, input: &str) -> WorkloadSpec {
         abi: None,
         record: None,
         view: None,
+        answers: None,
     }
 }
 

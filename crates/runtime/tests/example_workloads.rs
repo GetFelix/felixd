@@ -198,6 +198,7 @@ fn scheduler_inputs() -> Vec<(&'static str, u64, u64, Vec<u8>)> {
             abi: None,
             record: None,
             view: None,
+            answers: None,
         };
         SpecRecord::new(id, spec).encode()
     };

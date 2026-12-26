@@ -148,6 +148,11 @@ pub struct WorkloadSpec {
     /// ([`crate::views`]). Unset keeps none, as every spec before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
+    /// That the workload takes calls (#457), and how long its holder keeps
+    /// each answer in cache `views` ([`crate::calls`]). Unset keeps none, as
+    /// every spec before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<crate::calls::Answers>,
     /// Who owns the workload: the requester of the first request admission
     /// accepted for it, which only that principal or an operator may change
     /// (#380). Admission sets it in the spec it accepts; a request may not.
@@ -329,9 +334,14 @@ pub const SETTINGS_READS: u32 = 12;
 /// on workload contract 0.6, which takes them (#454).
 pub const NAMES_READS: u32 = 14;
 
+/// The record level of a spec whose workload takes calls (#457), and of
+/// answers folded with a time to live.
+pub const ANSWERS_READS: u32 = 17;
+
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 15] = [
+pub const LEVELLED: [(u32, &str); 16] = [
+    (ANSWERS_READS, "answers"),
     (crate::alarm::READS, "an alarm"),
     (NAMES_READS, "names"),
     (SETTINGS_READS, "settings"),
@@ -445,6 +455,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.answers.is_some(),
             self.bound_kinds().contains(crate::alarm::KIND),
             !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
