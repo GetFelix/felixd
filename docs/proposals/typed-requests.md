@@ -80,6 +80,14 @@ grants its owner still has.
    first copy after joining again still needs an operator to name it, as
    the first copy of all does.
 
+   Only an assignment that names the principal itself counts, never one
+   through a group, since a group's members are not in the copy. So
+   whoever admits a machine to the role has to assign it by name as well:
+   in NineLives, where core machines reach their roles through a group,
+   `fx` assigns `role:<system>-felixd-admission` to each core machine's
+   principal when it approves the machine's join, and `fx cluster init` to
+   the first. Without that, naming a copier by role helps nobody.
+
    A typed request is accepted only if its requester, or a role it reaches,
    holds the type's grant on its key, matched as Felix matches (Casbin's
    `keyMatch2`). Felix accepts only its own actions in a rule, so a type's
