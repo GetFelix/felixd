@@ -576,6 +576,90 @@ async fn an_old_acceptance_replayed_after_a_stop_never_runs() {
     );
 }
 
+/// An operator skipped an input of a workload its owner asked for; the
+/// owner stops it, carrying the skip, and the stop is recorded. One that
+/// carries a skip the workload doesn't have is recorded as skipped (#483).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_stops_a_workload_an_operator_changed() {
+    let Some(t) = test_felix().await else { return };
+    init(&t).await;
+    let _a = t.start_agent();
+    let counter = felixd_testkit::workload("counter");
+    assert!(t.run(ID, &counter, INPUT, &[]).success());
+    t.publish_all(INPUT, (0..3).map(count)).await;
+    eventually("the first outputs", Duration::from_secs(60), || async {
+        (t.outputs(OUTPUT).await.len() >= 3).then_some(())
+    })
+    .await;
+    let (_, mut changed) = records(&t)
+        .await
+        .into_iter()
+        .rfind(|(_, r)| r.id == ID)
+        .unwrap();
+    // What an operator's skip leaves in force.
+    let first = t.read_all(INPUT).await[0].0;
+    changed.spec.skips.insert(first + 1);
+    write_around_admission(&t, changed.clone()).await;
+
+    let stop = |skips: std::collections::BTreeSet<u64>| {
+        let mut stopped = changed.spec.clone();
+        stopped.state = WorkloadState::Stopped;
+        stopped.record = None;
+        stopped.skips = skips;
+        stopped
+    };
+    let last_record = || async {
+        records(&t)
+            .await
+            .into_iter()
+            .rfind(|(_, r)| r.id == ID)
+            .unwrap()
+            .1
+    };
+    let other = stop([first].into());
+    let refused = admission::request(
+        &t.felix,
+        ID,
+        counter.clone(),
+        other,
+        replication_factor(),
+        Duration::from_secs(60),
+    )
+    .await
+    .expect_err("a stop naming another skip is not recorded");
+    assert!(
+        refused.to_string().contains("not the workload's own"),
+        "{refused:#}"
+    );
+    let skipped = last_record().await;
+    assert!(skipped.skipped && skipped.spec.state == WorkloadState::Stopped);
+    assert_eq!(t.spec_of(ID).await.state, WorkloadState::Running);
+
+    let own = stop(changed.spec.skips.clone());
+    let submitted = admission::request(
+        &t.felix,
+        ID,
+        counter.clone(),
+        own,
+        replication_factor(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(submitted, Submitted::Accepted { .. }),
+        "{submitted}"
+    );
+    let recorded = eventually("the stop recorded", Duration::from_secs(30), || async {
+        let record = last_record().await;
+        (record.spec.state == WorkloadState::Stopped && !record.skipped).then_some(record)
+    })
+    .await;
+    assert_eq!(recorded.spec.skips, changed.spec.skips);
+    let current = t.spec_of(ID).await;
+    assert_eq!(current.state, WorkloadState::Stopped);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forged_record_naming_a_huge_decision_blocks_nothing() {
     let Some(t) = test_felix().await else { return };
