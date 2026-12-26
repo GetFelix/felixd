@@ -1,0 +1,122 @@
+# Proposal: a workload that starts from another workload's state
+
+Status: proposed, 2026-12-26. No issue filed yet; the text for one is ready. It
+is what NineLives' copies of apps need of felixd (decision 0035,
+docs/components/copies-and-undo.md in ninelives, "What it needs that isn't
+there", first row).
+
+## The problem
+
+A copy of a program is the same module and settings with the same state, and
+inputs that start empty. felixd can rebuild any past state of a workload
+(`felixd replay --to`, `felixd at`), but a new workload always starts from the
+initial state its module gives it. Nothing lets a spec say "start from what
+workload X had after its input N".
+
+## Proposal
+
+### The seed
+
+A copy starts from a **seed**: the source's state after its step `at`, taken
+once and stored like a module's chunks, under the namespace's keyed addresses
+in cache `chunks` (#77). The copy's spec names it:
+
+```json
+"start_from": {
+  "workload": "orders",
+  "at": 4812,
+  "module": "<sha256 of the module the source ran at 4812>",
+  "addresses": ["<keyed address of chunk 0>", "..."],
+  "outstanding": [{"input_offset": 4790, "index": 0, "epoch": 3}],
+  "alarm": {"request": {"input_offset": 4700, "index": 1}, "due": 1767000000000000}
+}
+```
+
+Everything that starts the copy from its initial state starts from the seed
+instead: the first holder, a holder that resumes before the copy's first
+snapshot, `check`, `replay` and `at`. Each restores the seed's chunks into a
+fresh instance of the module, as a restore of a snapshot does. So the copy
+needs nothing of the source once the seed is taken, and trimming or deleting
+the source can't hurt it.
+
+Why a seed in the spec, and not a holder that rebuilds the source's state at
+its first start:
+
+- A holder's lease token covers its own workload's streams. Reading another's
+  snapshots and inputs would need grants for every workload it might copy.
+- `check` and `replay` of the copy would need the source's history for as
+  long as the copy lives.
+- The seed is content-addressed, as a module is, so every node and every replay
+  starts from the same bytes.
+
+### `at` is an offset
+
+`at` is an offset on the source's step log: its one input, or its merge log
+when it reads several or binds effects. An offset is exact: the seed is the
+state after that step and nothing else. NineLives' `apps` notes the tail of
+each program's step log at the copy's pause and asks for the state after the
+step before it. A time would need the log searched, and two inputs appended
+in the same microsecond would make it ambiguous.
+
+### Taking a seed
+
+`felixd seed --id <source> --at <offset>` rebuilds the state as
+`felixd replay --to <offset>` does, stores its chunks in `chunks`, and prints the
+`start_from` value. `felixd run --start-from <source>@<offset>` takes a seed and
+submits the copy in one go. Taking a seed needs what a replay needs: read on
+the source's snapshot stream, archive and step log, and write on `chunks`.
+
+A workload can't read another's snapshots, so NineLives' `apps` program can't
+take a seed itself. A native helper with those grants takes it, for `apps` to
+put into the copy's request. That is NineLives' to place.
+
+### What carries over
+
+- **The module** the source ran at `at`, upgrades included. The copy's spec
+  must name that module; another is refused before anything is written.
+- **Settings and names** are the copy's own spec's. A copy that should behave
+  as the source has the same settings; names that ask somebody outside can be
+  bound to something that refuses, as copies-and-undo.md wants.
+- **Requests the source had outstanding at `at`** belong to the source's output
+  stream. The seed lists them, and the copy's executor answers each `unknown`
+  before anything else, so a workload that waits for an answer doesn't wait for
+  good. A workload has to handle `unknown` already.
+- **The alarm in force at `at`** carries over if the copy's spec binds the
+  alarm's kind, by the alarm's one rule (#456), and is dropped otherwise.
+- **Inputs** are the copy's spec's own. felixd does nothing special with them: a
+  copy reads its inputs from their start, as any workload does. NineLives gives
+  a copy new, empty streams.
+- **Nothing of the source's credentials.** A credential is bound by a name in
+  the copy's own spec, or not at all.
+
+### Admission
+
+Admission checks the copy's spec as any other, and that every address in
+`start_from` is in `chunks`. It doesn't check that the seed came from the
+source: a requester who could forge a seed could as well write a module with
+that state built in, and the copy is theirs. `start_from` names its source so
+that a person can see where a copy came from, not as a grant.
+
+### Record level
+
+`start_from` is a new spec field that a build without it would ignore, starting
+the copy from an empty state. So it takes the next free record level when it
+lands.
+
+### Garbage collection
+
+`felixd gc --modules` marks the seed's chunks from live specs, as it marks a
+module's, so a seed is kept as long as a copy names it.
+
+## Not in this
+
+- Copying a workload's streams. A copy's streams are new.
+- A copy that keeps the source's position on a stream it shares with it.
+- Moving a workload to another namespace.
+
+## Order of work
+
+1. The spec field, its level, and every start from the initial state starting
+   from the seed (runner, `check`, `replay`, `at`).
+2. `felixd seed` and `felixd run --start-from`.
+3. The outstanding requests answered `unknown`, and gc's mark.
