@@ -266,9 +266,11 @@ impl Engine {
             (Backend::Local { runtime, permits }, Compiled::Local(compiled)) => Ok(runtime
                 .instantiate(compiled, under.limits, given)
                 .map(|mut workload| {
+                    let binds = Binds::of(&under, given);
                     workload.set_effects(under.effects);
                     Instance {
                         alarm: None,
+                        binds,
                         inner: Inner::Local {
                             permits: permits.clone(),
                             workload: Some(workload),
@@ -278,6 +280,7 @@ impl Engine {
             (Backend::Pool(_), Compiled::Worker { worker, module, .. }) => {
                 let id = worker.instance_id();
                 let fuel = under.limits.fuel_per_call;
+                let binds = Binds::of(&under, given);
                 let instantiate = Call::Instantiate {
                     instance: id,
                     module: module.clone(),
@@ -302,6 +305,7 @@ impl Engine {
                     Answer::Instantiated => Ok(Instance {
                         inner: Inner::Worker(remote),
                         alarm: None,
+                        binds,
                     }),
                     // Nothing was made; the drop `remote` sends finds no
                     // instance and changes nothing.
@@ -346,6 +350,33 @@ pub(crate) struct Instance {
     /// The workload's alarm in force, folded from the steps it has taken
     /// (#456), the same for a worker and this process.
     alarm: Option<Alarm>,
+    /// Whether the instance may ask for the alarm, which decides whether one
+    /// is kept.
+    binds: Binds,
+}
+
+/// Whether an instance may ask for the alarm (#456), by a name it was given
+/// or by its effects, which a spec change can change while the names stay.
+/// An instance that can't ask for it keeps none: [`Instance::restore`],
+/// [`Instance::run_under`] and an upgrade's new instance all go by this one
+/// rule, on a holder and in `check`, `replay` and `at` alike.
+#[derive(Clone, Copy, Debug)]
+struct Binds {
+    by_name: bool,
+    by_effects: bool,
+}
+
+impl Binds {
+    fn of(under: &RunsUnder, given: &Given) -> Binds {
+        Binds {
+            by_name: given.names.kinds().contains(alarm::KIND),
+            by_effects: under.effects.kinds.contains(alarm::KIND),
+        }
+    }
+
+    fn alarm(self) -> bool {
+        self.by_name || self.by_effects
+    }
 }
 
 // One per held workload, so the size of the larger variant is no concern.
@@ -604,7 +635,7 @@ impl Instance {
         outstanding: u64,
         alarm: Option<Alarm>,
     ) -> Result<Result<(), WorkloadError>> {
-        self.alarm = alarm;
+        self.alarm = alarm.filter(|_| self.binds.alarm());
         if let Inner::Worker(remote) = &mut self.inner {
             return remote.restore(chunks, outstanding).await;
         }
@@ -647,9 +678,10 @@ impl Instance {
     }
 
     /// Runs later calls under `under`. Effects that no longer bind the
-    /// alarm's kind clear the alarm (#456).
+    /// alarm's kind, where no name binds it either, clear the alarm (#456).
     pub(crate) async fn run_under(&mut self, under: RunsUnder) -> Result<()> {
-        if !under.effects.kinds.contains(alarm::KIND) {
+        self.binds.by_effects = under.effects.kinds.contains(alarm::KIND);
+        if !self.binds.alarm() {
             self.alarm = None;
         }
         match &mut self.inner {

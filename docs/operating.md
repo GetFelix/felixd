@@ -778,7 +778,14 @@ The holder of a workload that binds effects runs its executor (#71), which answe
 `felixd:time/alarm@0.1.0`, and answers any other kind with `error` 1. A spec that binds the alarm
 needs record level 16. An alarm is due by the holder's clock or by the newest append time it has
 read on the workload's streams, so a node whose clock runs ahead fires alarms early by as much: keep
-the clocks of nodes that hold workloads with alarms right, as you would for Felix. With lease tokens, run `felixd init` again so the node role carries the template for
+the clocks of nodes that hold workloads with alarms right, as you would for Felix. A holder looks at
+the clock again at least once a minute while it waits, so a clock step or a suspended machine makes
+an alarm late by a minute at most. A spec, or an upgrade's names, that no longer binds the alarm's
+kind ends the alarm in force, on the holder and in `check`, `replay` and `at` alike. Skipping a
+firing (`--skip`) does not end the alarm: the workload never reads that firing, the alarm stays in
+force, and once the firing has been trimmed from `.resp` a later holder fires it again. To end it
+for good, have the workload clear it, or drop the alarm's kind from the spec. With lease tokens,
+run `felixd init` again so the node role carries the template for
 `.resp`; until then a holder writes the response stream with its node token. An older node that
 holds such a workload runs no executor, so its requests wait until a newer node holds it; upgrade
 every node first.

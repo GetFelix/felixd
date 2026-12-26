@@ -142,6 +142,17 @@ with the clock set to another year.
   again from the snapshot, not by reading `.out`.
 - A request for an alarm with a body other than 0 or 8 bytes, or naming a
   credential, target or key, breaks the contract.
-- The record level is the next free one when it lands; the branch has 15.
+- The record level is 16.
+- The alarm is kept only while the workload may ask for it, by its effects or
+  by a name it was given: one rule in the agent's instance, applied at a
+  restore, at a spec change `check` or `replay` applies, and at an upgrade's
+  new instance, so a holder and `check` agree. `reads_needed` counts a name
+  bound to the alarm's kind too.
+- The executor sleeps a minute at most before it looks at the wall clock
+  again, so a clock step or a suspended machine makes an alarm late by that
+  much, not by the whole wait.
+- A skipped firing doesn't end the alarm: the step never reads it, so the
+  alarm stays in force, and once `.resp` no longer holds the firing a later
+  holder fires it again.
 - `specs/FelixdAlarm.tla` checks the crossing and the takeover; the trim
   needs no model, since `.out` plays no part.

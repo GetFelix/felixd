@@ -445,7 +445,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
-            self.effects.kinds.contains(crate::alarm::KIND),
+            self.bound_kinds().contains(crate::alarm::KIND),
             !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),
