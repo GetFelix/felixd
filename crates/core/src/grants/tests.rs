@@ -66,6 +66,10 @@ fn a_submitter_publishes_only_requests() {
         "cache.write",
         "cache:t/prod/modules"
     ));
+    // It reads whether a module is there (#468), but no chunk and no spec
+    // beyond whether admission runs.
+    assert!(holds(Role::Submitter, "cache.read", "cache:t/prod/modules"));
+    assert!(!holds(Role::Submitter, "cache.read", "cache:t/prod/chunks"));
 }
 
 #[test]
