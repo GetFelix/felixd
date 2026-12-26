@@ -121,6 +121,23 @@ fn pull(driver: &mut Driver, id: u64) -> Vec<Vec<u8>> {
     }
 }
 
+/// An agent that is done closes the channel while the worker may still have an
+/// answer to give, which is no fault to log.
+#[test]
+fn an_answer_to_an_agent_that_has_gone_is_told_from_one_that_cannot_be_written() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let ready = Answer::Ready {
+        abi: crate::abi(),
+        build: build_id(),
+        sandbox: Sandbox::default(),
+    };
+    let writer = Mutex::new(ours);
+    send(&writer, 0, &ready).unwrap();
+    drop(theirs);
+    assert!(closed(&send(&writer, 1, &ready).unwrap_err()));
+    assert!(!closed(&anyhow::anyhow!("an answer too large")));
+}
+
 #[test]
 fn a_worker_steps_snapshots_and_restores_as_the_runtime_does() {
     let mut driver = Driver::start();
