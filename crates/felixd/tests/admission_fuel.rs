@@ -260,6 +260,11 @@ fn a_request_with_the_most_items_is_decided_within_a_step() {
         outputs(admission.step(WHO, &bundle("late", "late-0"))),
         MAX_ITEMS + 1
     );
+    // The last reads what its requester may not, so all are undone and each
+    // still becomes its requester's.
+    let refused = String::from_utf8(bundle("shut", "shut-0")).unwrap();
+    let refused = refused.replace("in0-shut-0", "nobodys-shut-0");
+    assert_eq!(outputs(admission.step(WHO, refused.as_bytes())), 1);
     eprintln!(
         "most fuel for the items of someone revoked: {} of {FUEL}",
         admission.most
