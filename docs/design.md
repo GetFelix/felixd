@@ -1443,7 +1443,7 @@ reaches none of them.
 
 | Principal | May |
 |---|---|
-| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs`, `nodes` and `views` ([Views](#views)). A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
+| Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs`, `nodes`, `views` ([Views](#views)) and `chunks`, where a holder keeps the chunks of its archived snapshots (#77). A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
 | Admission | Read `wl.admission.out`, `sys.specs`, `modules` and `chunks`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`; read and publish `sys.revocations` and `sys.grants`, publish to `sys.intake` to hand them to admission, and `rbac.view` over the tenant, to copy Felix's revocations with the rules that reached each principal (#394), and the tenant's rules when they change ([typed requests](proposals/typed-requests.md)). A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules` and `chunks`, read `secrets` (#77); publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request, or of a first request refused only for what it reads, owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all. A spec reads another workload's streams only if both have one owner or the policy lists the stream as shared, and other streams only if the policy allows them; otherwise `not_reader` |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
@@ -4037,7 +4037,7 @@ chunk store (#77):
   ([Modules](#modules), #21). This store shares those chunks across
   modules and frees what nothing names.
 
-Status of the rest of this section: accepted (#77); pieces 1 and 2 are built. It changes the first point
+Status of the rest of this section: accepted (#77); pieces 1, 2 and 3 are built. It changes the first point
 above: chunks are found unused by marking, not by a reference count. Four pieces, one pull
 request each:
 
@@ -4069,7 +4069,12 @@ request each:
    whole and kept longest: an archived manifest names keyed addresses instead of offsets, so the
    archive stream holds only manifests, renderings and stamps, and the collector marks through
    them. `.snap` keeps its
-   chunks on the stream, which resume reads in one pass.
+   chunks on the stream, which resume reads in one pass. Nodes and submitters write the `chunks`
+   cache whole, so either could overwrite or delete a chunk that another workload's archive or a
+   module names. A reader checks each chunk against the sha256 in its manifest, so it never takes
+   wrong bytes, but that past state, or a start from that module, then fails until the chunk is
+   written again. Resume reads `.snap`, which only the holder writes, so no running state depends
+   on it.
 4. **Runtimes per ABI** (#76, piece 3) are the store's next user, once a runtime can be loaded
    from bytes.
 

@@ -387,6 +387,7 @@ snapshot holds, so the archive is trimmed at its head with nothing else to check
 | 1, manifest | input offset (8), output tail (8), chunk count (4), then per chunk its sha256 (32) and the offset (8) on `.snap` of a chunk record holding it, then the effect requests outstanding (8) when there are any or an ABI follows, then for a pinned workload the determinism ABI's length (1) and bytes |
 | 3, rendering | input offset (8), then what the workload's `inspect` returned for that state, as UTF-8 |
 | 4, stamp | input offset (8), then when that input was appended (8), in microseconds since the Unix epoch |
+| 5, keyed manifest | as a manifest, but per chunk its sha256 (32) and its keyed address (32) in the `chunks` cache instead of an offset. Only on the archive |
 
 The input offset is the last input the state includes, and the output tail is the output stream's
 next offset when the snapshot was taken. The count of effect requests outstanding (#71), asked for,
@@ -417,6 +418,15 @@ the state includes was appended, so `felixd at --to` a time can be answered from
 Felix has deleted the inputs that showed it. A snapshot whose holder had no time for its last input
 has none. A stamp is not a snapshot and is passed over like a chunk. It needs record level 11, as
 the archive does.
+
+A keyed manifest (#77) is a snapshot like a manifest, written only on the archive. Its chunks are
+not on the stream but in the namespace's `chunks` cache, each under its HMAC-SHA256 address keyed
+with the namespace's chunk secret, so the archive holds only manifests, renderings and stamps, and a
+chunk two archived snapshots share is stored once. A reader fetches each chunk by its address and
+checks it against the sha256 the manifest names. The holder writes one only when the namespace has
+a chunk secret and every node that is up reads record level 15; otherwise it copies the chunks onto
+the archive as before. `felixd gc --modules` keeps a chunk while a manifest on a workload's archive
+names it.
 
 A version 2 record is a whole snapshot and reads as one chunk:
 
@@ -877,6 +887,7 @@ without one is level 0.
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 | 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
 | 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
+| 15 | Manifests whose chunks are in the `chunks` cache (kind 5) on the archive `wl.<id>.arch` (#77). A holder writes one only while every node that is up reads this level |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
 nodes, so a node never meets such a spec until it is upgraded. A spec needs level 14 when it or an upgrade has names, level 12 when it or an

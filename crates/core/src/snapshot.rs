@@ -43,6 +43,11 @@ const MANIFEST: u8 = 1;
 const UPGRADE: u8 = 2;
 const RENDERING: u8 = 3;
 const STAMP: u8 = 4;
+const KEYED_MANIFEST: u8 = 5;
+
+/// The record level that reads a manifest whose chunks are in the `chunks`
+/// cache (kind 5, #77), written only on the archive.
+pub const KEYED_MANIFEST_READS: u32 = 15;
 
 /// The most chunks a snapshot may have.
 pub const MAX_CHUNKS: u32 = 65_536;
@@ -94,6 +99,17 @@ pub struct Manifest {
     /// one (#62). `None` for an unpinned workload and for a manifest from a
     /// build before it, which restores as before.
     pub abi: Option<String>,
+    /// For a manifest whose chunks are in the `chunks` cache (#77), each
+    /// chunk's keyed address there, in order; the offsets in `chunks` are
+    /// then 0. Empty for a manifest whose chunks are on its stream.
+    pub addresses: Vec<Hash>,
+}
+
+impl Manifest {
+    /// Whether its chunks are in the `chunks` cache, not on its stream.
+    pub fn keyed(&self) -> bool {
+        !self.addresses.is_empty()
+    }
 }
 
 /// A decoded record of a snapshot stream.
@@ -207,15 +223,19 @@ pub fn encode_chunk(epoch: u64, sha256: &Hash, bytes: &[u8]) -> Vec<u8> {
 
 /// Builds a manifest record.
 pub fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
-    let mut out = Vec::with_capacity(30 + 40 * manifest.chunks.len());
-    out.extend([VERSION, MANIFEST]);
+    let keyed = manifest.keyed();
+    let mut out = Vec::with_capacity(30 + 72 * manifest.chunks.len());
+    out.extend([VERSION, if keyed { KEYED_MANIFEST } else { MANIFEST }]);
     out.extend(manifest.taken.epoch.to_be_bytes());
     out.extend(manifest.taken.header.input_offset.to_be_bytes());
     out.extend(manifest.taken.header.output_tail.to_be_bytes());
     out.extend((manifest.chunks.len() as u32).to_be_bytes());
-    for chunk in &manifest.chunks {
+    for (n, chunk) in manifest.chunks.iter().enumerate() {
         out.extend(chunk.sha256);
-        out.extend(chunk.offset.to_be_bytes());
+        match manifest.addresses.get(n) {
+            Some(address) if keyed => out.extend(address),
+            _ => out.extend(chunk.offset.to_be_bytes()),
+        }
     }
     if manifest.taken.header.outstanding > 0 || manifest.abi.is_some() {
         out.extend(manifest.taken.header.outstanding.to_be_bytes());
@@ -275,7 +295,7 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
         }
         VERSION => {
             let kind = r.u8()?;
-            if ![CHUNK, MANIFEST, UPGRADE, RENDERING, STAMP].contains(&kind) {
+            if ![CHUNK, MANIFEST, UPGRADE, RENDERING, STAMP, KEYED_MANIFEST].contains(&kind) {
                 return Err(DecodeError::UnknownKind(kind));
             }
             let epoch = r.u64()?;
@@ -322,12 +342,18 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
             if count > MAX_CHUNKS {
                 return Err(DecodeError::TooManyChunks(count));
             }
+            let keyed = kind == KEYED_MANIFEST;
             let mut chunks = Vec::with_capacity((count as usize).min(r.remaining() / 40));
+            let mut addresses = Vec::new();
             for _ in 0..count {
-                chunks.push(ChunkRef {
-                    sha256: r.array()?,
-                    offset: r.u64()?,
-                });
+                let sha256 = r.array()?;
+                let offset = if keyed {
+                    addresses.push(r.array()?);
+                    0
+                } else {
+                    r.u64()?
+                };
+                chunks.push(ChunkRef { sha256, offset });
             }
             let mut abi = None;
             let trailer = r.remaining();
@@ -350,6 +376,7 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                 taken: Taken { header, epoch },
                 chunks,
                 abi,
+                addresses,
             }))
         }
         other => Err(DecodeError::UnknownVersion(other)),
@@ -536,6 +563,7 @@ fn manifest(
         taken,
         chunks,
         abi: abi.map(str::to_owned),
+        addresses: Vec::new(),
     })
 }
 

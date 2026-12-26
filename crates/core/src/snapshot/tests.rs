@@ -65,8 +65,8 @@ fn an_unknown_version_is_refused() {
     record[0] = 4;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(4)));
     let mut chunk = encode_chunk(1, &sha256(b""), b"");
-    chunk[1] = 5;
-    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(5)));
+    chunk[1] = 6;
+    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(6)));
 }
 
 fn manifest(epoch: u64, chunks: &[(&[u8], u64)]) -> Manifest {
@@ -83,6 +83,7 @@ fn manifest(epoch: u64, chunks: &[(&[u8], u64)]) -> Manifest {
             })
             .collect(),
         abi: None,
+        addresses: Vec::new(),
     }
 }
 
@@ -387,6 +388,7 @@ fn a_planner_decides_as_plan_does() {
             },
         ],
         abi: None,
+        addresses: Vec::new(),
     };
     let taken = Taken {
         header: SnapshotHeader {
@@ -442,4 +444,47 @@ fn a_stamp_reads_back_and_is_no_snapshot() {
     long.push(0);
     assert!(decode(&long).is_err());
     assert!(decode(&record[..20]).is_err());
+}
+
+#[test]
+fn a_keyed_manifest_names_addresses_instead_of_offsets() {
+    let manifest = Manifest {
+        taken: Taken {
+            header: SnapshotHeader {
+                input_offset: 9,
+                output_tail: 4,
+                outstanding: 2,
+            },
+            epoch: 3,
+        },
+        chunks: vec![
+            ChunkRef {
+                sha256: sha256(b"one"),
+                offset: 0,
+            },
+            ChunkRef {
+                sha256: sha256(b"two"),
+                offset: 0,
+            },
+        ],
+        abi: Some("felixd-1/wasmtime-50.0.5/x86_64".to_owned()),
+        addresses: vec![[1; 32], [2; 32]],
+    };
+    assert!(manifest.keyed());
+    let record = encode_manifest(&manifest);
+    assert_eq!(record[1], 5);
+    assert_eq!(decode(&record), Ok(Record::Manifest(manifest.clone())));
+    // Without addresses it is a plain manifest, as before.
+    let plain = Manifest {
+        addresses: Vec::new(),
+        chunks: vec![ChunkRef {
+            sha256: sha256(b"one"),
+            offset: 7,
+        }],
+        ..manifest
+    };
+    assert!(!plain.keyed());
+    let record = encode_manifest(&plain);
+    assert_eq!(record[1], 1);
+    assert_eq!(decode(&record), Ok(Record::Manifest(plain)));
 }

@@ -495,6 +495,7 @@ fn manifests_are_checked_and_chunks_are_not_snapshots() {
             },
             chunks: vec![],
             abi: None,
+            addresses: Vec::new(),
         })
     };
     let good = manifest(1);

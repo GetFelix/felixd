@@ -1051,6 +1051,7 @@ async fn a_chunk_that_does_not_match_its_manifest_fails_the_workload() {
             offset: at,
         }],
         abi: None,
+        addresses: Vec::new(),
     };
     t.publish_if(
         SNAPSHOTS,
