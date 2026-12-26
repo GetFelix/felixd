@@ -546,3 +546,21 @@ async fn an_entry_that_names_a_later_record_is_named_back() {
     assert_eq!(result.unwrap(), Some(9));
     assert_eq!(names(&entry), Some(9));
 }
+
+#[tokio::test]
+async fn a_look_forward_passes_over_offsets_with_no_record_at_once() {
+    let mut reads = 0;
+    let read = |from: u64, end: u64| {
+        reads += 1;
+        let page = match from {
+            0 => (vec![(0, Bytes::from_static(b"other"))], 1),
+            1..5_000_000 => (Vec::new(), end.min(5_000_000)),
+            _ => (vec![(from, Bytes::from_static(b"wanted"))], from + 1),
+        };
+        async move { Ok(page) }
+    };
+    let wanted = |record: &[u8]| record == b"wanted";
+    let (found, _) = first_held(0, 5_000_001, wanted, read).await.unwrap();
+    assert_eq!(found.unwrap().0, 5_000_000);
+    assert!(reads < 6, "{reads}");
+}
