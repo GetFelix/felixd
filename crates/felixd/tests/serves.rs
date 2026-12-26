@@ -62,7 +62,7 @@ async fn a_workload_that_binds_an_effect_runs_only_on_a_node_that_performs_it() 
             .serves
             .into_iter()
             .collect::<Vec<_>>(),
-        [executor::NOW]
+        [felixd_core::alarm::KIND, executor::NOW]
     );
     assert!(entry(&t, "none").await.serves.is_empty());
     // It keeps it: the node that performs none never claims it, though the

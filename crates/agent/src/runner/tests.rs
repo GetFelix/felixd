@@ -148,6 +148,7 @@ fn pinned_snapshot(abi: Option<&str>) -> Snapshot {
                 input_offset: 9,
                 output_tail: 4,
                 outstanding: 0,
+                alarm: None,
             },
             epoch: 1,
         },

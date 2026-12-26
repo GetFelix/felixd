@@ -82,7 +82,7 @@ async fn a_dropped_call_runs_to_its_end_and_takes_the_workload_with_it() {
         instance.inner,
         Inner::Local { workload: None, .. }
     ));
-    let error = instance.step(input(1)).await.unwrap_err();
+    let error = instance.step(1, input(1)).await.unwrap_err();
     assert!(error.is::<CallLost>());
     assert!(instance.run_under(RunsUnder::default()).await.is_err());
     go.send(()).unwrap();
@@ -100,7 +100,7 @@ async fn a_call_that_panics_is_lost_and_not_the_workload_failing() {
         .context("around it")
         .unwrap_err();
     assert!(error.is::<CallLost>());
-    let error = instance.step(input(0)).await.unwrap_err();
+    let error = instance.step(0, input(0)).await.unwrap_err();
     assert!(error.is::<CallLost>());
 }
 
@@ -131,7 +131,11 @@ async fn a_restore_leaves_the_callers_chunks_and_carries_the_outstanding_count()
         .await
         .unwrap();
     let mut fresh = counter().await;
-    fresh.restore(chunks.clone(), 2).await.unwrap().unwrap();
+    fresh
+        .restore(chunks.clone(), 2, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(fresh.outstanding(), 2);
     assert_eq!(
         fresh.inspect().await.unwrap().unwrap(),
@@ -153,7 +157,7 @@ async fn an_inline_call_stays_on_the_callers_thread() {
     let mut instance = counter_on(Engine::inline().unwrap()).await;
     let ran_on = instance.call(|_| std::thread::current().id()).await;
     assert_eq!(ran_on.unwrap(), std::thread::current().id());
-    instance.step(input(0)).await.unwrap().unwrap();
+    instance.step(0, input(0)).await.unwrap().unwrap();
     assert_eq!(instance.inspect().await.unwrap().unwrap(), r#"{"count":1}"#);
 }
 
@@ -224,7 +228,9 @@ async fn run(engine: &Engine, module: &str, under: RunsUnder, inputs: &[&[u8]]) 
     let mut instance = load_as(engine, "tenant", bytes, under).await;
     let mut seen = Vec::new();
     for (offset, payload) in inputs.iter().enumerate() {
-        let stepped = instance.step(input_of(offset as u64, payload)).await;
+        let stepped = instance
+            .step(offset as u64, input_of(offset as u64, payload))
+            .await;
         seen.push(format!(
             "{:?} fuel {} outstanding {}",
             stepped.map_err(|e| e.to_string()),
@@ -294,7 +300,7 @@ async fn a_worker_reports_a_step_too_large_to_write() {
     let remote = worker_engine().await;
     let bytes = felixd_testkit::workload("faulty");
     let mut instance = load_as(&remote, "tenant", bytes.clone(), RunsUnder::default()).await;
-    let error = instance.step(input_of(0, b"huge")).await.unwrap_err();
+    let error = instance.step(0, input_of(0, b"huge")).await.unwrap_err();
     let too_much = error.downcast_ref::<TooMuchOutput>().unwrap();
     assert!(too_much.bytes > felixd_core::MAX_WRITE_BYTES as u64);
     let mut rebuilt = load_as(&remote, "tenant", bytes, RunsUnder::default()).await;
@@ -575,9 +581,9 @@ async fn instances_in_one_worker_keep_their_own_state() {
     let bytes = felixd_testkit::workload("counter");
     let mut a = load_as(&engine, "a", bytes.clone(), RunsUnder::default()).await;
     let mut b = load_as(&engine, "a", bytes, RunsUnder::default()).await;
-    a.step(input_of(0, b"5")).await.unwrap().unwrap();
-    a.step(input_of(1, b"5")).await.unwrap().unwrap();
-    b.step(input_of(0, b"1")).await.unwrap().unwrap();
+    a.step(0, input_of(0, b"5")).await.unwrap().unwrap();
+    a.step(1, input_of(1, b"5")).await.unwrap().unwrap();
+    b.step(0, input_of(0, b"1")).await.unwrap().unwrap();
     assert_ne!(
         a.inspect().await.unwrap().unwrap(),
         b.inspect().await.unwrap().unwrap()
@@ -595,12 +601,13 @@ async fn a_call_dropped_while_it_is_written_leaves_the_channel_whole() {
     let mut first = load_as(&engine, "tenant", bytes.clone(), RunsUnder::default()).await;
     let mut second = load_as(&engine, "tenant", bytes, RunsUnder::default()).await;
     let chunks: Vec<Bytes> = (0..64).map(|_| Bytes::from(vec![7; 1 << 20])).collect();
-    let restore = tokio::time::timeout(Duration::from_millis(2), first.restore(chunks, 0)).await;
+    let restore =
+        tokio::time::timeout(Duration::from_millis(2), first.restore(chunks, 0, None)).await;
     assert!(restore.is_err(), "the restore finished in 2 ms");
     // Within less than the shortest call deadline, so the answer cannot be
     // a replaced worker's.
     let within = remote::MIN_DEADLINE / 2;
-    let stepped = tokio::time::timeout(within, second.step(input(0)))
+    let stepped = tokio::time::timeout(within, second.step(0, input(0)))
         .await
         .expect("the neighbour's step was answered");
     stepped.unwrap().unwrap();
@@ -616,11 +623,11 @@ async fn neighbours_step_on_while_others_are_stopped_mid_step() {
     let mut neighbour = load_as(&engine, "tenant", bytes.clone(), RunsUnder::default()).await;
     for round in 0..300 {
         let mut stopped = load_as(&engine, "tenant", bytes.clone(), RunsUnder::default()).await;
-        let cut = tokio::time::timeout(Duration::ZERO, stopped.step(input(0))).await;
+        let cut = tokio::time::timeout(Duration::ZERO, stopped.step(0, input(0))).await;
         drop(cut);
         drop(stopped);
         neighbour
-            .step(input(round))
+            .step(round, input(round))
             .await
             .unwrap_or_else(|e| panic!("round {round}: {e:#}"))
             .unwrap();

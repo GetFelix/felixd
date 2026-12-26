@@ -1240,3 +1240,19 @@ fn names_already_run_under_are_history() {
             .contains("upgrade")
     );
 }
+
+/// The alarm needs its level whether the spec binds its kind among its
+/// effects or by a name (#456).
+#[test]
+fn an_alarm_bound_by_a_name_needs_the_alarm_level() {
+    let alarm = (crate::alarm::READS, "an alarm");
+    let mut effects = spec();
+    effects.effects.kinds.insert(crate::alarm::KIND.to_owned());
+    assert_eq!(effects.reads_needed(), Some(alarm));
+    let mut named = spec();
+    named.names = serde_json::from_value(serde_json::json!({
+        "wake": {"ask": {"kind": crate::alarm::KIND}},
+    }))
+    .unwrap();
+    assert_eq!(named.reads_needed(), Some(alarm));
+}

@@ -15,6 +15,12 @@
 //! it is 0. An unpinned workload's manifest has no ABI and reads the same in
 //! a build from before it.
 //!
+//! A manifest taken while the workload had an alarm (#456) is kind 6, or 7
+//! for one whose chunks are in the `chunks` cache, and always ends with
+//! `outstanding (8) | abi_len (1) | abi | request input offset (8) | request
+//! index (4) | due (8)`, where `abi_len` is 0 for an unpinned workload. A
+//! build below [`crate::alarm::READS`] does not read it.
+//!
 //! An upgrade record, kind 2 with epoch 0, has the body `at (8) | specs_from
 //! (8)`: `felixd run --upgrade-at` writes it before the spec that names the
 //! upgrade, see [`Pending`].
@@ -32,7 +38,9 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
+use crate::alarm::Alarm;
 use crate::codec::{DecodeError, Reader};
+use crate::output::OutputHeader;
 use crate::spec::validate_abi;
 
 const VERSION: u8 = 3;
@@ -44,6 +52,8 @@ const UPGRADE: u8 = 2;
 const RENDERING: u8 = 3;
 const STAMP: u8 = 4;
 const KEYED_MANIFEST: u8 = 5;
+const ALARM_MANIFEST: u8 = 6;
+const ALARM_KEYED_MANIFEST: u8 = 7;
 
 /// The record level that reads a manifest whose chunks are in the `chunks`
 /// cache (kind 5, #77), written only on the archive.
@@ -73,6 +83,10 @@ pub struct SnapshotHeader {
     /// requests holds the same requests on every replay. 0 in a whole
     /// snapshot and in a manifest that does not end with it.
     pub outstanding: u64,
+    /// The workload's alarm in force when the snapshot was taken (#456). A
+    /// restore carries it on, so the next holder knows it without the old
+    /// output. `None` in a manifest that names none.
+    pub alarm: Option<Alarm>,
 }
 
 /// A decoded snapshot header and the epoch of the owner that wrote it.
@@ -225,7 +239,16 @@ pub fn encode_chunk(epoch: u64, sha256: &Hash, bytes: &[u8]) -> Vec<u8> {
 pub fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
     let keyed = manifest.keyed();
     let mut out = Vec::with_capacity(30 + 72 * manifest.chunks.len());
-    out.extend([VERSION, if keyed { KEYED_MANIFEST } else { MANIFEST }]);
+    let alarm = manifest.taken.header.alarm;
+    out.extend([
+        VERSION,
+        match (keyed, alarm.is_some()) {
+            (false, false) => MANIFEST,
+            (true, false) => KEYED_MANIFEST,
+            (false, true) => ALARM_MANIFEST,
+            (true, true) => ALARM_KEYED_MANIFEST,
+        },
+    ]);
     out.extend(manifest.taken.epoch.to_be_bytes());
     out.extend(manifest.taken.header.input_offset.to_be_bytes());
     out.extend(manifest.taken.header.output_tail.to_be_bytes());
@@ -237,12 +260,19 @@ pub fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
             _ => out.extend(chunk.offset.to_be_bytes()),
         }
     }
-    if manifest.taken.header.outstanding > 0 || manifest.abi.is_some() {
+    if manifest.taken.header.outstanding > 0 || manifest.abi.is_some() || alarm.is_some() {
         out.extend(manifest.taken.header.outstanding.to_be_bytes());
     }
     if let Some(abi) = &manifest.abi {
         out.push(u8::try_from(abi.len()).expect("a pinned ABI is at most 64 bytes"));
         out.extend(abi.as_bytes());
+    } else if alarm.is_some() {
+        out.push(0);
+    }
+    if let Some(alarm) = alarm {
+        out.extend(alarm.request.input_offset.to_be_bytes());
+        out.extend(alarm.request.index.to_be_bytes());
+        out.extend(alarm.due.to_be_bytes());
     }
     out
 }
@@ -295,7 +325,18 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
         }
         VERSION => {
             let kind = r.u8()?;
-            if ![CHUNK, MANIFEST, UPGRADE, RENDERING, STAMP, KEYED_MANIFEST].contains(&kind) {
+            if ![
+                CHUNK,
+                MANIFEST,
+                UPGRADE,
+                RENDERING,
+                STAMP,
+                KEYED_MANIFEST,
+                ALARM_MANIFEST,
+                ALARM_KEYED_MANIFEST,
+            ]
+            .contains(&kind)
+            {
                 return Err(DecodeError::UnknownKind(kind));
             }
             let epoch = r.u64()?;
@@ -342,7 +383,8 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
             if count > MAX_CHUNKS {
                 return Err(DecodeError::TooManyChunks(count));
             }
-            let keyed = kind == KEYED_MANIFEST;
+            let keyed = kind == KEYED_MANIFEST || kind == ALARM_KEYED_MANIFEST;
+            let alarmed = kind == ALARM_MANIFEST || kind == ALARM_KEYED_MANIFEST;
             let mut chunks = Vec::with_capacity((count as usize).min(r.remaining() / 40));
             let mut addresses = Vec::new();
             for _ in 0..count {
@@ -356,7 +398,26 @@ pub fn decode(record: &[u8]) -> Result<Record<'_>, DecodeError> {
                 chunks.push(ChunkRef { sha256, offset });
             }
             let mut abi = None;
-            let trailer = r.remaining();
+            if alarmed {
+                header.outstanding = r.u64()?;
+                let len = r.u8()?;
+                if len > 0 {
+                    let bytes = r.bytes(usize::from(len))?;
+                    let named = std::str::from_utf8(bytes)
+                        .ok()
+                        .filter(|a| validate_abi(a).is_ok())
+                        .ok_or(DecodeError::BadAbi)?;
+                    abi = Some(named.to_owned());
+                }
+                header.alarm = Some(Alarm {
+                    request: OutputHeader {
+                        input_offset: r.u64()?,
+                        index: r.u32()?,
+                    },
+                    due: r.u64()?,
+                });
+            }
+            let trailer = if alarmed { 0 } else { r.remaining() };
             if trailer == 8 || trailer > 9 {
                 header.outstanding = r.u64()?;
             }
@@ -388,6 +449,7 @@ fn read_header(r: &mut Reader<'_>) -> Result<SnapshotHeader, DecodeError> {
         input_offset: r.u64()?,
         output_tail: r.u64()?,
         outstanding: 0,
+        alarm: None,
     })
 }
 

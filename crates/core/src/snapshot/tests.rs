@@ -4,6 +4,7 @@ const HEADER: SnapshotHeader = SnapshotHeader {
     input_offset: 1,
     output_tail: 2,
     outstanding: 0,
+    alarm: None,
 };
 
 #[test]
@@ -12,6 +13,7 @@ fn a_version_2_record_round_trips() {
         input_offset: 41,
         output_tail: 1_000_000_000_000,
         outstanding: 0,
+        alarm: None,
     };
     let record = encode(header, 7, &[1, 2, 3]);
     assert_eq!(
@@ -65,8 +67,8 @@ fn an_unknown_version_is_refused() {
     record[0] = 4;
     assert_eq!(decode(&record), Err(DecodeError::UnknownVersion(4)));
     let mut chunk = encode_chunk(1, &sha256(b""), b"");
-    chunk[1] = 6;
-    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(6)));
+    chunk[1] = 8;
+    assert_eq!(decode(&chunk), Err(DecodeError::UnknownKind(8)));
 }
 
 fn manifest(epoch: u64, chunks: &[(&[u8], u64)]) -> Manifest {
@@ -370,6 +372,7 @@ fn a_planner_decides_as_plan_does() {
                 input_offset: 4,
                 output_tail: 0,
                 outstanding: 0,
+                alarm: None,
             },
             epoch: 1,
         },
@@ -395,6 +398,7 @@ fn a_planner_decides_as_plan_does() {
             input_offset: 9,
             output_tail: 3,
             outstanding: 1,
+            alarm: None,
         },
         epoch: 2,
     };
@@ -454,6 +458,7 @@ fn a_keyed_manifest_names_addresses_instead_of_offsets() {
                 input_offset: 9,
                 output_tail: 4,
                 outstanding: 2,
+                alarm: None,
             },
             epoch: 3,
         },
@@ -487,4 +492,50 @@ fn a_keyed_manifest_names_addresses_instead_of_offsets() {
     let record = encode_manifest(&plain);
     assert_eq!(record[1], 1);
     assert_eq!(decode(&record), Ok(Record::Manifest(plain)));
+}
+
+/// A manifest taken with an alarm in force is a kind of its own, plain or
+/// keyed, pinned or not, and names the alarm after the count and the ABI.
+#[test]
+fn a_manifest_with_an_alarm_names_it_after_the_abi() {
+    let alarm = crate::alarm::Alarm {
+        request: crate::output::OutputHeader {
+            input_offset: 41,
+            index: 2,
+        },
+        due: 1_700_000_000_000_000,
+    };
+    let mut plain = manifest(6, &[(b"a", 3)]);
+    let before = encode_manifest(&plain);
+    plain.taken.header.alarm = Some(alarm);
+    let record = encode_manifest(&plain);
+    assert_eq!(record[1], 6);
+    // The count, no ABI, then the request's offset and index and the time.
+    let trailer = &record[before.len()..];
+    assert_eq!(trailer.len(), 8 + 1 + 8 + 4 + 8);
+    assert_eq!(trailer[8], 0);
+    assert_eq!(trailer[9..17], 41u64.to_be_bytes());
+    assert_eq!(decode(&record), Ok(Record::Manifest(plain.clone())));
+    let mut pinned = plain.clone();
+    pinned.abi = Some("felixd-1/wasmtime".to_owned());
+    pinned.taken.header.outstanding = 3;
+    assert_eq!(
+        decode(&encode_manifest(&pinned)),
+        Ok(Record::Manifest(pinned.clone()))
+    );
+    // A keyed manifest names addresses, so its chunks read with offset 0.
+    let mut keyed = Manifest {
+        addresses: vec![[1; 32]],
+        ..pinned
+    };
+    keyed.chunks[0].offset = 0;
+    let record = encode_manifest(&keyed);
+    assert_eq!(record[1], 7);
+    assert_eq!(decode(&record), Ok(Record::Manifest(keyed)));
+    let mut short = encode_manifest(&plain);
+    short.pop();
+    assert!(decode(&short).is_err());
+    let mut trailing = encode_manifest(&plain);
+    trailing.push(0);
+    assert_eq!(decode(&trailing), Err(DecodeError::TrailingBytes(1)));
 }
