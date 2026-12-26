@@ -61,3 +61,14 @@ fn stretches_that_touch_become_one_and_the_lowest_go_first() {
     assert_eq!(gaps.below("out", 1800), 1800);
     assert_eq!(gaps.below("out", 10_005), 10_000);
 }
+
+#[test]
+fn a_stream_made_again_under_its_name_starts_over() {
+    let gaps = Gaps::default();
+    gaps.note("out", 14, 900);
+    gaps.seen_tail("out", 900);
+    gaps.seen_tail("snap", 3);
+    assert_eq!(gaps.below("out", 20), 14);
+    gaps.seen_tail("out", 20);
+    assert_eq!(gaps.below("out", 20), 20);
+}

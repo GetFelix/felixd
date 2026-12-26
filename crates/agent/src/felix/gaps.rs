@@ -5,8 +5,10 @@
 //! A walk back from the tail, a few offsets at a time, would take hours to
 //! cross that. So a read that comes back empty finds the last record below
 //! it by halving ([`after_last`](felixd_core::gaps::after_last)), and what lies
-//! between is remembered: a walk then crosses it without asking a broker. Offsets below a committed tail never gain a
-//! record, so a stretch once seen empty stays so.
+//! between is remembered: a walk then crosses it without asking a broker.
+//! Offsets below a committed tail never gain a record, so a stretch once seen
+//! empty stays so for as long as the stream does. One deleted and made again
+//! under its name starts over at 0, which its tail shows.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
@@ -29,6 +31,16 @@ impl Gaps {
             return end;
         };
         start.min(end)
+    }
+
+    /// `tail` is the stream's next offset. No stretch reaches above it, unless
+    /// the stream was made again since: then nothing noted of it holds.
+    pub(super) fn seen_tail(&self, stream: &str, tail: u64) {
+        let mut streams = self.lock();
+        let highest = streams.get(stream).and_then(|s| s.last_key_value());
+        if highest.is_some_and(|(&end, _)| end > tail) {
+            streams.remove(stream);
+        }
     }
 
     /// `start..end` of `stream` holds no record.

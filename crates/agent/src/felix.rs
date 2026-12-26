@@ -531,10 +531,12 @@ impl Felix {
     /// refused conditional write on a Raft shard as a blank, so there that
     /// probe takes an offset and refuses the owner's next append once.
     pub async fn tail(&self, stream: &str) -> Result<u64> {
-        match self.read_tail(stream).await {
+        let tail = match self.read_tail(stream).await {
             Err(error) if forbidden(&error) => self.probe_tail(stream).await,
             tail => tail,
-        }
+        }?;
+        self.gaps.seen_tail(stream, tail);
+        Ok(tail)
     }
 
     /// The stream's next offset from a refused conditional write. See
