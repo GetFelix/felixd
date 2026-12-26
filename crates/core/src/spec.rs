@@ -331,7 +331,8 @@ pub const NAMES_READS: u32 = 14;
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 14] = [
+pub const LEVELLED: [(u32, &str); 15] = [
+    (crate::alarm::READS, "an alarm"),
     (NAMES_READS, "names"),
     (SETTINGS_READS, "settings"),
     (11, "an archive tier"),
@@ -444,6 +445,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.bound_kinds().contains(crate::alarm::KIND),
             !self.names.is_empty() || self.upgrades.iter().any(|u| u.names.is_some()),
             !self.settings.is_empty() || self.upgrades.iter().any(|u| u.settings.is_some()),
             self.archive_every.is_some() || self.keep_archive.is_some(),

@@ -262,7 +262,9 @@ jobs:
           java-version: "21"
       - run: TLA_MODULE=FelixdMerge TLC_WORKERS=4 scripts/check_tla.sh
 
-  # specs/FelixdActuation.tla, an effect's target fenced at the holder's epoch.
+  # specs/FelixdActuation.tla, an effect's target fenced at the holder's
+  # epoch, and specs/FelixdAlarm.tla, a workload's alarm. Both are small, so
+  # they share a job.
   tla-actuation:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -273,6 +275,7 @@ jobs:
           distribution: temurin
           java-version: "21"
       - run: TLA_MODULE=FelixdActuation TLC_WORKERS=4 scripts/check_tla.sh
+      - run: TLA_MODULE=FelixdAlarm TLC_WORKERS=4 scripts/check_tla.sh
 
   # specs/FelixdAdmission.tla, admission's projection and the gate.
   tla-admission:

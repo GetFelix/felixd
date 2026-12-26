@@ -584,6 +584,10 @@ impl Projector {
         };
         let refused = match refused {
             Some(why) => Some(why),
+            None => stop_refused(felix, &id, &spec).await?,
+        };
+        let refused = match refused {
+            Some(why) => Some(why),
             None => module_matches(felix, &spec.module, module_bytes)
                 .await?
                 .err(),
@@ -770,6 +774,19 @@ async fn owned_inputs_refused(
     Ok(None)
 }
 
+/// Why stop `spec` of workload `id` may not be recorded, if it carries
+/// upgrades or skips that are not the workload's own (#483).
+async fn stop_refused(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<String>> {
+    if spec.upgrades.is_empty() && spec.skips.is_empty() {
+        return Ok(None);
+    }
+    let current = match felix.cache_get(names::WORKLOADS, id).await? {
+        Some(value) => WorkloadSpec::decode(&value).ok(),
+        None => None,
+    };
+    Ok(felixd_core::admission::stop_keeps_history(current.as_ref(), spec).err())
+}
+
 /// Whether the `modules` cache holds a module hashing to `hash` of exactly
 /// `bytes` bytes. The outer error is a failed read.
 async fn module_matches(felix: &Felix, hash: &str, bytes: u64) -> Result<Result<(), String>> {
@@ -942,8 +959,10 @@ pub async fn request(
                 bail!(
                     "admission accepted the request at {decisions}:{decision_at}, and its \
                      projector skipped it at {}:{record} for good: the module did not match \
-                     what was uploaded, so submit it again, or the workload has no owner and \
-                     an operator wrote its spec, so only an operator may change it",
+                     what was uploaded, so submit it again; or the workload has no owner and \
+                     an operator wrote its spec, so only an operator may change it; or it is a \
+                     stop whose upgrades or skips are not the workload's own, so send the \
+                     workload's spec as it is, stopped",
                     names::SPECS
                 );
             }

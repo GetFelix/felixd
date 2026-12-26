@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bytes::Bytes;
+use felixd_core::alarm::{self, Alarm};
 use felixd_core::guest_names::{Given, GuestNames};
 use felixd_core::worker::{Answer, Call, Key, SnapshotPull, StepAnswer, StepCheck};
 use felixd_runtime::{LoadError, RunsUnder, Runtime, Stepped, Workload, WorkloadError};
@@ -265,8 +266,11 @@ impl Engine {
             (Backend::Local { runtime, permits }, Compiled::Local(compiled)) => Ok(runtime
                 .instantiate(compiled, under.limits, given)
                 .map(|mut workload| {
+                    let binds = Binds::of(&under, given);
                     workload.set_effects(under.effects);
                     Instance {
+                        alarm: None,
+                        binds,
                         inner: Inner::Local {
                             permits: permits.clone(),
                             workload: Some(workload),
@@ -276,6 +280,7 @@ impl Engine {
             (Backend::Pool(_), Compiled::Worker { worker, module, .. }) => {
                 let id = worker.instance_id();
                 let fuel = under.limits.fuel_per_call;
+                let binds = Binds::of(&under, given);
                 let instantiate = Call::Instantiate {
                     instance: id,
                     module: module.clone(),
@@ -299,6 +304,8 @@ impl Engine {
                 Ok(match answer {
                     Answer::Instantiated => Ok(Instance {
                         inner: Inner::Worker(remote),
+                        alarm: None,
+                        binds,
                     }),
                     // Nothing was made; the drop `remote` sends finds no
                     // instance and changes nothing.
@@ -340,6 +347,36 @@ impl Engine {
 /// an error.
 pub(crate) struct Instance {
     inner: Inner,
+    /// The workload's alarm in force, folded from the steps it has taken
+    /// (#456), the same for a worker and this process.
+    alarm: Option<Alarm>,
+    /// Whether the instance may ask for the alarm, which decides whether one
+    /// is kept.
+    binds: Binds,
+}
+
+/// Whether an instance may ask for the alarm (#456), by a name it was given
+/// or by its effects, which a spec change can change while the names stay.
+/// An instance that can't ask for it keeps none: [`Instance::restore`],
+/// [`Instance::run_under`] and an upgrade's new instance all go by this one
+/// rule, on a holder and in `check`, `replay` and `at` alike.
+#[derive(Clone, Copy, Debug)]
+struct Binds {
+    by_name: bool,
+    by_effects: bool,
+}
+
+impl Binds {
+    fn of(under: &RunsUnder, given: &Given) -> Binds {
+        Binds {
+            by_name: given.names.kinds().contains(alarm::KIND),
+            by_effects: under.effects.kinds.contains(alarm::KIND),
+        }
+    }
+
+    fn alarm(self) -> bool {
+        self.by_name || self.by_effects
+    }
 }
 
 // One per held workload, so the size of the larger variant is no concern.
@@ -490,16 +527,28 @@ impl Remote {
 }
 
 impl Instance {
-    /// Handles one input, as [`Workload::step`]. From a worker, a step whose
-    /// records would not fit in one write is [`TooMuchOutput`].
+    /// Handles the input at `at`, the step's offset, as [`Workload::step`].
+    /// From a worker, a step whose records would not fit in one write is
+    /// [`TooMuchOutput`]. A firing of an alarm that is no longer in force is
+    /// passed over with no step and no outputs ([`alarm::passes_over`]).
     pub(crate) async fn step(
         &mut self,
+        at: u64,
         input: StepInput,
     ) -> Result<Result<Stepped, WorkloadError>> {
-        if let Inner::Worker(remote) = &mut self.inner {
-            return remote.step(&input).await;
+        if alarm::passes_over(self.alarm.as_ref(), input.answer()) {
+            return Ok(Ok(Stepped::Outputs(Vec::new())));
         }
-        self.call(move |w| w.step(input.as_input())).await
+        let response = input.answer().cloned();
+        let stepped = if let Inner::Worker(remote) = &mut self.inner {
+            remote.step(&input).await
+        } else {
+            self.call(move |w| w.step(input.as_input())).await
+        };
+        if let Ok(Ok(stepped)) = &stepped {
+            self.alarm = alarm::after(self.alarm, at, response.as_ref(), stepped);
+        }
+        stepped
     }
 
     /// Steps `inputs`, each with its offset, in one call and drops their
@@ -508,24 +557,42 @@ impl Instance {
         &mut self,
         inputs: Vec<(u64, StepInput)>,
     ) -> Result<Result<(), (u64, WorkloadError)>> {
+        let mut alarm = self.alarm;
         if let Inner::Worker(remote) = &mut self.inner {
             for (at, input) in &inputs {
+                if alarm::passes_over(alarm.as_ref(), input.answer()) {
+                    continue;
+                }
                 match remote.step(input).await {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(stepped)) => {
+                        alarm = alarm::after(alarm, *at, input.answer(), &stepped);
+                    }
                     Ok(Err(error)) => return Ok(Err((*at, error))),
+                    // The outputs are not sent, so the alarm they may set
+                    // is not known: a rebuild carries on from it all the
+                    // same, as it does with the outstanding count.
                     Err(error) if error.is::<TooMuchOutput>() => {}
                     Err(error) => return Err(error),
                 }
             }
+            self.alarm = alarm;
             return Ok(Ok(()));
         }
-        self.call(move |w| {
-            for (at, input) in &inputs {
-                w.step(input.as_input()).map_err(|e| (*at, e))?;
-            }
-            Ok(())
-        })
-        .await
+        let stepped = self
+            .call(move |w| {
+                for (at, input) in &inputs {
+                    if alarm::passes_over(alarm.as_ref(), input.answer()) {
+                        continue;
+                    }
+                    let stepped = w.step(input.as_input()).map_err(|e| (*at, e))?;
+                    alarm = alarm::after(alarm, *at, input.answer(), &stepped);
+                }
+                Ok(alarm)
+            })
+            .await?;
+        Ok(stepped.map(|alarm| {
+            self.alarm = alarm;
+        }))
     }
 
     /// The state's chunks, as [`Workload::snapshot`], to be taken one at a
@@ -561,12 +628,14 @@ impl Instance {
     }
 
     /// Restores a snapshot into this instance, which must be fresh, and
-    /// carries on its count of outstanding effect requests.
+    /// carries on its count of outstanding effect requests and its alarm.
     pub(crate) async fn restore(
         &mut self,
         chunks: Vec<Bytes>,
         outstanding: u64,
+        alarm: Option<Alarm>,
     ) -> Result<Result<(), WorkloadError>> {
+        self.alarm = alarm.filter(|_| self.binds.alarm());
         if let Inner::Worker(remote) = &mut self.inner {
             return remote.restore(chunks, outstanding).await;
         }
@@ -608,8 +677,13 @@ impl Instance {
         self.call(Workload::inspect).await
     }
 
-    /// Runs later calls under `under`.
+    /// Runs later calls under `under`. Effects that no longer bind the
+    /// alarm's kind, where no name binds it either, clear the alarm (#456).
     pub(crate) async fn run_under(&mut self, under: RunsUnder) -> Result<()> {
+        self.binds.by_effects = under.effects.kinds.contains(alarm::KIND);
+        if !self.binds.alarm() {
+            self.alarm = None;
+        }
         match &mut self.inner {
             Inner::Local { workload, .. } => {
                 workload
@@ -644,6 +718,11 @@ impl Instance {
             }
             Inner::Worker(remote) => Ok(remote.under.clone()),
         }
+    }
+
+    /// The workload's alarm in force (#456).
+    pub(crate) fn alarm(&self) -> Option<Alarm> {
+        self.alarm
     }
 
     /// The effect requests asked for, not held and not yet answered.

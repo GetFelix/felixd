@@ -1,7 +1,9 @@
 # Proposal: one alarm per workload (#456)
 
-Status: accepted, 2026-12-25. Nothing here is built yet. It needs no change of
-the workload contract.
+Status: built, steps 1 and 2 of the order of work and the metric of step 3;
+the alarm in facts and `ps`, and the example, are next. It needs no change of
+the workload contract. Where the build differs from the text below, "As
+built" at the end says how.
 
 ## The problem
 
@@ -122,3 +124,35 @@ being trimmed; the holder is killed before, at and after the due time and the
 workload reads one firing; an alarm replaced while its firing is being
 written reaches the guest once, for the new time; `check` and `replay` pass
 with the clock set to another year.
+
+## As built
+
+- The firing is its own outcome on `.resp`, `fired` (6) with the time, which
+  the step reads as `ok` with the time. A step can then tell a firing from any
+  other answer without knowing the request's kind, and pass over one whose
+  request is not the one that set the alarm in force, by the request's header
+  alone: the epoch on `.out` is the writer's, which a later holder resuming
+  from a snapshot does not know.
+- The alarm in force is folded by the agent, beside the count of outstanding
+  requests, so a worker process needs no new frame: the agent checks a
+  worker's outputs as it does today and folds the alarm from them.
+- The executor never answers an alarm request from `.out`; it counts as
+  answered once read, so `.out` is trimmed past it whether or not a snapshot
+  past it exists. A holder resuming finds the alarm by stepping its inputs
+  again from the snapshot, not by reading `.out`.
+- A request for an alarm with a body other than 0 or 8 bytes, or naming a
+  credential, target or key, breaks the contract.
+- The record level is 16.
+- The alarm is kept only while the workload may ask for it, by its effects or
+  by a name it was given: one rule in the agent's instance, applied at a
+  restore, at a spec change `check` or `replay` applies, and at an upgrade's
+  new instance, so a holder and `check` agree. `reads_needed` counts a name
+  bound to the alarm's kind too.
+- The executor sleeps a minute at most before it looks at the wall clock
+  again, so a clock step or a suspended machine makes an alarm late by that
+  much, not by the whole wait.
+- A skipped firing doesn't end the alarm: the step never reads it, so the
+  alarm stays in force, and once `.resp` no longer holds the firing a later
+  holder fires it again.
+- `specs/FelixdAlarm.tla` checks the crossing and the takeover; the trim
+  needs no model, since `.out` plays no part.

@@ -379,6 +379,7 @@ async fn a_replay_to_an_offset_continues_the_new_module_from_the_snapshot() {
             input_offset: first + i,
             output_tail: first + i + 1,
             outstanding: 0,
+            alarm: None,
         };
         snapshot::encode(header, 1, &count(n))
     };

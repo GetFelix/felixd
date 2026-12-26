@@ -146,6 +146,35 @@ fn system_streams_and_admissions_are_no_admitted_workloads_input() {
 }
 
 #[test]
+fn admissions_decisions_are_read_only_where_the_policy_shares_them() {
+    let decisions = names::output_stream(names::ADMISSION);
+    let asked = |input: &str| {
+        let mut request = request("controller");
+        request.spec.inputs = vec!["orders".to_owned(), input.to_owned()];
+        request.encode()
+    };
+    let shared = Policy {
+        shared_inputs: &["wl.admission.out", "wl.admission.snap", "sys.intake"],
+        ..Policy::default()
+    };
+    let decision = decide(&shared, 7, Some(ALICE), &asked(&decisions));
+    assert!(matches!(decision.outcome, Outcome::Accepted { .. }));
+    // Listing them shares the decisions alone: no other stream of
+    // admission's, and no system stream.
+    for input in ["wl.admission.snap", "wl.admission.resp", names::INTAKE] {
+        let decision = decide(&shared, 7, Some(ALICE), &asked(input));
+        assert_eq!(rejected(&decision), Reason::InvalidInputs, "{input}");
+    }
+    // An operator's workload is held to the list too.
+    let operators = Policy {
+        operators: &[ALICE],
+        ..Policy::default()
+    };
+    let decision = decide(&operators, 7, Some(ALICE), &asked(&decisions));
+    assert_eq!(rejected(&decision), Reason::InvalidInputs);
+}
+
+#[test]
 fn system_workloads_are_refused_through_intake_and_need_no_decision() {
     // One list, `names::SYSTEM`, decides both, so a system workload added to
     // it is reserved and exempt together.
@@ -399,6 +428,40 @@ fn a_request_cannot_name_module_upgrades() {
         from_start: false,
     }];
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+}
+
+/// An owner stops a workload an operator upgraded or skipped an input of
+/// (#483): the stop carries them, so its spec keeps what the history ran
+/// under. Whether they are the workload's own is the projector's to check.
+#[test]
+fn a_stop_may_carry_the_workloads_upgrades_and_skips() {
+    let upgrade = crate::spec::Upgrade {
+        names: None,
+        settings: None,
+        at: 5,
+        module: "cd".repeat(32),
+        abi: None,
+        provisional: false,
+        from_start: false,
+    };
+    let mut stop = request("wl");
+    stop.spec.state = WorkloadState::Stopped;
+    stop.spec.upgrades = vec![upgrade.clone()];
+    stop.spec.skips.insert(3);
+    assert!(decided(&stop).accepted().is_some());
+
+    let mut current = stop.spec.clone();
+    current.state = WorkloadState::Running;
+    assert_eq!(stop_keeps_history(Some(&current), &stop.spec), Ok(()));
+    let mut other = current.clone();
+    other.skips.insert(4);
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    let mut other = current.clone();
+    other.upgrades.clear();
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    assert!(stop_keeps_history(None, &stop.spec).is_err());
+    // A stop with neither is recorded as it always was.
+    assert_eq!(stop_keeps_history(None, &request("wl").spec), Ok(()));
 }
 
 #[test]
@@ -1962,6 +2025,37 @@ fn an_item_refused_refuses_the_whole() {
     }
 }
 
+/// An app an older policy accepted whole, over history under one that shares
+/// less: its workloads stay their owner's, as one refused by itself does.
+#[test]
+fn an_app_refused_for_its_inputs_leaves_its_workloads_to_its_requester() {
+    let policy = Policy {
+        types: APP_POLICY_TYPES,
+        shared_inputs: &["orders"],
+        listed_inputs_only: true,
+        ..Policy::default()
+    };
+    let decide = |owners: &mut Owners, at: u64, who: &str, payload: &[u8]| {
+        super::decide(&policy, owners, at, at * 1_000_000, Some(who), payload)
+    };
+    let mut owners = apps_owners();
+    let body = serde_json::json!({"items": [
+        {"workload": reading("shop-a", &["orders"])},
+        {"workload": reading("shop-b", &["prices"])},
+        vm_item("shop-db", 1),
+        {"workload": reading("shop-c", &["orders"])},
+    ]});
+    let refused = one(decide(&mut owners, 7, ALICE, &start("shop", body).encode()));
+    assert_eq!(rejected(&refused), Reason::NotReader);
+    for id in ["shop-a", "shop-b", "shop-c"] {
+        assert_eq!(owners.owner(id), Some(ALICE), "{id}");
+        let taken = decide(&mut owners, 8, BOB, &reading(id, &["orders"]).encode());
+        assert_eq!(rejected(&one(taken)), Reason::NotOwner, "{id}");
+    }
+    // Nothing else of it is kept, and none of them runs.
+    assert!(owners.resources.is_empty() && owners.inputs.is_empty());
+}
+
 /// What is only tried is decided after the items and leaves nothing.
 #[test]
 fn tried_items_are_undone() {
@@ -2111,4 +2205,49 @@ fn a_request_is_refused_if_its_key_changed_since() {
     // Someone who may not ask learns nothing of when it changed.
     let bobs = one(apps_decide(&mut owners, 8, "p:bob", &seen));
     assert_eq!(rejected(&bobs), Reason::NoGrant);
+}
+
+/// A copier named by a role: a machine that joins again under a new
+/// principal and is given the role copies once a copy from a copier
+/// admission already takes says so, and not before.
+#[test]
+fn a_copier_named_by_a_role_outlives_its_machine() {
+    use crate::revocations::Assignment;
+    const NEW: &str = "p:core-1-again";
+    let copiers = [COPIER.to_owned(), "role:t-admission".to_owned()];
+    let with_new = |at: u64, assigned: bool| {
+        let assignments = match assigned {
+            true => vec![Assignment {
+                user: NEW.to_owned(),
+                role: "role:t-admission".to_owned(),
+            }],
+            false => Vec::new(),
+        };
+        let mut rules = Rules::of("t", "ns", &[], &assignments);
+        rules.at = Some(at);
+        rules
+    };
+    let mut owners = Owners::default();
+    let put = |owners: &mut Owners, who: &str, rules: &Rules| {
+        step(
+            &typed_policy(),
+            owners,
+            1,
+            0,
+            Some(who),
+            &rules.encode(),
+            &copiers,
+        )
+    };
+    // Before any copy says it holds the role, its copy is a request.
+    let early = put(&mut owners, NEW, &with_new(1, true));
+    assert_eq!(rejected(&early[0]), Reason::Unreadable);
+    assert_eq!(put(&mut owners, COPIER, &with_new(2, true)), Vec::new());
+    assert_eq!(put(&mut owners, NEW, &with_new(3, false)), Vec::new());
+    assert_eq!(owners.rules, Some(with_new(3, false)));
+    // That copy took the role away, so its next is a request again.
+    let after = put(&mut owners, NEW, &with_new(4, true));
+    assert_eq!(rejected(&after[0]), Reason::Unreadable);
+    assert!(is_copier(&copiers, None, COPIER));
+    assert!(!is_copier(&copiers, None, NEW));
 }

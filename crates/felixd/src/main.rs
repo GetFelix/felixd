@@ -485,8 +485,11 @@ enum Command {
         grant_drivers: Vec<String>,
         /// A principal whose copies of the tenant's rules and revocations
         /// admission takes from `sys.intake`: the one its holder publishes
-        /// with. Repeatable. Without it, the principals the control plane
-        /// assigns to admission's role.
+        /// with. Repeatable. `role:<name>` names every principal the latest
+        /// copy of the rules assigns that role, so a machine that joins again
+        /// under a new principal needs no change here; the first copy comes
+        /// from a principal named directly. Without it, the principals the
+        /// control plane assigns to admission's role.
         #[arg(long = "copier", value_name = "PRINCIPAL")]
         copiers: Vec<String>,
         /// The admission workload, a WebAssembly component.

@@ -88,6 +88,10 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             // grants a lease token single keys and names caches whole, so
             // this is every view's keys (crate::views).
             ("cache.write", cache(names::VIEWS)),
+            // A holder keeps its archived snapshots' chunks in the chunks
+            // cache under keyed addresses (#77). Readers check each against
+            // the sha256 its manifest names.
+            ("cache.write", cache(names::CHUNKS)),
             // Not `workloads`: a failure stays on the output stream, and only
             // admission writes specs (#238). See [`retired_policies`].
         ]
@@ -133,6 +137,11 @@ pub fn role_policies(role: Role, tenant: &str, namespace: &str) -> Vec<Policy> {
             ("stream.subscribe", stream(&sys, names::SPECS)),
             ("stream.subscribe", stream(namespace, &decisions)),
             ("cache.write", cache(names::MODULES)),
+            // Whether a module is in the cluster already, and its length, for
+            // a start that names a module it doesn't upload (#468). Specs name
+            // their modules' hashes, so a submitter can read every module of
+            // the namespace. None holds a workload's state.
+            ("cache.read", cache(names::MODULES)),
             // A large module's chunks, under addresses keyed with the
             // namespace's chunk secret (#77).
             ("cache.write", cache(names::CHUNKS)),

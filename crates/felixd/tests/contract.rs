@@ -273,6 +273,189 @@ async fn the_executor_answers_now_once_through_a_takeover() {
     diff_passes(&t, ID);
 }
 
+fn micros_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
+}
+
+/// The input that asks `faulty` to set its alarm for `due`, or clears it
+/// with `None` (#456).
+fn alarm_at(due: Option<u64>) -> Vec<u8> {
+    let mut payload = format!("request:{}::", felixd_core::alarm::KIND).into_bytes();
+    if let Some(due) = due {
+        payload.extend(due.to_be_bytes());
+    }
+    payload
+}
+
+/// The firings on the response stream, by the request they answer.
+async fn firings(t: &TestFelix) -> Vec<(EffectId, u64)> {
+    t.read_readable(&names::response_stream(ID))
+        .await
+        .into_iter()
+        .filter_map(|(_, r)| match response::decode(&r) {
+            Ok(response::Record::Response {
+                response:
+                    response::Response {
+                        request,
+                        outcome: response::Outcome::Fired { at },
+                    },
+                ..
+            }) => Some((request, at)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The time an output reads `ok` with, for the answer to `request`.
+fn answered_at(payload: &str, request: &EffectId) -> u64 {
+    let hex = payload
+        .strip_prefix(&answer_prefix(request))
+        .and_then(|p| p.strip_prefix("ok:"))
+        .unwrap_or_else(|| panic!("{payload} answers {request:?} ok"));
+    u64::from_str_radix(hex, 16).expect("the time in hex")
+}
+
+/// An alarm set before its holder is killed fires once, from the next
+/// holder, never before its time, and the step reads the firing as `ok`
+/// with the time (#456).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_fires_once_through_a_takeover() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1",
+            "--effect",
+            felixd_core::alarm::KIND,
+        ],
+    )
+    .await;
+    let mut first = t.start_agent();
+    let due = micros_now() + 4_000_000;
+    t.publish_all(INPUT, vec![b"a".to_vec(), alarm_at(Some(due))])
+        .await;
+    produced(&t, OUTPUT, 2).await;
+    first.kill();
+    let _second = t.start_agent();
+    produced(&t, OUTPUT, 3).await;
+    let [request] = requests(&t).await[..] else {
+        panic!("one request on the output stream")
+    };
+    let fired = firings(&t).await;
+    assert_eq!(fired.len(), 1, "fired once: {fired:?}");
+    assert_eq!(fired[0].0.header, request.header);
+    assert!(fired[0].1 >= due, "never before its time");
+    let payloads = payloads(&t).await;
+    assert_eq!(payloads.len(), 2, "{payloads:?}");
+    assert_eq!(answered_at(&payloads[1], &fired[0].0), fired[0].1);
+    // Later inputs bring no second firing.
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 4).await;
+    assert_eq!(firings(&t).await.len(), 1);
+    diff_passes(&t, ID);
+}
+
+/// An alarm replaced before it is due never reaches the workload: only the
+/// one in force is stepped, and one cleared not at all. A replaced one may
+/// still fire if its firing crossed the step that replaced it, and that
+/// firing is passed over (#456).
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_alarm_in_force_reaches_the_workload() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1000",
+            "--effect",
+            felixd_core::alarm::KIND,
+        ],
+    )
+    .await;
+    let _agent = t.start_agent();
+    t.publish_all(INPUT, inputs(&["a"])).await;
+    produced(&t, OUTPUT, 1).await;
+    let soon = micros_now() + 2_000_000;
+    let later = soon + 2_000_000;
+    t.publish_all(
+        INPUT,
+        vec![
+            alarm_at(Some(soon)),
+            alarm_at(Some(later)),
+            alarm_at(Some(soon)),
+            alarm_at(None),
+            alarm_at(Some(later)),
+        ],
+    )
+    .await;
+    produced(&t, OUTPUT, 7).await;
+    let requests = requests(&t).await;
+    assert_eq!(requests.len(), 5);
+    let last = requests[4];
+    let fired = firings(&t).await;
+    assert!(
+        fired
+            .iter()
+            .any(|(request, _)| request.header == last.header),
+        "the last one set fired: {fired:?}"
+    );
+    // Give the replaced ones time to fire too: none is stepped.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let payloads = payloads(&t).await;
+    assert_eq!(payloads.len(), 2, "{payloads:?}");
+    let (request, at) = fired
+        .iter()
+        .find(|(request, _)| request.header == last.header)
+        .copied()
+        .unwrap();
+    assert!(at >= later);
+    assert_eq!(answered_at(&payloads[1], &request), at);
+    diff_passes(&t, ID);
+}
+
+/// A spec that no longer binds the alarm's kind ends the alarm in force:
+/// the holder that resumes under it never fires it, and `check` and a replay,
+/// which apply the change at the same input, agree (#456).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_that_drops_the_alarm_ends_it() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1",
+            "--effect",
+            felixd_core::alarm::KIND,
+        ],
+    )
+    .await;
+    let _agent = t.start_agent();
+    let due = micros_now() + 12_000_000;
+    t.publish_all(INPUT, vec![b"a".to_vec(), alarm_at(Some(due))])
+        .await;
+    produced(&t, OUTPUT, 2).await;
+    // It still binds an effect, so its responses are merged as before.
+    let mut spec = t.spec().await;
+    spec.effects.kinds.remove(felixd_core::alarm::KIND);
+    spec.effects
+        .kinds
+        .insert("felixd:time/now@0.1.0".to_owned());
+    t.put_spec(&spec).await;
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 3).await;
+    let past = due.saturating_sub(micros_now()) + 4_000_000;
+    tokio::time::sleep(Duration::from_micros(past)).await;
+    assert_eq!(firings(&t).await, [], "the alarm ended with the spec");
+    assert_eq!(payloads(&t).await.len(), 2);
+    let (ok, report) = t.check(&["--id", ID]);
+    assert!(ok, "{report}");
+    diff_passes(&t, ID);
+}
+
 /// A request asked for at the spec's bound on outstanding requests is
 /// written held, never performed, and answered `held`, which the workload
 /// reads as backpressure; a takeover holds the same requests again (#71).
@@ -1043,6 +1226,7 @@ async fn a_chunk_that_does_not_match_its_manifest_fails_the_workload() {
                 input_offset,
                 output_tail: t.read_all(OUTPUT).await[0].0 + 1,
                 outstanding: 0,
+                alarm: None,
             },
             epoch: 1,
         },
@@ -1051,6 +1235,7 @@ async fn a_chunk_that_does_not_match_its_manifest_fails_the_workload() {
             offset: at,
         }],
         abi: None,
+        addresses: Vec::new(),
     };
     t.publish_if(
         SNAPSHOTS,
