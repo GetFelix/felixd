@@ -568,11 +568,18 @@ pub(super) struct Intake<'a> {
     /// Who may read which stream by those rules, built when the first
     /// workload needs it.
     pub(super) readers: OnceCell<Readers<'a>>,
+    /// Who holds which grant by those rules, built when the first request or
+    /// item needs one: it reads all of the rules.
+    pub(super) grants: OnceCell<Grants<'a>>,
     pub(super) offset: u64,
     pub(super) timestamp_micros: u64,
 }
 
-impl Intake<'_> {
+impl<'a> Intake<'a> {
+    pub(super) fn grants(&self) -> &Grants<'a> {
+        self.grants.get_or_init(|| Grants::of(self.rules))
+    }
+
     /// Decides typed request `payload` ([`decide`]): its own decision, and
     /// after it one for each item it was accepted with.
     pub(super) fn typed(
@@ -606,8 +613,8 @@ impl Intake<'_> {
                 "the broker recorded no publisher for the request",
             ));
         };
-        let grants = Grants::of(self.rules);
-        let allowed = self.check(owners, &grants, requester, &request)?;
+        let grants = self.grants();
+        let allowed = self.check(owners, grants, requester, &request)?;
         let count = allowed.items.len().saturating_add(allowed.tried.len());
         if count > MAX_ITEMS {
             return Err(Refusal::of(
@@ -630,14 +637,14 @@ impl Intake<'_> {
         let mut decisions = vec![self.accept(owners, requester, request, allowed.change)];
         let done = allowed.items.iter().try_for_each(|item| {
             before.push(Before::of(owners, &self.about(item)));
-            decisions.push(self.item(owners, &grants, requester, item)?);
+            decisions.push(self.item(owners, grants, requester, item)?);
             Ok(())
         });
         let mut after = Vec::new();
         let done = done.and_then(|()| {
             allowed.tried.iter().try_for_each(|item| {
                 after.push(Before::of(owners, &self.about(item)));
-                self.item(owners, &grants, requester, item).map(drop)
+                self.item(owners, grants, requester, item).map(drop)
             })
         });
         put_back(owners, after);

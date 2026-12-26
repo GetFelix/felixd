@@ -35,11 +35,11 @@ use crate::{DecodeError, module, names, node};
 
 mod typed;
 
+use typed::Intake;
 pub use typed::{
     Allowed, Ask as ItemAsk, Asked, Change, Held, Item, MAX_ITEM_INPUTS, MAX_ITEMS, Refusal,
     Resources, TypeRule, TypedRequest, grant_object, overlapping_grants,
 };
-use typed::{Grants, Intake};
 
 /// The request format this build writes and reads.
 const REQUEST_FORMAT: u32 = 1;
@@ -570,6 +570,7 @@ pub fn decide(
         policy,
         rules: rules.as_ref(),
         readers: OnceCell::new(),
+        grants: OnceCell::new(),
         offset,
         timestamp_micros,
     };
@@ -686,7 +687,7 @@ impl Intake<'_> {
             // rules there is no grant and no name of admission's own.
             let namespace = target.or(self.rules.map(|rules| rules.namespace.as_str()));
             let key = format!("{}.{}", namespace.unwrap_or_default(), request.id);
-            Grants::of(self.rules)
+            self.grants()
                 .need(requester, grant, &key)
                 .map_err(|refusal| (refusal.reason, refusal.detail))?;
         }
