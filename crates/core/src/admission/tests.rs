@@ -1888,9 +1888,28 @@ fn an_item_refused_refuses_the_whole() {
     for (item, reason, says, begins) in cases {
         for list in ["items", "tried"] {
             let mut owners = apps_owners();
+            // The app and one of its workloads were there, and are changed,
+            // the workload twice.
+            owners.workloads.insert("shop-w".into(), ALICE.into());
+            owners.inputs.insert("shop-w".into(), vec!["old".into()]);
+            let shop = Held {
+                at: 3,
+                by: ALICE.into(),
+                body: serde_json::json!({"items": 1}),
+            };
+            owners.resources = [("app".into(), [("shop".into(), shop)].into())].into();
             let before = owners.clone();
+            let again = Request {
+                spec: WorkloadSpec {
+                    inputs: vec!["new".into()],
+                    ..spec("shop-w")
+                },
+                ..request("shop-w")
+            };
             let mut body = serde_json::json!({
-                "items": [{"workload": request("shop-w")}, vm_item("shop-a", 1)],
+                "items": [
+                    {"workload": request("shop-w")}, {"workload": again}, vm_item("shop-a", 1),
+                ],
                 "tried": [],
             });
             body[list].as_array_mut().unwrap().push(item.clone());
