@@ -599,7 +599,11 @@ when the broker recorded none, and in decisions written before requesters were r
 the same way. `reads` is left out by a module from before it, which reads level 1 at most.
 `owned_inputs` lists the inputs of an accepted spec it may read only because their workload has
 the spec's owner, which the node checks against the recorded owners before recording the spec; it
-is left out when there are none, and by a module from before it:
+is left out when there are none, and by a module from before it. `namespace` names the namespace
+the workload of an `accepted` or `stopped` decision runs in, where it isn't admission's own: an
+admission whose policy decides for other namespaces too (NineLives' decision 0036). Its spec is
+recorded there, and only that namespace's nodes run it. It is left out for admission's own, and
+needs level 19:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
@@ -909,6 +913,7 @@ without one is level 0.
 | 16 | A workload's alarm (#456): its firing on `.resp` (outcome 6) and manifests that name it (kinds 6 and 7). A spec that binds `felixd:time/alarm@0.1.0` needs it |
 | 17 | A spec's `answers`, whose answers are kept in cache `views` with a time to live, the calls stream `wl.<id>.calls` merged into its input, with its claim and copy records, and modules on workload contract 0.7, which take calls |
 | 18 | A spec's `start_from`, the seed of another workload's state it starts from, whose chunks are in the `chunks` cache (#480) |
+| 19 | An admission decision's `namespace`, for a workload of another namespace than admission's own (NineLives' decision 0036) |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
 nodes, so a node never meets such a spec until it is upgraded. A spec needs level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an

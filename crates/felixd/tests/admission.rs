@@ -924,6 +924,7 @@ async fn a_request_waits_for_admission_to_read_its_level() {
         requester: Some("p:someone".to_owned()),
         reads: Some(1),
         owned_inputs: Vec::new(),
+        namespace: None,
         outcome: Outcome::Rejected {
             reason: Reason::Unreadable,
             detail: String::new(),

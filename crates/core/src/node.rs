@@ -38,9 +38,9 @@ const DRAIN_FORMAT: u32 = 1;
 /// (kind 5); level 16 adds a workload's alarm, its firing on `.resp` and
 /// manifests that name it (kinds 6 and 7); level 17 adds a spec's
 /// `answers` and modules on workload contract 0.7; level 18 adds a spec's
-/// `start_from`, a seed of another workload's state (records.md, Record
-/// levels).
-pub const READS: u32 = 18;
+/// `start_from`, a seed of another workload's state; level 19 adds an
+/// admission decision's `namespace` (records.md, Record levels).
+pub const READS: u32 = 19;
 
 /// Which workloads a node claims (#395): every one it has room for; only
 /// the system workloads, [`names::SYSTEM`], as on a machine that runs the

@@ -2217,7 +2217,8 @@ fn a_workload_calls_its_owners_other_workloads_and_shared_ones_only() {
 }
 
 /// With [`Policy::workload_grant`], asking for a workload needs that grant on
-/// its id, held as a type's grant is: Alice holds it on `web-.*` alone,
+/// `<namespace>.<id>`, held as a type's grant is: Alice holds it on
+/// `ns.web-.*` alone,
 /// nobody holds it before admission has a copy of the rules, and a workload
 /// an app's item asks for needs it too. felixd's own policy asks for none.
 #[test]
@@ -2237,7 +2238,7 @@ fn a_workload_needs_the_policys_grant_on_its_id() {
         "t",
         "ns",
         &[
-            grant(ALICE, "workload.run", "web-.*"),
+            grant(ALICE, "workload.run", "ns.web-.*"),
             grant(ALICE, "app.start", ".*"),
         ],
         &[],
@@ -2255,7 +2256,7 @@ fn a_workload_needs_the_policys_grant_on_its_id() {
         let refused = one(ask(at, who, request(id).encode()));
         assert_eq!(rejected(&refused), Reason::NoGrant, "{who} {id}");
         assert!(
-            detail(&refused).contains(&format!("ask.workload.run={id}")),
+            detail(&refused).contains(&format!("ask.workload.run=ns.{id}")),
             "{refused:?}"
         );
     }
@@ -2274,4 +2275,145 @@ fn a_workload_needs_the_policys_grant_on_its_id() {
     // Without it, the policy's other checks decide, as before.
     let plain = decide(&Policy::default(), 7, Some(BOB), &request("db").encode());
     assert!(plain.accepted().is_some());
+}
+
+/// Admission's rules in namespace `ns`, by which Alice may run anything in
+/// `default` and Bob anything in `ns`.
+fn one_admission() -> (Policy, Owners) {
+    use crate::revocations::Grant;
+    let grant = |who: &str, key: &str| Grant {
+        subject: who.to_owned(),
+        object: format!("stream:t/ns.sys/ask.workload.run={key}"),
+        action: "stream.publish".to_owned(),
+    };
+    let policy = Policy {
+        workload_grant: Some("workload.run"),
+        namespaces: &["default"],
+        unnamed: Some("default"),
+        ..Policy::default()
+    };
+    let owners = Owners {
+        rules: Some(Rules::of(
+            "t",
+            "ns",
+            &[grant(ALICE, "default.*"), grant(BOB, "ns.*")],
+            &[],
+        )),
+        ..Owners::default()
+    };
+    (policy, owners)
+}
+
+/// One admission decides for another namespace (NineLives' decision 0036): a
+/// request that names none runs in `unnamed`, its decision says so, and its
+/// owner is that namespace's, apart from a workload of the same id in
+/// admission's own, which a request names by its namespace. A namespace the
+/// policy doesn't list is refused, and felixd's own policy lists none.
+#[test]
+fn one_admission_decides_for_the_namespaces_its_policy_lists() {
+    let (policy, mut owners) = one_admission();
+    let mut ask = |at: u64, who: &str, request: Request| {
+        one(super::decide(
+            &policy,
+            &mut owners,
+            at,
+            0,
+            Some(who),
+            &request.encode(),
+        ))
+    };
+    let alices = ask(1, ALICE, request("shop"));
+    assert!(alices.accepted().is_some(), "{alices:?}");
+    assert_eq!(alices.namespace.as_deref(), Some("default"));
+    let bobs = ask(2, BOB, request("shop").in_namespace("ns"));
+    assert!(bobs.accepted().is_some(), "{bobs:?}");
+    assert_eq!(bobs.namespace, None);
+    // Each needs the grant where it runs.
+    let crossed = ask(3, ALICE, request("other").in_namespace("ns"));
+    assert_eq!(rejected(&crossed), Reason::NoGrant, "{crossed:?}");
+    let elsewhere = ask(4, ALICE, request("x").in_namespace("plugin.net"));
+    assert_eq!(rejected(&elsewhere), Reason::NotPermitted, "{elsewhere:?}");
+    // The two shops are two workloads, each with its own owner.
+    assert_eq!(owners.owner_in(Some("default"), "shop"), Some(ALICE));
+    assert_eq!(owners.owner_in(None, "shop"), Some(BOB));
+    let mut stopped = spec("shop");
+    stopped.state = WorkloadState::Stopped;
+    let stop = Request::new("shop", stopped, 1000, 1);
+    let by_bob = one(super::decide(
+        &policy,
+        &mut owners,
+        5,
+        0,
+        Some(BOB),
+        &stop.encode(),
+    ));
+    assert_eq!(rejected(&by_bob), Reason::NoGrant, "{by_bob:?}");
+
+    let felixds = decide(
+        &Policy::default(),
+        6,
+        Some(ALICE),
+        &request("shop").in_namespace("default").encode(),
+    );
+    assert_eq!(rejected(&felixds), Reason::NotPermitted);
+}
+
+/// What a workload of another namespace reads is checked against that
+/// namespace's workloads: Alice's in `default` may read her own there, not a
+/// workload of the same id in admission's own namespace that is Bob's.
+#[test]
+fn a_workload_reads_its_own_namespaces_workloads() {
+    let (policy, mut owners) = one_admission();
+    let reading = |id: &str, input: &str| {
+        let mut spec = spec(id);
+        spec.inputs = vec![input.to_owned()];
+        Request::new(id, spec, 1000, 1)
+    };
+    let decided = in_order(
+        &policy,
+        &mut owners,
+        &[
+            (ALICE, &request("orders")),
+            (BOB, &request("ledger").in_namespace("ns")),
+            (ALICE, &reading("totals", "wl.orders.out")),
+            (ALICE, &reading("audit", "wl.ledger.out")),
+        ],
+    );
+    assert!(decided[2].accepted().is_some(), "{:?}", decided[2]);
+    assert_eq!(decided[2].owned_inputs, ["wl.orders.out"]);
+    assert_eq!(rejected(&decided[3]), Reason::NotReader, "{:?}", decided[3]);
+}
+
+/// A decision for a workload in another namespace admits its spec only for
+/// that namespace's node, and the spec needs the level that reads it, so a
+/// node from before never runs it as its own.
+#[test]
+fn a_decision_admits_only_in_its_namespace() {
+    let (policy, mut owners) = one_admission();
+    let decided = one(super::decide(
+        &policy,
+        &mut owners,
+        1,
+        0,
+        Some(ALICE),
+        &request("shop").encode(),
+    ));
+    let spec = decided.accepted().unwrap().clone();
+    assert!(spec.reads >= NAMESPACE_READS, "{}", spec.reads);
+    let on_stream = output::encode_addressed(
+        OutputHeader {
+            input_offset: 1,
+            index: 0,
+        },
+        1,
+        Addressed {
+            name: "out",
+            key: Some(b"shop"),
+            payload: &decided.encode(),
+        },
+    )
+    .unwrap();
+    assert!(admits_in(&on_stream, Some("default"), "shop", &spec).is_ok());
+    assert!(admits(&on_stream, "shop", &spec).is_err());
+    assert!(admits_in(&on_stream, Some("plugin.net"), "shop", &spec).is_err());
 }
