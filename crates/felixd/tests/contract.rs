@@ -417,6 +417,45 @@ async fn only_the_alarm_in_force_reaches_the_workload() {
     diff_passes(&t, ID);
 }
 
+/// A spec that no longer binds the alarm's kind ends the alarm in force:
+/// the holder that resumes under it never fires it, and `check` and a replay,
+/// which apply the change at the same input, agree (#456).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_that_drops_the_alarm_ends_it() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1",
+            "--effect",
+            felixd_core::alarm::KIND,
+        ],
+    )
+    .await;
+    let _agent = t.start_agent();
+    let due = micros_now() + 12_000_000;
+    t.publish_all(INPUT, vec![b"a".to_vec(), alarm_at(Some(due))])
+        .await;
+    produced(&t, OUTPUT, 2).await;
+    // It still binds an effect, so its responses are merged as before.
+    let mut spec = t.spec().await;
+    spec.effects.kinds.remove(felixd_core::alarm::KIND);
+    spec.effects
+        .kinds
+        .insert("felixd:time/now@0.1.0".to_owned());
+    t.put_spec(&spec).await;
+    t.publish_all(INPUT, inputs(&["b"])).await;
+    produced(&t, OUTPUT, 3).await;
+    let past = due.saturating_sub(micros_now()) + 4_000_000;
+    tokio::time::sleep(Duration::from_micros(past)).await;
+    assert_eq!(firings(&t).await, [], "the alarm ended with the spec");
+    assert_eq!(payloads(&t).await.len(), 2);
+    let (ok, report) = t.check(&["--id", ID]);
+    assert!(ok, "{report}");
+    diff_passes(&t, ID);
+}
+
 /// A request asked for at the spec's bound on outstanding requests is
 /// written held, never performed, and answered `held`, which the workload
 /// reads as backpressure; a takeover holds the same requests again (#71).

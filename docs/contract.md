@@ -786,9 +786,13 @@ one step the last request counts; what was replaced or cleared is never
 answered. When the alarm is due, the step is given the answer to the request
 that set it, `ok` with the time it fired, never before the time asked for, as
 `now` answers. An alarm due while nobody holds the workload fires once the
-next holder has resumed, late and once; a time already past fires at once. An
-alarm is never held and does not count as outstanding. It carries over an
-upgrade, and one whose spec no longer binds the kind clears it at its input.
+next holder has resumed, late and once; a time already past fires at once. It
+is late too while the holder's executor performs a request that takes long,
+such as a web call through `felixd-http`, since the executor answers both in
+turn; a call to another workload is waited on beside them and holds it up
+for no time. An alarm is never held and does not count as outstanding. It
+carries over an upgrade, and a spec or names that no longer bind the kind
+clear it at their input.
 A workload that wants many timers keeps them in its state and sets the alarm
 to the earliest.
 

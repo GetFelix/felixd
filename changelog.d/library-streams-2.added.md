@@ -1,1 +1,0 @@
-- Four more workloads that are used as they are, with settings: `dedupe` (a record once, and not the ones like it for a while), `changes` (a record when its value differs from the last one of its key), `mask` (fields taken out, or replaced by a digest) and `validate` (records of a given JSON Schema, the rest rejected with the reason). Releases ship them with the first four.

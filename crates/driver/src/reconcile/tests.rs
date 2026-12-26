@@ -139,7 +139,7 @@ impl Plugin for Toy {
             return Next::Wait;
         }
         match desired {
-            Some(Desired::Deleted) if *seen => Next::Step("stop".to_owned()),
+            Some(Desired::Deleted { .. }) if *seen => Next::Step("stop".to_owned()),
             // That nothing is taken below `acted_on` is left to the loop.
             Some(Desired::Set { .. }) if !seen => Next::Step("start".to_owned()),
             Some(Desired::Set { .. }) if *self.settled.lock().unwrap() => Next::Settled,
@@ -194,13 +194,27 @@ impl Plugin for Toy {
     }
 }
 
-/// The desired cache, as a second read finds it.
+/// The desired cache, as a second read finds it, or a view's answer in
+/// place of it.
 #[derive(Default)]
-struct Source(StdMutex<Option<(u64, Vec<u8>)>>);
+struct Source(
+    StdMutex<Option<(u64, Vec<u8>)>>,
+    StdMutex<Option<desired::Found>>,
+);
 
 impl desired::Source for Arc<Source> {
-    async fn get(&self, _: &str) -> Result<Option<(u64, Vec<u8>)>> {
-        Ok(self.0.lock().unwrap().clone())
+    async fn get(&self, _: &str) -> Result<desired::Found> {
+        if let Some(found) = self.1.lock().unwrap().clone() {
+            return Ok(found);
+        }
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(desired::Found::Absent, |(version, value)| {
+                desired::Found::Set { version, value }
+            }))
     }
 }
 
@@ -437,7 +451,7 @@ async fn a_destructive_step_waits_for_a_second_read_that_agrees() {
     vm.round().await.unwrap();
     assert!(*setup.plugin.on.lock().unwrap());
     // A cache that is behind says the entry is gone; it is not.
-    vm.desired = Some(Desired::Deleted);
+    vm.desired = Some(Desired::Deleted { version: None });
     assert_eq!(
         vm.round().await.unwrap(),
         Round::Waited(Some(Duration::from_secs(30)))
@@ -446,7 +460,7 @@ async fn a_destructive_step_waits_for_a_second_read_that_agrees() {
     assert_eq!(vm.desired, set(3));
     // Deleted for real: the second read agrees, and the step is taken.
     *setup.source.0.lock().unwrap() = None;
-    vm.desired = Some(Desired::Deleted);
+    vm.desired = Some(Desired::Deleted { version: None });
     assert_eq!(
         vm.round().await.unwrap(),
         Round::Took {
@@ -464,9 +478,39 @@ async fn a_second_read_older_than_the_entry_takes_nothing() {
     vm.round().await.unwrap();
     // The second read comes from a replica behind the first.
     *setup.source.0.lock().unwrap() = Some((4, Vec::new()));
-    vm.desired = Some(Desired::Deleted);
+    vm.desired = Some(Desired::Deleted { version: None });
     assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
     assert!(*setup.plugin.on.lock().unwrap());
+}
+
+/// A view that is behind can say a key was deleted by an output older than
+/// what was handed out: the delete is real, and was overtaken.
+#[tokio::test]
+async fn a_views_delete_older_than_the_entry_takes_nothing() {
+    let setup = Setup::new();
+    let mut vm = setup.resource().await;
+    vm.desired = set(9);
+    vm.round().await.unwrap();
+    *setup.source.1.lock().unwrap() = Some(desired::Found::Deleted { version: 5 });
+    vm.desired = Some(Desired::Deleted { version: Some(5) });
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
+    assert!(*setup.plugin.on.lock().unwrap(), "nothing was stopped");
+    // Nor a view with no entry the controller's output bears out.
+    *setup.source.1.lock().unwrap() = Some(desired::Found::NotYet);
+    vm.desired = Some(Desired::Deleted { version: Some(12) });
+    assert_eq!(vm.round().await.unwrap(), Round::Waited(None));
+    assert!(*setup.plugin.on.lock().unwrap(), "nothing was stopped");
+    // A later delete is taken, and counts as acted on.
+    *setup.source.1.lock().unwrap() = Some(desired::Found::Deleted { version: 12 });
+    vm.desired = Some(Desired::Deleted { version: Some(12) });
+    assert_eq!(
+        vm.round().await.unwrap(),
+        Round::Took {
+            step: "stop".to_owned(),
+            verdict: Verdict::Done
+        }
+    );
+    assert_eq!(vm.acted_on, 12);
 }
 
 #[tokio::test]

@@ -276,6 +276,9 @@ struct Serving<'a> {
     lost: &'a std::sync::Mutex<HashMap<EffectId, u32>>,
 }
 
+/// The longest an alarm waits without looking at the wall clock again.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+
 /// Waits until the alarm in force is due and returns it with the time to
 /// answer. An alarm whose request is `done`, fired or answered already, is
 /// not waited for. Dropping it loses nothing.
@@ -295,7 +298,10 @@ async fn ringing(
         if let Some(at) = alarm::fires(alarm.due, now, newest) {
             return (alarm, at);
         }
-        let wait = Duration::from_micros(alarm.due - now);
+        // Looked at again at least once a minute: the sleep runs on the
+        // monotonic clock, which a step of the wall clock or a suspended
+        // machine leaves behind, and the alarm is due by the wall clock.
+        let wait = Duration::from_micros(alarm.due - now).min(LOOK_AGAIN);
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             changed = alarms.changed() => {

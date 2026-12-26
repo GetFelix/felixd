@@ -16,7 +16,7 @@ use common::{ID, LEASE_TTL, OUTPUT, TestFelix, eventually, replication_factor, t
 use felixd_agent::admin::{StreamKind, ensure_stream};
 use felixd_core::output::{self, Record};
 use felixd_core::service::{Perform, Reply};
-use felixd_core::{module, names};
+use felixd_core::{module, names, snapshot};
 use felixd_service::{Settled, Target};
 
 const KIND: &str = "test:svc/act@0.1.0";
@@ -245,6 +245,75 @@ async fn what_no_name_covers_fails_the_workload_the_same_everywhere() {
                 .all(|(_, r)| !String::from_utf8_lossy(r).contains("a.example"))
         );
     }
+}
+
+/// The alarm in force in the newest snapshot that has stepped input `to`
+/// or past it, once there is one.
+async fn alarm_at_snapshot(t: &TestFelix, to: u64) -> Option<felixd_core::alarm::Alarm> {
+    eventually("a snapshot", SOON, || async {
+        t.read_all(&names::snapshot_stream(ID))
+            .await
+            .iter()
+            .filter_map(|(_, r)| snapshot::decode(r).ok()?.taken())
+            .rfind(|taken| taken.header.input_offset >= to)
+            .map(|taken| taken.header.alarm)
+    })
+    .await
+}
+
+/// An alarm set through a name ends at an upgrade whose names no longer
+/// bind the alarm's kind: the holder carries none on, and `check` and a
+/// replay agree (#456).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_ends_when_the_names_drop_its_kind() {
+    let Some(t) = test_felix().await else { return };
+    let relay = felixd_testkit::workload("relay");
+    let names = |file: &str, kind: &str| {
+        let path = dir(&t).join(format!("{file}.json"));
+        let names = serde_json::json!({
+            "in": {"read": INPUT},
+            "service": {"ask": {"kind": kind}},
+        });
+        std::fs::write(&path, names.to_string()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let alarmed = names("alarmed", felixd_core::alarm::KIND);
+    let plain = names("plain", "felixd:time/now@0.1.0");
+    let args = ["--names", &alarmed, "--snapshot-every", "1"];
+    let (ok, said) = run(&t, Some(&relay), &args);
+    assert!(ok, "{said}");
+    assert_eq!(
+        t.spec().await.reads_needed().map(|(level, _)| level),
+        Some(felixd_core::alarm::READS)
+    );
+    let _node = t.start_agent();
+    // Due in 2032, so it never fires here: eight bytes `relay` can send as
+    // text.
+    let due: u64 = 0x0007_0000_0000_0000;
+    let body = String::from_utf8(due.to_be_bytes().to_vec()).unwrap();
+    t.publish_all(INPUT, vec![format!("ask - {body}").into_bytes()])
+        .await;
+    t.publish_all(INPUT, payloads(&["hello"])).await;
+    assert_eq!(outputs(&t, 1).await, ["read in hello"]);
+    let merge = names::merge_stream(ID);
+    let alarm = alarm_at_snapshot(&t, 0).await;
+    assert_eq!(alarm.map(|a| a.due), Some(due), "set by the name");
+
+    let at = t.felix.tail(&merge).await.unwrap();
+    let upgrade = ["--names", &plain, "--upgrade-at", &at.to_string()];
+    let (ok, said) = run(&t, None, &upgrade);
+    assert!(ok, "{said}");
+    t.publish_all(INPUT, payloads(&["after"])).await;
+    assert_eq!(outputs(&t, 2).await, ["read in hello", "read in after"]);
+    assert_eq!(
+        alarm_at_snapshot(&t, at).await,
+        None,
+        "ended at the upgrade"
+    );
+    let (ok, report) = t.check(&["--id", ID, "--complete"]);
+    assert!(ok, "felixd check found problems:\n{report}");
+    let (ok, report) = t.replay(&["--id", ID, "--diff"]);
+    assert!(ok && report.contains("match"), "{report}");
 }
 
 /// What `felixd ps` prints of the workload.
