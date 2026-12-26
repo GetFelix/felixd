@@ -399,7 +399,7 @@ impl<'a> Grants<'a> {
     }
 
     /// Refuses unless `principal` holds `grant` on `key`.
-    fn need(&self, principal: &str, grant: &str, key: &str) -> Result<(), Refusal> {
+    pub(super) fn need(&self, principal: &str, grant: &str, key: &str) -> Result<(), Refusal> {
         let no = |detail: String| Err(Refusal::of(Reason::NoGrant, detail));
         // Checked for every key and not only the request's own: a rule may
         // hand over a name it read from a body.

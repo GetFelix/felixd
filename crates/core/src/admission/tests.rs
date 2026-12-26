@@ -2133,3 +2133,63 @@ fn a_request_is_refused_if_its_key_changed_since() {
     let bobs = one(apps_decide(&mut owners, 8, "p:bob", &seen));
     assert_eq!(rejected(&bobs), Reason::NoGrant);
 }
+
+/// With [`Policy::workload_grant`], asking for a workload needs that grant on
+/// its id, held as a type's grant is: Alice holds it on `web-.*` alone,
+/// nobody holds it before admission has a copy of the rules, and a workload
+/// an app's item asks for needs it too. felixd's own policy asks for none.
+#[test]
+fn a_workload_needs_the_policys_grant_on_its_id() {
+    use crate::revocations::Grant;
+    let policy = Policy {
+        types: APP_POLICY_TYPES,
+        workload_grant: Some("workload.run"),
+        ..Policy::default()
+    };
+    let grant = |who: &str, grant: &str, key: &str| Grant {
+        subject: who.to_owned(),
+        object: format!("stream:t/ns.sys/ask.{grant}={key}"),
+        action: "stream.publish".to_owned(),
+    };
+    let rules = Rules::of(
+        "t",
+        "ns",
+        &[
+            grant(ALICE, "workload.run", "web-.*"),
+            grant(ALICE, "app.start", ".*"),
+        ],
+        &[],
+    );
+    let mut owners = Owners {
+        rules: Some(rules),
+        ..Owners::default()
+    };
+    let mut ask = |at: u64, who: &str, payload: Vec<u8>| {
+        super::decide(&policy, &mut owners, at, 0, Some(who), &payload)
+    };
+    let web = one(ask(1, ALICE, request("web-1").encode()));
+    assert!(web.accepted().is_some(), "{web:?}");
+    for (at, who, id) in [(2, ALICE, "db"), (3, BOB, "web-2")] {
+        let refused = one(ask(at, who, request(id).encode()));
+        assert_eq!(rejected(&refused), Reason::NoGrant, "{who} {id}");
+        assert!(
+            detail(&refused).contains(&format!("ask.workload.run={id}")),
+            "{refused:?}"
+        );
+    }
+    let app = |id: &str| {
+        let body = serde_json::json!({"items": [{"workload": request(id)}]});
+        start("shop", body).encode()
+    };
+    let refused = ask(4, ALICE, app("db"));
+    assert_eq!(rejected(&refused[0]), Reason::NoGrant, "{refused:?}");
+    let granted = ask(5, ALICE, app("web-3"));
+    assert!(granted[1].accepted().is_some(), "{granted:?}");
+
+    // Before a copy of the rules, nobody holds it.
+    let early = decide(&policy, 6, Some(ALICE), &request("web-4").encode());
+    assert_eq!(rejected(&early), Reason::NoGrant);
+    // Without it, the policy's other checks decide, as before.
+    let plain = decide(&Policy::default(), 7, Some(BOB), &request("db").encode());
+    assert!(plain.accepted().is_some());
+}
