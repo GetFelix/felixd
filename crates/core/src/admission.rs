@@ -325,6 +325,8 @@ fn unknown(format: u32) -> DecodeError {
 /// An effect a [`Policy`] lets a name be bound to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllowedAsk {
+    /// The kind. One that ends in `*` allows a family of kinds by its prefix,
+    /// as [`Policy::effect_kinds`] does (#382).
     pub kind: &'static str,
     /// The target. One that ends in `/` allows every binding to something
     /// below it. `None` allows only a binding without one.
@@ -335,8 +337,12 @@ pub struct AllowedAsk {
 }
 
 impl AllowedAsk {
+    fn allows_kind(&self, kind: &str) -> bool {
+        allows_kind(&[self.kind], kind)
+    }
+
     fn covers(&self, ask: &Ask) -> bool {
-        self.kind == ask.kind
+        self.allows_kind(&ask.kind)
             && self.credential == ask.credential.as_deref()
             && match (self.target, ask.target.as_deref()) {
                 (Some(allowed), Some(target)) => within(allowed, target),
@@ -361,7 +367,8 @@ pub struct Policy {
     pub requesters: &'static [&'static str],
     /// The effect kinds a spec may bind. Empty allows none, so an admission
     /// built before effects existed, and one that names none, admit no
-    /// workload that asks for effects.
+    /// workload that asks for effects. One that ends in `*` allows every
+    /// kind it is a prefix of, a family's (#382).
     pub effect_kinds: &'static [&'static str],
     /// The credential names a spec may bind. Empty allows none.
     pub credentials: &'static [&'static str],
@@ -1099,7 +1106,7 @@ fn check<'a>(
         ));
     }
     for kind in &spec.effects.kinds {
-        if !policy.effect_kinds.contains(&kind.as_str()) {
+        if !allows_kind(policy.effect_kinds, kind) {
             return Err((
                 Reason::EffectNotAllowed,
                 format!("the policy does not allow {kind} effects"),
@@ -1122,7 +1129,11 @@ fn check<'a>(
             // What a name reads is an input, checked above and by its owner.
             continue;
         };
-        if !policy.asks.iter().any(|allowed| allowed.kind == ask.kind) {
+        if !policy
+            .asks
+            .iter()
+            .any(|allowed| allowed.allows_kind(&ask.kind))
+        {
             return Err((
                 Reason::EffectNotAllowed,
                 format!("the policy does not allow {} effects", ask.kind),
@@ -1144,6 +1155,15 @@ fn check<'a>(
         }
     }
     Ok(requester)
+}
+
+/// Whether `allowed`, a policy's effect kinds, allows `kind`: one of them is
+/// it, or one ending in `*` is a prefix of it.
+fn allows_kind(allowed: &[&str], kind: &str) -> bool {
+    allowed.iter().any(|entry| match entry.strip_suffix('*') {
+        Some(prefix) => kind.starts_with(prefix),
+        None => *entry == kind,
+    })
 }
 
 /// Whether an admitted workload may name `input` at all, whoever asks. No

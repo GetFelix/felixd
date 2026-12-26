@@ -3342,6 +3342,20 @@ stops the executor, which starts again and performs it again, as after a lost ho
 not fenced: the service raises no epoch, since a web server knows nothing of one. The request and
 answer formats and the codes are `felixd_core::web`.
 
+Built (kinds that change while the agent runs, #382): `felixd agent --executor-services-of
+PREFIX=SOCKET` names a family, such as one kind per VM on the machine. The agent sends the
+service `Kinds` once, and the service answers with the kinds under the prefix it performs now, at
+most 256, and again with the whole list at each change, on the same connection. A list out of
+order, too long, or with a kind outside the prefix is taken as none. A service that goes away
+keeps its last list for 10 s while the agent connects again. The node's facts and `nodes` entry
+carry the fixed kinds and the lists, so placement needs nothing new. A change reads every
+workload again: one whose kind appeared is claimed, and one whose kind went is let go, at once,
+as in a drain. A request of a family's kind the node no longer performs is never answered `error`
+1; it waits for the next holder. A lost call is settled with the service on the new holder's
+node, which answers `unknown` for a key it never saw (`felixd-service`'s default). Admission's
+policy allows a family with a kind ending in `*`. No record changes, so this needs no record
+level.
+
 Proposed (#382, the rest, one pull request each, in this order):
 
 1. **A start that names its kind and deadline.** Built. A new record on `.resp`, kind 3, start with a

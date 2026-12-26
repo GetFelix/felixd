@@ -45,6 +45,9 @@ const FENCE_WAIT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub struct Services {
     sockets: BTreeMap<String, PathBuf>,
+    /// Families of kinds (#382): a prefix to the socket of the service that
+    /// says which kinds under it it performs now ([`super::families`]).
+    families: BTreeMap<String, PathBuf>,
     limit: Duration,
     /// How long past a call's deadline the executor waits for its reply.
     finish: Duration,
@@ -70,6 +73,46 @@ impl Services {
     /// performs it, each call allowed `limit` to start, for `tenant`. A kind
     /// this build's executor performs itself cannot be given to a service.
     pub fn new(sockets: BTreeMap<String, PathBuf>, limit: Duration, tenant: &str) -> Result<Self> {
+        Services::with_families(sockets, BTreeMap::new(), limit, tenant)
+    }
+
+    /// As [`Services::new`], with `families`, a prefix of kinds to the
+    /// socket of the service that performs those under it it names (#382).
+    /// A prefix holds the `/`, and is no prefix of another or of a kind of
+    /// `sockets`.
+    pub fn with_families(
+        sockets: BTreeMap<String, PathBuf>,
+        families: BTreeMap<String, PathBuf>,
+        limit: Duration,
+        tenant: &str,
+    ) -> Result<Self> {
+        for prefix in families.keys() {
+            let (package, _) = prefix
+                .split_once('/')
+                .with_context(|| format!("a family's prefix holds the '/': {prefix:?}"))?;
+            anyhow::ensure!(
+                !package.is_empty() && !prefix.contains('@'),
+                "{prefix:?} is no prefix of kinds, such as `ninelives:app/vm-`"
+            );
+            for other in families.keys().filter(|other| *other != prefix) {
+                anyhow::ensure!(
+                    !other.starts_with(prefix.as_str()),
+                    "the family {prefix} is a prefix of the family {other}"
+                );
+            }
+            for kind in sockets.keys() {
+                anyhow::ensure!(
+                    !kind.starts_with(prefix.as_str()),
+                    "the family {prefix} is a prefix of {kind}, which another service performs"
+                );
+            }
+            for kind in super::SERVED.iter().chain([&TEST_ACTUATE]) {
+                anyhow::ensure!(
+                    !kind.starts_with(prefix.as_str()),
+                    "this build's executor performs {kind} itself"
+                );
+            }
+        }
         for kind in sockets.keys() {
             output::validate_effect_kind(kind)
                 .with_context(|| format!("executor service kind {kind:?}"))?;
@@ -84,10 +127,24 @@ impl Services {
         );
         Ok(Services {
             sockets,
+            families,
             limit,
             finish: FINISH,
             tenant: tenant.to_owned(),
         })
+    }
+
+    /// The families, each prefix with its service's socket.
+    pub fn families(&self) -> impl Iterator<Item = (&str, &PathBuf)> {
+        self.families.iter().map(|(p, s)| (p.as_str(), s))
+    }
+
+    /// The prefix of the family `kind` is of, if it is of one.
+    pub fn family_of(&self, kind: &str) -> Option<&str> {
+        self.families
+            .keys()
+            .find(|prefix| kind.starts_with(prefix.as_str()))
+            .map(String::as_str)
     }
 
     /// These services, with the executor waiting `finish` past a call's
@@ -106,7 +163,8 @@ impl Services {
         Ok(self)
     }
 
-    /// Reads `KIND=SOCKET`, as `felixd agent --executor-service` takes it.
+    /// Reads `PREFIX=SOCKET` or `KIND=SOCKET`, as `felixd agent
+    /// --executor-service` and `--executor-services-of` take them.
     pub fn parse(arg: &str) -> Result<(String, PathBuf)> {
         let (kind, socket) = arg
             .split_once('=')
@@ -115,14 +173,19 @@ impl Services {
         Ok((kind.to_owned(), PathBuf::from(socket)))
     }
 
-    /// The kinds the services perform.
-    pub fn kinds(&self) -> impl Iterator<Item = &str> {
-        self.sockets.keys().map(String::as_str)
+    /// The kinds the services perform: the fixed ones, and those each
+    /// family's service says it performs now.
+    pub fn kinds(&self) -> impl Iterator<Item = String> + '_ {
+        self.sockets
+            .keys()
+            .cloned()
+            .chain(super::families::current())
     }
 
-    /// Whether a service performs `kind`.
+    /// Whether a service performs `kind` now.
     pub fn serves(&self, kind: &str) -> bool {
         self.sockets.contains_key(kind)
+            || (self.family_of(kind).is_some() && super::families::performs(kind))
     }
 
     /// Raises every service to `token`'s epoch for its workload, or finds
@@ -139,12 +202,17 @@ impl Services {
 
     /// Every service's socket, once each.
     pub fn sockets(&self) -> BTreeSet<&PathBuf> {
-        self.sockets.values().collect()
+        self.sockets
+            .values()
+            .chain(self.families.values())
+            .collect()
     }
 
-    /// The socket of the service that performs `kind`.
+    /// The socket of the service that performs `kind`, or would.
     pub fn socket_of(&self, kind: &str) -> Option<&PathBuf> {
-        self.sockets.get(kind)
+        self.sockets
+            .get(kind)
+            .or_else(|| self.family_of(kind).and_then(|p| self.families.get(p)))
     }
 
     /// Raises the service on `socket` to `token`'s epoch for its workload,
@@ -179,7 +247,7 @@ impl Services {
     /// Opens a connection to the service that performs `kind`, before the
     /// executor writes the request's start.
     pub async fn connect(&self, kind: &str) -> io::Result<UnixStream> {
-        let socket = self.sockets.get(kind).ok_or_else(|| {
+        let socket = self.socket_of(kind).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("no service for {kind}"))
         })?;
         tokio::time::timeout(FENCE_WAIT, UnixStream::connect(socket))
@@ -260,7 +328,9 @@ impl Services {
             // Past its deadline and never started: nothing happened.
             Reply::NotStarted => Outcome::Timeout,
             Reply::Ok(_) | Reply::Error { .. } => outcome(reply, token),
-            Reply::Unknown | Reply::Fenced { .. } | Reply::Raised => Outcome::Unknown,
+            Reply::Unknown | Reply::Fenced { .. } | Reply::Raised | Reply::Kinds(_) => {
+                Outcome::Unknown
+            }
         })
     }
 
@@ -324,9 +394,9 @@ pub fn outcome(reply: Reply, token: &Token) -> Outcome {
         },
         // The service says it never started, so nothing happened.
         Reply::NotStarted => Outcome::Timeout,
-        // A fence's or a settle's reply to a perform: the service is broken,
-        // and may have done anything.
-        Reply::Raised | Reply::Unknown => Outcome::Unknown,
+        // A fence's, a settle's or a list's reply to a perform: the service
+        // is broken, and may have done anything.
+        Reply::Raised | Reply::Unknown | Reply::Kinds(_) => Outcome::Unknown,
     }
 }
 

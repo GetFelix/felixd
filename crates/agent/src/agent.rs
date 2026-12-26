@@ -248,9 +248,6 @@ struct Node {
     /// The determinism ABI this node implements (#62). It runs no workload
     /// pinned to another.
     abi: String,
-    /// The effect kinds its executor performs (#71). It runs no workload
-    /// that binds another.
-    serves: BTreeSet<String>,
     /// Its labels, its instruction set among them (#100). It runs no
     /// workload whose spec lists a label it lacks.
     labels: Labels,
@@ -710,16 +707,18 @@ pub async fn run(
         entries: std::sync::Mutex::new(HashMap::new()),
         let_go: std::sync::Mutex::new(HashMap::new()),
         abi: faults::abi(),
-        serves: faults::serves(),
         labels: labels::of_node(&config.labels),
         claimable: config.claims,
         resources: resources::discover(),
         machine: resources::machine(),
     });
+    if let Some(services) = crate::executor::services::configured() {
+        crate::executor::families::start(services);
+    }
     tracing::info!(
         node = %node.node_id,
         abi = %node.abi,
-        serves = ?node.serves,
+        serves = ?node.serves(),
         labels = ?node.labels,
         cores = ?node.resources.cores,
         memory_bytes = ?node.resources.memory_bytes,
@@ -757,7 +756,11 @@ pub async fn run(
     let mut redelivery: Option<Redelivery> = None;
     let mut probe = tokio::time::interval(PROBE_WATCHES_EVERY);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A family's kinds changing (#382) reads every workload again, so one
+    // whose kind appeared is claimed and one whose kind went is let go.
+    let mut kinds = crate::executor::families::changes();
     loop {
+        let mut kinds_changed = false;
         let item = tokio::select! {
             // A lease change waiting to be read comes before a workload, so a
             // new task starts from the lease as it is.
@@ -779,6 +782,11 @@ pub async fn run(
                 continue;
             }
             item = watch.recv() => item,
+            _ = kinds.changed() => {
+                kinds.mark_unchanged();
+                kinds_changed = true;
+                None
+            }
             _ = probe.tick() => {
                 if !node.felix.watch_answers(&leases, names::LEASES, PROBE_WATCHES_EVERY).await {
                     tracing::warn!(cache = names::LEASES, "the watched broker does not answer, watching again");
@@ -816,6 +824,7 @@ pub async fn run(
             }
             // The watch ended; open a new one, which delivers every current
             // workload again.
+            None if kinds_changed => FAMILY_WRITES,
             Some(CacheWatchItem::Lagged { .. } | CacheWatchItem::ShardMoved(_)) | None => {
                 RETRY_DELAY
             }
@@ -908,6 +917,7 @@ fn seen_for<'a>(
 /// away soon after the node does.
 async fn announce(node: Arc<Node>) {
     let mut checked_machine = false;
+    let mut kinds = crate::executor::families::changes();
     loop {
         // Draining is read before the claims under way, so a claim that
         // starts after both reads finds the mark itself.
@@ -923,7 +933,7 @@ async fn announce(node: Arc<Node>) {
             blocked: node.standing.blocked.load(Ordering::SeqCst),
             assignments: node.assignments.read_to(),
             abi: Some(node.abi.clone()),
-            serves: node.serves.clone(),
+            serves: node.serves(),
             labels: node.labels.clone(),
             claims: node.claimable,
             reads: node::READS,
@@ -950,9 +960,19 @@ async fn announce(node: Arc<Node>) {
         tokio::select! {
             () = tokio::time::sleep(node.timing.renew_after()) => {}
             () = node.standing.announce_now.notified() => {}
+            // A family's kinds changed (#382): written now, and at most once
+            // a second while they keep changing.
+            _ = kinds.changed() => {
+                kinds.mark_unchanged();
+                tokio::time::sleep(FAMILY_WRITES).await;
+            }
         }
     }
 }
+
+/// The least time between two writes of a node's entry for a change of a
+/// family's kinds.
+const FAMILY_WRITES: Duration = Duration::from_secs(1);
 
 /// Warns, once its own entry is written, of any other node up on this
 /// machine (#82): one machine is one failure domain, however many agents it
@@ -1264,12 +1284,12 @@ fn apply(
     // perform: a request of that kind would be answered that no executor
     // performs it, and the workload's history would keep the answer (#71).
     let wanted = wanted.filter(|spec| {
-        let served = spec.served_by(&node.serves) || faults::claims_any_effects();
+        let served = spec.served_by(&node.serves()) || faults::claims_any_effects();
         if !served {
             tracing::info!(
                 workload = %id,
                 bound = ?spec.bound_kinds(),
-                serves = ?node.serves,
+                serves = ?node.serves(),
                 "leaving a workload that binds an effect kind this node does not perform \
                  to nodes that perform it"
             );
@@ -1944,6 +1964,13 @@ fn placement_record(epoch: u64, authority: Authority) -> PlacementRecord {
 }
 
 impl Node {
+    /// The effect kinds its executor performs now: those it started with,
+    /// and those each family's service says it performs (#382).
+    /// It runs no workload that binds another kind.
+    fn serves(&self) -> BTreeSet<String> {
+        faults::serves()
+    }
+
     /// Waits until the lease looks free, this node has room and the placement
     /// policy lets it claim, and returns the authority it claims under and
     /// the drain changes counted before the decision. `None` means stop.

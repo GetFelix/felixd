@@ -385,7 +385,7 @@ pub(crate) fn serves() -> BTreeSet<String> {
         kinds.insert(crate::executor::fencing::TEST_ACTUATE.to_owned());
     }
     if let Some(services) = crate::executor::services::configured() {
-        kinds.extend(services.kinds().map(str::to_owned));
+        kinds.extend(services.kinds());
     }
     kinds
 }
