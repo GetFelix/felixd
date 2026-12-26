@@ -669,3 +669,44 @@ fn a_copy_on_a_slower_input_is_not_taken_up_twice() {
         workload.inspect()
     );
 }
+
+#[test]
+fn a_call_from_another_workload_is_answered_under_its_id_and_never_as_a_principal() {
+    let mut test = Harness::<Counter>::new();
+    let head = calls::Call {
+        call: calls::VERSION,
+        id: "c1".into(),
+        what: "test:sdk/call@1".into(),
+        key: Some("a".into()),
+        by: test.now() + 60_000_000,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let body = serde_json::to_vec(&Call::Add(3)).unwrap();
+    test.ask_from_workload("desk", &head, &body);
+    assert_eq!(test.answer_to("desk", "c1"), None);
+    assert_eq!(
+        test.answer_to_workload("desk", "c1"),
+        Some((calls::Answer::Answered, Some(3)))
+    );
+    // A principal named like the workload is another caller, with its own ids.
+    test.ask_with("desk", &head, &body);
+    assert_eq!(
+        test.answer_to("desk", "c1"),
+        Some((calls::Answer::Answered, Some(6)))
+    );
+    // The same call from the workload again starts nothing.
+    assert_eq!(
+        test.ask_from_workload("desk", &head, &body),
+        Stepped::Outputs(Vec::new())
+    );
+    let Stepped::Rejected(refused) = test.send(Input::Call {
+        asker: "desk",
+        payload: b"no head",
+        appended: test.now(),
+    }) else {
+        panic!("a call that is no head and body was taken up")
+    };
+    assert_eq!(refused.code, code::NOT_A_CALL);
+}

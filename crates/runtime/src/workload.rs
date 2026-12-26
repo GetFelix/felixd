@@ -50,6 +50,10 @@ pub struct Input<'a> {
     /// response stream (#71). When set, the step is given this response and
     /// not `key`, `payload` or `publisher`.
     pub response: Option<&'a Response>,
+    /// The workload that asked, when the input is a call another workload
+    /// asked of this one, copied to its calls stream (#457). Only a contract
+    /// 0.6 workload is given such an input; an older one passes it over.
+    pub asker: Option<&'a str>,
 }
 
 /// What a call produced, when the guest did not trap.
@@ -166,7 +170,7 @@ impl Workload {
         let result = self.attempt(fuel, |guest, store| {
             let name = match names.reading(input.stream) {
                 Some(name) => name,
-                None if names.is_empty() || input.response.is_some() => "",
+                None if names.is_empty() || input.response.is_some() || input.asker.is_some() => "",
                 None => {
                     return Ok(Err(broke(format!(
                         "an input comes from {}, which no name of the workload reads",

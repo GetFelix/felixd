@@ -140,13 +140,13 @@ pub enum LoadError {
     /// node may run it, so it needs a newer felixd, not a rebuild.
     #[error(
         "the component is built against a workload contract this build does not know ({}); \
-         upgrade felixd, which runs 0.6, 0.5, 0.4, 0.3 and 0.2",
+         upgrade felixd, which runs 0.7, 0.6, 0.5, 0.4, 0.3 and 0.2",
         .0.join(", ")
     )]
     UnknownContract(Vec<String>),
     #[error(
-        "the component does not export the step and state interfaces of felixd:workload@0.6.0, \
-         0.5.0, 0.4.0, 0.3.0 or 0.2.0; it exports {}",
+        "the component does not export the step and state interfaces of felixd:workload@0.7.0, \
+         0.6.0, 0.5.0, 0.4.0, 0.3.0 or 0.2.0; it exports {}",
         found(.0)
     )]
     NotAWorkload(Vec<String>),

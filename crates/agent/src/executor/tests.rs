@@ -61,7 +61,14 @@ fn a_kind_no_executor_performs_or_a_credential_now_takes_none_of_is_an_error() {
             ..
         }
     ));
-    assert_eq!(SERVED, [NOW, felixd_core::alarm::KIND]);
+    assert_eq!(
+        SERVED,
+        [
+            NOW,
+            felixd_core::alarm::KIND,
+            felixd_core::calls::copies::KIND
+        ]
+    );
 }
 
 #[test]
@@ -78,11 +85,13 @@ fn how_far_the_executor_has_answered_only_goes_up() {
 }
 
 #[test]
-fn now_and_a_web_get_are_safe_to_perform_again_and_nothing_else_is() {
+fn now_a_web_get_and_a_call_are_safe_to_do_again_and_nothing_else_is() {
     assert!(retry_safe(NOW));
     assert!(retry_safe(felixd_core::web::GET));
+    // A call to another workload only waits for its answer (#457).
+    assert!(retry_safe(felixd_core::calls::copies::KIND));
     assert!(!retry_safe(felixd_core::web::FETCH));
-    assert_eq!(RETRY_SAFE.len(), 2);
+    assert_eq!(RETRY_SAFE.len(), 3);
 }
 
 #[test]

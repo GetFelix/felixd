@@ -615,6 +615,9 @@ impl Projector {
             if spec.asks() {
                 admin::ensure_stream(settings, &names::response_stream(&id), kind).await?;
             }
+            if spec.answers.is_some() {
+                admin::ensure_stream(settings, &names::calls_stream(&id), kind).await?;
+            }
         }
         self.append_and_project(felix, at, &id, record, spec).await
     }

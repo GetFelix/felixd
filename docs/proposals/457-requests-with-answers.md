@@ -154,13 +154,23 @@ For a workload that asked, the outcomes mean what they mean for every effect.
   platform saying that it can't tell what the callee did. A program does the same
   about both, and the SDK gives them as one error.
 - `timeout`: nothing happened, and nothing will. The executor says so only
-  when it can show it: the call is not on `.calls`, and a later record there
-  has an append time past `by`. A copy made after that is expired.
+  when it can show it: the call is not on `.calls`, a later record there has
+  an append time past `by`, and `.calls` is held from its start or from a
+  record appended before the request, since a copy trimmed away looks like
+  one that never came. A copy made after that is expired.
+- `error` 35 (`unreadable_answer`): the callee answered and the answer can't
+  be read, as when it was too large for the cache and its record is gone, or
+  the asker can't read the callee's output.
 - `unknown`: `by` passed a few seconds ago, there is no answer, and neither of
   the above can be shown. The callee may be down, or at work.
 
 Waiting is safe to do again, so the request gets no start record and a new
-holder's executor goes on waiting. An unanswered request keeps the asker's
+holder's executor goes on waiting. What goes wrong in one wait is that
+call's alone: the executor tries again until `by` and a few seconds have
+passed and then answers that call, so one callee can't hold up the asker's
+other requests. On the callee's side, the holder follows each asker's
+output on its own, and one it can't read is tried again alone, waiting
+longer each time. An unanswered request keeps the asker's
 `.out` from being trimmed, which `by` bounds. Something that takes days, such
 as a person's approval, is two calls: one that starts it, and one that comes
 back.
@@ -247,7 +257,28 @@ sends the same call again every `--again-secs` until `by`. It exits 0, 2, 3 or
 With `--id` it reads the answer before sending anything, and `--by` sends a
 call again byte for byte.
 
+Steps 3 and 4. A spec that takes calls merges `wl.<id>.calls` into its
+input, after its response stream, at the same record level 17. The callee's
+holder finds its askers in cache `workloads` and copies each call to it from
+their outputs (`felixd_core::calls::copies`: a claim with each asker's
+reached offset, then copies, each fenced as the response stream is). Contract
+0.7 gives a copy as `input-body::call` with the asker's id; an older module
+passes it over, and the worker frame protocol is 5. The asker's executor
+serves `felixd:workload/call@0.1.0` as safe to do again: it waits beside the
+other requests, reads the answer from cache `views`, and once `by` and 5 s
+have passed settles `timeout` or `unknown` from the callee's calls stream as
+6 says. A call whose `by` has passed is not copied. Admission checks a callee
+as a read of its calls stream (7), and refuses a prefix target but for an
+operator, since a workload another principal adds there later would be called
+too. The SDK keeps ids (#458) and takes `Input::Call`.
+
+Tests: one workload calls another and is answered; a new holder of the
+callee copies on without copying a call again; a late call is settled
+`timeout` once a later record is on the calls stream, and a call to a
+workload that takes none is `unknown`; the asker's replay checks against its
+own streams.
+
 Not yet: believing a gateway's `as`, `as_groups` and `web`, which a workload
-does only from publishers its settings name; `.calls` between workloads (step 3); the executor's kind
-(step 4); the grant on a caller's own prefix, since Felix grants cache keys
-one by one; and keeping ids in the guest's state, which the SDK does (#458).
+does only from publishers its settings name; calls to a prefix by anyone but
+an operator; the grant on a caller's own prefix, since Felix grants cache
+keys one by one; and the measurement (step 5).

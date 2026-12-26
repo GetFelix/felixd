@@ -16,6 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod copies;
+
 /// The version of a call's head this build writes.
 pub const VERSION: u8 = 1;
 

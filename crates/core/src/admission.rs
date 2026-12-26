@@ -901,6 +901,13 @@ fn own(
 ///   or the policy lists the stream as shared;
 /// - any other stream, unless the policy reads only listed streams.
 ///
+/// A workload it calls (#457) is checked as its calls stream would be read:
+/// the workload itself is refused, one of the same owner's is allowed, and
+/// another's only when the policy lists its calls stream,
+/// `wl.<id>.calls`, as shared. A call to every workload under a prefix is
+/// refused but for an operator, since a workload another principal adds
+/// there later would be called too.
+///
 /// A stop reads nothing, so it is never refused here: an owner can always
 /// stop a workload that an older policy let read more.
 ///
@@ -945,7 +952,47 @@ fn readable(
             ));
         }
     }
+    for target in called(&request.spec) {
+        let refused = |why: String| {
+            Err((
+                Reason::NotReader,
+                format!("workload {} may not call {target}: {why}", request.id),
+            ))
+        };
+        if target.ends_with('/') {
+            return refused(
+                "a call to every workload under a prefix needs an operator, since another \
+                 principal's workload added there later would be called too"
+                    .to_owned(),
+            );
+        }
+        let calls = crate::names::calls_stream(target);
+        if policy.shared_inputs.contains(&calls.as_str()) {
+            continue;
+        }
+        match owners.owner(target) {
+            _ if target == request.id => {
+                return refused("a workload does not call itself".to_owned());
+            }
+            Some(o) if o == owner => owned.push(calls),
+            _ => {
+                return refused(format!(
+                    "it is not {owner}'s and the policy does not list {calls} as shared"
+                ));
+            }
+        }
+    }
     Ok(owned)
+}
+
+/// The targets of every name, under any of the spec's names, bound to call
+/// another workload (#457).
+fn called(spec: &WorkloadSpec) -> impl Iterator<Item = &str> {
+    std::iter::once(&spec.names)
+        .chain(spec.upgrades.iter().filter_map(|u| u.names.as_ref()))
+        .flat_map(|names| names.asks())
+        .filter(|ask| ask.kind == crate::calls::copies::KIND)
+        .filter_map(|ask| ask.target.as_deref())
 }
 
 /// The workload whose stream `stream` is taken to be, by its name: `id` in
@@ -1129,6 +1176,11 @@ fn check<'a>(
             // What a name reads is an input, checked above and by its owner.
             continue;
         };
+        if ask.kind == crate::calls::copies::KIND {
+            // A call to another workload is checked by its owner, as a read
+            // of that workload's calls stream would be ([`readable`]).
+            continue;
+        }
         if !policy
             .asks
             .iter()
