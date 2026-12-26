@@ -146,6 +146,35 @@ fn system_streams_and_admissions_are_no_admitted_workloads_input() {
 }
 
 #[test]
+fn admissions_decisions_are_read_only_where_the_policy_shares_them() {
+    let decisions = names::output_stream(names::ADMISSION);
+    let asked = |input: &str| {
+        let mut request = request("controller");
+        request.spec.inputs = vec!["orders".to_owned(), input.to_owned()];
+        request.encode()
+    };
+    let shared = Policy {
+        shared_inputs: &["wl.admission.out", "wl.admission.snap", "sys.intake"],
+        ..Policy::default()
+    };
+    let decision = decide(&shared, 7, Some(ALICE), &asked(&decisions));
+    assert!(matches!(decision.outcome, Outcome::Accepted { .. }));
+    // Listing them shares the decisions alone: no other stream of
+    // admission's, and no system stream.
+    for input in ["wl.admission.snap", "wl.admission.resp", names::INTAKE] {
+        let decision = decide(&shared, 7, Some(ALICE), &asked(input));
+        assert_eq!(rejected(&decision), Reason::InvalidInputs, "{input}");
+    }
+    // An operator's workload is held to the list too.
+    let operators = Policy {
+        operators: &[ALICE],
+        ..Policy::default()
+    };
+    let decision = decide(&operators, 7, Some(ALICE), &asked(&decisions));
+    assert_eq!(rejected(&decision), Reason::InvalidInputs);
+}
+
+#[test]
 fn system_workloads_are_refused_through_intake_and_need_no_decision() {
     // One list, `names::SYSTEM`, decides both, so a system workload added to
     // it is reserved and exempt together.
