@@ -54,7 +54,13 @@ fn a_submitter_publishes_only_requests() {
         .filter(|p| p.action == "stream.publish")
         .map(|p| p.object)
         .collect();
-    assert_eq!(publishes, ["stream:t/prod.sys/sys.intake"]);
+    assert_eq!(
+        publishes,
+        [
+            "stream:t/prod.sys/sys.intake",
+            "stream:t/prod.sys/sys.names.in"
+        ]
+    );
     assert!(holds(
         Role::Submitter,
         "cache.write",
@@ -390,7 +396,9 @@ fn a_plugins_drivers_hold_its_keys_and_templates_only_when_asked() {
         "stream.subscribe",
         "stream:t/prod/drv.{driver-hosts}.actions"
     ));
-    assert!(has("stream.publish", "stream:t/prod/obs.{driver-hosts}"));
+    // Events go to the plugin's one stream, with the driver's own principal.
+    assert!(has("stream.publish", "stream:t/prod/obs.vm-qemu"));
+    assert!(!has("stream.publish", "stream:t/prod/obs.{driver-hosts}"));
     assert!(has("cache.write", "cache:t/prod/observed/{driver-leases}"));
     // It reads its own plugin's desired entries, and writes none.
     assert!(has("cache.read", "cache:t/prod/desired/vm-qemu.*"));
@@ -522,4 +530,93 @@ fn a_viewer_reads_everything_but_the_secret_and_writes_nothing() {
     }
     assert!(!holds(Role::Viewer, "cache.read", "cache:t/prod/*"));
     assert_eq!(Role::Viewer.subject("prod"), "role:felixd.prod.viewer");
+}
+
+/// `--grant-driver vm-qemu=vm-placement` grants the plugin's keys of the
+/// controller's view and its output stream, beside the plugin's own rules.
+/// An audit takes them, and the template an earlier init wrote for a stream
+/// per host, as a driver role's.
+#[test]
+fn a_driver_reads_its_controllers_view() {
+    let parsed = |flag: &str| DriverGrant::parse(flag);
+    assert_eq!(
+        parsed("vm-qemu").unwrap(),
+        DriverGrant {
+            plugin: "vm-qemu".to_owned(),
+            view: None
+        }
+    );
+    assert_eq!(
+        parsed("vm-qemu=vm-placement").unwrap().view,
+        Some(("vm-placement".to_owned(), "desired".to_owned()))
+    );
+    assert_eq!(
+        parsed("guest-dhcp=ipam/leases").unwrap().view,
+        Some(("ipam".to_owned(), "leases".to_owned()))
+    );
+    for refused in [
+        "vm.qemu=vm-placement",
+        "vm-qemu=",
+        "vm-qemu=*",
+        "vm-qemu=vm-placement/",
+        "vm-qemu=vm-placement/*",
+        "vm-qemu=vm-placement/a/b",
+        "vm-qemu=Vm",
+    ] {
+        assert!(parsed(refused).is_err(), "{refused}");
+    }
+
+    let view = driver_view_policies("t", "prod", "vm-qemu", "vm-placement", "desired");
+    let role = driver_subject("prod", "vm-qemu");
+    assert!(view.iter().all(|p| p.subject == role));
+    let objects: Vec<(&str, &str)> = view
+        .iter()
+        .map(|p| (p.action.as_str(), p.object.as_str()))
+        .collect();
+    assert_eq!(
+        objects,
+        [
+            (
+                "cache.read",
+                "cache:t/prod/views/vm-placement/desired/vm-qemu.*"
+            ),
+            ("stream.subscribe", "stream:t/prod/wl.vm-placement.out"),
+        ]
+    );
+
+    let asked = Extras {
+        drivers: vec!["vm-qemu=vm-placement".to_owned()],
+        ..Extras::default()
+    };
+    let mut wanted = driver_policies("t", "prod", "vm-qemu");
+    wanted.extend(view.clone());
+    assert_eq!(audit("t", "prod", &all(), &[], asked).unwrap(), wanted);
+    let mut held = all();
+    held.extend(wanted);
+    held.extend(retired_driver_policies("t", "prod", "vm-qemu"));
+    assert!(
+        audit("t", "prod", &held, &[], Extras::default())
+            .unwrap()
+            .is_empty()
+    );
+    // Not another workload's streams, nor the whole cache.
+    for wider in [
+        ("cache.read", "cache:t/prod/views"),
+        ("cache.read", "cache:t/prod/views/vm-placement/desired/*"),
+        ("cache.read", "cache:t/prod/views/*/desired/vm-qemu.*"),
+        ("stream.subscribe", "stream:t/prod/*"),
+        ("stream.subscribe", "stream:t/prod/wl.*.out"),
+        ("stream.publish", "stream:t/prod/wl.vm-placement.out"),
+    ] {
+        let mut held = all();
+        held.push(Policy {
+            subject: role.clone(),
+            object: wider.1.to_owned(),
+            action: wider.0.to_owned(),
+        });
+        assert!(
+            audit("t", "prod", &held, &[], Extras::default()).is_err(),
+            "{wider:?}"
+        );
+    }
 }

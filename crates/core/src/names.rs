@@ -85,6 +85,11 @@ pub const INTAKE: &str = "sys.intake";
 /// ([`crate::revocations`], #394).
 pub const REVOCATIONS: &str = "sys.revocations";
 
+/// Stream of copies of the tenant's Felix rules, which the node holding
+/// admission's lease writes whenever they change, for admission to decide
+/// what a requester may do ([`crate::rules`]).
+pub const GRANTS: &str = "sys.grants";
+
 /// The system streams as they were named before they moved to the system
 /// namespace, where `felixd init` and the agent look for leftovers.
 pub const LEGACY_SYSTEM_STREAMS: [&str; 3] = [SPECS, INTAKE, FACTS];
@@ -97,13 +102,43 @@ pub const ADMISSION: &str = "admission";
 /// assignments. It reads [`SPECS`] and [`FACTS`].
 pub const SCHEDULER: &str = "scheduler";
 
+/// The id of a NineLives namespace's name service (ninelives#11), which
+/// reads requests on its own stream, [`system_input`] (`sys.names.in`), until
+/// system programs have a tenant of their own (ninelives#273).
+pub const NAME_SERVICE: &str = "names";
+
 /// The system workloads. Their specs are written directly by an operator,
-/// never submitted through admission, which refuses these ids.
-pub const SYSTEM: [&str; 2] = [ADMISSION, SCHEDULER];
+/// never submitted through admission, which refuses these ids, and nodes that
+/// claim only system workloads claim them.
+pub const SYSTEM: [&str; 3] = [ADMISSION, SCHEDULER, NAME_SERVICE];
+
+/// The system workloads that take requests on a stream of their own in the
+/// system namespace, [`system_input`], and read no other system stream (#465).
+pub const REQUESTED: [&str; 1] = [NAME_SERVICE];
 
 /// Whether `id` is a system workload's.
 pub fn is_system(id: &str) -> bool {
     SYSTEM.contains(&id)
+}
+
+/// Whether system workload `id` may read every system stream: admission and
+/// the scheduler, whose inputs are `sys.intake`, `sys.specs` and
+/// `sys.facts`.
+pub fn reads_system(id: &str) -> bool {
+    id == ADMISSION || id == SCHEDULER
+}
+
+/// Whether `id`'s output stream is kept whole: admission's decisions are named
+/// by spec records for good, and the scheduler's output is read from its
+/// latest table on.
+pub fn keeps_output(id: &str) -> bool {
+    id == ADMISSION || id == SCHEDULER
+}
+
+/// The stream on which system workload `id` takes requests, `sys.<id>.in`,
+/// in the system namespace. Only a workload in [`REQUESTED`] reads one.
+pub fn system_input(id: &str) -> String {
+    format!("{SYSTEM_PREFIX}{id}.in")
 }
 
 /// The namespace holding the system streams of workload namespace

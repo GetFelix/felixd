@@ -106,6 +106,8 @@ All three steps. Where it differs from the text above:
   one whose kind went is stopped and its lease released at once.
 - **A service without a family** answers `Kinds` with an error, as one built
   before it refuses the call; both are taken as no kinds.
+- **Names** (#454): a policy's `asks` takes a family's kind by the same `*`,
+  so a name can be bound to a kind of the family.
 
 Tests: the protocol and a family's service in `felixd-service`; a broken list;
 a policy's `*`; on a broker, a kind appears on one node and its workload runs

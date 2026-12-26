@@ -4,7 +4,7 @@ The formats live in `felixd-core`, which does no I/O. Binary records start with 
 reader refuses a version it does not know, so an older felixd fails a workload whose stream holds a
 newer record instead of misreading it. Integers are big endian.
 
-The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`, `sys.revocations`) live in the namespace
+The `sys.*` streams (`sys.specs`, `sys.intake`, `sys.facts`, `sys.revocations`, `sys.grants`) live in the namespace
 `<namespace>.sys`; every other stream and every cache in the workload namespace.
 
 ## Output stream records
@@ -547,7 +547,7 @@ which is logged and counted but not written to the output stream. So is a record
 older than one an earlier record of the same workload names, and one whose decision Felix no
 longer holds. A record older than one a later record of the workload names is not run either, and
 is retried, since `workloads` may lag a record just appended. Records of the system workloads,
-`admission` and `scheduler`, need no decision. Only records whose own decision verifies count. A
+`admission`, `scheduler` and `names` (#465), need no decision. Only records whose own decision verifies count. A
 record naming a decision past the tail is read again on the next check, since the decision may yet
 be written.
 
@@ -568,6 +568,14 @@ admission reads it from the record's publisher, the principal the broker authent
 from, which a broker stores only when it is set to (`FELIX_RECORD_PUBLISHERS=true`, or the
 `publisher_principal` fleet feature in a cluster).
 
+A typed request is JSON too: `format` (2), `type`, `publisher:resource/action@major` such as
+`ninelives:vm/create@1`, `key`, the resource it is about, and `body`, which the type's rule in the
+admission module reads ([typed requests](proposals/typed-requests.md)). `if` is left out, or holds
+the `request` of the latest decision about the key that the person asking had seen: the request is
+then refused as `changed_since` when a later one about the key was accepted. A copy of the tenant's
+rules ([The tenant's rules](#the-tenants-rules)) or a revocation ([Revocations](#revocations))
+may be on `sys.intake` too; admission takes them only from a copier it is told to trust.
+
 Admission's outputs on `wl.admission.out` are ordinary output records under the name `out`, keyed
 by the workload id (no key for a request that did not decode). Each payload is JSON: `format` (1),
 `request`, the `sys.intake` offset it answers, `id`, `requester`, the request's publisher, `reads`,
@@ -579,17 +587,42 @@ the spec's owner, which the node checks against the recorded owners before recor
 is left out when there are none, and by a module from before it:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
-- `rejected`, with `reason` and `detail`, for people. Reasons and their codes: `unreadable` (1),
+- `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
+  `<resource>/<key>`, and the output is keyed by it. A type's rule may accept a request with
+  items, such as the workloads of an app: after the request's own decision comes one for each, in
+  order, `accepted` or `granted` as if it had been asked for alone, with the same `request`. A
+  reader of such a decision needs to know nothing of the request it came with.
+- `stopped`, a running workload stopped because a revocation took away a grant its owner needs
+  to read an input (#394), with `principal`, the principal revoked or `*`, `seq`, the
+  revocation's position in Felix's feed, and `detail`, for people. `request` is the `sys.intake`
+  offset of the revocation's last record, and `requester` the copier that put it there. One
+  revocation can stop several workloads, one decision each. The projector records the
+  workload's spec in force with state `stopped`, naming the decision, which admits only a
+  stopped spec of that workload.
+- `rejected`, with `reason`, `detail`, for people, and, where the reason is `refused`, `word`: what
+  the type's rule calls it, such as `exists`, for programs. A request is refused if one of its
+  items would be, with the item's reason and word and its name in `detail`, and then none of the
+  items is decided. A request has at most 64 items, whose workloads read at most 256 streams
+  together. Reasons and their codes: `unreadable` (1),
   `invalid_id` (2), `reserved` (3), `invalid_inputs` (4), `invalid_spec` (5), `over_limit` (6),
   `module_too_large` (7), `no_requester` (8, the broker recorded no publisher for the request),
   `not_permitted` (9, the policy lists who may ask and the requester is not on it) and
   `effect_not_allowed` (10, the spec binds an effect kind or credential the policy does not list),
   `not_owner` (11, the workload is owned by another principal and the requester is not an
-  operator the policy lists) and `not_reader` (12, the spec reads a stream its owner may not have
-  it read: another principal's workload stream, or one the policy does not list as shared).
+  operator the policy lists), `not_reader` (12, the spec reads a stream its owner may not have
+  it read: another principal's workload stream, or one the policy does not list as shared),
+  `name_not_allowed` (13, a name of the spec is bound to a target or a credential the policy does not
+  list with that kind), `unknown_type` (14, a typed request of a type the module has no rule for),
+  `no_grant` (15, the requester does not hold the type's grant on the request's object in
+  admission's copy of the tenant's rules, or admission has no copy) and `refused` (16, the type's
+  rule refused it).
   A reader of an older build reads a reason it does not know as a rejection with code 0.
 
-Every request gets exactly one decision. A reader refuses another format.
+Every request gets a decision, the first one with its offset, and only an accepted request with
+items gets more. A copy of the rules or a revocation from a copier gets
+none, or a `stopped` decision for each workload it stops. A reader refuses another format. A
+felixd before typed requests cannot read a `granted` or `stopped` decision, and its projector stops
+at one, so nodes are upgraded before admission's module.
 
 ## Revocations
 
@@ -602,6 +635,22 @@ reached it by, each with `user` and `role`. When these do not fit 4 MiB they are
 records that repeat the rest, `part` 1 to `parts`; one that fits is `part` 1 of 1. After a set cut
 short, the next holder writes the whole set again from `part` 1, and the part it had counts for
 nothing.
+
+## The tenant's rules
+
+Copies of the tenant's Felix rules are on `sys.grants`, one shard, written by the node holding
+admission's lease whenever they differ from the last whole copy there. Each record is JSON:
+`format` (1), `tenant` and `namespace`, which a rule's object names, `hash`, the sha256 of the
+whole copy in hex, the same in each of its records, `grants`, each with `subject`, `object` and
+`action`, and `assignments`, each with `user` and `role`, both sorted and without repeats. A copy
+that does not fit 64 KiB is split, `part` 1 to `parts`; one cut short is written again whole.
+
+The copier hands each copy to admission on `sys.intake` after it is on `sys.grants`, with `at`,
+the offset its last part landed at there (left out on `sys.grants` itself, and not part of
+`hash`). Admission puts together the parts of each copy, named by `hash` and `at`, though records
+of up to four copies interleave, and keeps a whole copy only if its `at` is later than the one it
+has. Revocations it is handed are split at 64 KiB too, so admission reads any record within a
+step.
 
 ## Node facts and assignments
 
@@ -641,7 +690,7 @@ spec's group may name a node label key in `spread`, and the scheduler then place
 nodes whose value for that label no other member's node has, then off the machines the others use;
 a node without the label shares no value. `spread` is left out when the group has none, and needs
 no record level: a scheduler that does not read it spreads over machines alone. A fact with
-`claims` `"system"` is given only admission and the scheduler, and its room is not counted for any
+`claims` `"system"` is given only the system workloads, and its room is not counted for any
 other workload (#395), and one with `"labelled"` only a workload whose spec lists every label of
 the node's, `arch` aside (ninelives#348); `claims` is left out when it is `"all"`. It needs no record level: the node
 claims nothing else whatever it is assigned, and a scheduler that does not read it only assigns
@@ -745,6 +794,11 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   each one's name to its value, both text, in force from the first input on ([contract.md](contract.md#settings));
   absent when it gives none. An upgrade in `upgrades` that changes them has `settings`, all of the
   ones in force from `at` on, and may name the module already running; absent, the ones before stay.
+  A spec whose module goes by names has `names`, an object from each name to what it is bound to:
+  `{"read": stream}`, or `{"ask": {"kind", "target", "credential"}}`, the last two left out when there
+  is none, and either with a `from`, a path for people that nothing reads (#454,
+  [contract.md](contract.md#names)). Each input then has exactly one `read` name and `effects` lists no kind
+  and no credential. An upgrade that changes them has `names`, all of the ones in force from `at` on.
   A spec admission created has `owner`, the principal whose request for
   it admission first accepted, which admission sets and a request may not (#380); absent for a
   workload admission did not create or created before it recorded owners. A spec with a view has
@@ -771,7 +825,7 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   and where the kernel says none, and needs no record level: only `felixd ps` and the agent's
   warning read it.
   `claims` is as in its facts (#395), left out when `"all"`; a node waits on no assignee whose
-  entry says `"system"` for a workload other than admission and the scheduler, nor on one that
+  entry says `"system"` for a workload other than a system one, nor on one that
   says `"labelled"` for a workload not placed on all its labels.
 - A drain mark is `nonce`, a number other than 0 that `felixd drain` picks anew each time, and
   `returning`, true for `felixd drain --return` and left out otherwise, under a node's id, with no TTL. A mark without `nonce` reads as 0, which no node acknowledges. `felixd drain` writes it and
@@ -822,9 +876,10 @@ without one is level 0.
 | 11 | A spec's `archive_every` and `keep_archive`, and the archive stream `wl.<id>.arch` with its stamp records (kind 4) |
 | 12 | A spec's `settings` and an upgrade's, and modules on workload contract 0.5, which take them |
 | 13 | Module manifests of format 2, whose chunks are in the `chunks` cache under keyed addresses (#77). A spec whose module was stored so needs it, and keeps it for its later changes |
+| 14 | A spec's `names` and an upgrade's, and modules on workload contract 0.6, which go by them |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

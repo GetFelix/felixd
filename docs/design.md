@@ -298,11 +298,11 @@ can lose its disk and rejoin.
 ## The workload contract
 
 A workload is a Wasm component that implements the WIT world in
-`wit/0.5/workload.wit`, workload contract 0.5, or the world of 0.4, 0.3 or
+`wit/0.6/workload.wit`, workload contract 0.6, or the world of 0.5, 0.4, 0.3 or
 0.2 beside it, which the host still runs. [contract.md](contract.md) gives the
 interface and what each side guarantees. In short, a fresh instance gets its
-settings, from 0.5, and `step` gets one
-input record with its stream, offset, append time, key and, from 0.3, the
+settings, from 0.5, and its names, from 0.6, and `step` gets one
+input record with its stream (from 0.6, the workload's own name for it), offset, append time, key and, from 0.3, the
 authenticated publisher, and returns outputs
 addressed by name and key, or rejects the input, or poisons the workload. The
 state is snapshotted and restored in chunks, and `inspect` returns it as JSON.
@@ -1379,7 +1379,8 @@ file, and the settings it does not name stay. The switch is the same one, into
 an instance that was given the new settings, so a limit changes at the same
 input on every node and in every replay. `felixd replay --what-if --set
 limit=40` lists first what the limit would have changed over the recorded
-inputs, and `--shadow` checks it as it checks a module.
+inputs, and `--shadow` checks it as it checks a module. What the workload's names
+are bound to changes the same way, with `--names`.
 
 Outputs are not held back the same way. An output the old module writes at or
 past the upgrade's input is replayed under the new module when the new spec
@@ -1443,11 +1444,11 @@ reaches none of them.
 | Principal | May |
 |---|---|
 | Node | Read every stream of the namespace and of `<namespace>.sys`, and every cache; publish to `sys.facts`; write `leases`, `epochs`, `nodes` and `views` ([Views](#views)). A lease template for publish on each of `wl.{leases}.out`, `.merge`, `.placed`, `.snap` and `.resp`, from which the brokers mint a holder's lease token (#74); a template grants nothing by itself, so a node writes a workload's streams only with the token of a lease it holds. With `init --grant-wide-publish`, also publish to every stream of the namespace (`wl.*` and inputs too), for brokers that mint no lease tokens and leases under 3 s. No control plane rights, and nothing else in `<namespace>.sys` |
-| Admission | Read `wl.admission.out`, `sys.specs`, `modules` and `chunks`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`; read and publish `sys.revocations`, and `rbac.view` over the tenant, to copy Felix's revocations with the rules that reached each principal (#394). A node holds it with `--admission-token-file` and its control plane token |
+| Admission | Read `wl.admission.out`, `sys.specs`, `modules` and `chunks`; publish to `sys.specs`, the only role that may; read and write `workloads`; `stream.manage` over the namespace's streams, to create an accepted workload's streams (it can also delete or patch them, see below), and none in `<namespace>.sys`; read and publish `sys.revocations` and `sys.grants`, publish to `sys.intake` to hand them to admission, and `rbac.view` over the tenant, to copy Felix's revocations with the rules that reached each principal (#394), and the tenant's rules when they change ([typed requests](proposals/typed-requests.md)). A node holds it with `--admission-token-file` and its control plane token |
 | Submitter (`felixd run`) | Put on `modules` and `chunks`, read `secrets` (#77); publish to `sys.intake`; read `wl.admission.out`, `sys.specs` and `workloads`. Nothing else. Admission records the requester, and the requester of a workload's first accepted request, or of a first request refused only for what it reads, owns it: a change or stop from any other submitter is rejected as `not_owner` unless the policy lists it as an operator (#380). A policy that lists requesters limits who may ask at all. A spec reads another workload's streams only if both have one owner or the policy lists the stream as shared, and other streams only if the policy allows them; otherwise `not_reader` |
 | Operator (`felixd init`) | Create both namespaces, the caches and system streams, and the roles' policies (`rbac.view`, `rbac.policy.manage`); write admission's own spec directly. With `--grant-trim`, also the node's `stream.trim` on the namespace and `sys.facts` (below); with `--grant-wide-publish`, the node's publish on the namespace. The one direct write left. Not written by `init` |
 | Operator (`felixd run` without admission, a system workload) | Read and write `workloads`, `sys.specs` and `modules`, and create streams and caches. Not written by `init` |
-| Driver of a plugin, `driver-<plugin>` (a driver process, [driver workloads](driver-workloads.md)) | Written only by `init --grant-driver <plugin>`, once per plugin. Read and write the plugin's keys, `<plugin>.*`, in `driver-leases` and `driver-epochs`, and no other plugin's; read `driver-hosts`, `observed`, and the plugin's keys in `desired`, where the controllers write what they want of each resource. Lease templates for publish and subscribe on `drv.{driver-hosts}.actions` and publish on `obs.{driver-hosts}`, so a host claim's token writes only that host's action log and events, and for write on `observed/{driver-leases}`, so a resource claim's token writes only that resource's entry. A host's key in `driver-hosts` and `driver-host-epochs`, `<host>.<plugin>`, is granted to that host's driver principal alone, by whoever makes it (`felixd_core::grants::driver_host_policies`). Nothing by wildcard but the plugin's key prefixes, and nothing in `<namespace>.sys` |
+| Driver of a plugin, `driver-<plugin>` (a driver process, [driver workloads](driver-workloads.md)) | Written only by `init --grant-driver <plugin>[=<controller>[/<view>]]`, once per plugin. Read and write the plugin's keys, `<plugin>.*`, in `driver-leases` and `driver-epochs`, and no other plugin's; read `driver-hosts`, `observed`, and the plugin's keys in `desired`, where a controller that is not a workload writes what it wants of each resource; with a controller, also the plugin's keys of its view, `views/<controller>/<view>/<plugin>.*`, and its output stream, to read and check an entry's output. Publish on the plugin's event stream, `obs.<plugin>`. Lease templates for publish and subscribe on `drv.{driver-hosts}.actions`, so a host claim's token writes only that host's action log, and for write on `observed/{driver-leases}`, so a resource claim's token writes only that resource's entry. A host's key in `driver-hosts` and `driver-host-epochs`, `<host>.<plugin>`, is granted to that host's driver principal alone, by whoever makes it (`felixd_core::grants::driver_host_policies`). Nothing by wildcard but the plugin's key prefixes, and nothing in `<namespace>.sys` |
 | Viewer (`replay`, `check`, `ps`, `at`) | Read every stream, `sys.specs` included, and every cache but `secrets` (named one by one, since Felix grants only allow and a wildcard would reach the chunk secret); write nothing. Written by `init` (#452). It reads every workload's inputs, outputs and snapshots. `check` and `replay` ask a stream's tail with a read past its end, so the read grant is enough |
 | Operator (`felixd drain`, `felixd undrain`) | Write `drains`; create it through the control plane. Not written by `init` |
 
@@ -2260,6 +2261,29 @@ belongs to whoever owns the workload, by the rule that decides who may read
 `not_reader`, whether that workload exists yet or not, and one principal cannot
 take a plain name another was going to use. Making a stream grants nobody
 publish on it; an operator does that, as for any input.
+
+## The workload contract, version 0.6
+
+Before 0.6 a spec said what a workload may touch in places that did not meet: a
+list of streams, a list of effect kinds and a list of credentials. A module told
+its inputs apart by names that belong to one deployment, it could send any
+credential it was granted with any request, and nothing in the spec said what a
+request may act on. That matters most once a request leaves the cluster: a
+credential for one host could be sent to another by a mistake in a module, or by
+whoever wrote it.
+
+So a spec may give a workload `names` (#454), each bound to one stream, or to one
+effect with its target and its credential. The guest knows only the names. The
+host looks each up in the spec, writes the request record it always has, with the
+target and the credential filled in, and fails the step for anything no name
+covers. The lookup is in the spec in force at the input, so a resume and a replay
+make the same one, and no name is resolved while a workload runs
+([Names and incarnations](#names-and-incarnations) says why). Admission's policy
+lists a kind, a target and a credential together (`Policy::asks`), which decides
+what a requester may bind. A holder checks what a worker process says a step asked
+for against the same names, so a guest that broke out of its sandbox gains no
+other pairing either.
+[contract.md](contract.md#names) has the rules.
 
 ## Upgrading felixd and scale
 
@@ -3300,6 +3324,13 @@ the service never started it and what came of it when it did; and a workload on 
 what a request acts on and the key its target deduplicates on. Not yet: credentials are resolved by each service, not a credential
 agent (#97); and replies are not signed (#74).
 
+Built (web calls, #455): `felixd-http`, an executor service on `felixd-service`, performs
+`felixd:http/get@0.1.0` and `felixd:http/fetch@0.1.0` ([operating](operating.md#web-calls)). A
+`get` is among the kinds safe to perform again: it gets no start, and a call lost with its service
+stops the executor, which starts again and performs it again, as after a lost holder. The kinds are
+not fenced: the service raises no epoch, since a web server knows nothing of one. The request and
+answer formats and the codes are `felixd_core::web`.
+
 Built (kinds that change while the agent runs, #382): `felixd agent --executor-services-of
 PREFIX=SOCKET` names a family, such as one kind per VM on the machine. The agent sends the
 service `Kinds` once, and the service answers with the kinds under the prefix it performs now, at
@@ -3702,7 +3733,7 @@ now:
 
 Built (#114): `sys.intake`, the admission workload and `felixd init`, and
 `felixd run` submitting through intake wherever admission runs. Admission
-outputs one decision per request on `wl.admission.out`, written once under
+outputs a decision per request, and one per item a typed request has, on `wl.admission.out`, written once under
 its lease and fence; the node holding its lease records each accepted one on
 `sys.specs` as a spec record naming the decision, after checking the module's
 hash and length in `modules` and creating the streams. Rejections stay on
@@ -3723,10 +3754,15 @@ reader treats as a spec, and a projector resumes after the newest decision any
 verified record names, so an acceptance passed over stays passed over. A record whose decision Felix no longer
 holds needs an operator; no admitted workload may read admission's streams,
 so no trim record marks a decision trimmable, and `felixd init` sets no
-`keep_snapshots` on admission. System workloads (`admission`, `scheduler`)
+`keep_snapshots` on admission. System workloads (`admission`, `scheduler`,
+and `names`, a NineLives namespace's name service, #465)
 are refused through intake: an operator writes their specs directly, and the
 gate lets those through by id alone, so whoever can write `sys.specs` can run
-any module with any inputs as the scheduler, as before admission. Only records
+any module with any inputs as the scheduler, as before admission. Admission and
+the scheduler read the system streams; `names` reads only its own requests,
+`sys.names.in`, which `felixd run` creates in the system namespace and the
+submitter role may publish to, and no other workload reads that stream. Its
+output is trimmed as a user workload's is. Only records
 whose decision accepted exactly their spec count as later decisions, so a
 forged record naming a huge or absent decision blocks nothing. The gate and
 the projector read `sys.specs` from its first record, so it must never be

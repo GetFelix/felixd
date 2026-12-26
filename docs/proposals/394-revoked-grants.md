@@ -1,6 +1,8 @@
 # Proposal: stop the workloads a revoked principal relies on (#394)
 
-Status: proposed.
+Status: accepted (chosen Dec 23: poll Felix for revocations). Slices 1 and 2 are built. Slice 3 is built in
+[typed requests](typed-requests.md), which brings revocations to admission on `sys.intake`, since
+admission's inputs cannot change once it has output.
 
 ## The problem
 

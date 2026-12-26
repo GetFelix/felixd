@@ -541,22 +541,43 @@ impl Projector {
         at: u64,
         decision: Decision,
     ) -> Result<()> {
-        let Outcome::Accepted {
-            mut spec,
-            module_bytes,
-            replication_factor,
-        } = decision.outcome
-        else {
-            return Ok(());
-        };
         let id = decision.id;
+        let (spec, module_bytes, replication_factor) = match decision.outcome {
+            Outcome::Accepted {
+                spec,
+                module_bytes,
+                replication_factor,
+            } => (spec, Some(module_bytes), replication_factor),
+            // A stop names the workload; its spec is the one in force, with
+            // state `stopped` (#394).
+            Outcome::Stopped { .. } => {
+                let Some(current) = felix.cache_get(names::WORKLOADS, &id).await? else {
+                    return Ok(());
+                };
+                let Ok(mut current) = WorkloadSpec::decode(&current) else {
+                    return Ok(());
+                };
+                if current.state != WorkloadState::Running {
+                    return Ok(());
+                }
+                current.state = WorkloadState::Stopped;
+                current.record = None;
+                current.failure = None;
+                (current, None, 1)
+            }
+            Outcome::Rejected { .. } | Outcome::Granted { .. } => return Ok(()),
+        };
         let owned_inputs = decision.owned_inputs;
         let mut record = SpecRecord::new(&id, spec.clone());
         record.admitted = Some(at);
         // Admission cannot read the cache, so presence and size are checked
         // here. A spec whose module is wrong is never recorded, so it never
         // runs; the skip record says so for good, so no later projector
-        // records it once the module turns up.
+        // records it once the module turns up. A stop is recorded as it is:
+        // the workload ran on its module, under its owner.
+        let Some(module_bytes) = module_bytes else {
+            return self.append_and_project(felix, at, &id, record, spec).await;
+        };
         let refused = match unowned_by_admission(felix, &id, &spec).await? {
             Some(why) => Some(why),
             None => owned_inputs_refused(felix, &id, &spec, &owned_inputs).await?,
@@ -587,10 +608,23 @@ impl Projector {
             if spec.archive_every.is_some() {
                 admin::ensure_stream(settings, &names::archive_stream(&id), kind).await?;
             }
-            if !spec.effects.is_empty() {
+            if spec.asks() {
                 admin::ensure_stream(settings, &names::response_stream(&id), kind).await?;
             }
         }
+        self.append_and_project(felix, at, &id, record, spec).await
+    }
+
+    /// Appends `record`, which names decision `at`, to `sys.specs`, and
+    /// points `workloads` at it unless it is a skip record.
+    async fn append_and_project(
+        &mut self,
+        felix: &Felix,
+        at: u64,
+        id: &str,
+        record: SpecRecord,
+        mut spec: WorkloadSpec,
+    ) -> Result<()> {
         let payload = record.encode();
         let offset = loop {
             let sent = felix
@@ -611,7 +645,7 @@ impl Projector {
                         // The projector that landed it may have died before
                         // pointing `workloads`, which would leave the
                         // workload superseded for good.
-                        if let Some(named) = recorded.specs.get_mut(&id) {
+                        if let Some(named) = recorded.specs.get_mut(id) {
                             point_at_newest(felix, named).await?;
                         }
                         return Ok(());
@@ -625,7 +659,7 @@ impl Projector {
         spec.record = Some(offset);
         // The record is in; only `workloads` is left, which is safe to retry
         // and is redone by the next projector to start.
-        specs::project(felix, &id, &spec).await?;
+        specs::project(felix, id, &spec).await?;
         tracing::info!(workload = %id, decision = at, record = offset, "recorded an admitted spec");
         Ok(())
     }
@@ -800,9 +834,9 @@ pub async fn request(
     // Admission records the owner (#380); a change built from the current
     // spec carries it, and a request may not.
     spec.owner = None;
-    // Admission does not run the module, so whether it takes its settings is
-    // found here, before anything is asked.
-    let contract = crate::submit::configured(&module, spec.limits, &spec.settings)?;
+    // Admission does not run the module, so whether it takes its settings and
+    // names is found here, before anything is asked.
+    let contract = crate::submit::configured(&module, spec.limits, &spec.given_at(0))?;
     let secret = module_store::secret_for(felix, &module).await?;
     // A spec stays at the level once a module stored with keyed chunks has
     // run under it, as in `felixd run`.
@@ -864,7 +898,12 @@ pub async fn request(
         })?;
     let decided_in = started.elapsed();
     match decision.outcome {
-        Outcome::Rejected { reason, detail } => Ok(Submitted::Rejected {
+        Outcome::Granted { .. } | Outcome::Stopped { .. } => bail!(
+            "admission answered the request at {}:{asked} as something other than a workload \
+             request",
+            names::INTAKE
+        ),
+        Outcome::Rejected { reason, detail, .. } => Ok(Submitted::Rejected {
             decision: decision_at,
             reason,
             detail,
@@ -989,6 +1028,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         inputs,
         output: names::output_stream(id),
         settings: Default::default(),
+        names: Default::default(),
         snapshot_every: felixd_core::spec::DEFAULT_SNAPSHOT_EVERY,
         snapshot_every_ms: None,
         snapshot_every_fuel: None,

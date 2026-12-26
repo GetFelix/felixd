@@ -1288,7 +1288,7 @@ fn apply(
         if !served {
             tracing::info!(
                 workload = %id,
-                bound = ?spec.effects.kinds,
+                bound = ?spec.bound_kinds(),
                 serves = ?node.serves(),
                 "leaving a workload that binds an effect kind this node does not perform \
                  to nodes that perform it"

@@ -24,6 +24,17 @@ use crate::codec::{DecodeError, Reader};
 /// The version of the messages this build reads and writes.
 pub const VERSION: u8 = 1;
 
+/// How long past a call's deadline the executor waits for its reply before
+/// it gives up on it: a service may start a call up to its deadline, and this
+/// is the time it has to finish one. A service that answers later is not
+/// heard, so it ends a call it started before then.
+pub const FINISH: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The longest an operator may have the agent wait past a call's deadline
+/// (`--executor-service-finish-ms`), for a service whose calls take minutes,
+/// such as a model's long answer.
+pub const MOST_FINISH: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The largest message either side reads, so a broken peer cannot make the
 /// other allocate without bound.
 pub const MAX_FRAME: usize = 16 << 20;
@@ -86,6 +97,12 @@ pub struct Perform {
     /// the Unix epoch. Past it, the service does not start and answers
     /// [`Reply::NotStarted`].
     pub deadline: u64,
+    /// The latest time the agent waits for the reply, when it waits longer
+    /// than `deadline` and [`FINISH`], as `--executor-service-finish-ms` says.
+    /// A service that finishes calls later than that answers by then. Sent
+    /// as a perform of its own tag, which an older service refuses, so the
+    /// agent sends it only when its operator asked for the longer wait.
+    pub answer_by: Option<u64>,
     /// The request's body, the kind's typed call.
     pub body: Vec<u8>,
 }
@@ -116,6 +133,7 @@ const FENCE: u8 = 0;
 const PERFORM: u8 = 1;
 const SETTLE: u8 = 2;
 const KINDS: u8 = 3;
+const PERFORM_BY: u8 = 4;
 
 const RAISED: u8 = 0;
 const OK: u8 = 1;
@@ -140,7 +158,11 @@ impl Call {
                 out.extend_from_slice(&epoch.to_be_bytes());
             }
             Call::Perform(p) => {
-                out.push(PERFORM);
+                out.push(if p.answer_by.is_some() {
+                    PERFORM_BY
+                } else {
+                    PERFORM
+                });
                 string(&mut out, &p.kind);
                 match &p.credential {
                     Some(name) => {
@@ -161,6 +183,9 @@ impl Call {
                     None => out.push(0),
                 }
                 out.extend_from_slice(&p.deadline.to_be_bytes());
+                if let Some(answer_by) = p.answer_by {
+                    out.extend_from_slice(&answer_by.to_be_bytes());
+                }
                 out.extend_from_slice(&p.body);
             }
             Call::Settle {
@@ -194,7 +219,7 @@ impl Call {
                     epoch,
                 }
             }
-            PERFORM => {
+            tag @ (PERFORM | PERFORM_BY) => {
                 let kind = read_string(&mut r)?;
                 let credential = match r.u8()? {
                     0 => None,
@@ -211,6 +236,7 @@ impl Call {
                     _ => return Err(DecodeError::InvalidRequest),
                 };
                 let deadline = r.u64()?;
+                let answer_by = (tag == PERFORM_BY).then(|| r.u64()).transpose()?;
                 let body = r.rest().to_vec();
                 Call::Perform(Perform {
                     kind,
@@ -221,6 +247,7 @@ impl Call {
                     key,
                     target,
                     deadline,
+                    answer_by,
                     body,
                 })
             }

@@ -1,1 +1,0 @@
-`felixd_driver::reconcile::settle_others` settles the open intents on a host's action log for resources the host runs no loop for, such as a VM that moved away, by the plugin's probe, so a checkpoint can pass them.
