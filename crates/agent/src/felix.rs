@@ -19,8 +19,10 @@ use crate::lease::{Leased, Minted};
 
 use crate::settings::Settings;
 
+mod gaps;
 mod limit;
 
+use gaps::Gaps;
 pub use limit::TooLarge;
 use limit::Wire;
 
@@ -60,6 +62,8 @@ pub struct Felix {
     lease_tokens: Arc<LeaseTokens>,
     /// Set on the handle a holder writes with ([`Felix::holding`]).
     holder: Option<Holder>,
+    /// The empty stretches reads have met, shared by every clone.
+    gaps: Arc<Gaps>,
 }
 
 /// A holder's own identity: the client that authenticates with its lease
@@ -168,6 +172,7 @@ impl Felix {
             namespace: settings.namespace.clone(),
             frame_bytes,
             lease_tokens: Arc::default(),
+            gaps: Arc::default(),
             holder: None,
         })
     }
@@ -692,22 +697,56 @@ impl Felix {
         from: u64,
         end: u64,
     ) -> Result<(Vec<StreamRecord>, bool)> {
-        read_held(from, end, |from| self.read_range(stream, from, end)).await
+        // What is left once the empty stretch below `end` is crossed.
+        let known = self.gaps.below(stream, end);
+        if from > 0 && known <= from {
+            return Ok((Vec::new(), false));
+        }
+        let end = known;
+        if end == 0 {
+            return Ok((Vec::new(), true));
+        }
+        let (records, ended) =
+            read_held(from, end, |from| self.read_range(stream, from, end)).await?;
+        if records.is_empty() && !ended {
+            let start =
+                felixd_core::gaps::after_last(from, |at| self.first_held(stream, at, from)).await?;
+            self.gaps.note(stream, start, end);
+        }
+        Ok((records, ended))
+    }
+
+    /// The offset of the first record at `from..end` that Felix still holds.
+    async fn first_held(&self, stream: &str, from: u64, end: u64) -> Result<Option<u64>> {
+        let mut next = from;
+        while next < end {
+            match self.read_page(stream, next, end).await {
+                Ok((page, after)) => match page.first() {
+                    Some(first) => return Ok(Some(first.offset)),
+                    None => next = after,
+                },
+                Err(error) => match Trimmed::of(&error).map(|t| t.oldest) {
+                    Some(oldest) if oldest > next => next = oldest,
+                    _ => return Err(error),
+                },
+            }
+        }
+        Ok(None)
     }
 
     /// The last record of the stream, given its `tail`.
     pub async fn last_record(&self, stream: &str, tail: u64) -> Result<Option<StreamRecord>> {
-        let mut window = 16;
+        let mut end = tail;
         loop {
-            let from = tail.saturating_sub(window);
-            let (mut records, ended) = self.read_back(stream, from, tail).await?;
+            let from = end.saturating_sub(16);
+            let (mut records, ended) = self.read_back(stream, from, end).await?;
             if let Some(last) = records.pop() {
                 return Ok(Some(last));
             }
             if ended {
                 return Ok(None);
             }
-            window *= 8;
+            end = self.gaps.below(stream, from);
         }
     }
 
