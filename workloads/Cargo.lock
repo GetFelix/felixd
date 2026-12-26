@@ -27,6 +27,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "admission-types"
+version = "0.0.0"
+dependencies = [
+ "felixd-core",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "alert"
 version = "0.0.0"
 dependencies = [
@@ -131,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-core"
-version = "0.2.0-preview.4"
+version = "0.2.0-preview.5"
 dependencies = [
  "serde",
  "serde_json",

@@ -53,6 +53,7 @@ pub mod replay;
 pub mod response;
 pub mod resume;
 pub mod revocations;
+pub mod rules;
 pub mod schedule;
 pub mod service;
 pub mod snapshot;

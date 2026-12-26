@@ -198,7 +198,8 @@ pub async fn modules(felix: &Felix, grace_ms: u64, dry_run: bool) -> Result<Repo
         addresses.extend(archived_addresses(felix, &names::archive_stream(id)).await?);
     }
     let mut chunks = BTreeMap::new();
-    for (key, _) in felix.entries(names::CHUNKS).await? {
+    // Its values are whole states: only the keys are held.
+    for key in felix.keys(names::CHUNKS).await? {
         if !keyed::is_address(&key) {
             continue;
         }

@@ -364,3 +364,45 @@ async fn an_archived_snapshot_keeps_its_chunks_in_the_chunks_cache() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains(" 0 waiting"), "{said}");
 }
+
+/// A holder that can't write the `chunks` cache, as a node whose role was
+/// written before it does until `felixd init` runs again, still archives:
+/// the copy holds its chunks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_cannot_write_chunks_archives_them_on_the_stream() {
+    let Some(t) = test_felix().await else { return };
+    let kind = felixd_agent::admin::StreamKind {
+        replication_factor: common::replication_factor(),
+    };
+    felixd_agent::admin::ensure_cache(&t.settings, names::SECRETS, kind)
+        .await
+        .unwrap();
+    // Waits until the cache is served.
+    let secret = t
+        .felix
+        .cache_get(names::SECRETS, names::CHUNK_SECRET)
+        .await
+        .unwrap();
+    assert!(secret.is_none());
+    let secret = felixd_core::keyed::Secret::new([7; felixd_core::keyed::SECRET_BYTES]);
+    t.felix
+        .cache_put(
+            names::SECRETS,
+            names::CHUNK_SECRET,
+            bytes::Bytes::copy_from_slice(secret.stored()),
+        )
+        .await
+        .unwrap();
+    t.submit("faulty", &["--snapshot-every", "1", "--archive-every", "1"])
+        .await;
+    let _agent = t.start_node("holder", "refuse-chunks=1");
+    t.publish_all(INPUT, inputs(&["chunks:2"])).await;
+    let archive = names::archive_stream(ID);
+    let (archived, chunks) = eventually("an archived snapshot", SOON, || async {
+        let (archived, chunks) = manifests(&t, &archive).await;
+        (!archived.is_empty()).then_some((archived, chunks))
+    })
+    .await;
+    assert!(!chunks.is_empty(), "no chunks on the archive");
+    assert!(archived.iter().all(|(_, m)| !m.keyed()));
+}
