@@ -1962,8 +1962,10 @@ async fn felixd(cli: Cli) -> Result<()> {
                 trim: grant_trim,
                 wide_publish: grant_wide_publish,
                 drivers: grant_drivers.clone(),
+                admission_for: admission_for.clone(),
+                admitted_by: None,
             };
-            felixd_agent::admin::ensure_grants(&settings, extras).await?;
+            felixd_agent::admin::ensure_grants(&settings, extras.clone()).await?;
             // Made here, so modules put from now on keep their chunks under
             // keyed addresses (#77). A namespace from before gets one too.
             if felixd_agent::admin::ensure_chunk_secret(
@@ -1986,43 +1988,40 @@ async fn felixd(cli: Cli) -> Result<()> {
             for namespace in &admission_for {
                 let mut there = settings.clone();
                 there.namespace.clone_from(namespace);
+                // The listed namespace gets what its own init would give it,
+                // with the same drivers, and its nodes read this admission's
+                // decisions: it runs no admission of its own (0036).
+                felixd_agent::admin::ensure_namespace(&there).await?;
+                felixd_agent::admin::ensure_grants(
+                    &there,
+                    Extras {
+                        admission_for: Vec::new(),
+                        admitted_by: Some(settings.namespace.clone()),
+                        ..extras.clone()
+                    },
+                )
+                .await?;
                 felixd_agent::admin::ensure_workload_namespace(
                     &there,
                     felixd_agent::admin::StreamKind { replication_factor },
                 )
                 .await?;
+                let felix_there = Felix::connect(&there).await?;
+                if felixd_agent::admin::ensure_chunk_secret(
+                    &there,
+                    &felix_there,
+                    felixd_agent::admin::StreamKind { replication_factor },
+                )
+                .await?
+                {
+                    println!("made namespace {namespace}'s chunk secret");
+                }
+                ensure_driver_streams(&there, &grant_drivers, replication_factor).await?;
                 println!(
-                    "made namespace {namespace}'s caches and streams for admission's decisions"
+                    "made namespace {namespace}'s rules, caches and streams for admission's decisions"
                 );
             }
-            if !grant_drivers.is_empty() {
-                for cache in [
-                    names::DRIVER_LEASES,
-                    names::DRIVER_EPOCHS,
-                    names::DRIVER_HOSTS,
-                    names::DRIVER_HOST_EPOCHS,
-                    names::OBSERVED,
-                    names::DESIRED,
-                ] {
-                    felixd_agent::admin::ensure_cache(
-                        &settings,
-                        cache,
-                        felixd_agent::admin::StreamKind { replication_factor },
-                    )
-                    .await?;
-                }
-                for flag in &grant_drivers {
-                    // Parsed already by the grants above.
-                    let grant = felixd_core::grants::DriverGrant::parse(flag)
-                        .map_err(anyhow::Error::msg)?;
-                    felixd_agent::admin::ensure_stream(
-                        &settings,
-                        &felixd_core::grants::driver_events(&grant.plugin),
-                        felixd_agent::admin::StreamKind { replication_factor },
-                    )
-                    .await?;
-                }
-            }
+            ensure_driver_streams(&settings, &grant_drivers, replication_factor).await?;
             // Admission takes the tenant's rules and revocations on
             // sys.intake only from the principals of its own role.
             let copiers = if copiers.is_empty() {
@@ -2030,7 +2029,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             } else {
                 copiers
             };
-            let wanted = admission_settings(&copiers)?;
+            let wanted = admission_settings(&copiers, &settings.namespace)?;
             if let Lookup::Value(Some(found)) = felix
                 .cache_lookup(names::WORKLOADS, names::ADMISSION)
                 .await?
@@ -2049,11 +2048,13 @@ async fn felixd(cli: Cli) -> Result<()> {
                     // Settings change at an input, as a module does, so an
                     // operator picks it.
                     eprintln!(
-                        "warning: admission's copiers are not the principals of its role ({}). \
-                         Give it them at an input with felixd run admission --upgrade-at <input> \
-                         --set copiers={}",
+                        "warning: admission's settings are not what this init gives it: its \
+                         copiers the principals of its role ({}), and its namespace. Give it them \
+                         at an input with felixd run admission --upgrade-at <input> \
+                         --set copiers={} --set namespace={}",
                         if copiers.is_empty() { "none" } else { "listed" },
-                        copiers.join(",")
+                        copiers.join(","),
+                        settings.namespace
                     );
                 }
                 return Ok(());
@@ -2078,11 +2079,52 @@ async fn felixd(cli: Cli) -> Result<()> {
 
 /// Admission's settings for `copiers`: none when there are none, so a module
 /// from before settings, which takes none, still runs.
-fn admission_settings(copiers: &[String]) -> Result<GuestSettings> {
+/// The caches the drivers' claims and states are in, and each plugin's
+/// stream `obs.<plugin>`, where `grant_drivers` names any.
+async fn ensure_driver_streams(
+    settings: &felixd_agent::settings::Settings,
+    grant_drivers: &[String],
+    replication_factor: u32,
+) -> Result<()> {
+    if grant_drivers.is_empty() {
+        return Ok(());
+    }
+    for cache in [
+        names::DRIVER_LEASES,
+        names::DRIVER_EPOCHS,
+        names::DRIVER_HOSTS,
+        names::DRIVER_HOST_EPOCHS,
+        names::OBSERVED,
+        names::DESIRED,
+    ] {
+        felixd_agent::admin::ensure_cache(
+            settings,
+            cache,
+            felixd_agent::admin::StreamKind { replication_factor },
+        )
+        .await?;
+    }
+    for flag in grant_drivers {
+        // Parsed already by the grants.
+        let grant = felixd_core::grants::DriverGrant::parse(flag).map_err(anyhow::Error::msg)?;
+        felixd_agent::admin::ensure_stream(
+            settings,
+            &felixd_core::grants::driver_events(&grant.plugin),
+            felixd_agent::admin::StreamKind { replication_factor },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn admission_settings(copiers: &[String], namespace: &str) -> Result<GuestSettings> {
     let mut settings = std::collections::BTreeMap::new();
     if !copiers.is_empty() {
         settings.insert("copiers".to_owned(), copiers.join(","));
     }
+    // So a request that names admission's own namespace is known as one for
+    // here from the start (NineLives' 0036).
+    settings.insert("namespace".to_owned(), namespace.to_owned());
     Ok(GuestSettings::try_from(settings)?)
 }
 

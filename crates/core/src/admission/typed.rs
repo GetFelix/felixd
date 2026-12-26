@@ -565,6 +565,8 @@ pub(super) struct Intake<'a> {
     /// Admission's copy of the tenant's rules, taken out of the state, which
     /// changes while it is read.
     pub(super) rules: Option<&'a Rules>,
+    /// Admission's own namespace, from its `namespace` setting.
+    pub(super) home: Option<&'a str>,
     /// Who may read which stream by those rules, built when the first
     /// workload needs it.
     pub(super) readers: OnceCell<Readers<'a>>,

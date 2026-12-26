@@ -204,6 +204,49 @@ pub fn wide_publish_policies(tenant: &str, namespace: &str) -> Vec<Policy> {
     }]
 }
 
+/// The rules one admission needs to decide for other namespaces (NineLives'
+/// decision 0036): in each of `listed`, admission's role of `namespace` gets
+/// what a namespace's own admission role has there (writing its specs and
+/// workloads, making accepted workloads' streams), and that namespace's
+/// nodes may read the decisions on `namespace`'s `wl.admission.out`, which
+/// say which specs they may run. Nothing else crosses: the listed
+/// namespace's own roles are its own init's.
+pub fn across_policies(tenant: &str, namespace: &str, listed: &[String]) -> Vec<Policy> {
+    let admission = Role::Admission.subject(namespace);
+    let mut out = Vec::new();
+    for other in listed {
+        // Not the listed namespace's own decisions stream: it has none.
+        let theirs = format!(
+            "stream:{tenant}/{other}/{}",
+            names::output_stream(names::ADMISSION)
+        );
+        out.extend(
+            role_policies(Role::Admission, tenant, other)
+                .into_iter()
+                .filter(|p| p.object != theirs)
+                .map(|p| Policy {
+                    subject: admission.clone(),
+                    ..p
+                }),
+        );
+        out.push(reads_decisions(tenant, namespace, other));
+    }
+    out
+}
+
+/// The one rule of [`across_policies`] that a listed namespace's own role
+/// holds: its nodes read `admitted_by`'s decisions.
+fn reads_decisions(tenant: &str, admitted_by: &str, namespace: &str) -> Policy {
+    Policy {
+        subject: Role::Node.subject(namespace),
+        object: format!(
+            "stream:{tenant}/{admitted_by}/{}",
+            names::output_stream(names::ADMISSION)
+        ),
+        action: "stream.subscribe".to_owned(),
+    }
+}
+
 /// Grants `felixd init` writes only when asked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extras {
@@ -215,6 +258,12 @@ pub struct Extras {
     /// [`driver_policies`], and [`driver_view_policies`] with a controller
     /// ([`DriverGrant::parse`]).
     pub drivers: Vec<String>,
+    /// `--admission-for <ns>`, on admission's own namespace: the other
+    /// namespaces its admission decides for ([`across_policies`]).
+    pub admission_for: Vec<String>,
+    /// On a namespace `--admission-for` lists, the namespace whose admission
+    /// decides for it: its nodes read that admission's decisions.
+    pub admitted_by: Option<String>,
 }
 
 /// Why a plugin name cannot name a driver role: it must be a Felix
@@ -538,6 +587,10 @@ pub fn audit(
     extras: Extras,
 ) -> Result<Vec<Policy>, String> {
     let mut wanted = policies(tenant, namespace);
+    wanted.extend(across_policies(tenant, namespace, &extras.admission_for));
+    if let Some(by) = &extras.admitted_by {
+        wanted.push(reads_decisions(tenant, by, namespace));
+    }
     let trim = trim_policies(tenant, namespace);
     let wide = wide_publish_policies(tenant, namespace);
     let retired = retired_policies(tenant, namespace);
@@ -599,6 +652,7 @@ pub fn audit(
     if extras.wide_publish {
         wanted.extend(wide);
     }
+
     if extras.trim {
         wanted.extend(trim);
     }

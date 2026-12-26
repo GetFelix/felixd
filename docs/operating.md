@@ -414,9 +414,23 @@ names none); felixd's own lists none. Then:
   `default`; a spec written straight into `default` needs an operator, as where admission runs.
 - `default` has no admission of its own: don't run `felixd init` with a module there. Run
   `felixd init --admission-for default` on `system` instead, which makes `default`'s caches,
-  `sys.specs` and `sys.facts`. Admission's projector reads every listed namespace's `sys.specs`
-  before it records anything, so until they exist nothing is admitted in `system` either, and
-  the node says which namespace lacks them. Running it again makes only what is missing.
+  `sys.specs` and `sys.facts`, its chunk secret, and the drivers' caches and streams that its
+  `--grant-driver`s name. It writes `default`'s roles' rules as `default`'s own init would, with
+  the same `--grant-driver`s, and two more: `system`'s admission role gets in `default` what an
+  admission role has in its own namespace, and `default`'s node role may read `system`'s
+  `wl.admission.out`. Admission's projector reads every listed namespace's `sys.specs` before it
+  records anything, so until they exist nothing is admitted in `system` either, and the node says
+  which namespace lacks them. Running it again makes only what is missing; running it on `system`
+  without `--admission-for default` refuses, since admission's role then holds rules it wouldn't
+  write.
+- Every request names the namespace it is for, `felixd run` in `system` too, so a policy that
+  runs unnamed requests in `default` never takes one of `system`'s. Admission knows its own
+  namespace from its `namespace` setting, which `felixd init` gives it, or from its copy of the
+  tenant's rules; with neither it refuses a request that names a namespace it doesn't list, and
+  says why.
+- In `default` a stream that is no workload's is read by whoever holds `stream.subscribe` on it
+  there, by admission's copy of the tenant's rules, also where the policy reads listed streams
+  only in its own namespace (`listed_inputs_only`).
 
 Owners, inputs, calls and `workload_grant` go by the workload's namespace: a workload in
 `default` and one of the same id in `system` are two, and the grant's key is `<namespace>.<id>`.
