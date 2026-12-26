@@ -1053,6 +1053,12 @@ pub struct SpecRecord {
     /// for a record admission's projector wrote ([`crate::admission`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted: Option<u64>,
+    /// The namespace whose admission decided `admitted`, where it isn't this
+    /// record's own: one admission for several namespaces (NineLives'
+    /// decision 0036). For people and tools; a node reads decisions where
+    /// it is set to ([`crate::admission::admits_in`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_in: Option<String>,
     /// Set on a record saying admission's projector passed over the
     /// accepted decision `admitted`, whose module did not match, for good.
     /// It is not a version of the spec: nothing runs it, and readers of the
@@ -1068,6 +1074,7 @@ impl SpecRecord {
             id: id.to_owned(),
             spec,
             admitted: None,
+            admitted_in: None,
             skipped: false,
         }
     }

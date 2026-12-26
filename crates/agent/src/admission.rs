@@ -46,7 +46,45 @@ const MAX_UNVERIFIED: usize = 64;
 /// rewritten, so what is folded stays true. The lock is never held across a
 /// read, so one slow read does not hold up every other workload's check.
 #[derive(Default)]
-pub(crate) struct Gate(StdMutex<Scanned>);
+pub(crate) struct Gate {
+    scanned: StdMutex<Scanned>,
+    /// Where this namespace's decisions are, when another namespace's
+    /// admission decides them (0036).
+    elsewhere: Option<Elsewhere>,
+}
+
+/// Another namespace's admission, which decides this one's workloads: its
+/// handle, and this namespace's name as its decisions give it.
+pub(crate) struct Elsewhere {
+    pub(crate) felix: Felix,
+    pub(crate) namespace: String,
+}
+
+/// Where the decisions that records name are read, and the namespace they
+/// must name: `None` for admission's own.
+#[derive(Clone, Copy)]
+struct Decider<'a> {
+    felix: &'a Felix,
+    namespace: Option<&'a str>,
+}
+
+impl<'a> Decider<'a> {
+    /// Admission's output stream, as people name it in this namespace.
+    fn stream(&self) -> String {
+        let stream = names::output_stream(names::ADMISSION);
+        match self.namespace {
+            Some(_) => format!("{}/{stream}", self.felix.namespace()),
+            None => stream,
+        }
+    }
+
+    fn own(felix: &'a Felix) -> Decider<'a> {
+        Decider {
+            felix,
+            namespace: None,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Scanned {
@@ -141,8 +179,27 @@ where
 }
 
 impl Gate {
+    /// A gate that reads this namespace's decisions in `elsewhere`, or in
+    /// this namespace's own admission.
+    pub(crate) fn new(elsewhere: Option<Elsewhere>) -> Gate {
+        Gate {
+            scanned: StdMutex::default(),
+            elsewhere,
+        }
+    }
+
+    fn decider<'a>(&'a self, felix: &'a Felix) -> Decider<'a> {
+        match &self.elsewhere {
+            Some(elsewhere) => Decider {
+                felix: &elsewhere.felix,
+                namespace: Some(&elsewhere.namespace),
+            },
+            None => Decider::own(felix),
+        }
+    }
+
     fn scanned(&self) -> std::sync::MutexGuard<'_, Scanned> {
-        self.0
+        self.scanned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -195,9 +252,10 @@ impl Gate {
     /// Reads only the records naming a later decision than the newest known
     /// to verify, newest first, so usually none.
     async fn newest(&self, felix: &Felix, id: &str) -> Result<Option<(u64, u64)>> {
+        let decider = self.decider(felix);
         newest(
             |f| f(self.scanned().named.entry(id.to_owned()).or_default()),
-            |record, decision| verifies(felix, Some(id), record, decision),
+            |record, decision| verifies(felix, decider, Some(id), record, decision),
         )
         .await
     }
@@ -254,24 +312,35 @@ pub(crate) async fn check_admitted(
     // A read, not a probe write: nodes may only read sys.specs.
     let specs_tail = felix.read_tail(names::SPECS).await?;
     gate.fold(felix, specs_tail).await?;
-    if !admission::needs_decision(id, gate.admission_runs()) {
+    let decider = gate.decider(felix);
+    // Where another namespace's admission decides, every workload here is
+    // its to decide, whatever this sys.specs holds.
+    let runs = gate.admission_runs() || decider.namespace.is_some();
+    if !admission::needs_decision(id, runs) {
         return Ok(());
     }
     let unadmitted = |detail: String| NeedsOperator::new(OperatorReason::SpecUnadmitted, detail);
     let Some(decision) = record.admitted else {
+        let intake = match decider.namespace {
+            Some(_) => format!("{}/{}", decider.felix.namespace(), names::INTAKE),
+            None => names::INTAKE.to_owned(),
+        };
         return Err(unadmitted(format!(
             "admission runs, and the spec record at {}:{at} names no decision; submit it \
-             through {}",
+             through {intake}",
             names::SPECS,
-            names::INTAKE
         ))
         .into());
     };
-    let stream = names::output_stream(names::ADMISSION);
+    let stream = decider.stream();
     let Some(end) = admission::decision_end(decision, u64::MAX) else {
         return Err(unadmitted(format!("no decision at {stream}:{decision}")).into());
     };
-    let found = match felix.read_range(&stream, decision, end).await {
+    let found = match decider
+        .felix
+        .read_range(&names::output_stream(names::ADMISSION), decision, end)
+        .await
+    {
         Ok(found) => found.into_iter().find(|r| r.offset == decision),
         // Retrying would wait forever on a record that is gone.
         Err(error) if Trimmed::of(&error).is_some() => {
@@ -283,7 +352,7 @@ pub(crate) async fn check_admitted(
         Err(error) => return Err(error),
     };
     let Some(found) = found else {
-        if decision >= decisions_tail(felix).await? {
+        if decision >= decisions_tail(decider.felix).await? {
             return Err(specs::PastTail(format!(
                 "no decision at {stream}:{decision}, past the tail"
             ))
@@ -291,7 +360,7 @@ pub(crate) async fn check_admitted(
         }
         return Err(unadmitted(format!("no decision at {stream}:{decision}")).into());
     };
-    admission::admits(&found.payload, id, &record.spec).map_err(|why| {
+    admission::admits_in(&found.payload, decider.namespace, id, &record.spec).map_err(|why| {
         unadmitted(format!(
             "the decision at {stream}:{decision} does not admit the spec record at {}:{at}: {why}",
             names::SPECS
@@ -331,16 +400,21 @@ pub(crate) async fn check_admitted(
 /// A decision is recorded at most once however many nodes project: each
 /// append is conditional on the tail the projector read, and one that loses
 /// reads what landed instead, passing over decisions already recorded.
-pub(crate) async fn project(felix: &Felix, settings: &Settings, mut stop: watch::Receiver<bool>) {
+pub(crate) async fn project(
+    felix: &Felix,
+    settings: &Settings,
+    others: &[String],
+    mut stop: watch::Receiver<bool>,
+) {
     let mut projector = None;
     loop {
         let step = async {
             let found = match projector.take() {
                 Some(found) => found,
-                None => Projector::start(felix).await?,
+                None => Projector::start(felix, settings, others).await?,
             };
             let found = projector.insert(found);
-            found.catch_up(felix, settings).await
+            found.catch_up(felix).await
         };
         let mut wait = POLL;
         if let Err(error) = step.await {
@@ -370,7 +444,13 @@ async fn decisions_tail(felix: &Felix) -> Result<u64> {
 /// and spec. The tail is read after the record: the projector writes a record
 /// only after reading its decision, so an honest record's decision is below
 /// it, and one past it is [`Verdict::NotYet`], since it may yet be written.
-async fn verifies(felix: &Felix, id: Option<&str>, record: u64, decision: u64) -> Result<Verdict> {
+async fn verifies(
+    felix: &Felix,
+    decider: Decider<'_>,
+    id: Option<&str>,
+    record: u64,
+    decision: u64,
+) -> Result<Verdict> {
     let found = felix
         .read_range(names::SPECS, record, record.saturating_add(1))
         .await?
@@ -383,20 +463,21 @@ async fn verifies(felix: &Felix, id: Option<&str>, record: u64, decision: u64) -
     if found.admitted != Some(decision) || id.is_some_and(|id| id != found.id) {
         return Ok(Verdict::Refused);
     }
-    let Some(end) = admission::decision_end(decision, decisions_tail(felix).await?) else {
+    let Some(end) = admission::decision_end(decision, decisions_tail(decider.felix).await?) else {
         return Ok(match decision {
             u64::MAX => Verdict::Refused,
             _ => Verdict::NotYet,
         });
     };
     let stream = names::output_stream(names::ADMISSION);
-    let decisions = match felix.read_range(&stream, decision, end).await {
+    let decisions = match decider.felix.read_range(&stream, decision, end).await {
         Ok(decisions) => decisions,
         Err(error) if Trimmed::of(&error).is_some() => return Ok(Verdict::Refused),
         Err(error) => return Err(error),
     };
     let admits = decisions.into_iter().any(|r| {
-        r.offset == decision && admission::admits(&r.payload, &found.id, &found.spec).is_ok()
+        r.offset == decision
+            && admission::admits_in(&r.payload, decider.namespace, &found.id, &found.spec).is_ok()
     });
     Ok(if admits {
         Verdict::Verified
@@ -431,18 +512,22 @@ impl Recorded {
 
 /// The newest verified `(decision, record)` among `named`, reading newest
 /// first, so usually one record.
-async fn newest_of(felix: &Felix, named: &mut Named) -> Result<Option<(u64, u64)>> {
+async fn newest_of(
+    felix: &Felix,
+    decider: Decider<'_>,
+    named: &mut Named,
+) -> Result<Option<(u64, u64)>> {
     newest(
         |f| f(named),
-        |record, decision| verifies(felix, None, record, decision),
+        |record, decision| verifies(felix, decider, None, record, decision),
     )
     .await
 }
 
 /// Points `workloads` at the newest verified spec record in `named`, all of
 /// one workload. It only moves forward, so it is safe to repeat.
-async fn point_at_newest(felix: &Felix, named: &mut Named) -> Result<()> {
-    let Some((_, at)) = newest_of(felix, named).await? else {
+async fn point_at_newest(felix: &Felix, decider: Decider<'_>, named: &mut Named) -> Result<()> {
+    let Some((_, at)) = newest_of(felix, decider, named).await? else {
         return Ok(());
     };
     let found = felix
@@ -458,43 +543,35 @@ async fn point_at_newest(felix: &Felix, named: &mut Named) -> Result<()> {
     Ok(())
 }
 
-/// What the projector knows of `sys.specs` and `wl.admission.out`.
-struct Projector {
-    /// The tail of `sys.specs` as last read.
+/// A namespace whose specs the projector writes: admission's own, and each
+/// other it decides for (0036), written with admission's credential there.
+struct Place {
+    felix: Felix,
+    settings: Settings,
+    /// `None` for admission's own namespace.
+    namespace: Option<String>,
+    /// The tail of its `sys.specs` as last read.
     specs_tail: u64,
-    /// The next decision to look at. Every earlier one is recorded, skipped
-    /// with a skip record, or rejected. It comes from `sys.specs` alone, the
-    /// newest decision a verified record names, so a projector keeps nothing
-    /// of its own across a restart or a failover and never records a
-    /// decision another passed over.
-    next: u64,
 }
 
-impl Projector {
-    /// Resumes after the newest recorded decision and points `workloads` at
-    /// each workload's newest spec record again, in case a projector stopped
-    /// between the two.
-    async fn start(felix: &Felix) -> Result<Projector> {
-        let specs_tail = felix.tail(names::SPECS).await?;
-        let mut projector = Projector {
-            specs_tail: 0,
-            next: 0,
-        };
-        let mut recorded = projector.read(felix, specs_tail).await?;
-        if let Some((decision, _)) = newest_of(felix, &mut recorded.all).await? {
-            projector.next = decision.saturating_add(1);
+impl Place {
+    /// Where the decisions this place's records name are read: admission's
+    /// own, `decisions`.
+    fn decider<'a>(&'a self, decisions: &'a Felix) -> Decider<'a> {
+        Decider {
+            felix: decisions,
+            namespace: self.namespace.as_deref(),
         }
-        for named in recorded.specs.values_mut() {
-            point_at_newest(felix, named).await?;
-        }
-        Ok(projector)
     }
 
-    /// Reads `sys.specs` from where it last read up to `end`.
-    async fn read(&mut self, felix: &Felix, end: u64) -> Result<Recorded> {
+    /// Reads its `sys.specs` from where it last read up to `end`.
+    async fn read(&mut self, end: u64) -> Result<Recorded> {
         let mut recorded = Recorded::default();
         while self.specs_tail < end {
-            let (page, after) = felix.read_page(names::SPECS, self.specs_tail, end).await?;
+            let (page, after) = self
+                .felix
+                .read_page(names::SPECS, self.specs_tail, end)
+                .await?;
             for found in page {
                 if let Ok(record) = SpecRecord::decode(&found.payload) {
                     recorded.note(found.offset, &record);
@@ -504,8 +581,73 @@ impl Projector {
         }
         Ok(recorded)
     }
+}
 
-    async fn catch_up(&mut self, felix: &Felix, settings: &Settings) -> Result<()> {
+/// What the projector knows of `sys.specs` and `wl.admission.out`.
+struct Projector {
+    /// Admission's own namespace first, then the others it writes.
+    places: Vec<Place>,
+    /// The next decision to look at. Every earlier one is recorded, skipped
+    /// with a skip record, or rejected. It comes from `sys.specs` alone, the
+    /// newest decision a verified record names in any of the places, so a
+    /// projector keeps nothing of its own across a restart or a failover and
+    /// never records a decision another passed over: decisions are recorded
+    /// in order, wherever each goes.
+    next: u64,
+}
+
+impl Projector {
+    /// Resumes after the newest recorded decision and points `workloads` at
+    /// each workload's newest spec record again, in case a projector stopped
+    /// between the two.
+    async fn start(felix: &Felix, settings: &Settings, others: &[String]) -> Result<Projector> {
+        let mut places = vec![Place {
+            felix: felix.clone(),
+            settings: settings.clone(),
+            namespace: None,
+            specs_tail: 0,
+        }];
+        for namespace in others {
+            let mut there = settings.clone();
+            there.namespace.clone_from(namespace);
+            places.push(Place {
+                felix: felix.beside(namespace)?,
+                settings: there,
+                namespace: Some(namespace.clone()),
+                specs_tail: 0,
+            });
+        }
+        let mut projector = Projector { places, next: 0 };
+        for place in &mut projector.places {
+            let specs_tail = place.felix.tail(names::SPECS).await?;
+            let mut recorded = place.read(specs_tail).await?;
+            let decider = place.decider(felix);
+            if let Some((decision, _)) = newest_of(&place.felix, decider, &mut recorded.all).await?
+            {
+                projector.next = projector.next.max(decision.saturating_add(1));
+            }
+            for named in recorded.specs.values_mut() {
+                point_at_newest(&place.felix, decider, named).await?;
+            }
+        }
+        Ok(projector)
+    }
+
+    /// The place a decision for `namespace` is recorded in.
+    fn place(&self, namespace: Option<&str>) -> Result<usize> {
+        self.places
+            .iter()
+            .position(|place| place.namespace.as_deref() == namespace)
+            .with_context(|| {
+                format!(
+                    "admission decided a workload in {}, whose specs this node isn't set to \
+                     write (--admission-for)",
+                    namespace.unwrap_or_default()
+                )
+            })
+    }
+
+    async fn catch_up(&mut self, felix: &Felix) -> Result<()> {
         let stream = names::output_stream(names::ADMISSION);
         // Admission's credential reads the decisions and does not write them.
         let tail = felix.read_tail(&stream).await?;
@@ -522,7 +664,7 @@ impl Projector {
                 };
                 let decision = Decision::decode(addressed.payload)
                     .with_context(|| format!("the decision at {stream}:{}", found.offset))?;
-                self.record(felix, settings, found.offset, decision).await?;
+                self.record(felix, found.offset, decision).await?;
                 // Recording may have found another projector further on.
                 self.next = self.next.max(found.offset + 1);
             }
@@ -534,13 +676,10 @@ impl Projector {
     /// Records accepted decision `at` on `sys.specs`, or a skip record if its
     /// module does not match, unless another projector has recorded it or a
     /// later one. Each is a conditional append at the tail last read.
-    async fn record(
-        &mut self,
-        felix: &Felix,
-        settings: &Settings,
-        at: u64,
-        decision: Decision,
-    ) -> Result<()> {
+    async fn record(&mut self, decisions: &Felix, at: u64, decision: Decision) -> Result<()> {
+        let index = self.place(decision.namespace.as_deref())?;
+        let place = &self.places[index];
+        let (felix, settings) = (&place.felix.clone(), &place.settings.clone());
         let id = decision.id;
         let (spec, module_bytes, replication_factor) = match decision.outcome {
             Outcome::Accepted {
@@ -570,13 +709,18 @@ impl Projector {
         let owned_inputs = decision.owned_inputs;
         let mut record = SpecRecord::new(&id, spec.clone());
         record.admitted = Some(at);
+        if decision.namespace.is_some() {
+            record.admitted_in = Some(decisions.namespace().to_owned());
+        }
         // Admission cannot read the cache, so presence and size are checked
         // here. A spec whose module is wrong is never recorded, so it never
         // runs; the skip record says so for good, so no later projector
         // records it once the module turns up. A stop is recorded as it is:
         // the workload ran on its module, under its owner.
         let Some(module_bytes) = module_bytes else {
-            return self.append_and_project(felix, at, &id, record, spec).await;
+            return self
+                .append_and_project(decisions, index, at, &id, record, spec)
+                .await;
         };
         let refused = match unowned_by_admission(felix, &id, &spec).await? {
             Some(why) => Some(why),
@@ -630,33 +774,38 @@ impl Projector {
                 }
             }
         }
-        self.append_and_project(felix, at, &id, record, spec).await
+        self.append_and_project(decisions, index, at, &id, record, spec)
+            .await
     }
 
     /// Appends `record`, which names decision `at`, to `sys.specs`, and
     /// points `workloads` at it unless it is a skip record.
     async fn append_and_project(
         &mut self,
-        felix: &Felix,
+        decisions: &Felix,
+        index: usize,
         at: u64,
         id: &str,
         record: SpecRecord,
         mut spec: WorkloadSpec,
     ) -> Result<()> {
         let payload = record.encode();
+        let place = &mut self.places[index];
+        let felix = &place.felix.clone();
         let offset = loop {
             let sent = felix
-                .publish_if(names::SPECS, vec![payload.clone()], self.specs_tail)
+                .publish_if(names::SPECS, vec![payload.clone()], place.specs_tail)
                 .await;
             crate::faults::after_projection_sent();
             match sent? {
                 ConditionalWrite::Written { offset } => {
-                    self.specs_tail = offset + 1;
+                    place.specs_tail = offset + 1;
                     break offset;
                 }
                 ConditionalWrite::Refused { tail } => {
-                    let mut recorded = self.read(felix, tail).await?;
-                    if let Some((newest, _)) = newest_of(felix, &mut recorded.all).await?
+                    let mut recorded = place.read(tail).await?;
+                    let decider = place.decider(decisions);
+                    if let Some((newest, _)) = newest_of(felix, decider, &mut recorded.all).await?
                         && newest >= at
                     {
                         self.next = self.next.max(newest.saturating_add(1));
@@ -664,7 +813,7 @@ impl Projector {
                         // pointing `workloads`, which would leave the
                         // workload superseded for good.
                         if let Some(named) = recorded.specs.get_mut(id) {
-                            point_at_newest(felix, named).await?;
+                            point_at_newest(felix, decider, named).await?;
                         }
                         return Ok(());
                     }
@@ -846,6 +995,31 @@ pub async fn request(
     replication_factor: u32,
     within: Duration,
 ) -> Result<Submitted> {
+    request_of(felix, None, id, module, spec, replication_factor, within).await
+}
+
+/// As [`request`], asking `admission`, a handle on another namespace whose
+/// admission decides this one's workloads (0036), when it is given: the
+/// request goes to its intake and names this namespace, and the decision is
+/// read there. The module and the spec record are this namespace's.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_of(
+    felix: &Felix,
+    admission: Option<&Felix>,
+    id: &str,
+    module: Vec<u8>,
+    spec: WorkloadSpec,
+    replication_factor: u32,
+    within: Duration,
+) -> Result<Submitted> {
+    let elsewhere = admission.is_some();
+    let admission = admission.unwrap_or(felix);
+    // A spec of another namespace than admission's needs the level that
+    // reads a decision's namespace, which admission gives it.
+    let floor = |level: u32| match elsewhere {
+        true => level.max(felixd_core::admission::NAMESPACE_READS),
+        false => level,
+    };
     // The spec says the level it needs, so a node that reads a lower one
     // leaves it (#65).
     let mut spec = spec;
@@ -865,16 +1039,16 @@ pub async fn request(
     let keyed =
         secret.is_some() || before.is_some_and(|b| b.reads >= felixd_core::module::KEYED_READS);
     let needs = crate::submit::needs_for(&spec, &contract, keyed);
-    spec.reads = needs.map_or(0, |(level, _)| level);
+    spec.reads = floor(needs.map_or(0, |(level, _)| level));
     let decisions = names::output_stream(names::ADMISSION);
     // Read before the request is published, so its decision and record are
     // after both.
-    let decisions_from = felix.read_tail(&decisions).await?;
+    let decisions_from = admission.read_tail(&decisions).await?;
     let specs_from = felix.read_tail(names::SPECS).await?;
     // A module that reads a lower level would accept the spec without what
     // it does not know, and its projector would record that (#65).
     if let Some((level, field)) = needs
-        && let Some(reads) = module_reads(felix, &decisions, decisions_from).await?
+        && let Some(reads) = module_reads(admission, &decisions, decisions_from).await?
         && reads < level
     {
         bail!(
@@ -883,13 +1057,16 @@ pub async fn request(
              module to this build first"
         );
     }
-    let request = Request::new(id, spec, module.len() as u64, replication_factor);
+    let mut request = Request::new(id, spec, module.len() as u64, replication_factor);
+    if elsewhere {
+        request = request.in_namespace(felix.namespace());
+    }
     module_store::put_with(felix, &module, secret.as_ref()).await?;
     let payload = request.encode();
-    let mut tail = felix.tail(names::INTAKE).await?;
+    let mut tail = admission.tail(names::INTAKE).await?;
     let started = Instant::now();
     let asked = loop {
-        match felix
+        match admission
             .publish_if_ready(names::INTAKE, vec![payload.clone()], tail)
             .await?
         {
@@ -899,7 +1076,7 @@ pub async fn request(
     };
     let deadline = started + within;
     let (decision, decision_at) =
-        wait_for(felix, &decisions, decisions_from, deadline, |payload| {
+        wait_for(admission, &decisions, decisions_from, deadline, |payload| {
             let Ok(output::Record::Output(_, addressed)) = output::decode(payload) else {
                 return None;
             };
@@ -934,8 +1111,9 @@ pub async fn request(
             // the spec it accepts (#380); the rest is as asked.
             let mut asked = spec.clone();
             asked.owner = None;
-            asked.reads =
-                crate::submit::needs_for(&asked, &contract, keyed).map_or(0, |(level, _)| level);
+            asked.reads = floor(
+                crate::submit::needs_for(&asked, &contract, keyed).map_or(0, |(level, _)| level),
+            );
             if asked != request.spec {
                 bail!(
                     "admission accepted the request at {decisions}:{decision_at} as a spec that \

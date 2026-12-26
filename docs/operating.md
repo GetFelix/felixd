@@ -138,6 +138,8 @@ The agent's own flags, all optional:
 | `--metrics-bind` (`FELIXD_METRICS_BIND`) | off | Serve Prometheus metrics, such as `127.0.0.1:9464` |
 | `--metrics-max-workloads` | 100 | Workloads that get their own metric series |
 | `--admission-token-file` (`FELIXD_ADMISSION_TOKEN_FILE`) | the node's own token | Broker token of admission's credential, for a node that runs admission |
+| `--admission-for` (`FELIXD_ADMISSION_FOR`) | none | Other namespaces whose specs this node writes while it holds admission, where one admission decides for several ([One admission for several namespaces](#one-admission-for-several-namespaces)) |
+| `--admission-namespace` (`FELIXD_ADMISSION_NAMESPACE`) | this namespace | The namespace whose admission decides this one's workloads; `felixd run` takes it too |
 | `--refresh-token-file` (`FELIXD_REFRESH_TOKEN_FILE`) | off | Refresh token for the node token. With it the agent [refreshes its own token](#refreshing-the-node-token) |
 | `--workers` (`FELIXD_WORKERS`) | `off` | Where Wasm runs. `on` runs it in worker processes, `felixd worker`, which the agent starts from its own binary with an empty environment and which hold no token, key or connection to Felix; each sandboxes itself as far as the platform allows ([Worker processes](#worker-processes)). Two workloads share a worker only with the same owner (or, with none, the same workload), module, effect kinds, credential names and inputs. `required` does the same and refuses to start, and refuses any worker, unless the worker applies `no_new_privs`, seccomp and Landlock |
 | `--executor-service KIND=SOCKET` | none | An effect kind this node performs through a local executor service listening on the Unix socket. Repeat for several. The node then says it performs the kind. Run each service under its own user with only its kinds' credentials; it answers only the agent's user ([executor services](design.md#effects)) |
@@ -393,6 +395,29 @@ Admission lets a workload call one of its owner's own, or another's whose calls 
 lists as shared (`wl.<id>.calls` in its shared inputs), and refuses a call to every workload under
 a prefix but for an operator. The calls stream is one more stream a holder writes, so on a
 namespace set up before this, run `felixd init` again so lease tokens cover it.
+
+### One admission for several namespaces
+
+Every namespace has its own admission, unless one admission decides for it too, as NineLives has
+its `system` namespace decide for the whole cluster (its decision 0036). That admission's module
+lists the namespaces in its policy (`Policy::namespaces`, and `Policy::unnamed` for a request that
+names none); felixd's own lists none. Then:
+
+- `felixd run --admission-namespace system` in `default` sends its request to `system`'s
+  `sys.intake`, naming `default`, and waits for the decision there and for the spec record in
+  `default`.
+- The node that holds admission in `system` runs with `--admission-for default` and an admission
+  credential that writes `default`'s `sys.specs` and `workloads` and makes its streams. It records
+  each accepted spec in its namespace, the record naming `admitted_in`.
+- Every node of `default` runs with `--admission-namespace system`, and a token that reads
+  `system`'s `wl.admission.out`. It runs a spec only if that decision accepted exactly it for
+  `default`; a spec written straight into `default` needs an operator, as where admission runs.
+- `default` has no admission of its own: don't run `felixd init` with a module there. Its caches
+  and streams are made by the first spec recorded there, or by an operator's `felixd run`.
+
+Owners, inputs, calls and `workload_grant` go by the workload's namespace: a workload in
+`default` and one of the same id in `system` are two, and the grant's key is `<namespace>.<id>`.
+Decisions that name a namespace need record level 19 on every node.
 
 ## Who may do what
 

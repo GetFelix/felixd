@@ -134,6 +134,17 @@ enum Command {
         /// node may run admission. The node's own token when left out.
         #[arg(long, env = "FELIXD_ADMISSION_TOKEN_FILE")]
         admission_token_file: Option<PathBuf>,
+        /// The namespace whose admission decides this node's workloads, where
+        /// one admission decides for several namespaces (NineLives' decision
+        /// 0036): a spec here runs only if a decision there accepted exactly
+        /// it for this namespace. Its token reads that admission's decisions.
+        #[arg(long, env = "FELIXD_ADMISSION_NAMESPACE")]
+        admission_namespace: Option<String>,
+        /// Another namespace whose specs this node writes when it holds
+        /// admission, which decides for it too (0036). Repeat for each, or
+        /// comma-separate them. Admission's credential writes there.
+        #[arg(long, env = "FELIXD_ADMISSION_FOR", value_delimiter = ',')]
+        admission_for: Vec<String>,
         /// File holding the refresh token for the node token. With it, felixd
         /// refreshes the token in `--token-file` through the control plane
         /// before it expires, and writes the new refresh token back here
@@ -709,6 +720,11 @@ enum Command {
         /// none of SOURCE's credentials go along. Upgrade every node first.
         #[arg(long, value_name = "SOURCE@STEP", value_parser = parse_start_from)]
         start_from: Option<(String, u64)>,
+        /// The namespace whose admission decides this namespace's workloads
+        /// (NineLives' decision 0036): the request goes to its intake,
+        /// naming this namespace.
+        #[arg(long, env = "FELIXD_ADMISSION_NAMESPACE")]
+        admission_namespace: Option<String>,
         /// A setting the module is given, as `name=value`; repeatable. The
         /// name is 1 to 64 characters of a-z, 0-9 and '-', the value any text
         /// up to 4 KiB. The module must be on workload contract 0.5 or later, and one
@@ -963,6 +979,8 @@ async fn felixd(cli: Cli) -> Result<()> {
             metrics_bind,
             metrics_max_workloads,
             admission_token_file,
+            admission_namespace,
+            admission_for,
             refresh_token_file,
             labels,
             claims,
@@ -1012,6 +1030,8 @@ async fn felixd(cli: Cli) -> Result<()> {
                 ),
                 degraded_backoff: Duration::from_millis(degraded_backoff_ms),
                 admission_token,
+                admission_namespace,
+                admission_for,
                 labels: labels.into_iter().collect(),
                 claims,
 
@@ -1435,6 +1455,7 @@ async fn felixd(cli: Cli) -> Result<()> {
         }
         Command::Run {
             connection,
+            admission_namespace,
             id,
             inputs,
             snapshot_every,
@@ -1609,7 +1630,11 @@ async fn felixd(cli: Cli) -> Result<()> {
                 && skips.is_empty()
             {
                 let felix = Felix::connect(&settings).await?;
-                if admission::runs(&felix).await? {
+                let elsewhere = match &admission_namespace {
+                    Some(namespace) => Some(felix.beside(namespace)?),
+                    None => None,
+                };
+                if admission::runs(elsewhere.as_ref().unwrap_or(&felix)).await? {
                     let mut spec = admission::running(&id, &module::hash(&bytes), inputs);
                     // Admission checks the seed against its policy's seeders,
                     // and the projector answers its outstanding requests.
@@ -1658,9 +1683,16 @@ async fn felixd(cli: Cli) -> Result<()> {
                         return Ok(());
                     }
                     let within = Duration::from_secs(wait_secs);
-                    let submitted =
-                        admission::request(&felix, &id, bytes, spec, replication_factor, within)
-                            .await?;
+                    let submitted = admission::request_of(
+                        &felix,
+                        elsewhere.as_ref(),
+                        &id,
+                        bytes,
+                        spec,
+                        replication_factor,
+                        within,
+                    )
+                    .await?;
                     println!("workload {id}: {submitted}");
                     if matches!(submitted, admission::Submitted::Rejected { .. }) {
                         std::process::exit(1);

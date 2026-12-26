@@ -172,6 +172,20 @@ impl Felix {
         })
     }
 
+    /// The same connection, for namespace `namespace` and its system
+    /// namespace: where one admission decides for several (0036), its
+    /// decisions are read, and the specs it accepts written, in another
+    /// namespace than the node's. Its token's rights decide what it may do
+    /// there.
+    pub fn beside(&self, namespace: &str) -> Result<Felix> {
+        names::validate_namespace(namespace)?;
+        Ok(Felix {
+            namespace: namespace.to_owned(),
+            holder: None,
+            ..self.clone()
+        })
+    }
+
     /// The handle `workload`'s holder writes with: publishes to the
     /// workload's own streams authenticate with the lease token `tokens`
     /// gives, and everything else goes on as on this handle. Opens a stream

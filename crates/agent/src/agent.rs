@@ -33,7 +33,7 @@ use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::admission::{self, Gate};
+use crate::admission::{self, Elsewhere, Gate};
 use crate::assignments::{self, Assignments};
 use crate::drain;
 use crate::engine::Engine;
@@ -146,6 +146,15 @@ pub struct AgentConfig {
     /// projector writes `sys.specs` with. The node's own token when left
     /// out. A node runs admission only with a control plane token too.
     pub admission_token: Option<TokenSource>,
+    /// The namespace whose admission decides this node's workloads, where it
+    /// isn't this namespace's own (NineLives' decision 0036): every spec
+    /// here then runs only if a decision there accepted exactly it for this
+    /// namespace.
+    pub admission_namespace: Option<String>,
+    /// The other namespaces whose specs this node's projector writes, when it
+    /// holds admission and admission decides for them too (0036), with
+    /// admission's credential.
+    pub admission_for: Vec<String>,
     /// The labels an operator gives this node, such as its failure domain
     /// (#100). The node adds its instruction set as `arch`.
     pub labels: Labels,
@@ -208,6 +217,8 @@ pub const DEFAULT_WORKER_NS_PER_FUEL: u64 = crate::engine::DEFAULT_NS_PER_FUEL;
 struct AdmissionCredential {
     settings: Settings,
     felix: Felix,
+    /// The other namespaces whose specs the projector writes (0036).
+    others: Vec<String>,
 }
 
 struct Node {
@@ -670,11 +681,24 @@ pub async fn run(
                 settings.token = token;
             }
             let felix = Felix::connect(&settings).await?;
-            Some(Arc::new(AdmissionCredential { settings, felix }))
+            let others = config.admission_for.clone();
+            Some(Arc::new(AdmissionCredential {
+                settings,
+                felix,
+                others,
+            }))
         }
         None => None,
     };
     let felix = Felix::connect(settings).await?;
+    // Another namespace's admission decides this one's workloads (0036).
+    let elsewhere = match &config.admission_namespace {
+        Some(namespace) => Some(Elsewhere {
+            felix: felix.beside(namespace)?,
+            namespace: settings.namespace.clone(),
+        }),
+        None => None,
+    };
     let engine = match config.workers {
         Workers::Off => Engine::new()?,
         Workers::On {
@@ -684,7 +708,7 @@ pub async fn run(
     };
     let node = Arc::new(Node {
         felix,
-        gate: Gate::default(),
+        gate: Gate::new(elsewhere),
         projector,
         modules: Modules::new(engine),
         node_id: config.node_id,
@@ -1525,11 +1549,15 @@ async fn own(
                     .map(|credential| {
                         let (stop_projecting, stopped) = watch::channel(false);
                         let task = tokio::spawn(async move {
-                            let AdmissionCredential { settings, felix } = &*credential;
+                            let AdmissionCredential {
+                                settings,
+                                felix,
+                                others,
+                            } = &*credential;
                             // And the copy of Felix's revocations that
                             // admission reads beside its requests (#394).
                             tokio::join!(
-                                admission::project(felix, settings, stopped.clone()),
+                                admission::project(felix, settings, others, stopped.clone()),
                                 revocations::copy(felix, settings, stopped),
                             );
                         });
