@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use felix_client::ConditionalWrite;
 use felixd_core::keyed::Secret;
@@ -19,6 +19,7 @@ use felixd_core::trim::Kept;
 use felixd_core::{MAX_WRITE_BYTES, names};
 use tokio::task::JoinSet;
 
+use crate::faults;
 use crate::felix::Felix;
 use crate::lease::Fence;
 use crate::module_store;
@@ -233,6 +234,9 @@ async fn put_keyed(
     chunks: &[Bytes],
     secret: &Secret,
 ) -> Result<(Vec<snapshot::ChunkRef>, Vec<snapshot::Hash>)> {
+    if faults::chunks_refused() {
+        bail!("injected: the write was refused");
+    }
     let mut addresses = Vec::with_capacity(chunks.len());
     let mut refs = Vec::with_capacity(chunks.len());
     let mut writes = JoinSet::new();
