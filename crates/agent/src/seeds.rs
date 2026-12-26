@@ -1,7 +1,7 @@
 //! Taking a seed from a workload's state, and starting a copy from one
 //! (#480, [`felixd_core::seed`]).
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use felix_client::ConditionalWrite;
 use felixd_core::module::{self, ModuleInfo};
 use felixd_core::names;
