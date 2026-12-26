@@ -101,7 +101,9 @@ grants its owner still has.
    workload's, with the type, the key and the body. A system program for the
    type (`vm-placement` for VMs) reads accepted decisions from
    `wl.admission.out` and writes desired state; admission writes nothing
-   else. A rejection names its reason: `unknown_type`, `no_grant` or the
+   else. Its policy lists that stream in `shared_inputs`, since no workload
+   reads admission's streams otherwise. Whoever may submit reads the decisions
+   anyway, so this shows nobody more than they could see. A rejection names its reason: `unknown_type`, `no_grant` or the
    rule's own reason with detail for people.
 
    The projector of an older felixd stops at a decision it cannot read, so,

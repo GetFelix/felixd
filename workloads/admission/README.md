@@ -37,7 +37,8 @@ it: `felixd init` writes it.
   covers what lies below it. A kind the list does not have is `effect_not_allowed`, and any other
   pairing `name_not_allowed`. The id is valid and not a system workload's (`admission`, `scheduler`), whose specs
   only an operator writes; the inputs are 1 to 64 different streams, none of them a `sys.` stream
-  or one of admission's own; the output stream is `wl.<id>.out`; the
+  or one of admission's own, except its decisions (`wl.admission.out`) where `Policy::shared_inputs`
+  lists them, for the controllers that act on accepted typed requests; the output stream is `wl.<id>.out`; the
   state is `running` or `stopped`; snapshot settings are at least 1; fuel per call is at most ten
   times the default, memory at most 1 GiB, snapshot fuel at most ten times the default, the module
   at most 64 MiB and the replication factor 1 to 7. The request names no owner.
