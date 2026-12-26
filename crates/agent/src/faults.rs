@@ -21,6 +21,8 @@
 //! - `skip-shared-deletion=1`: delete `.snap`, the merge log and `sys.facts`
 //!   as usual but leave `.out` and the inputs, for a test that reads a whole
 //!   output or input stream.
+//! - `refuse-chunks=1`: every write to cache `chunks` is refused, as for a
+//!   node whose role was written before it had that grant.
 //! - `skip-snapshots=K`: write none of the first K snapshots that are due, so
 //!   a later owner has more than `snapshot_every` inputs to replay.
 //! - `stop-after-upgrade-record=1`: `felixd run --upgrade-at` writes its
@@ -236,6 +238,10 @@ pub(crate) fn before_snapshot() {
     if fault("crash-before-snapshot") == Some(n) {
         crash("crash-before-snapshot");
     }
+}
+
+pub(crate) fn chunks_refused() -> bool {
+    fault("refuse-chunks").is_some_and(|on| on != 0)
 }
 
 pub(crate) fn before_snapshot_write() {

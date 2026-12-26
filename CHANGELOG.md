@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.2.0-preview.5 - 2026-12-25
+
+A preview on Felix 0.8.1, with names a workload goes by, bound in its spec to the streams it
+reads and the targets and credentials of the effects it asks for; `felixd-http`, an executor
+service for web calls, and an `alert` example that posts to a webhook through it; and five more
+library workloads, shipped with the first four in each release. `felixd-http` is not in the
+release archives: build it with `cargo build --release -p felixd-http`. Upgrade every node
+first, then admission's module, as workloads/admission/README.md says. This build reads records
+up to level 14: upgrade every node and admission's module before a spec binds names. Nothing
+new needs `felixd init` again.
+
+### Added
+- A workload can go by names of its own (#454): `felixd run --names names.json` binds each name a module uses to a stream it reads, or to an effect with its target and its credential, and the module is told only the names. So one module runs against a test service and the real one, and a credential is sent nowhere but to the target it is bound with. A target that ends in `/` covers what lies below it, and a request's path says which; a path that leaves it, or a name the spec does not have, fails the workload at the same input on every node. For modules on the new workload contract 0.6, which need them; 0.2 to 0.5 run as before. They change at an input as settings do (`--upgrade-at N --names other.json`), `felixd ps` lists them, and `felixd replay --what-if --names other.json` lists which requests would have gone somewhere else. Admission's policy lists the kinds, targets and credentials a name may be bound to together (`Policy::asks`). Needs record level 14 on every node and in admission's module.
+- `felixd-http`, an executor service that performs `felixd:http/get@0.1.0` and `felixd:http/fetch@0.1.0` for a node's agent: credentials sent only to their targets and tenants over TLS, every resolved address checked before it is called, no redirects or proxies, bounded calls and answers, and a `get` performed again after a lost service or holder (#455).
+- `felixd-http`'s `slow` gives some targets a longer time limit than `limits.call_ms`, up to ten minutes, for a model that answers at length (#455, NineLives #552), and `felixd agent --executor-service-finish-ms` waits that long for a service's reply past a call's start deadline. Above its default each call tells the service when the agent stops waiting, so the service answers before then; only a service built with `felixd-service` from this release on reads it.
+- The `alert` example workload posts each record it reads to a webhook through `felixd-http`'s `felixd:http/fetch`, with the input's place as the post's key, and writes down under `sent`, `failed` or `unknown` what came of each post (#455). `docs/operating.md` has it under "Posting an alert".
+- `join`, a workload that is used as it is, with settings: it adds to each record what a slower stream, such as a product list, last said of the same thing (#454).
+- Four more workloads that are used as they are, with settings: `dedupe` (a record once, and not the ones like it for a while), `changes` (a record when its value differs from the last one of its key), `mask` (fields taken out, or replaced by a digest) and `validate` (records of a given JSON Schema, the rest rejected with the reason). Releases ship them with the first four.
+
 ## 0.2.0-preview.4 - 2026-12-25
 
 A preview on Felix 0.8.1, with workload settings and four library workloads that use them,

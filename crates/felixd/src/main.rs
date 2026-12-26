@@ -505,15 +505,26 @@ enum Command {
         #[arg(long)]
         grant_wide_publish: bool,
         /// Set up for the drivers of PLUGIN, such as a VM driver
-        /// (docs/driver-workloads.md): create the claim caches and `observed`,
-        /// and grant role `role:felixd.<namespace>.driver-PLUGIN` the plugin's
-        /// keys in the resource claim caches and the lease templates through
-        /// which a claim's token writes the host's action log and events, or
-        /// the resource's observed entry. Each host's driver principal holds
-        /// that role and no other, and its own host key, which whoever makes
-        /// the principal grants. Repeat it for more plugins.
-        #[arg(long = "grant-driver", value_name = "PLUGIN")]
+        /// (docs/driver-workloads.md): create the claim caches, `observed`
+        /// and the plugin's event stream `obs.PLUGIN`, and grant role
+        /// `role:felixd.<namespace>.driver-PLUGIN` the plugin's keys in the
+        /// resource claim caches, publish on its event stream, and the lease
+        /// templates through which a claim's token writes the host's action
+        /// log or the resource's observed entry. Each host's driver principal
+        /// holds that role and no other, and its own host key, which whoever
+        /// makes the principal grants. PLUGIN=CONTROLLER reads desired entries
+        /// from workload CONTROLLER's view `desired` instead of cache
+        /// `desired`, and PLUGIN=CONTROLLER/VIEW from its view VIEW: the
+        /// plugin's keys there, and the controller's output stream. Repeat it
+        /// for more plugins.
+        #[arg(long = "grant-driver", value_name = "PLUGIN[=CONTROLLER[/VIEW]]")]
         grant_drivers: Vec<String>,
+        /// A principal whose copies of the tenant's rules and revocations
+        /// admission takes from `sys.intake`: the one its holder publishes
+        /// with. Repeatable. Without it, the principals the control plane
+        /// assigns to admission's role.
+        #[arg(long = "copier", value_name = "PRINCIPAL")]
+        copiers: Vec<String>,
         /// The admission workload, a WebAssembly component.
         module: PathBuf,
     },
@@ -1799,6 +1810,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             grant_trim,
             grant_wide_publish,
             grant_drivers,
+            copiers,
             module,
         } => {
             // Runs once at startup, before any serving task exists.
@@ -1850,7 +1862,26 @@ async fn felixd(cli: Cli) -> Result<()> {
                     )
                     .await?;
                 }
+                for flag in &grant_drivers {
+                    // Parsed already by the grants above.
+                    let grant = felixd_core::grants::DriverGrant::parse(flag)
+                        .map_err(anyhow::Error::msg)?;
+                    felixd_agent::admin::ensure_stream(
+                        &settings,
+                        &felixd_core::grants::driver_events(&grant.plugin),
+                        felixd_agent::admin::StreamKind { replication_factor },
+                    )
+                    .await?;
+                }
             }
+            // Admission takes the tenant's rules and revocations on
+            // sys.intake only from the principals of its own role.
+            let copiers = if copiers.is_empty() {
+                felixd_agent::admin::admission_principals(&settings).await?
+            } else {
+                copiers
+            };
+            let wanted = admission_settings(&copiers)?;
             if let Lookup::Value(Some(found)) = felix
                 .cache_lookup(names::WORKLOADS, names::ADMISSION)
                 .await?
@@ -1865,15 +1896,45 @@ async fn felixd(cli: Cli) -> Result<()> {
                     .is_none()
             {
                 println!("admission already runs module {hash}");
+                if *current.settings_at(u64::MAX) != wanted {
+                    // Settings change at an input, as a module does, so an
+                    // operator picks it.
+                    eprintln!(
+                        "warning: admission's copiers are not the principals of its role ({}). \
+                         Give it them at an input with felixd run admission --upgrade-at <input> \
+                         --set copiers={}",
+                        if copiers.is_empty() { "none" } else { "listed" },
+                        copiers.join(",")
+                    );
+                }
                 return Ok(());
+            }
+            if copiers.is_empty() {
+                eprintln!(
+                    "warning: no principal holds admission's role, so admission takes no copy of \
+                     the tenant's rules: it refuses every typed request and a revocation stops \
+                     nothing. Assign the role, then run felixd init again"
+                );
             }
             let mut submission = Submission::new(names::ADMISSION, bytes, names::INTAKE);
             submission.replication_factor = replication_factor;
+            submission.named.fuel_per_call = Some(felixd_core::admission::FUEL_PER_CALL);
+            submission.settings = felixd_agent::submit::Wanted::Exactly(wanted);
             submit(&settings, submission).await?;
             println!("admission running module {hash}; felixd run now submits through it");
             Ok(())
         }
     }
+}
+
+/// Admission's settings for `copiers`: none when there are none, so a module
+/// from before settings, which takes none, still runs.
+fn admission_settings(copiers: &[String]) -> Result<GuestSettings> {
+    let mut settings = std::collections::BTreeMap::new();
+    if !copiers.is_empty() {
+        settings.insert("copiers".to_owned(), copiers.join(","));
+    }
+    Ok(GuestSettings::try_from(settings)?)
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM, which is what `docker stop` and

@@ -3,15 +3,16 @@
 // in `policy()`.
 
 wit_bindgen::generate!({
-    path: "../../wit/0.3",
+    path: "../../wit/0.5",
     world: "workload",
 });
 
 use std::cell::{Cell, RefCell};
 
+use exports::felixd::workload::settings::{self, Setting};
 use exports::felixd::workload::state;
 use exports::felixd::workload::step::{self, Addressed, Input, InputBody, Output, StepError};
-use felixd_core::admission::{Owners, decide};
+use felixd_core::admission::{Owners, step};
 
 // Admission's state is who owns each workload it created (#380), so its
 // snapshots have a layout of their own. The admission of 0.2 kept none and
@@ -30,13 +31,18 @@ thread_local! {
     static ENCODED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// How many chunks the restore under way reads.
     static RESTORING: Cell<u32> = const { Cell::new(0) };
+    /// The principals whose copies of the tenant's rules and revocations on
+    /// `sys.intake` admission takes, from the `copiers` setting.
+    static COPIERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Component;
 
 impl step::Guest for Component {
     /// One decision per request, a rejection included, so every request is
-    /// answered on the output stream.
+    /// answered on the output stream. A copy of the tenant's rules from one
+    /// of admission's copiers is kept and gets none, and a revocation from
+    /// one gets a stop decision for each workload it stops.
     fn step(input: Input) -> Result<Vec<Output>, StepError> {
         let InputBody::Record(record) = input.body else {
             return Err(StepError::Poison(
@@ -45,21 +51,55 @@ impl step::Guest for Component {
         };
         // The publisher is what the broker authenticated. Nothing inside the
         // payload says who asked.
-        let decision = OWNERS.with_borrow_mut(|owners| {
-            decide(
-                &policy(),
-                owners,
-                input.offset,
-                record.publisher.as_deref(),
-                &record.payload,
-            )
+        let decisions = COPIERS.with_borrow(|copiers| {
+            OWNERS.with_borrow_mut(|owners| {
+                step(
+                    &policy(),
+                    owners,
+                    input.offset,
+                    input.timestamp_micros,
+                    record.publisher.as_deref(),
+                    &record.payload,
+                    copiers,
+                )
+            })
         });
-        let key = (!decision.id.is_empty()).then(|| decision.id.as_bytes().to_vec());
-        Ok(vec![Output::Record(Addressed {
-            name: "out".to_string(),
-            key,
-            payload: decision.encode(),
-        })])
+        Ok(decisions
+            .into_iter()
+            .map(|decision| {
+                let key = (!decision.id.is_empty()).then(|| decision.id.as_bytes().to_vec());
+                Output::Record(Addressed {
+                    name: "out".to_string(),
+                    key,
+                    payload: decision.encode(),
+                })
+            })
+            .collect())
+    }
+}
+impl settings::Guest for Component {
+    /// `copiers`: the principals, separated by commas, whose copies of the
+    /// tenant's rules and revocations admission takes from `sys.intake`.
+    /// Without it, none: every typed request is refused as holding no grant,
+    /// and a revocation stops nothing.
+    fn configure(settings: Vec<Setting>) -> Result<(), String> {
+        let mut copiers = Vec::new();
+        for setting in settings {
+            match setting.name.as_str() {
+                "copiers" => {
+                    copiers = setting
+                        .value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                other => return Err(format!("admission takes no setting {other:?}")),
+            }
+        }
+        COPIERS.set(copiers);
+        Ok(())
     }
 }
 

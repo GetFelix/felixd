@@ -1,1 +1,0 @@
-- The `alert` example workload posts each record it reads to a webhook through `felixd-http`'s `felixd:http/fetch`, with the input's place as the post's key, and writes down under `sent`, `failed` or `unknown` what came of each post (#455). `docs/operating.md` has it under "Posting an alert".
