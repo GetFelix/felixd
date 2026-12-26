@@ -10,7 +10,20 @@ fn owned(mut spec: WorkloadSpec, owner: &str) -> WorkloadSpec {
 
 /// A decision on a request with no history: every workload is new.
 fn decide(policy: &Policy, offset: u64, publisher: Option<&str>, payload: &[u8]) -> Decision {
-    super::decide(policy, &mut Owners::default(), offset, publisher, payload)
+    one(super::decide(
+        policy,
+        &mut Owners::default(),
+        offset,
+        0,
+        publisher,
+        payload,
+    ))
+}
+
+/// The only decision of a request without items.
+fn one(mut decided: Vec<Decision>) -> Decision {
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    decided.remove(0)
 }
 use crate::output::{self, Addressed, OutputHeader};
 use crate::spec::Limits;
@@ -556,13 +569,14 @@ fn in_order(policy: &Policy, owners: &mut Owners, requests: &[(&str, &Request)])
         .iter()
         .enumerate()
         .map(|(at, (requester, request))| {
-            super::decide(
+            one(super::decide(
                 policy,
                 owners,
                 at as u64,
+                0,
                 Some(requester),
                 &request.encode(),
-            )
+            ))
         })
         .collect()
 }
@@ -915,35 +929,41 @@ fn a_requested_level_above_what_the_spec_needs_is_kept() {
 const COPIER: &str = "p:felixd-admission";
 
 /// A VM's create: refused for a VM that exists, and taking up the key.
-fn create(request: &TypedRequest, held: &Resources) -> Result<Change, String> {
-    if request
+fn create(asked: &Asked) -> Result<Allowed, Refusal> {
+    if asked
+        .request
         .body
         .get("vcpus")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0)
         > 8
     {
-        return Err("at most 8 vcpus".to_owned());
+        return Err(Refusal::new("over_limit", "at most 8 vcpus"));
     }
-    match held.get("vm").and_then(|vms| vms.get(&request.key)) {
-        Some(_) => Err(format!("vm {} exists", request.key)),
-        None => Ok(Change::Put),
+    match asked.held() {
+        Some(_) => Err(Refusal::new(
+            "exists",
+            format!("vm {} exists", asked.request.key),
+        )),
+        None => Ok(Change::Put.into()),
     }
 }
 
-fn delete(_: &TypedRequest, _: &Resources) -> Result<Change, String> {
-    Ok(Change::Delete)
+fn delete(_: &Asked) -> Result<Allowed, Refusal> {
+    Ok(Change::Delete.into())
 }
 
 const TYPES: &[TypeRule] = &[
     TypeRule {
         kind: "ninelives:vm/create@1",
         grant: "vm.create",
+        also: &[],
         check: create,
     },
     TypeRule {
         kind: "ninelives:vm/delete@1",
         grant: "vm.delete",
+        also: &[],
         check: delete,
     },
 ];
@@ -1054,7 +1074,11 @@ fn a_typed_request_needs_its_types_grant_on_its_object() {
     assert_eq!((made.request, made.requester.as_deref()), (3, Some(ALICE)));
     assert_eq!(
         owners.resources["vm"]["a1"],
-        serde_json::json!({"vcpus": 2})
+        Held {
+            at: 3,
+            by: ALICE.to_owned(),
+            body: serde_json::json!({"vcpus": 2}),
+        }
     );
     // Decisions read back as they were written.
     assert_eq!(Decision::decode(&made.encode()).unwrap(), made);
@@ -1095,13 +1119,14 @@ fn an_unknown_type_or_a_bad_key_is_refused() {
     assert_eq!(rejected(&unknown), Reason::UnknownType);
     // felixd's own admission has no types.
     let request = TypedRequest::new("ninelives:vm/create@1", "a1", serde_json::json!({}));
-    let none = super::decide(
+    let none = one(super::decide(
         &Policy::default(),
         &mut owners,
         2,
+        0,
         Some(ALICE),
         &request.encode(),
-    );
+    ));
     assert_eq!(rejected(&none), Reason::UnknownType);
     for key in ["", "A1", "a/1", "..", &"a".repeat(129)] {
         let bad = ask(&mut owners, 3, ALICE, "ninelives:vm/create@1", key);
@@ -1601,6 +1626,7 @@ fn grants_are_told_apart_in_rules() {
     let rule = |grant: &'static str| TypeRule {
         kind: "ninelives:vm/create@1",
         grant,
+        also: &[],
         check: create,
     };
     assert_eq!(overlapping_grants(TYPES), Ok(()));
@@ -1609,4 +1635,441 @@ fn grants_are_told_apart_in_rules() {
         Ok(())
     );
     assert!(overlapping_grants(&[rule("vm.create"), rule("vm-create")]).is_err());
+}
+
+/// The rules of an app: started with `items`, tried with `tried`, each in its
+/// body as `{"workload": …}` or `{"type", "key", "body"}`, and `as` whom.
+fn app(asked: &Asked) -> Result<Allowed, Refusal> {
+    let read = |name: &str| -> Vec<Item> {
+        let items = asked.request.body.get(name).and_then(|i| i.as_array());
+        items
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                let read = match item.get("workload") {
+                    Some(request) => Item::workload(request.clone()),
+                    None => Item::typed(
+                        item["type"].as_str().unwrap(),
+                        item["key"].as_str().unwrap(),
+                        item["body"].clone(),
+                    ),
+                };
+                match item.get("as").and_then(|who| who.as_str()) {
+                    Some(who) => read.as_requester(who),
+                    None => read,
+                }
+            })
+            .collect()
+    };
+    Ok(Allowed {
+        change: Change::Hold(serde_json::json!({"items": read("items").len()})),
+        items: read("items"),
+        tried: read("tried"),
+    })
+}
+
+/// A VM on a network needs a grant on that network too.
+fn attach(asked: &Asked) -> Result<Allowed, Refusal> {
+    let network = asked.request.body["network"].as_str().unwrap();
+    asked.holds("network.attach", network)?;
+    Ok(Change::Put.into())
+}
+
+/// Asks for a grant it doesn't list.
+fn unlisted(asked: &Asked) -> Result<Allowed, Refusal> {
+    asked.holds("network.attach", "lan")?;
+    Ok(Change::Put.into())
+}
+
+fn touch(_: &Asked) -> Result<Allowed, Refusal> {
+    Ok(Change::Keep.into())
+}
+
+const fn rule(
+    kind: &'static str,
+    grant: &'static str,
+    check: fn(&Asked) -> Result<Allowed, Refusal>,
+) -> TypeRule {
+    TypeRule {
+        kind,
+        grant,
+        also: &[],
+        check,
+    }
+}
+
+const APP_POLICY_TYPES: &[TypeRule] = &[
+    rule("ninelives:vm/create@1", "vm.create", create),
+    rule("ninelives:vm/start@1", "vm.start", touch),
+    rule("ninelives:vm/delete@1", "vm.delete", delete),
+    rule("ninelives:app/start@1", "app.start", app),
+    rule("ninelives:net/unlisted@1", "app.start", unlisted),
+    TypeRule {
+        also: &["network.attach"],
+        ..rule("ninelives:net/attach@1", "app.start", attach)
+    },
+];
+
+const APPS: &str = "p:apps";
+
+/// Admission with a copy of the rules by which Alice may do everything but
+/// delete a VM, on the network `lan` alone, and `apps` only start apps.
+fn apps_owners() -> Owners {
+    use crate::revocations::Grant;
+    let grant = |who: &str, grant: &str, key: &str| Grant {
+        subject: who.to_owned(),
+        object: format!("stream:t/ns.sys/ask.{grant}={key}"),
+        action: "stream.publish".to_owned(),
+    };
+    Owners {
+        rules: Some(Rules::of(
+            "t",
+            "ns",
+            &[
+                grant(ALICE, "vm.create", ".*"),
+                grant(ALICE, "vm.start", ".*"),
+                grant(ALICE, "app.start", ".*"),
+                grant(ALICE, "network.attach", "lan"),
+                grant(APPS, "app.start", ".*"),
+            ],
+            &[],
+        )),
+        ..Owners::default()
+    }
+}
+
+fn apps_decide(owners: &mut Owners, at: u64, who: &str, request: &TypedRequest) -> Vec<Decision> {
+    let policy = Policy {
+        types: APP_POLICY_TYPES,
+        ..Policy::default()
+    };
+    super::decide(
+        &policy,
+        owners,
+        at,
+        at * 1_000_000,
+        Some(who),
+        &request.encode(),
+    )
+}
+
+fn start(key: &str, body: serde_json::Value) -> TypedRequest {
+    TypedRequest::new("ninelives:app/start@1", key, body)
+}
+
+fn vm_item(key: &str, vcpus: u32) -> serde_json::Value {
+    serde_json::json!({
+        "type": "ninelives:vm/create@1", "key": key, "body": {"vcpus": vcpus},
+    })
+}
+
+fn word(decision: &Decision) -> Option<&str> {
+    match &decision.outcome {
+        Outcome::Rejected { word, .. } => word.as_deref(),
+        other => panic!("not rejected: {other:?}"),
+    }
+}
+
+/// An app with a workload and a VM: a decision for the app, then one for each
+/// as if it had been asked for alone.
+#[test]
+fn a_request_with_items_is_decided_with_each_of_them() {
+    let mut owners = apps_owners();
+    let body = serde_json::json!({
+        "items": [{"workload": request("shop-desk")}, vm_item("shop-db", 2)],
+    });
+    let decided = apps_decide(&mut owners, 7, ALICE, &start("shop", body.clone()));
+    let ids: Vec<_> = decided.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["app/shop", "shop-desk", "vm/shop-db"]);
+    assert!(
+        decided
+            .iter()
+            .all(|d| d.request == 7 && d.requester.as_deref() == Some(ALICE))
+    );
+    assert_eq!(
+        decided[1].accepted(),
+        Some(&owned(spec("shop-desk"), ALICE))
+    );
+    assert_eq!(
+        decided[1..],
+        [
+            one(apps_decide_plain(
+                &mut apps_owners(),
+                7,
+                &request("shop-desk")
+            )),
+            one(apps_decide(
+                &mut apps_owners(),
+                7,
+                ALICE,
+                &TypedRequest::new(
+                    "ninelives:vm/create@1",
+                    "shop-db",
+                    serde_json::json!({"vcpus": 2})
+                ),
+            )),
+        ],
+    );
+    // What the rule keeps is its own, and what it was asked is on the log.
+    assert_eq!(
+        owners.resources["app"]["shop"].body,
+        serde_json::json!({"items": 2})
+    );
+    assert!(matches!(&decided[0].outcome, Outcome::Granted { body: b, .. } if *b == body));
+    assert_eq!(owners.owner("shop-desk"), Some(ALICE));
+    assert!(owners.rules.is_some());
+}
+
+fn apps_decide_plain(owners: &mut Owners, at: u64, request: &Request) -> Vec<Decision> {
+    super::decide(
+        &Policy::default(),
+        owners,
+        at,
+        at * 1_000_000,
+        Some(ALICE),
+        &request.encode(),
+    )
+}
+
+/// One item refused refuses the request, names the item, and leaves nothing
+/// of the others.
+#[test]
+fn an_item_refused_refuses_the_whole() {
+    let mut bad = request("shop-desk");
+    bad.replication_factor = 0;
+    let cases = [
+        (
+            serde_json::json!({"workload": bad}),
+            Reason::OverLimit,
+            None,
+            "workload shop-desk: ",
+        ),
+        (
+            serde_json::json!({"workload": {"id": "shop-desk"}}),
+            Reason::Unreadable,
+            None,
+            "workload shop-desk: ",
+        ),
+        (
+            vm_item("shop-db", 9),
+            Reason::Refused,
+            Some("over_limit"),
+            "ninelives:vm/create@1 shop-db: at most 8 vcpus",
+        ),
+        // The same VM twice: the second finds the first.
+        (
+            vm_item("shop-a", 1),
+            Reason::Refused,
+            Some("exists"),
+            "ninelives:vm/create@1 shop-a: ",
+        ),
+        (
+            vm_item("no/name", 1),
+            Reason::InvalidId,
+            None,
+            "ninelives:vm/create@1 no/name: ",
+        ),
+        (
+            serde_json::json!({"type": "ninelives:vm/delete@1", "key": "shop-a", "body": {}}),
+            Reason::NoGrant,
+            None,
+            "ninelives:vm/delete@1 shop-a: p:alice does not hold vm.delete",
+        ),
+        (
+            serde_json::json!({
+                "type": "ninelives:app/start@1", "key": "in",
+                "body": {"items": [vm_item("shop-c", 1)]},
+            }),
+            Reason::UnknownType,
+            None,
+            "ninelives:app/start@1 in: ",
+        ),
+    ];
+    for (item, reason, says, begins) in cases {
+        for list in ["items", "tried"] {
+            let mut owners = apps_owners();
+            // The app and one of its workloads were there, and are changed,
+            // the workload twice.
+            owners.workloads.insert("shop-w".into(), ALICE.into());
+            owners.inputs.insert("shop-w".into(), vec!["old".into()]);
+            let shop = Held {
+                at: 3,
+                by: ALICE.into(),
+                body: serde_json::json!({"items": 1}),
+            };
+            owners.resources = [("app".into(), [("shop".into(), shop)].into())].into();
+            let before = owners.clone();
+            let again = Request {
+                spec: WorkloadSpec {
+                    inputs: vec!["new".into()],
+                    ..spec("shop-w")
+                },
+                ..request("shop-w")
+            };
+            let mut body = serde_json::json!({
+                "items": [
+                    {"workload": request("shop-w")}, {"workload": again}, vm_item("shop-a", 1),
+                ],
+                "tried": [],
+            });
+            body[list].as_array_mut().unwrap().push(item.clone());
+            let decided = one(apps_decide(&mut owners, 7, ALICE, &start("shop", body)));
+            assert_eq!(rejected(&decided), reason, "{item}");
+            assert_eq!(word(&decided), says, "{item}");
+            assert!(detail(&decided).starts_with(begins), "{decided:?}");
+            assert_eq!(decided.id, "app/shop");
+            assert_eq!(owners, before, "{item}");
+        }
+    }
+}
+
+/// What is only tried is decided after the items and leaves nothing.
+#[test]
+fn tried_items_are_undone() {
+    let mut owners = apps_owners();
+    let body = serde_json::json!({
+        "items": [vm_item("a", 1)], "tried": [vm_item("b", 1), {"workload": request("w")}],
+    });
+    let decided = apps_decide(&mut owners, 7, ALICE, &start("shop", body));
+    assert_eq!(decided.len(), 2, "{decided:?}");
+    let vms: Vec<_> = owners.resources["vm"].keys().collect();
+    assert_eq!(vms, ["a"]);
+    assert_eq!(owners.owner("w"), None);
+}
+
+#[test]
+fn a_request_has_so_many_items_and_no_more() {
+    let vms = |n: usize| -> Vec<_> { (0..n).map(|i| vm_item(&format!("v{i}"), 1)).collect() };
+    let mut owners = apps_owners();
+    let body = serde_json::json!({"items": vms(MAX_ITEMS), "tried": [vm_item("w", 1)]});
+    let over = one(apps_decide(&mut owners, 7, ALICE, &start("shop", body)));
+    assert_eq!(rejected(&over), Reason::OverLimit);
+    let body = serde_json::json!({"items": vms(MAX_ITEMS)});
+    let decided = apps_decide(&mut owners, 8, ALICE, &start("shop", body));
+    assert_eq!(decided.len(), MAX_ITEMS + 1);
+
+    let reads = |id: &str, n: usize| {
+        let mut request = request(id);
+        request.spec.inputs = (0..n).map(|i| format!("in-{i}")).collect();
+        serde_json::json!({"workload": request})
+    };
+    let four = ["a", "b", "c", "d"].map(|id| reads(id, MAX_ITEM_INPUTS / 4));
+    let body = serde_json::json!({"items": four, "tried": [reads("e", 1)]});
+    let over = one(apps_decide(&mut owners, 9, ALICE, &start("read", body)));
+    assert_eq!(rejected(&over), Reason::OverLimit);
+    let body = serde_json::json!({"items": four});
+    let decided = apps_decide(&mut owners, 10, ALICE, &start("read", body));
+    assert_eq!(decided.len(), 5);
+}
+
+/// A program that carries out what a person was granted asks as them: their
+/// grants count, not its own, and what it makes is theirs.
+#[test]
+fn an_item_is_decided_as_whom_its_rule_says() {
+    let item = |mut item: serde_json::Value, who: &str| {
+        item["as"] = serde_json::json!(who);
+        item
+    };
+    let mut owners = apps_owners();
+    let own = one(apps_decide(
+        &mut owners,
+        1,
+        APPS,
+        &start("shop", serde_json::json!({"items": [vm_item("a", 1)]})),
+    ));
+    assert_eq!(rejected(&own), Reason::NoGrant);
+    let body = serde_json::json!({"items": [
+        item(vm_item("a", 1), ALICE),
+        item(serde_json::json!({"workload": request("w")}), ALICE),
+    ]});
+    let decided = apps_decide(&mut owners, 2, APPS, &start("shop", body.clone()));
+    let who: Vec<_> = decided.iter().map(|d| d.requester.as_deref()).collect();
+    assert_eq!(who, [Some(APPS), Some(ALICE), Some(ALICE)]);
+    assert_eq!(owners.owner("w"), Some(ALICE));
+    assert_eq!(owners.resources["vm"]["a"].by, ALICE);
+
+    // Alice's sessions ended at 100 s. The program's request is from later,
+    // but hers is not, so what she may no longer read is checked.
+    let mut owners = apps_owners();
+    owners.cutoffs.insert(ALICE.to_owned(), 100);
+    let refused = one(apps_decide(&mut owners, 200, APPS, &start("shop", body)));
+    assert_eq!(rejected(&refused), Reason::NotReader);
+    let hers = serde_json::json!({"items": [{"workload": request("w")}]});
+    let later = apps_decide(&mut owners, 200, ALICE, &start("shop", hers.clone()));
+    assert_eq!(later.len(), 2, "{later:?}");
+    let mut owners = apps_owners();
+    owners.cutoffs.insert(ALICE.to_owned(), 100);
+    let earlier = one(apps_decide(&mut owners, 99, ALICE, &start("shop", hers)));
+    assert_eq!(rejected(&earlier), Reason::NotReader);
+}
+
+#[test]
+fn a_rule_asks_for_the_further_grants_it_lists() {
+    let mut owners = apps_owners();
+    let mut attach = |kind: &str, network: &str| {
+        let body = serde_json::json!({"network": network});
+        one(apps_decide(
+            &mut owners,
+            1,
+            ALICE,
+            &TypedRequest::new(kind, "n1", body),
+        ))
+    };
+    let on_lan = attach("ninelives:net/attach@1", "lan");
+    assert!(matches!(on_lan.outcome, Outcome::Granted { .. }));
+    let other = attach("ninelives:net/attach@1", "lab");
+    assert_eq!(rejected(&other), Reason::NoGrant);
+    assert!(
+        detail(&other).contains("stream:t/ns.sys/ask.network.attach=lab"),
+        "{other:?}"
+    );
+    // A name out of a body can't reach another object.
+    let path = attach("ninelives:net/attach@1", "lab/../lan");
+    assert_eq!(rejected(&path), Reason::InvalidId);
+    let unlisted = attach("ninelives:net/unlisted@1", "lan");
+    assert_eq!(rejected(&unlisted), Reason::NoGrant);
+
+    let clash = [
+        rule("ninelives:vm/create@1", "vm.create", create),
+        TypeRule {
+            also: &["vm-create"],
+            ..rule("ninelives:vm/delete@1", "vm.delete", delete)
+        },
+    ];
+    assert!(overlapping_grants(&clash).is_err());
+    assert_eq!(overlapping_grants(APP_POLICY_TYPES), Ok(()));
+}
+
+/// `if` holds a request to what the person saw: any later one accepted about
+/// the key refuses it, one that changed nothing admission keeps included.
+#[test]
+fn a_request_is_refused_if_its_key_changed_since() {
+    let mut owners = apps_owners();
+    let vm = |kind: &str| TypedRequest::new(kind, "a", serde_json::json!({"vcpus": 1}));
+    let create = vm("ninelives:vm/create@1");
+    let start = vm("ninelives:vm/start@1");
+    // What admission keeps nothing of is the rule's to refuse.
+    let unmade = start.clone().unless_changed_since(4);
+    let unknown = one(apps_decide(&mut owners, 4, ALICE, &unmade));
+    assert!(matches!(unknown.outcome, Outcome::Granted { .. }));
+    assert!(owners.resources.is_empty());
+
+    let made = one(apps_decide(&mut owners, 5, ALICE, &create));
+    assert!(matches!(made.outcome, Outcome::Granted { .. }));
+    let seen = start.unless_changed_since(5);
+    assert!(
+        String::from_utf8(seen.encode())
+            .unwrap()
+            .contains(r#""if":5"#)
+    );
+    let first = one(apps_decide(&mut owners, 6, ALICE, &seen));
+    assert!(matches!(first.outcome, Outcome::Granted { .. }));
+    let second = one(apps_decide(&mut owners, 7, ALICE, &seen));
+    assert_eq!(rejected(&second), Reason::Refused);
+    assert_eq!(word(&second), Some("changed_since"));
+    assert_eq!(owners.resources["vm"]["a"].at, 6);
+
+    // Someone who may not ask learns nothing of when it changed.
+    let bobs = one(apps_decide(&mut owners, 8, "p:bob", &seen));
+    assert_eq!(rejected(&bobs), Reason::NoGrant);
 }

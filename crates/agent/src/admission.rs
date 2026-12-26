@@ -903,7 +903,7 @@ pub async fn request(
              request",
             names::INTAKE
         ),
-        Outcome::Rejected { reason, detail } => Ok(Submitted::Rejected {
+        Outcome::Rejected { reason, detail, .. } => Ok(Submitted::Rejected {
             decision: decision_at,
             reason,
             detail,

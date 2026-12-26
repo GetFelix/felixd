@@ -11,4 +11,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 felixd-core = { path = "../../crates/core" }
+serde_json = { workspace = true }
 wit-bindgen = { workspace = true }
