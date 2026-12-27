@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use exports::felixd::workload::settings::{self, Setting};
 use exports::felixd::workload::state;
 use exports::felixd::workload::step::{self, Addressed, Input, InputBody, Output, StepError};
-use felixd_core::admission::{Owners, step};
+use felixd_core::admission::{Owners, step_at};
 
 // Admission's state is who owns each workload it created (#380), so its
 // snapshots have a layout of their own. The admission of 0.2 kept none and
@@ -34,6 +34,8 @@ thread_local! {
     /// The principals whose copies of the tenant's rules and revocations on
     /// `sys.intake` admission takes, from the `copiers` setting.
     static COPIERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Admission's own namespace, from the `namespace` setting.
+    static HOME: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 struct Component;
@@ -52,16 +54,18 @@ impl step::Guest for Component {
         // The publisher is what the broker authenticated. Nothing inside the
         // payload says who asked.
         let decisions = COPIERS.with_borrow(|copiers| {
-            OWNERS.with_borrow_mut(|owners| {
-                step(
-                    &policy(),
-                    owners,
-                    input.offset,
-                    input.timestamp_micros,
-                    record.publisher.as_deref(),
-                    &record.payload,
-                    copiers,
-                )
+            HOME.with_borrow(|home| {
+                OWNERS.with_borrow_mut(|owners| {
+                    step_at(
+                        &policy(),
+                        owners,
+                        input.offset,
+                        input.timestamp_micros,
+                        (record.publisher.as_deref(), &record.payload),
+                        copiers,
+                        home.as_deref(),
+                    )
+                })
             })
         });
         Ok(decisions
@@ -82,8 +86,12 @@ impl settings::Guest for Component {
     /// tenant's rules and revocations admission takes from `sys.intake`.
     /// Without it, none: every typed request is refused as holding no grant,
     /// and a revocation stops nothing.
+    /// `namespace`: admission's own, which `felixd init` sets, so that a
+    /// request naming it is known as one for here before any copy of the
+    /// tenant's rules arrives.
     fn configure(settings: Vec<Setting>) -> Result<(), String> {
         let mut copiers = Vec::new();
+        let mut home = None;
         for setting in settings {
             match setting.name.as_str() {
                 "copiers" => {
@@ -95,10 +103,12 @@ impl settings::Guest for Component {
                         .map(str::to_owned)
                         .collect();
                 }
+                "namespace" => home = Some(setting.value.trim().to_owned()),
                 other => return Err(format!("admission takes no setting {other:?}")),
             }
         }
         COPIERS.set(copiers);
+        HOME.set(home.filter(|h| !h.is_empty()));
         Ok(())
     }
 }

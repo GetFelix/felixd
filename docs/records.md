@@ -599,7 +599,11 @@ when the broker recorded none, and in decisions written before requesters were r
 the same way. `reads` is left out by a module from before it, which reads level 1 at most.
 `owned_inputs` lists the inputs of an accepted spec it may read only because their workload has
 the spec's owner, which the node checks against the recorded owners before recording the spec; it
-is left out when there are none, and by a module from before it:
+is left out when there are none, and by a module from before it. `namespace` names the namespace
+the workload of an `accepted` or `stopped` decision runs in, where it isn't admission's own: an
+admission whose policy decides for other namespaces too (NineLives' decision 0036). Its spec is
+recorded there, and only that namespace's nodes run it. It is left out for admission's own, and
+needs level 20:
 
 - `accepted`, with `spec`, `module_bytes` and `replication_factor` as asked.
 - `granted`, a typed request accepted, with its `type`, `key` and `body`. Its `id` is
@@ -918,9 +922,10 @@ without one is level 0.
 | 17 | A spec's `answers`, whose answers are kept in cache `views` with a time to live, the calls stream `wl.<id>.calls` merged into its input, with its claim and copy records, and modules on workload contract 0.7, which take calls |
 | 18 | A spec's `start_from`, the seed of another workload's state it starts from, whose chunks are in the `chunks` cache (#480) |
 | 19 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
+| 20 | An admission decision's `namespace`, for a workload of another namespace than admission's own (NineLives' decision 0036) |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 20 when admission decided it for another namespace, level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

@@ -687,22 +687,7 @@ async fn ensure_streams(
     submission: &Submission,
     kind: StreamKind,
 ) -> Result<()> {
-    admin::ensure_namespace(settings).await?;
-    for cache in [
-        names::WORKLOADS,
-        names::MODULES,
-        names::CHUNKS,
-        names::LEASES,
-        names::EPOCHS,
-        names::NODES,
-        names::DRAINS,
-        names::VIEWS,
-    ] {
-        admin::ensure_cache(settings, cache, kind).await?;
-    }
-    admin::ensure_stream(settings, names::SPECS, kind).await?;
-    // The scheduler's other input. Nodes append to it only while one runs.
-    admin::ensure_stream(settings, names::FACTS, kind).await?;
+    admin::ensure_workload_namespace(settings, kind).await?;
     admin::ensure_stream(settings, names::INTAKE, kind).await?;
     // Felix's revocations and the tenant's rules, which admission's holder
     // copies there (#394, typed requests).
