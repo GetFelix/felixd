@@ -403,6 +403,19 @@ pub struct Policy {
     /// it, exactly as the broker names them (#380). Empty means only each
     /// workload's owner may.
     pub operators: &'static [&'static str],
+    /// The grant that makes whoever holds it on a workload one of its
+    /// operators: it may change or stop that workload, whoever owns it, as
+    /// one of [`Policy::operators`] may. It is held as a typed request's grant
+    /// is, on `<namespace>.<id>` ([`grant_object`]: `stream.publish` on
+    /// `ask.<grant>=<namespace>.<id>` in admission's system namespace), in
+    /// admission's copy of the tenant's rules, by the principal or a role it
+    /// is assigned, not through an IdP group. So operators can come and go
+    /// without a new module, and one may hold it on some workloads only
+    /// (`ask.workload.operate=default.web-.*`, the rule's object being Felix's
+    /// `keyMatch2` pattern). Unlike a listed operator, its holder's own
+    /// workloads read nothing more, and a revocation re-checks them as
+    /// anybody's. `None`: the list alone.
+    pub operator_grant: Option<&'static str>,
     /// Streams any requester's workload may read, exactly as named in a
     /// spec. A workload stream (`wl.<id>.*`) is read only by workloads of
     /// the same owner unless it is listed here. Admission's decisions,
@@ -457,6 +470,7 @@ impl Default for Policy {
             credentials: &[],
             asks: &[],
             operators: &[],
+            operator_grant: None,
             shared_inputs: &[],
             listed_inputs_only: false,
             types: &[],
@@ -726,17 +740,16 @@ impl Intake<'_> {
         let target = self.target(&request)?.map(str::to_owned);
         let target = target.as_deref();
         if let Some(grant) = policy.workload_grant {
-            // The workload's namespace and id, as an image is named, so a
-            // grant says where it may run (0036). Without a copy of the
-            // rules there is no grant and no name of admission's own.
-            let namespace = target.or(self.rules.map(|rules| rules.namespace.as_str()));
-            let key = format!("{}.{}", namespace.unwrap_or_default(), request.id);
             Grants::of(self.rules)
-                .need(requester, grant, &key)
+                .need(
+                    requester,
+                    grant,
+                    &grant_key(self.rules, target, &request.id),
+                )
                 .map_err(|refusal| (refusal.reason, refusal.detail))?;
         }
         let key = owned_key(target, &request.id);
-        let owner = own(policy, owners, &key, &request.id, requester)?;
+        let owner = own(policy, owners, self.rules, target, &request.id, requester)?;
         // Who owns a workload does not hang on what it reads: a creation
         // refused only for its inputs still makes its requester the owner.
         // Otherwise rebuilding the owners over history (`--from-start`)
@@ -1070,13 +1083,18 @@ impl<'a> Readers<'a> {
 fn own(
     policy: &Policy,
     owners: &Owners,
-    key: &str,
+    rules: Option<&Rules>,
+    namespace: Option<&str>,
     id: &str,
     requester: &str,
 ) -> Result<String, (Reason, String)> {
-    match owners.owner(key) {
+    match owners.owner_in(namespace, id) {
         None => Ok(requester.to_owned()),
-        Some(owner) if owner == requester || policy.operators.contains(&requester) => {
+        Some(owner)
+            if owner == requester
+                || policy.operators.contains(&requester)
+                || operates(policy, rules, requester, namespace, id) =>
+        {
             Ok(owner.to_owned())
         }
         Some(owner) => Err((
@@ -1086,6 +1104,31 @@ fn own(
             ),
         )),
     }
+}
+
+/// The key a grant on workload `id` names: the workload's namespace and id,
+/// as an image is named, so a grant says where it reaches (0036). Without a
+/// copy of the rules there is no grant and no name of admission's own.
+fn grant_key(rules: Option<&Rules>, namespace: Option<&str>, id: &str) -> String {
+    let namespace = namespace.or(rules.map(|rules| rules.namespace.as_str()));
+    format!("{}.{id}", namespace.unwrap_or_default())
+}
+
+/// Whether `requester` holds the policy's operator grant on workload `id` of
+/// `namespace` in admission's copy of the tenant's rules
+/// ([`Policy::operator_grant`]).
+fn operates(
+    policy: &Policy,
+    rules: Option<&Rules>,
+    requester: &str,
+    namespace: Option<&str>,
+    id: &str,
+) -> bool {
+    policy.operator_grant.is_some_and(|grant| {
+        Grants::of(rules)
+            .need(requester, grant, &grant_key(rules, namespace, id))
+            .is_ok()
+    })
 }
 
 /// Checks that `requester` may have workload `request.id` read each of its

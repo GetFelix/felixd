@@ -2664,3 +2664,113 @@ fn a_decision_admits_only_in_its_namespace() {
     assert!(admits(&on_stream, "shop", &spec).is_err());
     assert!(admits_in(&on_stream, Some("plugin.net"), "shop", &spec).is_err());
 }
+
+/// A principal holding the policy's operator grant on a workload, itself or
+/// through a role, may change or stop it, and the owner stays. On another
+/// workload, through an IdP group only, or under a policy that names no
+/// such grant, it may not; and its own workloads read nothing more for it.
+#[test]
+fn the_operator_grant_makes_an_operator_of_the_workloads_it_is_on() {
+    use crate::revocations::{Assignment, Grant};
+    let grant = |subject: &str, on: &str| Grant {
+        subject: subject.to_owned(),
+        object: format!("stream:t/ns.sys/ask.workload.operate={on}"),
+        action: "stream.publish".to_owned(),
+    };
+    let rules = Rules::of(
+        "t",
+        "ns",
+        &[
+            grant("role:operator", "ns.web-.*"),
+            grant("p:erin", "ns.*"),
+            grant("group:admins", ".*"),
+        ],
+        &[Assignment {
+            user: "p:carol".to_owned(),
+            role: "role:operator".to_owned(),
+        }],
+    );
+    let with = Policy {
+        operator_grant: Some("workload.operate"),
+        namespaces: &["default"],
+        ..Policy::default()
+    };
+    let copiers = [COPIER.to_owned()];
+    let mut owners = Owners::default();
+    let mut offset = 0;
+    let mut go = |policy: &Policy, owners: &mut Owners, who: &str, payload: &[u8]| {
+        offset += 1;
+        step(
+            policy,
+            owners,
+            offset,
+            offset * 1_000_000,
+            Some(who),
+            payload,
+            &copiers,
+        )
+    };
+    go(&with, &mut owners, COPIER, &rules.encode());
+    for id in ["web-1", "db"] {
+        assert!(
+            go(&with, &mut owners, ALICE, &request(id).encode())[0]
+                .accepted()
+                .is_some()
+        );
+    }
+    let stop = |id: &str| {
+        let mut stop = request(id);
+        stop.spec.state = WorkloadState::Stopped;
+        stop.encode()
+    };
+    // Through the role, on the workloads the grant is on.
+    let stopped = go(&with, &mut owners, "p:carol", &stop("web-1"));
+    let spec = stopped[0].accepted().expect("carol operates web-1");
+    assert_eq!(
+        (spec.owner.as_deref(), &spec.state),
+        (Some(ALICE), &WorkloadState::Stopped)
+    );
+    assert_eq!(owners.owner("web-1"), Some(ALICE));
+    // Not on another.
+    assert_eq!(
+        rejected(&go(&with, &mut owners, "p:carol", &stop("db"))[0]),
+        Reason::NotOwner
+    );
+    // Held directly, on everything.
+    assert!(
+        go(&with, &mut owners, "p:erin", &request("db").encode())[0]
+            .accepted()
+            .is_some()
+    );
+    assert_eq!(owners.owner("db"), Some(ALICE));
+    // The grant names the namespace too: one on this namespace's workloads
+    // reaches none of another's of the same id (0036).
+    let there = go(
+        &with,
+        &mut owners,
+        ALICE,
+        &request("web-1").in_namespace("default").encode(),
+    );
+    assert!(there[0].accepted().is_some());
+    let mut stop_there = request("web-1").in_namespace("default");
+    stop_there.spec.state = WorkloadState::Stopped;
+    assert_eq!(
+        rejected(&go(&with, &mut owners, "p:erin", &stop_there.encode())[0]),
+        Reason::NotOwner
+    );
+    // An IdP group's rule is not counted: who is in it can't be told here.
+    assert_eq!(
+        rejected(&go(&with, &mut owners, "p:dave", &stop("db"))[0]),
+        Reason::NotOwner
+    );
+    // A policy that names no grant: the owner and the listed operators only.
+    assert_eq!(
+        rejected(&go(&Policy::default(), &mut owners, "p:erin", &stop("db"))[0]),
+        Reason::NotOwner
+    );
+    // Its own workload reads another owner's output no more than before.
+    assert_eq!(
+        rejected(&go(&with, &mut owners, "p:erin", &reads("mine", "wl.db.out"))[0]),
+        Reason::NotReader
+    );
+}
