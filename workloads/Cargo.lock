@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-core"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "felixd-sdk"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "felixd-core",
  "postcard",
