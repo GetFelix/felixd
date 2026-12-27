@@ -1,1 +1,0 @@
-The node holding admission's lease copies the tenant's Felix rules to a new stream, `sys.grants`, whenever they change, so admission can decide what a requester may do from the log. Run `felixd init` again on a namespace set up before this, to create the stream and give admission's role its rights.

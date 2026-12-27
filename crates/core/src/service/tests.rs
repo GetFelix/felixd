@@ -36,6 +36,7 @@ fn calls_read_back_as_written() {
             body: Vec::new(),
             ..perform()
         }),
+        Call::Kinds,
     ];
     for call in calls {
         assert_eq!(Call::decode(&call.encode()), Ok(call));
@@ -64,6 +65,11 @@ fn replies_read_back_as_written() {
         Reply::Fenced { at: 8 },
         Reply::NotStarted,
         Reply::Unknown,
+        Reply::Kinds(Vec::new()),
+        Reply::Kinds(vec![
+            "ninelives:app/vm-1@0.1.0".to_owned(),
+            "ninelives:app/vm-2@0.1.0".to_owned(),
+        ]),
     ];
     for reply in replies {
         assert_eq!(Reply::decode(&reply.encode()), Ok(reply));
@@ -106,4 +112,13 @@ fn a_frame_carries_its_length_and_no_more_than_the_cap() {
     assert_eq!(frame_len([0, 0, 0, 3]), Some(3));
     assert_eq!(frame_len((MAX_FRAME as u32).to_be_bytes()), Some(MAX_FRAME));
     assert_eq!(frame_len((MAX_FRAME as u32 + 1).to_be_bytes()), None);
+}
+
+#[test]
+fn a_list_of_more_kinds_than_a_family_may_have_is_refused() {
+    let many = Reply::Kinds((0..=MAX_KINDS).map(|n| format!("k:f/{n}@1")).collect());
+    assert_eq!(
+        Reply::decode(&many.encode()),
+        Err(DecodeError::InvalidResponse)
+    );
 }

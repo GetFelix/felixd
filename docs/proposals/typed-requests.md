@@ -72,6 +72,22 @@ grants its owner still has.
    arrives, every typed request is refused as `no_grant`, and a revocation
    stops nothing.
 
+   A copier may also be named by a role, `role:<name>`: then every principal
+   that admission's latest copy of the rules assigns that role by name
+   copies too. A machine that joins again under a new principal then needs
+   no change to admission's settings once a copier admission already takes
+   brings a copy that names it. A lone machine has no such copier, so its
+   first copy after joining again still needs an operator to name it, as
+   the first copy of all does.
+
+   Only an assignment that names the principal itself counts, never one
+   through a group, since a group's members are not in the copy. So
+   whoever admits a machine to the role has to assign it by name as well:
+   in NineLives, where core machines reach their roles through a group,
+   `fx` assigns `role:<system>-felixd-admission` to each core machine's
+   principal when it approves the machine's join, and `fx cluster init` to
+   the first. Without that, naming a copier by role helps nobody.
+
    A typed request is accepted only if its requester, or a role it reaches,
    holds the type's grant on its key, matched as Felix matches (Casbin's
    `keyMatch2`). Felix accepts only its own actions in a rule, so a type's

@@ -17,6 +17,8 @@ struct Fake {
     gap: Mutex<u64>,
     /// Retention removed everything below this.
     trimmed: Mutex<u64>,
+    /// How many times it was read.
+    reads: Mutex<u64>,
 }
 
 impl Fake {
@@ -63,6 +65,7 @@ impl Log for &Fake {
     }
 
     async fn read(&self, from: u64, end: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        *self.reads.lock().unwrap() += 1;
         let oldest = *self.trimmed.lock().unwrap();
         if from < oldest {
             return Err(Trimmed { oldest }.into());
@@ -328,4 +331,19 @@ async fn the_last_checkpoint_is_found_however_far_back_and_past_a_trimmed_head()
     *fake.trimmed.lock().unwrap() = 10;
     let (_, open) = ActionLog::open(&fake, &host(3), "host-c").await.unwrap();
     assert!(open.is_empty(), "{open:?}");
+}
+
+#[tokio::test]
+async fn a_shard_formed_again_a_million_offsets_on_opens_with_few_reads() {
+    let fake = Fake::new(0);
+    let (mut log, _) = ActionLog::open(&fake, &host(1), "host-a").await.unwrap();
+    let old = log.intent(intent("vm-qemu.vm.a", "start")).await.unwrap();
+    for _ in 0..8 {
+        fake.skip(1 << 20);
+    }
+    *fake.reads.lock().unwrap() = 0;
+    let (_, open) = ActionLog::open(&fake, &host(2), "host-b").await.unwrap();
+    assert_eq!(open, vec![(old, intent("vm-qemu.vm.a", "start"))]);
+    let reads = *fake.reads.lock().unwrap();
+    assert!(reads < 100, "{reads}");
 }

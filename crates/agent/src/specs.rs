@@ -279,8 +279,9 @@ where
 {
     let mut next = from;
     let mut cut = false;
+    let mut look = LOOK_RECORDS;
     while next < tail {
-        let end = tail.min(next + LOOK_RECORDS);
+        let end = tail.min(next.saturating_add(look));
         let (page, after) = match read(next, end).await {
             Ok(read) => read,
             // History below the oldest offset Felix holds is gone.
@@ -292,6 +293,12 @@ where
                 }
                 _ => return Err(error),
             },
+        };
+        // A page with no record says how far the empty offsets go, if asked
+        // for all: a shard formed again leaves a million of them.
+        look = match page.is_empty() {
+            true => tail,
+            false => LOOK_RECORDS,
         };
         if let Some(found) = page.into_iter().find(|(_, payload)| wanted(payload)) {
             return Ok((Some(found), cut));

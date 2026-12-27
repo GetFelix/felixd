@@ -1,6 +1,6 @@
 # Proposal: a node whose kinds change while it runs (#382)
 
-Status: accepted, 2026-12-25. Nothing here is built yet. It extends the executor
+Status: accepted, 2026-12-25. Built: see "As built". It extends the executor
 services of [design.md](../design.md#effects).
 
 ## The problem
@@ -94,3 +94,23 @@ Tests that say it is done: a kind appears and its workload starts; it moves to
 another node and the workload follows, with no request answered twice or answered
 `error` 1; the service restarts and nothing moves; a service names a kind outside
 its prefix and gets none.
+
+## As built
+
+All three steps. Where it differs from the text above:
+
+- **Facts** are written when they change, on the facts writer's next pass; the
+  node's `nodes` entry is written within a second of a change.
+- **Letting go** is the claim check that already leaves a workload whose kind a
+  node doesn't perform: a change reads every workload again, so the task of
+  one whose kind went is stopped and its lease released at once.
+- **A service without a family** answers `Kinds` with an error, as one built
+  before it refuses the call; both are taken as no kinds.
+- **Names** (#454): a policy's `asks` takes a family's kind by the same `*`,
+  so a name can be bound to a kind of the family.
+
+Tests: the protocol and a family's service in `felixd-service`; a broken list;
+a policy's `*`; on a broker, a kind appears on one node and its workload runs
+there, then moves to another and the workload follows, each request answered
+once and none `error` 1. A broker test that restarts the service is not built:
+the 10 s keep is in the follower's logic only.

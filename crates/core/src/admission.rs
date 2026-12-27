@@ -325,6 +325,8 @@ fn unknown(format: u32) -> DecodeError {
 /// An effect a [`Policy`] lets a name be bound to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllowedAsk {
+    /// The kind. One that ends in `*` allows a family of kinds by its prefix,
+    /// as [`Policy::effect_kinds`] does (#382).
     pub kind: &'static str,
     /// The target. One that ends in `/` allows every binding to something
     /// below it. `None` allows only a binding without one.
@@ -335,8 +337,12 @@ pub struct AllowedAsk {
 }
 
 impl AllowedAsk {
+    fn allows_kind(&self, kind: &str) -> bool {
+        allows_kind(&[self.kind], kind)
+    }
+
     fn covers(&self, ask: &Ask) -> bool {
-        self.kind == ask.kind
+        self.allows_kind(&ask.kind)
             && self.credential == ask.credential.as_deref()
             && match (self.target, ask.target.as_deref()) {
                 (Some(allowed), Some(target)) => within(allowed, target),
@@ -361,7 +367,8 @@ pub struct Policy {
     pub requesters: &'static [&'static str],
     /// The effect kinds a spec may bind. Empty allows none, so an admission
     /// built before effects existed, and one that names none, admit no
-    /// workload that asks for effects.
+    /// workload that asks for effects. One that ends in `*` allows every
+    /// kind it is a prefix of, a family's (#382).
     pub effect_kinds: &'static [&'static str],
     /// The credential names a spec may bind. Empty allows none.
     pub credentials: &'static [&'static str],
@@ -624,6 +631,26 @@ impl Intake<'_> {
     }
 }
 
+/// Whether `publisher` is one of `copiers`: listed by name, or holding a
+/// role listed as `role:<name>` by admission's latest copy of the rules,
+/// assigned by name, not through a group, whose members admission can't
+/// see. A role outlives a machine: one that joins again under a new
+/// principal and is given the role copies as soon as a copy that says so is
+/// in, which a copier admission already takes has to bring. The first copy
+/// always comes from a principal listed by name.
+pub fn is_copier(copiers: &[String], rules: Option<&Rules>, publisher: &str) -> bool {
+    copiers.iter().any(|copier| {
+        copier == publisher
+            || (copier.starts_with("role:")
+                && rules.is_some_and(|rules| {
+                    rules
+                        .assignments
+                        .iter()
+                        .any(|a| a.user == publisher && a.role == *copier)
+                }))
+    })
+}
+
 /// Takes the record at `sys.intake` offset `offset`, appended at
 /// `timestamp_micros` and published by `publisher`, and returns the
 /// decisions it causes.
@@ -646,7 +673,7 @@ pub fn step(
     copiers: &[String],
 ) -> Vec<Decision> {
     if let Some(publisher) = publisher
-        && copiers.iter().any(|copier| copier == publisher)
+        && is_copier(copiers, owners.rules.as_ref(), publisher)
     {
         // Read as what it says it is, so a large record is read once.
         let revocation_first = payload.starts_with(br#"{"format":1,"value":{"seq":"#);
@@ -1041,13 +1068,18 @@ fn check<'a>(
     // The operator's own labels decide nothing, but stay as well formed as
     // a node's (#101).
     crate::labels::validate_all(&spec.labels).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
-    if !spec.upgrades.is_empty() {
+    // A stop may carry the upgrades and skips an operator gave the workload,
+    // since its spec must keep what its history ran under (#483). The
+    // projector records it only if they are the workload's own
+    // ([`stop_keeps_history`]): admission doesn't read `workloads`.
+    let stops = spec.state == WorkloadState::Stopped;
+    if !spec.upgrades.is_empty() && !stops {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }
-    if spec.change.is_some() {
+    if spec.change.is_some() && !stops {
         return invalid("a request names no change; an operator changes what a workload runs");
     }
-    if !spec.skips.is_empty() {
+    if !spec.skips.is_empty() && !stops {
         return invalid("a request names no skipped inputs; an operator skips an input");
     }
     if spec.record.is_some() || spec.failure.is_some() {
@@ -1117,7 +1149,7 @@ fn check<'a>(
             .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
     }
     if let Some(seed) = &spec.start_from {
-        if !policy.seeders.contains(&requester) {
+        if !stops && !policy.seeders.contains(&requester) {
             return Err((
                 Reason::NotPermitted,
                 format!("{requester} may not start a workload from another's state"),
@@ -1148,7 +1180,7 @@ fn check<'a>(
         ));
     }
     for kind in &spec.effects.kinds {
-        if !policy.effect_kinds.contains(&kind.as_str()) {
+        if !allows_kind(policy.effect_kinds, kind) {
             return Err((
                 Reason::EffectNotAllowed,
                 format!("the policy does not allow {kind} effects"),
@@ -1176,7 +1208,11 @@ fn check<'a>(
             // of that workload's calls stream would be ([`readable`]).
             continue;
         }
-        if !policy.asks.iter().any(|allowed| allowed.kind == ask.kind) {
+        if !policy
+            .asks
+            .iter()
+            .any(|allowed| allowed.allows_kind(&ask.kind))
+        {
             return Err((
                 Reason::EffectNotAllowed,
                 format!("the policy does not allow {} effects", ask.kind),
@@ -1198,6 +1234,15 @@ fn check<'a>(
         }
     }
     Ok(requester)
+}
+
+/// Whether `allowed`, a policy's effect kinds, allows `kind`: one of them is
+/// it, or one ending in `*` is a prefix of it.
+fn allows_kind(allowed: &[&str], kind: &str) -> bool {
+    allowed.iter().any(|entry| match entry.strip_suffix('*') {
+        Some(prefix) => kind.starts_with(prefix),
+        None => *entry == kind,
+    })
 }
 
 /// Whether an admitted workload may name `input` at all, whoever asks. No
@@ -1245,6 +1290,43 @@ pub fn admits(output: &[u8], id: &str, spec: &WorkloadSpec) -> Result<(), String
         Outcome::Stopped { .. } if spec.state == WorkloadState::Stopped => Ok(()),
         Outcome::Stopped { .. } => Err("it stopped the workload".to_owned()),
     }
+}
+
+/// Why a stop accepted with the upgrades, skips, start or change in `stop`
+/// may not be recorded over `current`, the spec in force, if it may not
+/// (#483). A request can't give a workload any of them, but for a start by a
+/// seeder, so a stop that carries one must carry exactly the workload's own:
+/// it stops the workload, and changes nothing its history ran under.
+pub fn stop_keeps_history(
+    current: Option<&WorkloadSpec>,
+    stop: &WorkloadSpec,
+) -> Result<(), String> {
+    if stop.upgrades.is_empty()
+        && stop.skips.is_empty()
+        && stop.start_from.is_none()
+        && stop.change.is_none()
+    {
+        return Ok(());
+    }
+    let Some(current) = current else {
+        return Err(
+            "a stop names upgrades, skips, a start or a change, and the workload has no spec"
+                .to_owned(),
+        );
+    };
+    if current.upgrades != stop.upgrades {
+        return Err("a stop names other module upgrades than the workload's own".to_owned());
+    }
+    if current.skips != stop.skips {
+        return Err("a stop names other skipped inputs than the workload's own".to_owned());
+    }
+    if current.start_from != stop.start_from {
+        return Err("a stop names another start than the workload's own".to_owned());
+    }
+    if current.change != stop.change {
+        return Err("a stop names another change than the one the workload waits on".to_owned());
+    }
+    Ok(())
 }
 
 /// Whether a spec record of workload `id` must name an accepting decision,

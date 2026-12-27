@@ -182,8 +182,11 @@ async fn merged_facts(t: &TestFelix) -> Vec<String> {
 
 /// Waits for `id` to be held and checks it is held by its assignee.
 async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
-    let placed = assignment(t, id, None).await;
     let owner = eventually(&format!("{id} to be claimed"), SOON, || holder(t, id)).await;
+    // Read after the claim: a scheduler that has just taken over may assign
+    // to a node that died before it finds the node silent, and then assign
+    // again to the one that claims.
+    let placed = assignment(t, id, None).await;
     assert_eq!(
         owner, placed.node,
         "{id} is assigned to {} but {owner} claimed it",

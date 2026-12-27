@@ -13,12 +13,12 @@ readme = "README.md"
 # workspace's pins.
 [dependencies]
 felixd-core = { version = "0.2.0-preview.2", path = "../core" }
-tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "sync", "time"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
 rustix = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

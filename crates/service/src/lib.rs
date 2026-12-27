@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use felixd_core::service::{self, Call, Perform, Reply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 
 /// How long the service waits for a call once a connection is open. The
 /// executor connects, then writes the request's start to Felix, then sends
@@ -68,6 +69,19 @@ pub trait Target: Send + Sync + 'static {
         let _ = (tenant, domain, key, deadline);
         Ok(Settled::Unknown)
     }
+
+    /// For a service of a family of kinds (#382), such as one kind per VM on
+    /// this machine: the kinds it performs now, which change while it runs.
+    /// The agent asks once and is told the whole list again at each change,
+    /// so send a new list on the channel whenever one starts or stops. At
+    /// most [`service::MAX_KINDS`], each under the prefix the agent was given
+    /// for this service; the agent takes a broken list as none.
+    ///
+    /// A target whose kinds are fixed returns `None`, the default, and the
+    /// agent's `Kinds` call is answered with an error.
+    fn kinds(&self) -> Option<watch::Receiver<Vec<String>>> {
+        None
+    }
 }
 
 /// What a target knows of a call it was asked to settle.
@@ -118,6 +132,9 @@ pub async fn answer<T: Target>(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no call arrived"))??;
     let call = Call::decode(&message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if call == Call::Kinds {
+        return say_kinds(stream, target.kinds()).await;
+    }
     let reply = match call {
         Call::Fence {
             tenant,
@@ -144,9 +161,43 @@ pub async fn answer<T: Target>(
             Settled::Finished(reply @ (Reply::Ok(_) | Reply::Error { .. })) => reply,
             Settled::Finished(_) | Settled::Unknown => Reply::Unknown,
         },
+        Call::Kinds => unreachable!("answered above"),
     };
     stream.write_all(&service::frame(&reply.encode())).await?;
     stream.shutdown().await
+}
+
+/// Answers `Kinds`: the list now, and again at each change, until the agent
+/// closes the connection or the target drops its sender. A target with no
+/// family answers with an error.
+async fn say_kinds(
+    mut stream: UnixStream,
+    kinds: Option<watch::Receiver<Vec<String>>>,
+) -> io::Result<()> {
+    let Some(mut kinds) = kinds else {
+        let reply = Reply::Error {
+            code: 0,
+            detail: "this service performs a fixed set of kinds".to_owned(),
+        };
+        stream.write_all(&service::frame(&reply.encode())).await?;
+        return stream.shutdown().await;
+    };
+    let mut closed = [0u8; 1];
+    loop {
+        let list = kinds.borrow_and_update().clone();
+        stream
+            .write_all(&service::frame(&Reply::Kinds(list).encode()))
+            .await?;
+        tokio::select! {
+            changed = kinds.changed() => {
+                if changed.is_err() {
+                    return stream.shutdown().await;
+                }
+            }
+            // The agent sends nothing more: a read that ends is it closing.
+            _ = stream.read(&mut closed) => return Ok(()),
+        }
+    }
 }
 
 /// Reads one frame's message from `stream`.

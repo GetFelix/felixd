@@ -21,7 +21,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use felix_client::{Client, ConditionalWrite, CursorErrorReason, SubscribeCursorError};
+use felix_client::{Client, ConditionalWrite, CursorErrorReason, StreamPage, SubscribeCursorError};
+use felixd_core::gaps;
 use serde::{Deserialize, Serialize};
 
 use crate::claim::Claim;
@@ -170,6 +171,21 @@ pub trait Log: Send + Sync {
     /// [`Trimmed`].
     fn read(&self, from: u64, end: u64)
     -> impl Future<Output = Result<Vec<(u64, Vec<u8>)>>> + Send;
+    /// The offset of the first record at `from..end` that the stream still
+    /// holds. One that can read less than all of them does.
+    fn first(&self, from: u64, end: u64) -> impl Future<Output = Result<Option<u64>>> + Send {
+        async move {
+            let page = match self.read(from, end).await {
+                Err(error) => match error.downcast_ref::<Trimmed>() {
+                    Some(trimmed) if trimmed.oldest >= end => return Ok(None),
+                    Some(trimmed) => self.read(trimmed.oldest, end).await?,
+                    None => return Err(error),
+                },
+                Ok(page) => page,
+            };
+            Ok(page.first().map(|(at, _)| *at))
+        }
+    }
     /// Appends `payload` if the stream's tail is `expected`.
     fn append_if(
         &self,
@@ -231,6 +247,41 @@ impl Felix {
     }
 }
 
+impl Felix {
+    /// One page of at most `max` records at `from..end`, or as many as the
+    /// broker gives for 0. The next one starts past `from`.
+    async fn page(&self, from: u64, end: u64, max: u32) -> Result<StreamPage> {
+        let page = self
+            .client
+            .read(
+                &self.tenant,
+                &self.namespace,
+                &self.stream,
+                0,
+                from,
+                Some(end),
+                max,
+            )
+            .await;
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => match error.downcast_ref::<SubscribeCursorError>() {
+                Some(refused) if matches!(refused.reason, CursorErrorReason::TooOld) => {
+                    return Err(Trimmed {
+                        oldest: refused.available,
+                    }
+                    .into());
+                }
+                _ => return Err(error),
+            },
+        };
+        if page.next_offset <= from {
+            bail!("reading {} from {from} did not move on", self.stream);
+        }
+        Ok(page)
+    }
+}
+
 impl Log for Felix {
     async fn tail(&self) -> Result<u64> {
         let read = self
@@ -264,33 +315,7 @@ impl Log for Felix {
         let mut records = Vec::new();
         let mut next = from;
         while next < end {
-            let page = self
-                .client
-                .read(
-                    &self.tenant,
-                    &self.namespace,
-                    &self.stream,
-                    0,
-                    next,
-                    Some(end),
-                    0,
-                )
-                .await;
-            let page = match page {
-                Ok(page) => page,
-                Err(error) => match error.downcast_ref::<SubscribeCursorError>() {
-                    Some(refused) if matches!(refused.reason, CursorErrorReason::TooOld) => {
-                        return Err(Trimmed {
-                            oldest: refused.available,
-                        }
-                        .into());
-                    }
-                    _ => return Err(error),
-                },
-            };
-            if page.next_offset <= next {
-                bail!("reading {} from {next} did not move on", self.stream);
-            }
+            let page = self.page(next, end, 0).await?;
             records.extend(
                 page.records
                     .into_iter()
@@ -299,6 +324,23 @@ impl Log for Felix {
             next = page.next_offset;
         }
         Ok(records)
+    }
+
+    async fn first(&self, from: u64, end: u64) -> Result<Option<u64>> {
+        let mut next = from;
+        while next < end {
+            match self.page(next, end, 1).await {
+                Ok(page) => match page.records.first() {
+                    Some(record) => return Ok(Some(record.offset)),
+                    None => next = page.next_offset,
+                },
+                Err(error) => match error.downcast_ref::<Trimmed>() {
+                    Some(trimmed) if trimmed.oldest > next => next = trimmed.oldest,
+                    _ => return Err(error),
+                },
+            }
+        }
+        Ok(None)
     }
 
     async fn append_if(&self, payload: Vec<u8>, expected: u64) -> Result<ConditionalWrite> {
@@ -599,7 +641,11 @@ async fn last_checkpoint(log: &impl Log, tail: u64) -> Result<(u64, Option<(u64,
         if let Some(found) = find(&page) {
             return Ok(found);
         }
-        end = from;
+        // Offsets with no record at all: the shard was formed again.
+        end = match page.is_empty() {
+            true => gaps::after_last(from, |at| log.first(at, from)).await?,
+            false => from,
+        };
     }
     Ok((0, None))
 }

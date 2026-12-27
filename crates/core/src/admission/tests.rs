@@ -382,6 +382,35 @@ fn only_a_seeder_may_start_a_workload_from_another_s_state() {
             .accepted()
             .is_some()
     );
+    // Its owner, who is no seeder, can still stop the copy: the stop carries
+    // the start, and the projector holds it to the workload's own.
+    let current = copy.spec.clone();
+    copy.spec.state = WorkloadState::Stopped;
+    assert!(decided(&copy).accepted().is_some());
+    assert_eq!(stop_keeps_history(Some(&current), &copy.spec), Ok(()));
+    let mut other = current.clone();
+    if let Some(seed) = &mut other.start_from {
+        seed.at = 8;
+    }
+    assert!(stop_keeps_history(Some(&other), &copy.spec).is_err());
+    assert!(stop_keeps_history(None, &copy.spec).is_err());
+}
+
+/// The change an operator asked for waits in the spec until its holder says
+/// where it starts. The owner can stop the workload meanwhile.
+#[test]
+fn a_stop_may_carry_the_change_the_workload_waits_on() {
+    let mut asked = request("wl");
+    asked.spec.change = Some(crate::spec::NextChange {
+        module: "ef".repeat(32),
+        settings: None,
+        names: None,
+    });
+    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+    let current = asked.spec.clone();
+    asked.spec.state = WorkloadState::Stopped;
+    assert!(decided(&asked).accepted().is_some());
+    assert_eq!(stop_keeps_history(Some(&current), &asked.spec), Ok(()));
 }
 
 #[test]
@@ -464,6 +493,47 @@ fn a_request_cannot_name_module_upgrades() {
         from_start: false,
     }];
     assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+}
+
+/// An owner stops a workload an operator upgraded or skipped an input of
+/// (#483): the stop carries them, so its spec keeps what the history ran
+/// under. Whether they are the workload's own is the projector's to check.
+#[test]
+fn a_stop_may_carry_the_workloads_upgrades_and_skips() {
+    let upgrade = crate::spec::Upgrade {
+        names: None,
+        settings: None,
+        at: 5,
+        module: "cd".repeat(32),
+        abi: None,
+        provisional: false,
+        from_start: false,
+    };
+    let mut stop = request("wl");
+    stop.spec.state = WorkloadState::Stopped;
+    stop.spec.upgrades = vec![upgrade.clone()];
+    stop.spec.skips.insert(3);
+    assert!(decided(&stop).accepted().is_some());
+
+    let mut current = stop.spec.clone();
+    current.state = WorkloadState::Running;
+    assert_eq!(stop_keeps_history(Some(&current), &stop.spec), Ok(()));
+    let mut other = current.clone();
+    other.skips.insert(4);
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    let mut other = current.clone();
+    other.upgrades.clear();
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    assert!(stop_keeps_history(None, &stop.spec).is_err());
+    let mut other = current.clone();
+    other.change = Some(crate::spec::NextChange {
+        module: "ef".repeat(32),
+        settings: None,
+        names: None,
+    });
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
+    // A stop with neither is recorded as it always was.
+    assert_eq!(stop_keeps_history(None, &request("wl").spec), Ok(()));
 }
 
 #[test]
@@ -563,6 +633,45 @@ fn a_policy_allows_only_the_kinds_and_credentials_it_lists() {
     assert_eq!(rejected(&other), Reason::EffectNotAllowed);
     let invalid = decide_with(&binding(&["fetch"], &[]));
     assert_eq!(rejected(&invalid), Reason::InvalidSpec);
+}
+
+#[test]
+fn a_policy_allows_a_family_of_kinds_by_its_prefix() {
+    let policy = Policy {
+        effect_kinds: &["ninelives:app/vm-*"],
+        ..Policy::default()
+    };
+    let decide_with = |request: &Request| decide(&policy, 7, Some(ALICE), &request.encode());
+    let vm = "ninelives:app/vm-7f3c@0.1.0";
+    assert!(decide_with(&binding(&[vm], &[])).accepted().is_some());
+    let other = decide_with(&binding(&["ninelives:app/other@0.1.0"], &[]));
+    assert_eq!(rejected(&other), Reason::EffectNotAllowed);
+}
+
+/// A name may be bound to a kind of a family too, by the same `*` (#382).
+#[test]
+fn a_name_may_be_bound_to_a_kind_of_a_family() {
+    let policy = Policy {
+        asks: &[AllowedAsk {
+            kind: "ninelives:app/vm-*",
+            target: None,
+            credential: None,
+        }],
+        ..Policy::default()
+    };
+    let naming = |kind: &str| {
+        let mut request = request("wl");
+        let input = request.spec.inputs[0].clone();
+        let names = serde_json::json!({
+            "in": {"read": input},
+            "guest": {"ask": {"kind": kind}},
+        });
+        request.spec.names = serde_json::from_value(names).unwrap();
+        decide(&policy, 7, Some(ALICE), &request.encode())
+    };
+    assert!(naming("ninelives:app/vm-7f3c@0.1.0").accepted().is_some());
+    let other = naming("ninelives:app/other@0.1.0");
+    assert_eq!(rejected(&other), Reason::EffectNotAllowed);
 }
 
 #[test]
@@ -2227,4 +2336,49 @@ fn a_workload_calls_its_owners_other_workloads_and_shared_ones_only() {
     );
     assert!(decisions[1].accepted().is_some(), "{:?}", decisions[1]);
     assert!(decisions[1].owned_inputs.is_empty());
+}
+
+/// A copier named by a role: a machine that joins again under a new
+/// principal and is given the role copies once a copy from a copier
+/// admission already takes says so, and not before.
+#[test]
+fn a_copier_named_by_a_role_outlives_its_machine() {
+    use crate::revocations::Assignment;
+    const NEW: &str = "p:core-1-again";
+    let copiers = [COPIER.to_owned(), "role:t-admission".to_owned()];
+    let with_new = |at: u64, assigned: bool| {
+        let assignments = match assigned {
+            true => vec![Assignment {
+                user: NEW.to_owned(),
+                role: "role:t-admission".to_owned(),
+            }],
+            false => Vec::new(),
+        };
+        let mut rules = Rules::of("t", "ns", &[], &assignments);
+        rules.at = Some(at);
+        rules
+    };
+    let mut owners = Owners::default();
+    let put = |owners: &mut Owners, who: &str, rules: &Rules| {
+        step(
+            &typed_policy(),
+            owners,
+            1,
+            0,
+            Some(who),
+            &rules.encode(),
+            &copiers,
+        )
+    };
+    // Before any copy says it holds the role, its copy is a request.
+    let early = put(&mut owners, NEW, &with_new(1, true));
+    assert_eq!(rejected(&early[0]), Reason::Unreadable);
+    assert_eq!(put(&mut owners, COPIER, &with_new(2, true)), Vec::new());
+    assert_eq!(put(&mut owners, NEW, &with_new(3, false)), Vec::new());
+    assert_eq!(owners.rules, Some(with_new(3, false)));
+    // That copy took the role away, so its next is a request again.
+    let after = put(&mut owners, NEW, &with_new(4, true));
+    assert_eq!(rejected(&after[0]), Reason::Unreadable);
+    assert!(is_copier(&copiers, None, COPIER));
+    assert!(!is_copier(&copiers, None, NEW));
 }

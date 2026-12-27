@@ -194,3 +194,65 @@ async fn a_call_is_settled_only_past_its_deadline() {
         Reply::Unknown
     );
 }
+
+/// A service of a family, whose kinds the test sets.
+struct Family(tokio::sync::watch::Sender<Vec<String>>);
+
+impl Target for Family {
+    fn fence(&self, _: &str, _: &str, _: u64) -> std::io::Result<Result<(), u64>> {
+        Ok(Ok(()))
+    }
+
+    fn perform(&self, _: &Perform) -> Reply {
+        Reply::Ok(Vec::new())
+    }
+
+    fn kinds(&self) -> Option<tokio::sync::watch::Receiver<Vec<String>>> {
+        Some(self.0.subscribe())
+    }
+}
+
+#[tokio::test]
+async fn a_family_says_its_kinds_and_says_them_again_when_they_change() {
+    let dir = std::env::temp_dir().join(format!(
+        "felixd-service-kinds-{}-{}",
+        std::process::id(),
+        now_micros()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (kinds, _) = tokio::sync::watch::channel(vec!["n:app/vm-1@1".to_owned()]);
+    let family = Arc::new(Family(kinds));
+    tokio::spawn(serve(listener, uid(), family.clone()));
+
+    let mut stream = UnixStream::connect(&path).await.unwrap();
+    stream
+        .write_all(&service::frame(&Call::Kinds.encode()))
+        .await
+        .unwrap();
+    let list = |message: Vec<u8>| match Reply::decode(&message).unwrap() {
+        Reply::Kinds(kinds) => kinds,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        list(read_frame(&mut stream).await.unwrap()),
+        ["n:app/vm-1@1"]
+    );
+    family
+        .0
+        .send_replace(vec!["n:app/vm-1@1".to_owned(), "n:app/vm-2@1".to_owned()]);
+    assert_eq!(
+        list(read_frame(&mut stream).await.unwrap()),
+        ["n:app/vm-1@1", "n:app/vm-2@1"]
+    );
+    family.0.send_replace(Vec::new());
+    assert!(list(read_frame(&mut stream).await.unwrap()).is_empty());
+
+    // A service of fixed kinds says so.
+    let (path, _) = start(uid()).await;
+    assert!(matches!(
+        call(&path, &Call::Kinds).await.unwrap(),
+        Reply::Error { .. }
+    ));
+}

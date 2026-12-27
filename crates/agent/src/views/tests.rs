@@ -15,6 +15,8 @@ struct Fake {
     oldest: u64,
     /// The most records a read gives, all it is asked for when zero.
     page: u64,
+    /// Offsets with no record.
+    hole: std::ops::Range<u64>,
 }
 
 impl Store for Fake {
@@ -47,6 +49,11 @@ impl Store for Fake {
                 oldest: self.oldest,
             };
             return past_the_trim(trimmed.into(), from);
+        }
+        // As Felix does, a read among offsets with no record gives where the
+        // next one is.
+        if self.hole.contains(&from) {
+            return Ok((Vec::new(), end.min(self.hole.end)));
         }
         let end = match self.page {
             0 => end,
@@ -155,7 +162,7 @@ async fn a_later_entry_another_holder_wrote_first_is_kept() {
 #[tokio::test]
 async fn a_cursor_another_holder_moved_is_read_again() {
     let mut fake = Fake {
-        stream: (0..(PAGE_RECORDS + 3))
+        stream: (0..303u64)
             .map(|i| entry("entry", &format!("k{}", i % 5), &i.to_string()))
             .collect(),
         race: Some((
@@ -168,8 +175,8 @@ async fn a_cursor_another_holder_moved_is_read_again() {
     assert!(!pass(&mut fake, "names", "entry").await.unwrap());
     caught_up(&mut fake).await;
     let cursor = &fake.cache[&views::cursor_key("names", "entry")].0;
-    assert_eq!(Cursor::decode(cursor).unwrap().next, PAGE_RECORDS + 3);
-    let last = PAGE_RECORDS + 2;
+    assert_eq!(Cursor::decode(cursor).unwrap().next, 303);
+    let last = 302;
     assert_eq!(
         value(&fake, &format!("k{}", last % 5)),
         Some(Value::Payload(last.to_string().into_bytes()))
@@ -192,6 +199,20 @@ async fn a_page_cut_short_skips_nothing() {
     for i in 0..5 {
         assert!(value(&fake, &format!("k{i}")).is_some(), "k{i}");
     }
+}
+
+#[tokio::test]
+async fn offsets_with_no_record_are_passed_over_at_once() {
+    let mut fake = Fake {
+        stream: vec![entry("entry", "k", "x"); 5001],
+        hole: 1..5000,
+        page: 1,
+        ..Fake::default()
+    };
+    // The record before them, the offsets, and the one after.
+    assert!(!pass(&mut fake, "names", "entry").await.unwrap());
+    assert!(!pass(&mut fake, "names", "entry").await.unwrap());
+    assert!(pass(&mut fake, "names", "entry").await.unwrap());
 }
 
 /// A view asked for once the head of the output stream is trimmed starts at

@@ -68,6 +68,7 @@ use crate::metrics::{self, WorkloadMetrics};
 use crate::runner::{LostLease, Superseded};
 
 pub mod asking;
+pub mod families;
 pub mod fencing;
 pub mod services;
 
@@ -461,6 +462,25 @@ async fn serve(
             });
             reach(&waiting);
             continue;
+        }
+        // A kind of a family this node no longer performs is never answered
+        // that no executor performs it: the VM it stands for moved, and the
+        // node lets the workload go. The next holder performs it (#382).
+        if let Some(services) = serving.services
+            && services.family_of(requested.kind).is_some()
+        {
+            let mut changes = families::changes();
+            while !services.serves(requested.kind) {
+                tracing::info!(
+                    workload = id,
+                    kind = requested.kind,
+                    "a request waits for its family's service to perform its kind again"
+                );
+                changes
+                    .changed()
+                    .await
+                    .context("the families' kinds are no longer followed")?;
+            }
         }
         faults::before_effect().await;
         // A service is connected to before the start: one that cannot be
