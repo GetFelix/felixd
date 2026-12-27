@@ -76,8 +76,9 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
-  # The integration tests in three shares, each with a broker of its own, so a
-  # pull request waits for the longest share and not for all of them in turn.
+  # The integration tests in shares, each with a broker of its own, so a pull
+  # request waits for the longest share and not for all of them in turn: three,
+  # and four with workers, where the same tests take half as long again.
   # They run twice: once as they are, and once with every agent running Wasm in
   # sandboxed worker processes (#379), so workers stay as correct as the
   # default. With `required` an agent refuses to start unless each worker
@@ -88,8 +89,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        agent: [in-process, workers]
+        agent: [in-process]
         share: ["1/3", "2/3", "3/3"]
+        include:
+          - { agent: workers, share: "1/4" }
+          - { agent: workers, share: "2/4" }
+          - { agent: workers, share: "3/4" }
+          - { agent: workers, share: "4/4" }
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -108,7 +114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # One cache for the six: they build the same tests.
+          # One cache for all of them: they build the same tests.
           shared-key: integration-tests
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.agent == 'in-process' && matrix.share == '1/3' }}
       - name: Pull Felix
@@ -124,7 +130,7 @@ jobs:
         if: failure()
         run: docker compose -f tests/felix/compose.yaml logs --no-color
 
-  # The one check a pull request needs from the six above. It runs whatever
+  # The one check a pull request needs from all of those above. It runs whatever
   # became of them, since a skipped check would count as passed.
   integration:
     needs: integration-tests
