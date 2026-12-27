@@ -3,7 +3,8 @@
 //! `test:bundle/make@1`, which makes things and workloads together. They exist
 //! so the tests can show a typed request decided against the tenant's rules
 //! that admission's copiers put on `sys.intake`, and one accepted with items.
-//! The tests' principal is a seeder, so a copy can be asked for through it.
+//! The tests' principal is a seeder, so a copy can be asked for through it,
+//! and it decides for the namespace `felixd-oa` too.
 
 use felixd_core::admission::{Allowed, Asked, Change, Item, Policy, Refusal, TypeRule};
 
@@ -57,6 +58,9 @@ fn policy() -> Policy {
         // effect, which a copy of a workload that asks binds.
         seeders: &["p:dev"],
         effect_kinds: &["felixd:test/actuate@0.1.0"],
+        // One admission for two namespaces (NineLives' decision 0036): the
+        // tests' second namespace, whose workloads this one decides.
+        namespaces: &["felixd-oa"],
         ..Policy::default()
     }
 }

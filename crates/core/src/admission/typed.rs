@@ -366,7 +366,10 @@ impl Asked<'_> {
         self.resources.get(resource)?.get(key)
     }
 
-    /// The principal that owns workload `id`, if admission created it.
+    /// The principal that owns workload `id`, if admission created it. A
+    /// workload of another namespace than admission's own is asked for as
+    /// `<namespace>.<id>` (NineLives' decision 0036); `id` alone is one of
+    /// admission's own.
     pub fn workload_owner(&self, id: &str) -> Option<&str> {
         self.workloads.get(id).map(String::as_str)
     }
@@ -399,7 +402,7 @@ impl<'a> Grants<'a> {
     }
 
     /// Refuses unless `principal` holds `grant` on `key`.
-    fn need(&self, principal: &str, grant: &str, key: &str) -> Result<(), Refusal> {
+    pub(super) fn need(&self, principal: &str, grant: &str, key: &str) -> Result<(), Refusal> {
         let no = |detail: String| Err(Refusal::of(Reason::NoGrant, detail));
         // Checked for every key and not only the request's own: a rule may
         // hand over a name it read from a body.
@@ -462,12 +465,16 @@ impl From<&TypedRequest> for About {
     }
 }
 
-impl From<&Item> for About {
-    fn from(item: &Item) -> About {
+impl Intake<'_> {
+    /// What `item` is about, a workload by its key in admission's tables.
+    fn about(&self, item: &Item) -> About {
         match &item.ask {
-            Ask::Workload(request) => match request.get("id").and_then(|id| id.as_str()) {
-                Some(id) => About::Workload(id.to_owned()),
-                None => About::Nothing,
+            Ask::Workload(request) => match Request::from_value(request) {
+                Ok(request) => match self.target(&request) {
+                    Ok(namespace) => About::Workload(super::owned_key(namespace, &request.id)),
+                    Err(_) => About::Nothing,
+                },
+                Err(_) => About::Nothing,
             },
             Ask::Typed { kind, key, .. } => match resource_of(kind) {
                 Some(resource) => About::Resource(resource.to_owned(), key.clone()),
@@ -558,6 +565,8 @@ pub(super) struct Intake<'a> {
     /// Admission's copy of the tenant's rules, taken out of the state, which
     /// changes while it is read.
     pub(super) rules: Option<&'a Rules>,
+    /// Admission's own namespace, from its `namespace` setting.
+    pub(super) home: Option<&'a str>,
     /// Who may read which stream by those rules, built when the first
     /// workload needs it.
     pub(super) readers: OnceCell<Readers<'a>>,
@@ -622,14 +631,14 @@ impl Intake<'_> {
         let mut before = vec![Before::of(owners, &About::from(&request))];
         let mut decisions = vec![self.accept(owners, requester, request, allowed.change)];
         let done = allowed.items.iter().try_for_each(|item| {
-            before.push(Before::of(owners, &About::from(item)));
+            before.push(Before::of(owners, &self.about(item)));
             decisions.push(self.item(owners, &grants, requester, item)?);
             Ok(())
         });
         let mut after = Vec::new();
         let done = done.and_then(|()| {
             allowed.tried.iter().try_for_each(|item| {
-                after.push(Before::of(owners, &About::from(item)));
+                after.push(Before::of(owners, &self.about(item)));
                 self.item(owners, &grants, requester, item).map(drop)
             })
         });
@@ -657,8 +666,11 @@ impl Intake<'_> {
             let Ok(request) = Request::from_value(request) else {
                 continue;
             };
-            if super::check(self.policy, Some(requester), &request).is_ok() {
-                let owner = owners.workloads.entry(request.id);
+            if super::check(self.policy, Some(requester), &request).is_ok()
+                && let Ok(namespace) = self.target(&request)
+            {
+                let key = super::owned_key(namespace, &request.id);
+                let owner = owners.workloads.entry(key);
                 owner.or_insert_with(|| requester.to_owned());
             }
         }
@@ -840,6 +852,7 @@ impl Intake<'_> {
             requester: requester.map(str::to_owned),
             reads: Some(node::READS),
             owned_inputs: Vec::new(),
+            namespace: None,
             outcome,
         }
     }
