@@ -249,6 +249,32 @@ fn a_record_this_build_cannot_read_stays_with_all_after_it() {
 }
 
 #[test]
+fn an_answer_to_a_seeds_request_goes_whatever_its_header() {
+    let kept = OutputHeader {
+        input_offset: 9,
+        index: 0,
+    };
+    // A copy's seed carried a request the source asked at 40 (#480), whose
+    // answer is written at epoch 0.
+    let seeded = encode(
+        0,
+        &Response {
+            request: EffectId {
+                header: OutputHeader {
+                    input_offset: 40,
+                    index: 0,
+                },
+                epoch: 3,
+            },
+            outcome: Outcome::Unknown,
+        },
+    );
+    let records = [(0, seeded), (1, answer(2)), (2, answer(10))];
+    let read = records.iter().map(|(o, r)| (*o, &r[..]));
+    assert_eq!(floor(read, kept, 3), 2);
+}
+
+#[test]
 fn a_start_at_a_service_names_its_kind_and_deadline() {
     let kind = "test:svc/act@0.1.0";
     let started = encode_started_at_service(5, &id(), kind, 1_766_000_000_000_000, None);

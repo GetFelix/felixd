@@ -284,13 +284,16 @@ Inputs from 20 on run the new module and earlier ones keep the old one, so
 `felixd run` refuses an input the workload has already run, and a module that
 cannot restore the old one's snapshot layout, unless `--from-start` has the new module build its
 state over every input before the upgrade instead. Pick an input a little ahead of
-the live one, so the agents have the new spec before it arrives. The workload
+the live one, so the agents have the new spec before it arrives, or say
+`--upgrade-at next`: the node running the workload then stops at its next
+input, tries the new module on the state it has, and the upgrade starts right
+there, or not at all if the module cannot take over. The workload
 keeps running; it restarts under the new spec like any spec change, and the old
 spec takes no snapshot after `felixd run` starts recording the upgrade. It writes the spec itself, so
 it needs the operator's token and does not go through admission
 ([Switching to the new module](docs/design.md#switching-to-the-new-module)).
 To change what a running module was set to with `--set`, give the input and the
-new value and no module: `felixd run --id boiler --input in --upgrade-at 20 --set above=85`.
+new value and no module: `felixd run --id boiler --input in --upgrade-at next --set above=85`.
 The new spec keeps the old one's settings (`--snapshot-every`, the limits,
 `--keep-snapshots` and the rest) unless this command names them, so an
 upgrade that names only the module changes only the module. A flag given here

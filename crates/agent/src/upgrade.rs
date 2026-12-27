@@ -91,8 +91,9 @@ impl<'a> Upgrades<'a> {
         let mut pending = Vec::new();
         for upgrade in spec.upgrades_after(taken) {
             let given = instead.given(spec, upgrade.at);
-            let changes = upgrade.settings.is_some() && instead.settings.is_none()
-                || upgrade.names.is_some() && instead.names.is_none();
+            let (settings, names) = spec.gives_at(upgrade.at);
+            let changes =
+                settings && instead.settings.is_none() || names && instead.names.is_none();
             let (module, bytes, from_start) = match &instead.module {
                 Some(_) if !changes => continue,
                 Some((module, bytes)) => (module.clone(), bytes.clone(), false),

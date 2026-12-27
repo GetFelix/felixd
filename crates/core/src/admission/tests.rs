@@ -30,6 +30,7 @@ use crate::spec::Limits;
 
 fn spec(id: &str) -> WorkloadSpec {
     WorkloadSpec {
+        start_from: None,
         names: Default::default(),
         settings: Default::default(),
         owner: None,
@@ -46,6 +47,7 @@ fn spec(id: &str) -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,
@@ -350,6 +352,68 @@ fn nothing_in_the_payload_names_the_requester() {
 }
 
 #[test]
+fn only_a_seeder_may_start_a_workload_from_another_s_state() {
+    // Any requester reads a copy's spec, and with it the seed's chunks.
+    let mut copy = request("copy");
+    copy.spec.start_from = Some(crate::seed::Seed {
+        workload: "orders".to_owned(),
+        at: 7,
+        module: copy.spec.module.clone(),
+        chunks: vec![crate::seed::SeedChunk {
+            sha256: "22".repeat(32),
+            address: "33".repeat(32),
+        }],
+        outstanding: Vec::new(),
+        alarm: None,
+    });
+    let bytes = copy.encode();
+    let refused = decide(&Policy::default(), 1, Some(ALICE), &bytes);
+    assert_eq!(rejected(&refused), Reason::NotPermitted);
+    let policy = Policy {
+        seeders: &["p:copier"],
+        ..Policy::default()
+    };
+    assert_eq!(
+        rejected(&decide(&policy, 1, Some(ALICE), &bytes)),
+        Reason::NotPermitted
+    );
+    assert!(
+        decide(&policy, 1, Some("p:copier"), &bytes)
+            .accepted()
+            .is_some()
+    );
+    // Its owner, who is no seeder, can still stop the copy: the stop carries
+    // the start, and the projector holds it to the workload's own.
+    let current = copy.spec.clone();
+    copy.spec.state = WorkloadState::Stopped;
+    assert!(decided(&copy).accepted().is_some());
+    assert_eq!(stop_keeps_history(Some(&current), &copy.spec), Ok(()));
+    let mut other = current.clone();
+    if let Some(seed) = &mut other.start_from {
+        seed.at = 8;
+    }
+    assert!(stop_keeps_history(Some(&other), &copy.spec).is_err());
+    assert!(stop_keeps_history(None, &copy.spec).is_err());
+}
+
+/// The change an operator asked for waits in the spec until its holder says
+/// where it starts. The owner can stop the workload meanwhile.
+#[test]
+fn a_stop_may_carry_the_change_the_workload_waits_on() {
+    let mut asked = request("wl");
+    asked.spec.change = Some(crate::spec::NextChange {
+        module: "ef".repeat(32),
+        settings: None,
+        names: None,
+    });
+    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
+    let current = asked.spec.clone();
+    asked.spec.state = WorkloadState::Stopped;
+    assert!(decided(&asked).accepted().is_some());
+    assert_eq!(stop_keeps_history(Some(&current), &asked.spec), Ok(()));
+}
+
+#[test]
 fn a_policy_that_lists_requesters_admits_only_them() {
     let policy = Policy {
         requesters: &[ALICE, "p:bob"],
@@ -461,6 +525,13 @@ fn a_stop_may_carry_the_workloads_upgrades_and_skips() {
     other.upgrades.clear();
     assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
     assert!(stop_keeps_history(None, &stop.spec).is_err());
+    let mut other = current.clone();
+    other.change = Some(crate::spec::NextChange {
+        module: "ef".repeat(32),
+        settings: None,
+        names: None,
+    });
+    assert!(stop_keeps_history(Some(&other), &stop.spec).is_err());
     // A stop with neither is recorded as it always was.
     assert_eq!(stop_keeps_history(None, &request("wl").spec), Ok(()));
 }
@@ -661,6 +732,18 @@ fn a_decision_before_admissions_latest_upgrade_says_nothing_of_its_module() {
         from_start: false,
     });
     assert_eq!(decision.module_reads(&admission), None);
+}
+
+/// A holder would stop for it, and admission cannot settle it yet.
+#[test]
+fn a_request_with_a_change_at_the_next_input_is_refused() {
+    let mut asked = request("wl");
+    asked.spec.change = Some(crate::spec::NextChange {
+        module: "cd".repeat(32),
+        settings: None,
+        names: None,
+    });
+    assert_eq!(rejected(&decided(&asked)), Reason::InvalidSpec);
 }
 
 const BOB: &str = "p:bob";

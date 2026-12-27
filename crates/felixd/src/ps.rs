@@ -189,6 +189,15 @@ pub(crate) fn render(report: &Report) -> String {
         if let Some(owner) = &w.owner {
             details.push(format!("{}: owned by {owner}", w.id));
         }
+        // Its `felixd run` settles that in a moment, unless it died first.
+        if w.changing {
+            details.push(format!(
+                "{}: waits on a change at its next input and steps nothing new. If that lasts, \
+                 the felixd run that asked is gone: run it again, or felixd run \
+                 --withdraw-upgrade",
+                w.id
+            ));
+        }
         // A node up whose build reads a lower level never claims it (#65).
         if w.reads > 0
             && !report

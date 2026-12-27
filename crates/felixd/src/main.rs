@@ -23,8 +23,8 @@ use felixd_agent::replay::{
 };
 use felixd_agent::settings::TokenSource;
 use felixd_agent::submit::{
-    Named, Settle, Submission, Wanted, configured, current_record, plan, provisional_module,
-    rolled_back, running_module, submit,
+    Named, Settle, Submission, Wanted, change_next, configured, current_record, plan,
+    provisional_module, rolled_back, running_module, submit,
 };
 use felixd_core::grants::Extras;
 use felixd_core::guest_names::GuestNames;
@@ -419,6 +419,19 @@ enum Command {
         /// The node, by the id it runs with.
         node: String,
     },
+    /// Take a seed of a workload (#480): its state after step STEP, rebuilt
+    /// as `replay --to` rebuilds it, with its chunks put in cache `chunks`.
+    /// Prints the `start_from` a copy's spec names it by, as JSON. Refused at a
+    /// step after which the workload has requests outstanding.
+    Seed {
+        #[command(flatten)]
+        connection: Connection,
+        /// The workload's name.
+        id: String,
+        /// The step, on its input or merge log.
+        #[arg(long)]
+        at: u64,
+    },
     /// Print a workload's state as of a snapshot, as its `inspect` returned
     /// it when the snapshot was written, for a workload run with `--render`.
     /// Reads the snapshot stream only: no module, no runtime and no replay,
@@ -699,6 +712,13 @@ enum Command {
         /// first: admission refuses it while a node cannot read it.
         #[arg(long, value_name = "SECONDS")]
         answers_keep_s: Option<u32>,
+        /// Start a new workload from another's state (#480): `SOURCE@STEP`,
+        /// the state of workload SOURCE after its step STEP, on its input
+        /// or merge log, as `felixd seed` takes it. The module must be the
+        /// one SOURCE ran at STEP. Settings, names and inputs are this run's;
+        /// none of SOURCE's credentials go along. Upgrade every node first.
+        #[arg(long, value_name = "SOURCE@STEP", value_parser = parse_start_from)]
+        start_from: Option<(String, u64)>,
         /// A setting the module is given, as `name=value`; repeatable. The
         /// name is 1 to 64 characters of a-z, 0-9 and '-', the value any text
         /// up to 4 KiB. The module must be on workload contract 0.5 or later, and one
@@ -761,8 +781,14 @@ enum Command {
         /// everything the workload has run; check the module first with
         /// `felixd replay --diff --module`. Writes the spec directly, so it
         /// needs the operator's token and does not go through admission.
-        #[arg(long, group = "upgrade", value_parser = clap::value_parser!(u64).range(1..))]
-        upgrade_at: Option<u64>,
+        ///
+        /// `next` in place of a number takes the next input the workload
+        /// steps: its holder stops there, tries the module with its settings
+        /// and names on the state it has, and the upgrade is written at that
+        /// input, or not at all where it cannot take over. The run waits up to
+        /// `--wait-secs` for the holder.
+        #[arg(long, group = "upgrade", value_name = "INPUT")]
+        upgrade_at: Option<UpgradeAt>,
         /// Before an upgrade, run the new module over the last this many
         /// inputs on the workload's input stream, as far as it has run them,
         /// from the snapshot before them, and
@@ -858,6 +884,29 @@ enum Command {
         ])]
         module: Option<PathBuf>,
     },
+}
+
+/// Where an upgrade takes over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpgradeAt {
+    Input(u64),
+    /// At the next input the workload steps, which its holder names.
+    Next,
+}
+
+impl std::str::FromStr for UpgradeAt {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "next" {
+            return Ok(UpgradeAt::Next);
+        }
+        match text.parse() {
+            Ok(0) => Err("no module takes over at input 0".to_owned()),
+            Ok(at) => Ok(UpgradeAt::Input(at)),
+            Err(_) => Err("an input's offset, or next".to_owned()),
+        }
+    }
 }
 
 /// The stack of each runtime thread. A held workload's task polls a deep
@@ -1200,6 +1249,11 @@ async fn felixd(cli: Cli) -> Result<()> {
             };
             std::process::exit(code);
         }
+        Command::Seed { connection, id, at } => {
+            let seed = felixd_agent::replay::seed(&connection.settings()?, &id, at).await?;
+            println!("{}", serde_json::to_string(&seed)?);
+            Ok(())
+        }
         Command::At { connection, id, to } => {
             let rendered = felixd_agent::at::rendering(&connection.settings()?, &id, to).await?;
             eprintln!(
@@ -1446,6 +1500,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             render,
             view,
             answers_keep_s,
+            start_from,
             set,
             names,
             unset,
@@ -1478,6 +1533,17 @@ async fn felixd(cli: Cli) -> Result<()> {
                 Some(names) => names.reads().map(str::to_owned).collect(),
                 None => inputs,
             };
+            let at_next = upgrade_at == Some(UpgradeAt::Next);
+            if at_next && shadow_live.is_some() {
+                anyhow::bail!(
+                    "a live shadow runs before the input an upgrade names, so --upgrade-at next \
+                     has none; --shadow runs the module over recorded inputs"
+                );
+            }
+            let upgrade_at = match upgrade_at {
+                Some(UpgradeAt::Input(at)) => Some(at),
+                Some(UpgradeAt::Next) | None => None,
+            };
             // The module's bytes, and what a shadow run loads it by: the file,
             // or its hash in the `modules` cache where no file is given.
             let (bytes, candidate, upgrade_at) = match (rollback_at, module) {
@@ -1492,7 +1558,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     names = Some(before.names);
                     (bytes, hash, Some(at))
                 }
-                (None, None) if upgrade_at.is_some() => {
+                (None, None) if upgrade_at.is_some() || at_next => {
                     let (hash, bytes) = running_module(&settings, &id).await?;
                     (bytes, hash, upgrade_at)
                 }
@@ -1565,7 +1631,12 @@ async fn felixd(cli: Cli) -> Result<()> {
             if let Some(labels) = &named.labels {
                 felixd_core::labels::validate_all(labels)?;
             }
-            if settle.is_none() && upgrade_at.is_none() && skips.is_empty() && !lower_limits {
+            if settle.is_none()
+                && upgrade_at.is_none()
+                && !at_next
+                && skips.is_empty()
+                && !lower_limits
+            {
                 let limits = named.over(None).limits;
                 let checked = lowered(&settings, &id, limits, LOWERED_WINDOW)
                     .await
@@ -1592,11 +1663,23 @@ async fn felixd(cli: Cli) -> Result<()> {
             if !names::is_system(&id)
                 && settle.is_none()
                 && upgrade_at.is_none()
+                && !at_next
                 && skips.is_empty()
             {
                 let felix = Felix::connect(&settings).await?;
                 if admission::runs(&felix).await? {
                     let mut spec = admission::running(&id, &module::hash(&bytes), inputs);
+                    // Admission checks the seed against its policy's seeders,
+                    // and the projector answers its outstanding requests.
+                    if let Some((source, at)) = &start_from {
+                        let seed = felixd_agent::replay::seed(&settings, source, *at).await?;
+                        eprintln!(
+                            "workload {id}: starts from the state of {source} after step {at}, in \
+                             {} chunks",
+                            seed.chunks.len()
+                        );
+                        spec.start_from = Some(seed);
+                    }
                     // Not an upgrade, so nothing is kept.
                     let settings = named.over(None);
                     spec.snapshot_every = settings.snapshot_every;
@@ -1717,6 +1800,15 @@ async fn felixd(cli: Cli) -> Result<()> {
             submission.settle = settle;
             submission.settings = wanted;
             submission.names.clone_from(&names);
+            if let Some((source, at)) = &start_from {
+                let seed = felixd_agent::replay::seed(&settings, source, *at).await?;
+                eprintln!(
+                    "workload {id}: starts from the state of {source} after step {at}, in {} chunks",
+                    seed.chunks.len()
+                );
+                submission.start_from = Some(seed);
+            }
+            submission.at_next = at_next;
             if dry_run {
                 let spec = plan(&settings, submission).await?;
                 eprintln!("workload {id}: a dry run; every check passed and nothing was written");
@@ -1786,6 +1878,12 @@ async fn felixd(cli: Cli) -> Result<()> {
                 println!(
                     "workload {id} runs module {hash} from input {at}, confirmed by the live shadow"
                 );
+                return Ok(());
+            }
+            if at_next {
+                let within = Duration::from_secs(wait_secs);
+                let (hash, at) = change_next(&settings, submission, within).await?;
+                println!("workload {id} runs module {hash} from input {at}");
                 return Ok(());
             }
             let hash = submit(&settings, submission).await?;
@@ -1999,6 +2097,17 @@ fn rfc3339(micros: u64) -> String {
                 .ok()
         })
         .unwrap_or_else(|| format!("{micros} microseconds after the Unix epoch"))
+}
+
+fn parse_start_from(text: &str) -> Result<(String, u64), String> {
+    let (source, at) = text
+        .rsplit_once('@')
+        .ok_or("give the source workload and its step as SOURCE@STEP")?;
+    felixd_core::names::validate_id(source).map_err(|e| e.to_string())?;
+    let at = at
+        .parse()
+        .map_err(|_| format!("{at} is not a step offset"))?;
+    Ok((source.to_owned(), at))
 }
 
 fn parse_target(to: &str) -> Result<Target, String> {

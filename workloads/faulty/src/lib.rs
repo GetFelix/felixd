@@ -51,6 +51,13 @@ use exports::felixd::workload::step::{
     StepError,
 };
 
+#[cfg(feature = "declared")]
+const LAYOUT: &[u8; 30] = br#"{"format":"faulty","reads":[]}"#;
+#[cfg(feature = "declared")]
+#[used]
+#[unsafe(link_section = "felixd.snapshot")]
+static SNAPSHOT_LAYOUT: [u8; LAYOUT.len()] = *LAYOUT;
+
 thread_local! {
     static TRAP_SNAPSHOT: Cell<bool> = const { Cell::new(false) };
     static BIG_CHUNK: Cell<bool> = const { Cell::new(false) };

@@ -314,6 +314,31 @@ input's place, so the same alert asked again is the same post to a webhook that 
 happened, and `unknown` under `unknown`: the webhook may have taken it. A replay reads the recorded
 answers and needs no service.
 
+### Starting from another workload's state
+
+A new workload can start where another one is (#480), as a copy to try something on:
+
+```sh
+felixd seed orders --at 4812               # the state after step 4812, printed as JSON
+felixd run --id orders-try --input orders-try-in --start-from orders@4812 orders.wasm
+```
+
+`--start-from` takes the seed itself, so `felixd seed` is only for seeing one or putting it in a
+request. The step is an offset on the source's input, or on its merge log when it has one. The copy
+runs the module the source ran at that step, with its own settings, names and inputs; it gets none
+of the source's credentials. Its holder, `felixd check` and `felixd replay` start it from the seed,
+kept in cache `chunks`, so the source can be trimmed or deleted afterwards. Taking a seed needs read
+on the source's snapshots and inputs and the namespace's chunk secret. The calls the source was
+waiting on at that step are answered `unknown` in the copy, once, as a call whose executor was lost
+is: the copy never performs them, and the source still gets its own answers. Such a copy must bind
+effects, and taking its seed needs read on the source's output stream. Every node needs record
+level 18. Admission takes `start_from` only from the requesters its policy names in `seeders`,
+since any requester reads a copy's spec; an operator's `felixd run` needs none. Where admission
+runs, `felixd run --start-from` asks it, and admission's projector answers the seed's calls
+`unknown` before it records the copy's spec, as a run without admission does. In a copy, a
+firing of the alarm it started with names the source's step and index 4294967295, which no
+request of the copy's own can have.
+
 ### Calls and answers
 
 A workload that takes calls (#457) is run with `--answers-keep-s SECONDS`, which keeps each
@@ -454,8 +479,13 @@ place for a secret. To change one later, name the input it changes at; the other
 
 ```
 felixd replay --id boiler --what-if --set above=85
-felixd run --id boiler --input wl.boiler.in --upgrade-at 150000 --set above=85
+felixd run --id boiler --input wl.boiler.in --upgrade-at next --set above=85
 ```
+
+`next` is the next input the workload steps. The node that runs it stops there, tries the settings on
+the state it has, and `felixd run` prints the input the change starts at, or why the module refused it
+and that nothing changed. A number in its place, such as `--upgrade-at 150000`, names the input
+yourself; it has to be one the workload has not reached yet.
 
 This writes the spec directly, as every `--upgrade-at` does. Where admission runs, nodes run a
 workload only under a spec it accepted and a request cannot name an upgrade, so there the settings

@@ -152,6 +152,9 @@ pub struct Workload {
     pub labels: Labels,
     /// Who owns the workload, by its spec (#380).
     pub owner: Option<String>,
+    /// Whether the spec asks for a change at the next input, so its holder
+    /// steps nothing new until a spec settles it.
+    pub changing: bool,
     /// The record level the spec says it needs, 0 for none (#65).
     pub reads: u32,
     /// The most linear memory the spec lets the workload grow to, which the
@@ -490,6 +493,7 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
             names: GuestNames::default(),
             on: Labels::new(),
             labels: Labels::new(),
+            changing: false,
             reads: 0,
             max_memory: None,
             claim_spec: None,
@@ -509,6 +513,7 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
                 workload.on = spec.on.clone();
                 workload.labels = spec.labels.clone();
                 workload.owner = spec.owner.clone();
+                workload.changing = spec.change.is_some();
                 workload.reads = spec.reads;
                 workload.max_memory = Some(spec.limits.max_memory_bytes);
                 if let Err(error) = read_streams(&felix, &spec, &mut workload).await {

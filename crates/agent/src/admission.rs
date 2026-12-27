@@ -618,6 +618,21 @@ impl Projector {
             if spec.answers.is_some() {
                 admin::ensure_stream(settings, &names::calls_stream(&id), kind).await?;
             }
+            // A new workload that starts from another's state is answered
+            // `unknown` for what its seed was waiting on, before its spec
+            // is recorded, as a submit does: otherwise it waits on them for
+            // good. Once `workloads` names it, it isn't new.
+            if let Some(seed) = &spec.start_from
+                && felix.cache_get(names::WORKLOADS, &id).await?.is_none()
+            {
+                if !seed.outstanding.is_empty() {
+                    admin::ensure_stream(settings, &names::response_stream(&id), kind).await?;
+                }
+                if let Some(why) = crate::seeds::answer(felix, &id, seed).await? {
+                    tracing::error!(workload = %id, decision = at, %why, "skipping an accepted spec");
+                    record.skipped = true;
+                }
+            }
         }
         self.append_and_project(felix, at, &id, record, spec).await
     }
@@ -778,9 +793,11 @@ async fn owned_inputs_refused(
 }
 
 /// Why stop `spec` of workload `id` may not be recorded, if it carries
-/// upgrades or skips that are not the workload's own (#483).
+/// upgrades, skips, a start or a change that are not the workload's own
+/// (#483). A running spec carries none but a new workload's start, which
+/// admission has taken from a seeder.
 async fn stop_refused(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<String>> {
-    if spec.upgrades.is_empty() && spec.skips.is_empty() {
+    if spec.state != WorkloadState::Stopped {
         return Ok(None);
     }
     let current = match felix.cache_get(names::WORKLOADS, id).await? {
@@ -1016,7 +1033,7 @@ async fn module_reads(felix: &Felix, decisions: &str, tail: u64) -> Result<Optio
 const MAX_DECISION_WINDOW: u64 = 1024;
 
 /// Reads `stream` from `from` until `find` matches a record, or `deadline`.
-async fn wait_for<T>(
+pub(crate) async fn wait_for<T>(
     felix: &Felix,
     stream: &str,
     mut from: u64,
@@ -1045,6 +1062,7 @@ async fn wait_for<T>(
 /// stream derived from the id.
 pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
     WorkloadSpec {
+        start_from: None,
         owner: None,
         module: module.to_owned(),
         inputs,
@@ -1058,6 +1076,7 @@ pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
         archive_every: None,
         keep_archive: None,
         restart_intensity: None,
+        change: None,
         upgrades: Vec::new(),
         state: WorkloadState::Running,
         group: None,

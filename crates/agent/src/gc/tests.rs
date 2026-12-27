@@ -28,6 +28,10 @@ fn a_spec_names_its_module_and_each_upgrades() {
     spec.upgrades
         .push(serde_json::from_value(serde_json::json!({"at": 4, "module": B})).unwrap());
     assert_eq!(named([&spec]), BTreeSet::from([A.to_owned(), B.to_owned()]));
+    // One it should change to is about to be tried.
+    let c = "c".repeat(64);
+    spec.change = Some(serde_json::from_value(serde_json::json!({"module": c})).unwrap());
+    assert!(named([&spec]).contains(&c));
 }
 
 fn unnamed(keys: &[(&str, u64)]) -> BTreeMap<String, u64> {

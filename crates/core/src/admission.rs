@@ -397,6 +397,12 @@ pub struct Policy {
     /// felixd's own admission module, rejects every typed request as
     /// [`Reason::UnknownType`].
     pub types: &'static [TypeRule],
+    /// The principals that may ask for a workload that starts from another's
+    /// state (#480), exactly as the broker names them. Empty, as in felixd's
+    /// own admission module, allows none: every requester reads the specs, so
+    /// anyone allowed could name another workload's seed and read its state
+    /// through a module of their own.
+    pub seeders: &'static [&'static str],
 }
 
 impl Default for Policy {
@@ -416,6 +422,7 @@ impl Default for Policy {
             shared_inputs: &[],
             listed_inputs_only: false,
             types: &[],
+            seeders: &[],
         }
     }
 }
@@ -1069,6 +1076,9 @@ fn check<'a>(
     if !spec.upgrades.is_empty() && !stops {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }
+    if spec.change.is_some() && !stops {
+        return invalid("a request names no change; an operator changes what a workload runs");
+    }
     if !spec.skips.is_empty() && !stops {
         return invalid("a request names no skipped inputs; an operator skips an input");
     }
@@ -1137,6 +1147,23 @@ fn check<'a>(
         answers
             .validate()
             .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+    }
+    if let Some(seed) = &spec.start_from {
+        if !stops && !policy.seeders.contains(&requester) {
+            return Err((
+                Reason::NotPermitted,
+                format!("{requester} may not start a workload from another's state"),
+            ));
+        }
+        seed.validate(&spec.module)
+            .map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
+        if spec.upgrades.iter().any(|u| u.from_start) {
+            return Err((
+                Reason::InvalidSpec,
+                "a workload that starts from another's state can't be upgraded from the start"
+                    .to_owned(),
+            ));
+        }
     }
     if spec.view.as_deref() == Some(crate::calls::ANSWER) {
         return Err((
@@ -1265,26 +1292,39 @@ pub fn admits(output: &[u8], id: &str, spec: &WorkloadSpec) -> Result<(), String
     }
 }
 
-/// Why a stop accepted with the upgrades or skips in `stop` may not be
-/// recorded over `current`, the spec in force, if it may not (#483). A
-/// request can't give a workload upgrades or skips, so a stop that carries
-/// some must carry exactly the workload's own: it stops the workload, and
-/// changes nothing its history ran under.
+/// Why a stop accepted with the upgrades, skips, start or change in `stop`
+/// may not be recorded over `current`, the spec in force, if it may not
+/// (#483). A request can't give a workload any of them, but for a start by a
+/// seeder, so a stop that carries one must carry exactly the workload's own:
+/// it stops the workload, and changes nothing its history ran under.
 pub fn stop_keeps_history(
     current: Option<&WorkloadSpec>,
     stop: &WorkloadSpec,
 ) -> Result<(), String> {
-    if stop.upgrades.is_empty() && stop.skips.is_empty() {
+    if stop.upgrades.is_empty()
+        && stop.skips.is_empty()
+        && stop.start_from.is_none()
+        && stop.change.is_none()
+    {
         return Ok(());
     }
     let Some(current) = current else {
-        return Err("a stop names upgrades or skips, and the workload has no spec".to_owned());
+        return Err(
+            "a stop names upgrades, skips, a start or a change, and the workload has no spec"
+                .to_owned(),
+        );
     };
     if current.upgrades != stop.upgrades {
         return Err("a stop names other module upgrades than the workload's own".to_owned());
     }
     if current.skips != stop.skips {
         return Err("a stop names other skipped inputs than the workload's own".to_owned());
+    }
+    if current.start_from != stop.start_from {
+        return Err("a stop names another start than the workload's own".to_owned());
+    }
+    if current.change != stop.change {
+        return Err("a stop names another change than the one the workload waits on".to_owned());
     }
     Ok(())
 }

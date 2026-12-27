@@ -93,6 +93,7 @@ mod resources;
 mod retention;
 mod revocations;
 mod runner;
+mod seeds;
 mod skip;
 mod snapshots;
 mod specs;
