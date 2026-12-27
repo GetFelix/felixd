@@ -2384,9 +2384,8 @@ fn a_copier_named_by_a_role_outlives_its_machine() {
 }
 
 /// With [`Policy::workload_grant`], asking for a workload needs that grant on
-/// `<namespace>.<id>`, held as a type's grant is: Alice holds it on
-/// `ns.web-.*` alone,
-/// nobody holds it before admission has a copy of the rules, and a workload
+/// `<namespace>_<id>`, held as a type's grant is: Alice holds it on
+/// `ns_web-.*` alone, nobody holds it before admission has a copy of the rules, and a workload
 /// an app's item asks for needs it too. felixd's own policy asks for none.
 #[test]
 fn a_workload_needs_the_policys_grant_on_its_id() {
@@ -2405,7 +2404,7 @@ fn a_workload_needs_the_policys_grant_on_its_id() {
         "t",
         "ns",
         &[
-            grant(ALICE, "workload.run", "ns.web-.*"),
+            grant(ALICE, "workload.run", "ns_web-.*"),
             grant(ALICE, "app.start", ".*"),
         ],
         &[],
@@ -2423,7 +2422,7 @@ fn a_workload_needs_the_policys_grant_on_its_id() {
         let refused = one(ask(at, who, request(id).encode()));
         assert_eq!(rejected(&refused), Reason::NoGrant, "{who} {id}");
         assert!(
-            detail(&refused).contains(&format!("ask.workload.run=ns.{id}")),
+            detail(&refused).contains(&format!("ask.workload.run=ns_{id}")),
             "{refused:?}"
         );
     }
@@ -2463,7 +2462,7 @@ fn one_admission() -> (Policy, Owners) {
         rules: Some(Rules::of(
             "t",
             "ns",
-            &[grant(ALICE, "default.*"), grant(BOB, "ns.*")],
+            &[grant(ALICE, "default_.*"), grant(BOB, "ns_.*")],
             &[],
         )),
         ..Owners::default()
@@ -2500,6 +2499,18 @@ fn one_admission_decides_for_the_namespaces_its_policy_lists() {
     assert_eq!(rejected(&crossed), Reason::NoGrant, "{crossed:?}");
     let elsewhere = ask(4, ALICE, request("x").in_namespace("plugin.net"));
     assert_eq!(rejected(&elsewhere), Reason::NotPermitted, "{elsewhere:?}");
+    // A namespace whose name begins as another's is not reached by a grant on
+    // some workloads of that one: nothing between the two is any character.
+    let key = super::grant_key(None, Some("default-web-a"), "shop");
+    assert!(
+        !crate::rules::object_matches(&key, "default_web-.*"),
+        "{key}"
+    );
+    let key = super::grant_key(None, Some("default"), "web-1");
+    assert!(
+        crate::rules::object_matches(&key, "default_web-.*"),
+        "{key}"
+    );
     // The two shops are two workloads, each with its own owner.
     assert_eq!(owners.owner_in(Some("default"), "shop"), Some(ALICE));
     assert_eq!(owners.owner_in(None, "shop"), Some(BOB));
@@ -2681,8 +2692,8 @@ fn the_operator_grant_makes_an_operator_of_the_workloads_it_is_on() {
         "t",
         "ns",
         &[
-            grant("role:operator", "ns.web-.*"),
-            grant("p:erin", "ns.*"),
+            grant("role:operator", "ns_web-.*"),
+            grant("p:erin", "ns_.*"),
             grant("group:admins", ".*"),
         ],
         &[Assignment {

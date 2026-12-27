@@ -434,7 +434,9 @@ names none); felixd's own lists none. Then:
   only in its own namespace (`listed_inputs_only`).
 
 Owners, inputs, calls and `workload_grant` go by the workload's namespace: a workload in
-`default` and one of the same id in `system` are two, and the grant's key is `<namespace>.<id>`.
+`default` and one of the same id in `system` are two, and the grant's key is `<namespace>_<id>`:
+`default_web-.*` is every one in `default` whose id begins with `web-`. A dot in a grant's pattern
+is any character, and no id holds a `_`.
 Decisions that name a namespace need record level 20 on every node.
 
 ## Who may do what

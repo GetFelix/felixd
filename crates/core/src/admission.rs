@@ -406,12 +406,12 @@ pub struct Policy {
     /// The grant that makes whoever holds it on a workload one of its
     /// operators: it may change or stop that workload, whoever owns it, as
     /// one of [`Policy::operators`] may. It is held as a typed request's grant
-    /// is, on `<namespace>.<id>` ([`grant_object`]: `stream.publish` on
-    /// `ask.<grant>=<namespace>.<id>` in admission's system namespace), in
+    /// is, on `<namespace>_<id>` ([`grant_object`]: `stream.publish` on
+    /// `ask.<grant>=<namespace>_<id>` in admission's system namespace), in
     /// admission's copy of the tenant's rules, by the principal or a role it
     /// is assigned, not through an IdP group. So operators can come and go
     /// without a new module, and one may hold it on some workloads only
-    /// (`ask.workload.operate=default.web-.*`, the rule's object being Felix's
+    /// (`ask.workload.operate=default_web-.*`, the rule's object being Felix's
     /// `keyMatch2` pattern). Unlike a listed operator, its holder's own
     /// workloads read nothing more, and a revocation re-checks them as
     /// anybody's. `None`: the list alone.
@@ -1107,11 +1107,14 @@ fn own(
 }
 
 /// The key a grant on workload `id` names: the workload's namespace and id,
-/// as an image is named, so a grant says where it reaches (0036). Without a
-/// copy of the rules there is no grant and no name of admission's own.
+/// `<namespace>_<id>`, so a grant says where it reaches (0036). No id holds a
+/// `_`. A dot between them would be any character in a grant's pattern
+/// ([`crate::rules::object_matches`]), so `default.web-.*` would reach every
+/// workload of a namespace `default-web-x`. Without a copy of the rules there
+/// is no grant and no name of admission's own.
 fn grant_key(rules: Option<&Rules>, namespace: Option<&str>, id: &str) -> String {
     let namespace = namespace.or(rules.map(|rules| rules.namespace.as_str()));
-    format!("{}.{id}", namespace.unwrap_or_default())
+    format!("{}_{id}", namespace.unwrap_or_default())
 }
 
 /// Whether `requester` holds the policy's operator grant on workload `id` of
