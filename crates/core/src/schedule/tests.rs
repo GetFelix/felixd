@@ -32,6 +32,7 @@ fn bound_record(
         ..Default::default()
     };
     let spec = WorkloadSpec {
+        reads_output: Default::default(),
         start_from: None,
         names: Default::default(),
         settings: Default::default(),

@@ -30,6 +30,7 @@ use crate::spec::Limits;
 
 fn spec(id: &str) -> WorkloadSpec {
     WorkloadSpec {
+        reads_output: Default::default(),
         start_from: None,
         names: Default::default(),
         settings: Default::default(),

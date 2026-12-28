@@ -21,7 +21,7 @@ fn named(epoch: u64, at: OutputHeader, name: &str, key: Option<&[u8]>, payload: 
 /// payload, or `None` when the record is passed over.
 fn read(input: &str, offset: u64, record: Vec<u8>) -> Option<(Option<Vec<u8>>, Vec<u8>)> {
     let record = Bytes::from(record);
-    StepInput::read(input, offset, 7, Some("p:alice"), &record)
+    StepInput::read(input, "out", offset, 7, Some("p:alice"), &record)
         .unwrap()
         .map(|step| {
             let given = step.as_input();
@@ -34,7 +34,7 @@ fn read(input: &str, offset: u64, record: Vec<u8>) -> Option<(Option<Vec<u8>>, V
 /// The publisher a step is given for `record` read from `input`.
 fn publisher_of(input: &str, record: Vec<u8>) -> Option<String> {
     let record = Bytes::from(record);
-    let step = StepInput::read(input, 0, 7, Some("p:alice"), &record)
+    let step = StepInput::read(input, "out", 0, 7, Some("p:alice"), &record)
         .unwrap()
         .expect("a record the step reads");
     step.as_input().publisher.map(str::to_owned)
@@ -47,7 +47,7 @@ fn a_step_is_given_its_records_publisher_unless_the_record_is_an_output() {
         Some("p:alice")
     );
     let record = Bytes::from(b"plain".to_vec());
-    let step = StepInput::read("orders", 0, 7, None, &record)
+    let step = StepInput::read("orders", "out", 0, 7, None, &record)
         .unwrap()
         .unwrap();
     assert_eq!(step.as_input().publisher, None);
@@ -82,6 +82,28 @@ fn a_downstream_steps_only_outputs_addressed_to_out() {
     for record in passed_over {
         assert_eq!(read(up, 5, record.clone()), None, "{record:?}");
     }
+}
+
+/// A spec that names an output of its upstream is given that one, under its
+/// key, and passes over `out` as it does over every other name.
+#[test]
+fn a_downstream_steps_the_output_its_spec_names() {
+    let given = |record: Vec<u8>| {
+        StepInput::read("wl.up.out", "alert", 4, 7, None, &Bytes::from(record))
+            .unwrap()
+            .map(|step| {
+                let given = step.as_input();
+                (given.key.map(<[u8]>::to_vec), given.payload.to_vec())
+            })
+    };
+    let alert = named(1, header(0, 0), "alert", Some(b"boiler"), b"hot");
+    assert_eq!(
+        given(alert),
+        Some((Some(b"boiler".to_vec()), b"hot".to_vec()))
+    );
+    assert_eq!(given(named(1, header(0, 1), "out", None, b"v")), None);
+    assert_eq!(given(output::encode(header(1, 0), 1, b"plain")), None);
+    assert_eq!(given(output::encode_claim(2, "node-a")), None);
 }
 
 /// An upstream owner dies after part of a batch lands, and the next owner
@@ -146,7 +168,7 @@ fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
     let mut kind = output::encode_claim(2, "node-a");
     kind[1] = 15;
     for record in [b"\x09junk".to_vec(), kind] {
-        let error = StepInput::read("wl.up.out", 4, 0, None, &Bytes::from(record))
+        let error = StepInput::read("wl.up.out", "out", 4, 0, None, &Bytes::from(record))
             .err()
             .expect("an unknown record stops the reader");
         let problem = error
@@ -162,7 +184,7 @@ fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
 fn an_output_that_does_not_decode_is_poison() {
     let mut record = output::encode(header(1, 0), 1, b"p");
     record.truncate(15);
-    let error = StepInput::read("wl.up.out", 4, 0, None, &Bytes::from(record))
+    let error = StepInput::read("wl.up.out", "out", 4, 0, None, &Bytes::from(record))
         .err()
         .expect("a truncated output fails the reader");
     assert!(error.is::<Poison>(), "{error:#}");
@@ -238,7 +260,7 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
         outcome: Outcome::Timeout,
     };
     let record = Bytes::from(response::encode(2, &answer));
-    let step = StepInput::read("wl.wl.resp", 5, 7, Some("p:alice"), &record)
+    let step = StepInput::read("wl.wl.resp", "out", 5, 7, Some("p:alice"), &record)
         .unwrap()
         .unwrap();
     let given = step.as_input();
@@ -251,7 +273,7 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
 
     let mut newer = response::encode(2, &answer);
     newer[0] = 9;
-    let error = StepInput::read("wl.wl.resp", 5, 7, None, &Bytes::from(newer))
+    let error = StepInput::read("wl.wl.resp", "out", 5, 7, None, &Bytes::from(newer))
         .err()
         .unwrap();
     let otherwise = error.downcast_ref::<Newer>().map(Newer::otherwise);
@@ -261,8 +283,15 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
             .map(|n| n.reason),
         Some(OperatorReason::InputUnreadable)
     );
-    let error = StepInput::read("wl.wl.resp", 5, 7, None, &Bytes::from_static(b"\x01\x00"))
-        .err()
-        .unwrap();
+    let error = StepInput::read(
+        "wl.wl.resp",
+        "out",
+        5,
+        7,
+        None,
+        &Bytes::from_static(b"\x01\x00"),
+    )
+    .err()
+    .unwrap();
     assert!(error.downcast_ref::<Poison>().is_some(), "{error}");
 }

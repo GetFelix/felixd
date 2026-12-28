@@ -13,7 +13,7 @@ use felixd_core::check::Produced;
 use felixd_core::class::OperatorReason;
 use felixd_core::merge;
 use felixd_core::names;
-use felixd_core::output::{self, DEFAULT_NAME};
+use felixd_core::output;
 use felixd_core::response::{self, Response};
 use felixd_core::spec::WorkloadSpec;
 use felixd_runtime::{Emit, Input, Stepped};
@@ -41,7 +41,8 @@ impl StepInput {
     /// The input at `offset` on input stream `stream`, appended at
     /// `timestamp_micros` by `publisher`, from its record. Every field comes
     /// from the record and the spec. When the input is another workload's
-    /// output stream, only outputs addressed to `out` are inputs, and the
+    /// output stream, only outputs addressed to `name` are inputs
+    /// ([`WorkloadSpec::output_read`]), and the
     /// step gets their key and payload but no publisher: whichever node held
     /// the lease wrote them, which says nothing about the data. `None` means
     /// the record is passed over.
@@ -51,6 +52,7 @@ impl StepInput {
     /// the fix. An output that does not decode is poison.
     pub(crate) fn read(
         stream: &str,
+        name: &str,
         offset: u64,
         timestamp_micros: u64,
         publisher: Option<&str>,
@@ -63,7 +65,7 @@ impl StepInput {
             return StepInput::call(stream, offset, timestamp_micros, record);
         }
         let (key, payload, publisher) = if names::is_output_stream(stream) {
-            match output::addressed_to(record, DEFAULT_NAME) {
+            match output::addressed_to(record, name) {
                 Ok(Some(addressed)) => (
                     addressed.key.map(|k| record.slice_ref(k)),
                     record.slice_ref(addressed.payload),
@@ -228,6 +230,7 @@ impl StepInput {
 /// records of its one input, or of its inputs in merge log order.
 pub(crate) struct Feed<'a> {
     felix: &'a Felix,
+    spec: &'a WorkloadSpec,
     stream: String,
     /// Each input, for a workload with a merge log.
     sources: Option<Vec<Source>>,
@@ -244,10 +247,11 @@ pub(crate) struct Step {
 }
 
 impl<'a> Feed<'a> {
-    pub(crate) fn new(felix: &'a Felix, id: &str, spec: &WorkloadSpec) -> Feed<'a> {
+    pub(crate) fn new(felix: &'a Felix, id: &str, spec: &'a WorkloadSpec) -> Feed<'a> {
         if !spec.merged() {
             return Feed {
                 felix,
+                spec,
                 stream: spec.inputs[0].clone(),
                 sources: None,
             };
@@ -255,6 +259,7 @@ impl<'a> Feed<'a> {
         let sources = spec.sources().iter().map(|s| Source::new(s)).collect();
         Feed {
             felix,
+            spec,
             stream: names::merge_stream(id),
             sources: Some(sources),
         }
@@ -277,6 +282,7 @@ impl<'a> Feed<'a> {
             let input = match &mut self.sources {
                 None => StepInput::read(
                     &self.stream,
+                    self.spec.output_read(&self.stream),
                     at,
                     record.timestamp_micros,
                     record.publisher.as_deref(),
@@ -285,7 +291,7 @@ impl<'a> Feed<'a> {
                 Some(sources) => match merge::decode(&record.payload) {
                     Ok(merge::Record::Claim { .. }) => continue,
                     Ok(merge::Record::Entry { entry, .. }) => {
-                        merged(self.felix, sources, &self.stream, at, entry).await?
+                        merged(self.felix, self.spec, sources, &self.stream, at, entry).await?
                     }
                     Err(error) => Err(merge_unreadable(&self.stream, at, error)),
                 },
@@ -300,6 +306,7 @@ impl<'a> Feed<'a> {
 /// error is a problem reading Felix.
 async fn merged(
     felix: &Felix,
+    spec: &WorkloadSpec,
     sources: &mut [Source],
     stream: &str,
     at: u64,
@@ -319,6 +326,7 @@ async fn merged(
     };
     Ok(StepInput::read(
         &source.stream,
+        spec.output_read(&source.stream),
         entry.offset,
         entry.timestamp_micros,
         record.publisher.as_deref(),
