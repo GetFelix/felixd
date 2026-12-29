@@ -36,6 +36,7 @@ fn workload(id: &str, state: State) -> Workload {
             tail: 0,
         }],
         steps: None,
+        alarm: None,
         unread: None,
     }
 }

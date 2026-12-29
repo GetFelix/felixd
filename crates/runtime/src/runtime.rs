@@ -1,5 +1,5 @@
 use felixd_core::guest_names::Given;
-use felixd_core::module::{CodeError, check_code};
+use felixd_core::module::{CodeError, MAX_MODULE_BYTES, check_code};
 use felixd_core::workload::LoadError;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, WasmFeatures};
@@ -137,9 +137,15 @@ impl Runtime {
 
     /// Compiles `bytes` as a component and checks it imports nothing and
     /// exports the interfaces of a contract from 0.2 to 0.7. This is the slow part of [`Runtime::load`].
-    /// A module over the code bounds of [`check_code`] is refused before the
-    /// compiler sees it.
+    /// A module over [`MAX_MODULE_BYTES`] or the code bounds of [`check_code`]
+    /// is refused before the compiler sees it (#381).
     pub fn compile(&self, bytes: &[u8]) -> Result<Compiled, LoadError> {
+        if bytes.len() as u64 > MAX_MODULE_BYTES {
+            return Err(LoadError::Invalid(format!(
+                "the module is {} bytes, more than {MAX_MODULE_BYTES}",
+                bytes.len()
+            )));
+        }
         check_code(bytes).map_err(|e| match e {
             CodeError::Module(e) => LoadError::Invalid(e),
             e => LoadError::TooMuchCode(e),

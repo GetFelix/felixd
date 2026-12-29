@@ -44,6 +44,8 @@ pub enum RestoreError {
     Short(u16),
     #[error("the thing {0:?} does not read as this service's state")]
     Thing(String),
+    #[error("the call in progress for {key:?} does not match this service: {reason}")]
+    InFlight { key: String, reason: String },
 }
 
 #[derive(Default)]
