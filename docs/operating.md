@@ -823,6 +823,18 @@ felixctl cache del workloads counter
 This needs a broker token with write on the `workloads` cache, such as an operator's. Its streams
 stay. felixd has no stop command yet ([#101](https://github.com/GetFelix/felixd/issues/101)).
 
+Once a workload is stopped, remove it from the `workloads` cache with:
+
+```
+felixd rm counter
+```
+
+`felixd rm` (alias `felixd remove`) refuses to remove a running, missing or system workload. It
+records a `removed` tombstone on `sys.specs` (through admission when admission runs, or directly
+otherwise) and deletes the workload's entry from the `workloads` cache so it no longer appears in
+`felixd ps`. Its streams stay and admission keeps its owner so another user cannot take over its
+id.
+
 ## Upgrade or retire a node
 
 Drain first. `felixd drain node-1 --wait` makes the node release each workload so others carry

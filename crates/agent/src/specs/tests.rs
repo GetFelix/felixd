@@ -564,3 +564,93 @@ async fn a_look_forward_passes_over_offsets_with_no_record_at_once() {
     assert_eq!(found.unwrap().0, 5_000_000);
     assert!(reads < 6, "{reads}");
 }
+
+async fn removed(
+    ours: u64,
+    start: Option<VersionedValue>,
+    mut answers: Vec<std::result::Result<bool, anyhow::Error>>,
+) -> (Result<Option<u64>>, Option<VersionedValue>) {
+    let entry = std::cell::RefCell::new(start);
+    answers.reverse();
+    let answers = std::cell::RefCell::new(answers);
+    let result = remove_with(
+        ours,
+        || {
+            let now = entry.borrow().clone();
+            async move { Ok(now) }
+        },
+        |version| {
+            let held = entry
+                .borrow()
+                .as_ref()
+                .is_some_and(|e| e.version == version);
+            let answer = answers
+                .borrow_mut()
+                .pop()
+                .expect("an answer for each delete");
+            let landed = matches!(answer, Ok(true)) && held
+                || answer
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("landed"));
+            if landed {
+                *entry.borrow_mut() = None;
+            }
+            let result = answer.map(|applied| CacheConditionResult {
+                applied: applied && held,
+                version: None,
+            });
+            async move { result }
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+    (result, entry.into_inner())
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_an_older_entry_deletes_it() {
+    let (result, entry) = removed(7, Some(entry(3, 2)), vec![Ok(true)]).await;
+    assert_eq!(result.unwrap(), None);
+    assert!(entry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_missing_entry_is_already_done() {
+    let (result, entry) = removed(7, None, vec![]).await;
+    assert_eq!(result.unwrap(), None);
+    assert!(entry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_does_not_delete_a_newer_record() {
+    let (result, entry) = removed(7, Some(entry(9, 4)), vec![]).await;
+    assert_eq!(result.unwrap(), Some(9));
+    assert_eq!(names(&entry), Some(9));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_whose_answer_was_lost_but_landed_is_done() {
+    let landed = leader_moved().context("landed");
+    let (result, entry) = removed(7, Some(entry(3, 1)), vec![Err(landed)]).await;
+    assert_eq!(result.unwrap(), None);
+    assert!(entry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_whose_answer_was_lost_and_did_not_land_is_sent_again() {
+    let (result, entry) = removed(7, Some(entry(3, 1)), vec![Err(leader_moved()), Ok(true)]).await;
+    assert_eq!(result.unwrap(), None);
+    assert!(entry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_refused_for_good_is_not_sent_again() {
+    let forbidden = felix_client::BrokerError::new(
+        felix_client::ErrorCode::Forbidden,
+        felix_client::RetryClass::Fatal,
+        "no",
+    );
+    let (result, entry) = removed(7, Some(entry(3, 1)), vec![Err(forbidden.into())]).await;
+    assert!(result.is_err());
+    assert_eq!(names(&entry), Some(3));
+}

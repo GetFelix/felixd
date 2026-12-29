@@ -2786,3 +2786,168 @@ fn the_operator_grant_makes_an_operator_of_the_workloads_it_is_on() {
         Reason::NotReader
     );
 }
+
+#[test]
+fn a_stopped_workload_can_be_removed_and_keeps_its_owner() {
+    let policy = Policy {
+        operators: &["p:op"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decide = |owners: &mut Owners, offset: u64, who: &str, req: &Request| {
+        one(super::decide(
+            &policy,
+            owners,
+            offset,
+            offset * 1_000_000,
+            Some(who),
+            &req.encode(),
+        ))
+    };
+    let remove = |id: &str| {
+        let mut req = request(id);
+        req.spec.state = WorkloadState::Removed;
+        req
+    };
+    let stop = |id: &str| {
+        let mut req = request(id);
+        req.spec.state = WorkloadState::Stopped;
+        req
+    };
+
+    // Removing a workload that does not exist is refused and does not claim it.
+    let missing = decide(&mut owners, 1, ALICE, &remove("ghost"));
+    assert_eq!(rejected(&missing), Reason::InvalidSpec);
+    assert!(detail(&missing).contains("does not exist"), "{missing:?}");
+    assert_eq!(owners.owner("ghost"), None);
+
+    // System/reserved workloads are still refused as reserved.
+    let reserved = decide(&mut owners, 2, ALICE, &remove(names::ADMISSION));
+    assert_eq!(rejected(&reserved), Reason::Reserved);
+
+    // Create a running workload owned by Alice.
+    assert!(
+        decide(&mut owners, 3, ALICE, &request("w"))
+            .accepted()
+            .is_some()
+    );
+    assert_eq!(owners.state_in(None, "w"), Some(WorkloadState::Running));
+
+    // A non-owner cannot remove it.
+    assert_eq!(
+        rejected(&decide(&mut owners, 4, "p:bob", &remove("w"))),
+        Reason::NotOwner
+    );
+
+    // Removing a running workload is refused.
+    let running = decide(&mut owners, 5, ALICE, &remove("w"));
+    assert_eq!(rejected(&running), Reason::InvalidSpec);
+    assert!(
+        detail(&running).contains("stop workload w before removing it"),
+        "{running:?}"
+    );
+
+    // Stop it, then check non-owner is still refused, then owner removes it.
+    assert!(
+        decide(&mut owners, 6, ALICE, &stop("w"))
+            .accepted()
+            .is_some()
+    );
+    assert_eq!(owners.state_in(None, "w"), Some(WorkloadState::Stopped));
+    assert_eq!(
+        rejected(&decide(&mut owners, 7, "p:bob", &remove("w"))),
+        Reason::NotOwner
+    );
+
+    // Removal carrying existing upgrades/skips/change passes admission's check
+    // (the projector checks them against the cached spec's history).
+    let mut remove_with_history = remove("w");
+    remove_with_history.spec.skips.insert(4);
+    let removed = decide(&mut owners, 8, ALICE, &remove_with_history);
+    let accepted = removed.accepted().expect("owner removes stopped workload");
+    assert_eq!(accepted.state, WorkloadState::Removed);
+    assert_eq!(accepted.owner.as_deref(), Some(ALICE));
+    assert!(accepted.reads >= crate::spec::REMOVED_READS);
+    assert_eq!(owners.owner("w"), Some(ALICE));
+    assert_eq!(owners.state_in(None, "w"), Some(WorkloadState::Removed));
+    assert!(!owners.inputs.contains_key("w"));
+
+    // Removing an already-removed workload is refused.
+    let again = decide(&mut owners, 9, ALICE, &remove("w"));
+    assert_eq!(rejected(&again), Reason::InvalidSpec);
+    assert!(detail(&again).contains("already removed"), "{again:?}");
+
+    // Another user cannot hijack the removed workload's id.
+    assert_eq!(
+        rejected(&decide(&mut owners, 10, "p:bob", &request("w"))),
+        Reason::NotOwner
+    );
+
+    // An operator can remove another owner's stopped workload while keeping its owner.
+    assert!(
+        decide(&mut owners, 11, ALICE, &request("w2"))
+            .accepted()
+            .is_some()
+    );
+    assert!(
+        decide(&mut owners, 12, ALICE, &stop("w2"))
+            .accepted()
+            .is_some()
+    );
+    let by_op = decide(&mut owners, 13, "p:op", &remove("w2"));
+    let accepted = by_op.accepted().expect("operator removes stopped workload");
+    assert_eq!(accepted.state, WorkloadState::Removed);
+    assert_eq!(accepted.owner.as_deref(), Some(ALICE));
+    assert_eq!(owners.owner("w2"), Some(ALICE));
+    assert_eq!(owners.state_in(None, "w2"), Some(WorkloadState::Removed));
+}
+
+#[test]
+fn a_revoked_workload_can_be_removed_and_legacy_owners_still_block_running_remove() {
+    let mut owners = Owners::default();
+    at(&mut owners, 1, 10, COPIER, &tenant_rules(true).encode());
+    assert!(
+        at(&mut owners, 2, 10, ALICE, &reads("a-in", "in"))[0]
+            .accepted()
+            .is_some()
+    );
+    at(&mut owners, 3, 20, COPIER, &tenant_rules(false).encode());
+    let stopped = at(
+        &mut owners,
+        4,
+        20,
+        COPIER,
+        &revocation(7, ALICE, 20).encode(),
+    );
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(owners.state_in(None, "a-in"), Some(WorkloadState::Stopped));
+
+    let mut remove = request("a-in");
+    remove.spec.state = WorkloadState::Removed;
+    let decided = at(&mut owners, 5, 25, ALICE, &remove.encode());
+    assert_eq!(
+        decided[0].accepted().map(|s| s.state),
+        Some(WorkloadState::Removed)
+    );
+
+    // A snapshot from before `states` was tracked only has `workloads` + `inputs`
+    // for running workloads; `state_of` falls back to `Running` so removal is refused.
+    let mut legacy = Owners::default();
+    legacy.workloads.insert("old".into(), ALICE.into());
+    legacy.inputs.insert("old".into(), vec!["in".into()]);
+    let mut remove_old = request("old");
+    remove_old.spec.state = WorkloadState::Removed;
+    let decided = one(super::decide(
+        &Policy::default(),
+        &mut legacy,
+        1,
+        1_000_000,
+        Some(ALICE),
+        &remove_old.encode(),
+    ));
+    assert_eq!(rejected(&decided), Reason::InvalidSpec);
+    assert!(
+        detail(&decided).contains("stop workload old before removing it"),
+        "{decided:?}"
+    );
+}
