@@ -195,12 +195,13 @@ impl StepInput {
 
     /// The input as a worker process is sent it, with the same fields
     /// [`StepInput::as_input`] gives.
-    pub(crate) fn to_frame(&self) -> felixd_core::worker::Input {
-        let input = self.as_input();
+    pub(crate) fn to_frame(&self, step_offset: u64) -> felixd_core::worker::Input {
+        let input = self.as_input(step_offset);
         felixd_core::worker::Input {
             stream: input.stream.to_owned(),
             incarnation: input.incarnation,
             offset: input.offset,
+            step_offset: input.step_offset,
             timestamp_micros: input.timestamp_micros,
             key: input.key.map(<[u8]>::to_vec),
             payload: input.payload.to_vec(),
@@ -210,12 +211,13 @@ impl StepInput {
         }
     }
 
-    pub(crate) fn as_input(&self) -> Input<'_> {
+    pub(crate) fn as_input(&self, step_offset: u64) -> Input<'_> {
         Input {
             stream: &self.stream,
             // Specs do not record incarnations yet (#72).
             incarnation: 0,
             offset: self.offset,
+            step_offset,
             timestamp_micros: self.timestamp_micros,
             key: self.key.as_deref(),
             payload: &self.payload,

@@ -1429,7 +1429,7 @@ fn an_input_is_read_for_the_output_the_spec_names() {
         (level, field),
         (OUTPUT_READS, "a named output of another workload")
     );
-    assert_eq!(level, crate::node::READS);
+    assert!(level <= crate::node::READS);
     // Without the field a spec reads and compares as it did before it.
     let plain = WorkloadSpec {
         reads_output: BTreeMap::new(),

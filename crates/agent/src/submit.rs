@@ -11,9 +11,9 @@ use felixd_core::labels::Labels;
 use felixd_core::module::ModuleInfo;
 use felixd_core::snapshot::{self, Pending};
 use felixd_core::spec::{
-    ANSWERS_READS, ChangeFact, ChangeFound, DEFAULT_SNAPSHOT_EVERY, Effects, Group, Limits,
-    NextChange, RestartIntensity, SETTINGS_READS, SpecRecord, Upgrade, WorkloadSpec, WorkloadState,
-    validate_abi, validate_group, validate_inputs,
+    ANSWERS_READS, CONTRACT_08_READS, ChangeFact, ChangeFound, DEFAULT_SNAPSHOT_EVERY, Effects,
+    Group, Limits, NextChange, RestartIntensity, SETTINGS_READS, SpecRecord, Upgrade, WorkloadSpec,
+    WorkloadState, validate_abi, validate_group, validate_inputs,
 };
 use felixd_core::{module, names, node, output};
 use felixd_runtime::Runtime;
@@ -761,6 +761,9 @@ pub(crate) fn needs_for(
     }
     if contract == "0.7.0" && needs.is_none_or(|(level, _)| level < ANSWERS_READS) {
         needs = Some((ANSWERS_READS, "a module on workload contract 0.7"));
+    }
+    if contract == "0.8.0" && needs.is_none_or(|(level, _)| level < CONTRACT_08_READS) {
+        needs = Some((CONTRACT_08_READS, "a module on workload contract 0.8"));
     }
     if contract == "0.4.0"
         && !spec.effects.is_empty()

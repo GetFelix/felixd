@@ -90,7 +90,8 @@ pub fn abi() -> String {
 }
 
 /// Every contract version this build runs, the newest first.
-const VERSIONS: [Version; 6] = [
+const VERSIONS: [Version; 7] = [
+    Version::V08,
     Version::V07,
     Version::V06,
     Version::V05,

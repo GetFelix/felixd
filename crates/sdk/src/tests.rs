@@ -207,6 +207,7 @@ fn a_call_that_asks_for_something_else_when_run_again_poisons_the_workload() {
         appended: 0,
     });
     let Stepped::Poison(reason) = workload.step(Input::Response {
+        input_offset: None,
         index: 0,
         outcome: Outcome::Ok(Vec::new()),
     }) else {
@@ -229,6 +230,7 @@ fn an_answer_that_names_another_request_poisons_the_workload() {
     });
     assert!(matches!(
         workload.step(Input::Response {
+            input_offset: None,
             index: 3,
             outcome: now_is(1)
         }),
@@ -237,6 +239,7 @@ fn an_answer_that_names_another_request_poisons_the_workload() {
     let mut workload = Workload::<Counter>::default();
     assert!(matches!(
         workload.step(Input::Response {
+            input_offset: None,
             index: 0,
             outcome: now_is(1)
         }),
@@ -262,6 +265,7 @@ fn a_snapshot_restores_every_thing_and_every_call_in_progress() {
     // The first request out is the first answered, in both.
     for workload in [&mut live, &mut restored] {
         let Stepped::Outputs(outs) = workload.step(Input::Response {
+            input_offset: None,
             index: 0,
             outcome: now_is(5),
         }) else {
@@ -709,4 +713,685 @@ fn a_call_from_another_workload_is_answered_under_its_id_and_never_as_a_principa
         panic!("a call that is no head and body was taken up")
     };
     assert_eq!(refused.code, code::NOT_A_CALL);
+}
+
+// --- Durable timers (#456) & workload-to-workload calls (#457) ---
+
+#[derive(Default, Serialize, Deserialize)]
+struct Sleeper {
+    woke: Vec<u64>,
+    count: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum SleepCall {
+    /// Sleeps until `at` and records the actual wake time.
+    Until(u64),
+    /// Asks the clock and sleeps for `duration`, returning the wake time.
+    For(u64),
+    /// Asks `now`, sleeps until `now + delay`, then asks `now` again.
+    Interleaved(u64),
+    /// Sleeps twice in sequence.
+    Twice(u64, u64),
+    /// Schedules a timer at `at` and also asks for an effect; returns early
+    /// (without awaiting the timer) when the effect finishes.
+    CancelOnEffect { at: u64, refuse: bool },
+    /// Waits for a `now` effect without sleeping.
+    EffectOnly(u64),
+}
+
+impl Service for Sleeper {
+    type Call = SleepCall;
+    type Answer = Vec<u64>;
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: SleepCall) -> Result<Vec<u64>, Refused> {
+        match call {
+            SleepCall::Until(at) => {
+                let woke = ctx.sleep_until(at).await;
+                self.woke.push(woke);
+                Ok(vec![woke])
+            }
+            SleepCall::For(duration) => {
+                let woke = ctx
+                    .sleep(duration)
+                    .await
+                    .map_err(|_| Refused::new(10, "clock failed"))?;
+                self.woke.push(woke);
+                Ok(vec![woke])
+            }
+            SleepCall::Interleaved(delay) => {
+                let t1 = ctx.now().await.map_err(|_| Refused::new(10, "no clock"))?;
+                let t2 = ctx.sleep_until(t1 + delay).await;
+                let t3 = ctx.now().await.map_err(|_| Refused::new(10, "no clock"))?;
+                self.woke.push(t2);
+                Ok(vec![t1, t2, t3])
+            }
+            SleepCall::Twice(first, second) => {
+                let w1 = ctx.sleep_until(first).await;
+                let w2 = ctx.sleep_until(second).await;
+                self.woke.extend([w1, w2]);
+                Ok(vec![w1, w2])
+            }
+            SleepCall::CancelOnEffect { at, refuse } => {
+                // Create the timer future (arming the alarm), then await the
+                // effect instead and finish without ever awaiting the timer.
+                let _timer = ctx.sleep_until(at);
+                let got = ctx.now().await.map_err(|_| Refused::new(10, "no clock"))?;
+                if refuse {
+                    return Err(Refused::new(11, "cancelled early"));
+                }
+                self.count += 1;
+                Ok(vec![got])
+            }
+            SleepCall::EffectOnly(n) => {
+                let t = ctx.now().await.map_err(|_| Refused::new(10, "no clock"))?;
+                self.count += n;
+                Ok(vec![t, self.count])
+            }
+        }
+    }
+}
+
+#[test]
+fn single_sleep_until_and_sleep_for_fire_via_alarm() {
+    let mut test = Harness::<Sleeper>::new();
+    let due = test.now() + 50_000;
+    assert_eq!(test.start("a", &SleepCall::Until(due)), None);
+    assert!(test.asked().is_empty(), "alarm is not a normal effect");
+    assert_eq!(test.alarm(), Some(due));
+    assert!(
+        test.inspect()
+            .contains(&format!(r#""sleeping_until":{due}"#))
+    );
+
+    // Advancing partway does not wake the timer.
+    test.advance(20_000);
+    assert_eq!(test.take_answer("a"), None);
+    assert_eq!(test.alarm(), Some(due));
+
+    // Advancing past `due` fires the alarm and clears it.
+    test.advance(40_000);
+    assert_eq!(test.take_answer("a"), Some(Ok(vec![due])));
+    assert_eq!(test.alarm(), None);
+
+    // `ctx.sleep(duration)` asks `now` then sleeps until `now + duration`.
+    let base = test.now();
+    test.answer_with(move |_| now_is(base));
+    let woke = test.call("b", &SleepCall::For(12_000)).unwrap();
+    assert_eq!(woke, vec![base + 12_000]);
+    assert_eq!(test.alarm(), None);
+}
+
+#[test]
+fn multiple_keys_multiplex_onto_one_alarm_in_deadline_order() {
+    let mut test = Harness::<Sleeper>::new();
+    let t0 = test.now();
+    let due_a = t0 + 300_000;
+    let due_b = t0 + 100_000;
+    let due_c = t0 + 200_000;
+
+    // A sleeps until +300ms -> alarm armed at +300ms.
+    test.start("a", &SleepCall::Until(due_a));
+    assert_eq!(test.alarm(), Some(due_a));
+
+    // B sleeps until +100ms (earlier!) -> alarm replaced with +100ms.
+    let stepped = test.send(Input::Record {
+        key: Some(b"b"),
+        payload: &serde_json::to_vec(&SleepCall::Until(due_b)).unwrap(),
+        publisher: None,
+        appended: test.now(),
+    });
+    assert_eq!(
+        stepped,
+        Stepped::Outputs(vec![Out::Request(Asked {
+            kind: ALARM.to_owned(),
+            body: due_b.to_be_bytes().to_vec(),
+        })])
+    );
+    assert_eq!(test.alarm(), Some(due_b));
+
+    // C sleeps until +200ms (later than B) -> NO alarm request emitted.
+    let stepped = test.send(Input::Record {
+        key: Some(b"c"),
+        payload: &serde_json::to_vec(&SleepCall::Until(due_c)).unwrap(),
+        publisher: None,
+        appended: test.now(),
+    });
+    assert_eq!(stepped, Stepped::Outputs(Vec::new()));
+    assert_eq!(test.alarm(), Some(due_b));
+
+    // Advance to +150ms: B wakes at due_b, alarm re-arms for C at due_c.
+    test.advance(150_000);
+    assert_eq!(test.take_answer("b"), Some(Ok(vec![due_b])));
+    assert_eq!(test.take_answer("c"), None);
+    assert_eq!(test.take_answer("a"), None);
+    assert_eq!(test.alarm(), Some(due_c));
+
+    // Advance to +350ms: C wakes at due_c, then A wakes at due_a, alarm cleared.
+    test.advance(200_000);
+    assert_eq!(test.take_answer("c"), Some(Ok(vec![due_c])));
+    assert_eq!(test.take_answer("a"), Some(Ok(vec![due_a])));
+    assert_eq!(test.alarm(), None);
+}
+
+#[test]
+fn late_firing_wakes_multiple_keys_at_once_and_rearms_remaining() {
+    let mut test = Harness::<Sleeper>::new();
+    let t0 = test.now();
+    let d1 = t0 + 10_000;
+    let d2 = t0 + 20_000;
+    let d3 = t0 + 100_000;
+
+    test.start("k1", &SleepCall::Until(d1));
+    test.start("k2", &SleepCall::Until(d2));
+    test.start("k3", &SleepCall::Until(d1)); // same deadline as k1!
+    test.start("k4", &SleepCall::Until(d3));
+    assert_eq!(test.alarm(), Some(d1));
+
+    // Simulate a late firing after a failover at t0 + 50ms: k1, k3, and k2
+    // all wake in one step with wake time = fired_at, and k4 re-arms at d3.
+    let late = t0 + 50_000;
+    test.fire_alarm(late);
+    assert_eq!(test.take_answer("k1"), Some(Ok(vec![late])));
+    assert_eq!(test.take_answer("k3"), Some(Ok(vec![late])));
+    assert_eq!(test.take_answer("k2"), Some(Ok(vec![late])));
+    assert_eq!(test.take_answer("k4"), None);
+    assert_eq!(test.alarm(), Some(d3));
+
+    test.fire_alarm(d3 + 5);
+    assert_eq!(test.take_answer("k4"), Some(Ok(vec![d3 + 5])));
+    assert_eq!(test.alarm(), None);
+}
+
+#[test]
+fn sleep_and_effects_interleave_in_one_call_and_chained_sleeps_work() {
+    let mut test = Harness::<Sleeper>::new();
+    let t0 = test.now();
+
+    // Interleaved: now -> sleep_until(t1 + 50_000) -> now.
+    test.start("a", &SleepCall::Interleaved(50_000));
+    assert_eq!(test.asked().len(), 1);
+    assert_eq!(test.alarm(), None);
+
+    test.answer(now_is(t0 + 1_000));
+    assert!(test.asked().is_empty());
+    assert_eq!(test.alarm(), Some(t0 + 51_000));
+
+    test.advance(60_000);
+    assert_eq!(test.alarm(), None);
+    assert_eq!(test.asked().len(), 1);
+
+    test.answer(now_is(t0 + 65_000));
+    assert_eq!(
+        test.take_answer("a"),
+        Some(Ok(vec![t0 + 1_000, t0 + 51_000, t0 + 65_000]))
+    );
+
+    // Chained sleeps in one call all resolve across a single advance window.
+    let s1 = test.now() + 10_000;
+    let s2 = test.now() + 25_000;
+    test.start("b", &SleepCall::Twice(s1, s2));
+    test.advance(30_000);
+    assert_eq!(test.take_answer("b"), Some(Ok(vec![s1, s2])));
+    assert_eq!(test.alarm(), None);
+}
+
+#[test]
+fn alarm_firing_while_another_key_has_an_inflight_effect_never_confuses_answers() {
+    let mut test = Harness::<Sleeper>::new();
+    let due = test.now() + 20_000;
+
+    // Key "eff" emits a `now` request at output index 0 of its step.
+    test.start("eff", &SleepCall::EffectOnly(7));
+    assert_eq!(test.asked().len(), 1);
+    assert_eq!(test.alarm(), None);
+
+    // Key "slp" arms an alarm ALSO at output index 0 of its step!
+    test.start("slp", &SleepCall::Until(due));
+    assert_eq!(test.asked().len(), 1);
+    assert_eq!(test.alarm(), Some(due));
+
+    // Alarm fires BEFORE "eff"'s `now` returns — both have output index 0
+    // and both carry an 8-byte Ok payload! Step-offset matching tells them
+    // apart cleanly.
+    test.advance(25_000);
+    assert_eq!(test.take_answer("slp"), Some(Ok(vec![due])));
+    assert_eq!(test.take_answer("eff"), None);
+    assert_eq!(test.alarm(), None);
+    assert_eq!(test.asked().len(), 1);
+
+    // Now "eff"'s `now` returns its own distinct timestamp.
+    test.answer(now_is(999));
+    assert_eq!(test.take_answer("eff"), Some(Ok(vec![999, 7])));
+}
+
+#[test]
+fn timers_are_cancelled_on_early_completion_or_refusal_and_alarm_is_cleared_or_replaced() {
+    let mut test = Harness::<Sleeper>::new();
+    let t0 = test.now();
+    let early = t0 + 10_000;
+    let later = t0 + 90_000;
+
+    // "a" schedules a timer at `early` AND asks `now`; "b" sleeps until `later`.
+    test.start(
+        "a",
+        &SleepCall::CancelOnEffect {
+            at: early,
+            refuse: true,
+        },
+    );
+    test.start("b", &SleepCall::Until(later));
+    assert_eq!(test.alarm(), Some(early));
+
+    // "a"'s effect returns and "a" refuses early: "a"'s timer is cancelled and
+    // the host alarm is replaced with "b"'s `later` deadline.
+    test.answer(now_is(t0 + 1_000));
+    assert_eq!(
+        test.take_answer("a"),
+        Some(Err(Refused::new(11, "cancelled early")))
+    );
+    assert_eq!(test.alarm(), Some(later));
+
+    // Now "c" schedules a timer earlier than `later` and finishes ok early,
+    // after "b" has already completed -> clearing the last timer emits an
+    // empty-body alarm clear request!
+    test.advance(100_000);
+    assert_eq!(test.take_answer("b"), Some(Ok(vec![later])));
+    assert_eq!(test.alarm(), None);
+
+    let cancel_at = test.now() + 50_000;
+    test.start(
+        "c",
+        &SleepCall::CancelOnEffect {
+            at: cancel_at,
+            refuse: false,
+        },
+    );
+    assert_eq!(test.alarm(), Some(cancel_at));
+
+    let stepped = test.answer(now_is(42));
+    assert_eq!(test.take_answer("c"), Some(Ok(vec![42])));
+    assert_eq!(test.alarm(), None);
+    let Stepped::Outputs(outs) = stepped else {
+        panic!("expected outputs, got {stepped:?}");
+    };
+    assert!(
+        outs.iter().any(|o| matches!(
+            o,
+            Out::Request(Asked { kind, body }) if kind == ALARM && body.is_empty()
+        )),
+        "clearing the last timer must emit an empty alarm request: {outs:?}"
+    );
+}
+
+#[test]
+fn restore_mid_sleep_resumes_and_fires_on_standalone_workload() {
+    let mut live = Workload::<Sleeper>::default();
+    let payload = serde_json::to_vec(&SleepCall::Until(50_000)).unwrap();
+    let Stepped::Outputs(outs) = live.step_at(
+        10,
+        Input::Record {
+            key: Some(b"a"),
+            payload: &payload,
+            publisher: None,
+            appended: 1_000,
+        },
+    ) else {
+        panic!("expected alarm output");
+    };
+    assert_eq!(
+        outs,
+        [Out::Request(Asked {
+            kind: ALARM.to_owned(),
+            body: 50_000u64.to_be_bytes().to_vec(),
+        })]
+    );
+
+    let chunks = live.snapshot();
+    let mut restored = Workload::<Sleeper>::restore(chunks.iter().map(Vec::as_slice)).unwrap();
+    assert_eq!(restored.alarm_due(), Some(50_000));
+    assert_eq!(restored.inspect(), live.inspect());
+
+    let firing = Input::Response {
+        input_offset: Some(10),
+        index: 0,
+        outcome: Outcome::Ok(50_123u64.to_be_bytes().to_vec()),
+    };
+    assert_eq!(
+        live.step_at(11, firing.clone()),
+        restored.step_at(11, firing)
+    );
+    assert_eq!(restored.alarm_due(), None);
+    assert!(restored.inspect().contains("50123"));
+}
+
+#[test]
+fn timers_without_step_offset_poison_clearly() {
+    let mut workload = Workload::<Sleeper>::default();
+    let payload = serde_json::to_vec(&SleepCall::Until(50_000)).unwrap();
+    let Stepped::Poison(reason) = workload.step(Input::Record {
+        key: Some(b"a"),
+        payload: &payload,
+        publisher: None,
+        appended: 1_000,
+    }) else {
+        panic!("expected poison when step_offset is missing");
+    };
+    assert!(reason.contains("step_at"), "{reason}");
+}
+
+#[test]
+fn sleep_that_changes_deadline_on_replay_poisons_the_workload() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default, Serialize, Deserialize)]
+    struct FlakySleep;
+
+    impl Service for FlakySleep {
+        type Call = ();
+        type Answer = u64;
+
+        async fn call(&mut self, ctx: &Ctx, _key: &str, (): ()) -> Result<u64, Refused> {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            Ok(ctx.sleep_until(10_000 + n).await)
+        }
+    }
+
+    let mut workload = Workload::<FlakySleep>::default();
+    let Stepped::Outputs(_) = workload.step_at(
+        0,
+        Input::Record {
+            key: Some(b"x"),
+            payload: b"null",
+            publisher: None,
+            appended: 0,
+        },
+    ) else {
+        panic!("first run schedules alarm");
+    };
+    let Stepped::Poison(reason) = workload.step_at(
+        1,
+        Input::Response {
+            input_offset: Some(0),
+            index: 0,
+            outcome: Outcome::Ok(20_000u64.to_be_bytes().to_vec()),
+        },
+    ) else {
+        panic!("replay with different sleep deadline must poison");
+    };
+    assert!(
+        reason.contains("asked for something else the second time"),
+        "{reason}"
+    );
+}
+
+// --- Workload-to-workload calls (#457) ---
+
+#[derive(Default, Serialize, Deserialize)]
+struct Caller {
+    last: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum CallerCall {
+    /// Calls `desk` workload's `Counter` for `target_key` with `Call`.
+    AskCounter {
+        target_key: String,
+        inner: Call,
+        by: u64,
+    },
+    /// Calls `desk` twice in sequence and returns the sum of both answers.
+    AskTwice { k1: String, k2: String, by: u64 },
+}
+
+fn map_call_error(err: CallError) -> Refused {
+    match err {
+        CallError::Refused(r) => r,
+        CallError::Expired => Refused::new(201, "expired"),
+        CallError::Timeout => Refused::new(202, "timeout"),
+        CallError::Unknown(detail) => Refused::unknown(detail),
+        CallError::Backpressure => Refused::new(203, "backpressure"),
+        CallError::Error { code, detail } => Refused::new(code, detail),
+        CallError::Decode(detail) => Refused::new(204, detail),
+    }
+}
+
+impl Service for Caller {
+    type Call = CallerCall;
+    type Answer = u64;
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: CallerCall) -> Result<u64, Refused> {
+        match call {
+            CallerCall::AskCounter {
+                target_key,
+                inner,
+                by,
+            } => {
+                let got: u64 = ctx
+                    .call_workload(
+                        "desk",
+                        "counter:account/call@1",
+                        Some(&target_key),
+                        &inner,
+                        by,
+                    )
+                    .await
+                    .map_err(map_call_error)?;
+                self.last = Some(got);
+                Ok(got)
+            }
+            CallerCall::AskTwice { k1, k2, by } => {
+                let a: u64 = ctx
+                    .call_workload(
+                        "desk",
+                        "counter:account/call@1",
+                        Some(&k1),
+                        &Call::Add(2),
+                        by,
+                    )
+                    .await
+                    .map_err(map_call_error)?;
+                let b: u64 = ctx
+                    .call_workload(
+                        "desk",
+                        "counter:account/call@1",
+                        Some(&k2),
+                        &Call::Add(5),
+                        by,
+                    )
+                    .await
+                    .map_err(map_call_error)?;
+                self.last = Some(a + b);
+                Ok(a + b)
+            }
+        }
+    }
+}
+
+#[test]
+fn workload_to_workload_round_trip_between_two_harnesses() {
+    let mut asker = Harness::<Caller>::new();
+    let mut callee = Harness::<Counter>::new();
+    let by = callee.now() + 60_000_000;
+
+    // 1. Answered round-trip (two sequential calls in one handler, each getting
+    //    its own unique deterministic call id).
+    asker.start(
+        "job-1",
+        &CallerCall::AskTwice {
+            k1: "alice".into(),
+            k2: "alice".into(),
+            by,
+        },
+    );
+    let req1 = &asker.asked()[0];
+    assert_eq!(req1.kind, "desk");
+    let (head1, _) = calls::Call::decode(&req1.body).unwrap();
+    callee.send_call_from_workload("caller", &req1.body);
+    let raw1 = callee
+        .take_raw_answer_to_workload("caller", &head1.id)
+        .expect("callee answered first call");
+    asker.answer(Outcome::Ok(raw1));
+
+    // Second call goes out with a DIFFERENT deterministic id!
+    let req2 = &asker.asked()[0];
+    let (head2, _) = calls::Call::decode(&req2.body).unwrap();
+    assert_ne!(head1.id, head2.id, "sequential calls must get distinct ids");
+    callee.send_call_from_workload("caller", &req2.body);
+    let raw2 = callee
+        .take_raw_answer_to_workload("caller", &head2.id)
+        .expect("callee answered second call");
+    asker.answer(Outcome::Ok(raw2));
+    // First added 2 (-> 2), second added 5 (-> 7); sum = 9.
+    assert_eq!(asker.take_answer("job-1"), Some(Ok(9)));
+
+    // 2. Callee Refused propagates cleanly as CallError::Refused.
+    asker.start(
+        "job-refuse",
+        &CallerCall::AskCounter {
+            target_key: "alice".into(),
+            inner: Call::Fail,
+            by,
+        },
+    );
+    let req = &asker.asked()[0];
+    let (head, _) = calls::Call::decode(&req.body).unwrap();
+    callee.send_call_from_workload("caller", &req.body);
+    let raw = callee
+        .take_raw_answer_to_workload("caller", &head.id)
+        .unwrap();
+    asker.answer(Outcome::Ok(raw));
+    assert_eq!(
+        asker.take_answer("job-refuse"),
+        Some(Err(Refused::new(7, "asked to fail")))
+    );
+
+    // 3. Callee Expired propagates as CallError::Expired.
+    asker.start(
+        "job-expired",
+        &CallerCall::AskCounter {
+            target_key: "alice".into(),
+            inner: Call::Add(1),
+            by: callee.now() - 10,
+        },
+    );
+    let req = &asker.asked()[0];
+    let (head, _) = calls::Call::decode(&req.body).unwrap();
+    callee.send_call_from_workload("caller", &req.body);
+    let raw = callee
+        .take_raw_answer_to_workload("caller", &head.id)
+        .unwrap();
+    asker.answer(Outcome::Ok(raw));
+    assert_eq!(
+        asker.take_answer("job-expired"),
+        Some(Err(Refused::new(201, "expired")))
+    );
+
+    // 4. Callee Answer::Unknown AND platform Outcome::Unknown both surface as
+    //    CallError::Unknown (and map to Refused::unknown -> Answer::Unknown!).
+    asker.ask(
+        ANA,
+        "u1",
+        "job-unknown-callee",
+        &CallerCall::AskCounter {
+            target_key: "alice".into(),
+            inner: Call::Unsure(1),
+            by,
+        },
+    );
+    let req = &asker.asked()[0];
+    let (head, _) = calls::Call::decode(&req.body).unwrap();
+    callee.send_call_from_workload("caller", &req.body);
+    callee.answer(Outcome::Unknown);
+    let raw = callee
+        .take_raw_answer_to_workload("caller", &head.id)
+        .unwrap();
+    asker.answer(Outcome::Ok(raw));
+    assert!(matches!(
+        asker.answer_to(ANA, "u1"),
+        Some((calls::Answer::Unknown { .. }, None))
+    ));
+
+    asker.ask(
+        ANA,
+        "u2",
+        "job-unknown-platform",
+        &CallerCall::AskCounter {
+            target_key: "alice".into(),
+            inner: Call::Add(1),
+            by,
+        },
+    );
+    asker.answer(Outcome::Unknown);
+    assert!(matches!(
+        asker.answer_to(ANA, "u2"),
+        Some((calls::Answer::Unknown { .. }, None))
+    ));
+}
+
+#[test]
+fn out_of_order_workload_calls_and_all_call_error_outcomes() {
+    let mut asker = Harness::<Caller>::new();
+    let by = asker.now() + 60_000_000;
+
+    // Two different keys both emit a workload call at output index 0 of their
+    // respective steps.
+    asker.start(
+        "first",
+        &CallerCall::AskCounter {
+            target_key: "k1".into(),
+            inner: Call::Add(10),
+            by,
+        },
+    );
+    asker.start(
+        "second",
+        &CallerCall::AskCounter {
+            target_key: "k2".into(),
+            inner: Call::Add(20),
+            by,
+        },
+    );
+    assert_eq!(asker.asked().len(), 2);
+
+    // Answer the SECOND call BEFORE the FIRST call (out of order, just like
+    // felixd's executor does for workload calls!).
+    asker.answer_call(1, calls::Answer::Answered, Some(&20u64));
+    assert_eq!(asker.take_answer("second"), Some(Ok(20)));
+    assert_eq!(asker.take_answer("first"), None);
+
+    asker.answer_call(0, calls::Answer::Answered, Some(&10u64));
+    assert_eq!(asker.take_answer("first"), Some(Ok(10)));
+
+    // Timeout, Backpressure, executor Error, and Decode error all map cleanly.
+    for (key, outcome, expected_code) in [
+        ("t", Outcome::Timeout, 202),
+        ("bp", Outcome::Backpressure, 203),
+        (
+            "err",
+            Outcome::Error {
+                code: calls::copies::error::UNREADABLE_ANSWER,
+                detail: "gone".into(),
+            },
+            calls::copies::error::UNREADABLE_ANSWER,
+        ),
+        (
+            "dec",
+            Outcome::Ok(calls::Answer::Answered.encode(b"\"not a u64\"")),
+            204,
+        ),
+    ] {
+        asker.start(
+            key,
+            &CallerCall::AskCounter {
+                target_key: "k".into(),
+                inner: Call::Add(1),
+                by,
+            },
+        );
+        asker.answer(outcome);
+        let err = asker.take_answer(key).unwrap().unwrap_err();
+        assert_eq!(err.code, expected_code, "key {key}: {err:?}");
+    }
 }

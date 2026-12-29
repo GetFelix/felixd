@@ -3,7 +3,10 @@
 This is the interface between felixd and a workload, and what each side
 promises. `wit/0.6/workload.wit` holds the WIT below. Version 0.7
 (`wit/0.7/workload.wit`) is 0.6 with one more kind of input, a call from
-another workload: [Version 0.7](#version-07) says what it adds.
+another workload: [Version 0.7](#version-07) says what it adds. Version 0.8
+(`wit/0.8/workload.wit`) adds `step-offset` to `input` so a guest can match
+out-of-order responses such as alarm firings and workload-to-workload calls:
+[Version 0.8](#version-08) says what it adds.
 
 Version 0.6 goes by **names** (#454): the guest reads its streams and asks for
 effects by names of its own, and the workload's spec says which stream, service
@@ -17,7 +20,7 @@ the call acts on, and its **key**, what the target deduplicates on, so a
 request the workload asks for again after `unknown` reaches the target as the
 same call (#382). Version 0.3 added the **publisher** of
 each input record, the identity the broker authenticated the write from. felixd
-runs workloads built against 0.7, 0.6, 0.5, 0.4, 0.3 and 0.2, so no existing workload has
+runs workloads built against 0.8, 0.7, 0.6, 0.5, 0.4, 0.3 and 0.2, so no existing workload has
 to be rebuilt; a 0.5 workload has no names, a 0.4 workload takes no settings, a 0.3 workload never names a
 target or key, and a 0.2 workload never sees the publisher.
 [Upgrading from 0.5](#upgrading-from-05), [Upgrading from 0.4](#upgrading-from-04), [Upgrading from 0.3](#upgrading-from-03)
@@ -636,6 +639,35 @@ on 0.6 or below that reads a calls stream passes each call over, as before. A
 module on 0.7 needs record level 17 on every node, which `felixd run` asks for.
 To take calls, point the bindings at `wit/0.7` and answer `call` inputs; nothing
 else changes.
+
+## Version 0.8
+
+0.8 is 0.7 with one more field on `input`, `step-offset`, and its interfaces
+are `@0.8.0`:
+
+```wit
+  record input {
+    /// Its place on the stream it came from.
+    offset: u64,
+    /// The offset this step's outputs are written under: `offset` for a
+    /// workload with one input, or the merge log offset for one with several
+    /// (including any workload with effects). Matches
+    /// `effect-id.input-offset` on the response to any request this step
+    /// produces.
+    step-offset: u64,
+    /// The broker's append time, in microseconds since the Unix epoch.
+    timestamp-micros: u64,
+    body: input-body,
+  }
+```
+
+On a merged workload (including any workload with effects), `offset` is the
+source stream's offset while the step's outputs and effect requests are
+written under the merge log's offset. Carrying `step-offset` lets a guest
+match any out-of-order response — such as an alarm firing (#456) or a
+concurrent call to another workload (#457) — by `(input-offset, index)`
+against the exact request it emitted. A module on 0.8 needs record level 22 on
+every node, which `felixd run` asks for.
 
 ## Upgrading from 0.5
 

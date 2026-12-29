@@ -624,6 +624,7 @@ pub(crate) fn input(offset: u64, timestamp_micros: u64, payload: &[u8]) -> Input
         stream: INPUT,
         incarnation: 0,
         offset,
+        step_offset: offset,
         timestamp_micros,
         key: None,
         payload,

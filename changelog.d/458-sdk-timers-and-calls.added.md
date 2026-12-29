@@ -1,0 +1,2 @@
+- `felixd-sdk` adds durable per-key timers (`Ctx::sleep_until`, `Ctx::sleep`) multiplexed onto the workload's single `#456` alarm, typed workload-to-workload calls (`Ctx::call_workload`, `Ctx::call_workload_with`, `CallError`) under `#457`, and full `Harness` support for advancing time, firing alarms and delivering out-of-order responses (#458).
+- Workload contract 0.8 (`wit/0.8/workload.wit`, record level 22) adds `step-offset` to `input` so guests can match out-of-order alarm firings and concurrent workload-to-workload call responses by `(input-offset, index)` (#458).

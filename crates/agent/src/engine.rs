@@ -414,7 +414,7 @@ impl Drop for Remote {
 
 impl Remote {
     /// One step, checked as the runtime checks a guest's.
-    async fn step(&mut self, input: &StepInput) -> Result<Result<Stepped, WorkloadError>> {
+    async fn step(&mut self, at: u64, input: &StepInput) -> Result<Result<Stepped, WorkloadError>> {
         let check = StepCheck {
             under: &self.under,
             names: &self.names,
@@ -423,7 +423,7 @@ impl Remote {
         };
         let step = Call::Step {
             instance: self.id,
-            input: input.to_frame(),
+            input: input.to_frame(at),
         };
         let fuel = self.under.limits.fuel_per_call;
         let fault = self.injected.take();
@@ -541,9 +541,9 @@ impl Instance {
         }
         let response = input.answer().cloned();
         let stepped = if let Inner::Worker(remote) = &mut self.inner {
-            remote.step(&input).await
+            remote.step(at, &input).await
         } else {
-            self.call(move |w| w.step(input.as_input())).await
+            self.call(move |w| w.step(input.as_input(at))).await
         };
         if let Ok(Ok(stepped)) = &stepped {
             self.alarm = alarm::after(self.alarm, at, response.as_ref(), stepped);
@@ -563,7 +563,7 @@ impl Instance {
                 if alarm::passes_over(alarm.as_ref(), input.answer()) {
                     continue;
                 }
-                match remote.step(input).await {
+                match remote.step(*at, input).await {
                     Ok(Ok(stepped)) => {
                         alarm = alarm::after(alarm, *at, input.answer(), &stepped);
                     }
@@ -584,7 +584,7 @@ impl Instance {
                     if alarm::passes_over(alarm.as_ref(), input.answer()) {
                         continue;
                     }
-                    let stepped = w.step(input.as_input()).map_err(|e| (*at, e))?;
+                    let stepped = w.step(input.as_input(*at)).map_err(|e| (*at, e))?;
                     alarm = alarm::after(alarm, *at, input.answer(), &stepped);
                 }
                 Ok(alarm)

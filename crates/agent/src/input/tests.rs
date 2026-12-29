@@ -24,9 +24,12 @@ fn read(input: &str, offset: u64, record: Vec<u8>) -> Option<(Option<Vec<u8>>, V
     StepInput::read(input, "out", offset, 7, Some("p:alice"), &record)
         .unwrap()
         .map(|step| {
-            let given = step.as_input();
+            let given = step.as_input(offset);
             assert_eq!(given.stream, input);
-            assert_eq!((given.offset, given.timestamp_micros), (offset, 7));
+            assert_eq!(
+                (given.offset, given.step_offset, given.timestamp_micros),
+                (offset, offset, 7)
+            );
             (given.key.map(<[u8]>::to_vec), given.payload.to_vec())
         })
 }
@@ -37,7 +40,7 @@ fn publisher_of(input: &str, record: Vec<u8>) -> Option<String> {
     let step = StepInput::read(input, "out", 0, 7, Some("p:alice"), &record)
         .unwrap()
         .expect("a record the step reads");
-    step.as_input().publisher.map(str::to_owned)
+    step.as_input(0).publisher.map(str::to_owned)
 }
 
 #[test]
@@ -50,7 +53,7 @@ fn a_step_is_given_its_records_publisher_unless_the_record_is_an_output() {
     let step = StepInput::read("orders", "out", 0, 7, None, &record)
         .unwrap()
         .unwrap();
-    assert_eq!(step.as_input().publisher, None);
+    assert_eq!(step.as_input(0).publisher, None);
     // Another workload's output was written by whichever node held its lease.
     let output = named(1, header(0, 0), "out", None, b"v");
     assert_eq!(publisher_of("wl.up.out", output), None);
@@ -92,7 +95,7 @@ fn a_downstream_steps_the_output_its_spec_names() {
         StepInput::read("wl.up.out", "alert", 4, 7, None, &Bytes::from(record))
             .unwrap()
             .map(|step| {
-                let given = step.as_input();
+                let given = step.as_input(4);
                 (given.key.map(<[u8]>::to_vec), given.payload.to_vec())
             })
     };
@@ -263,13 +266,16 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
     let step = StepInput::read("wl.wl.resp", "out", 5, 7, Some("p:alice"), &record)
         .unwrap()
         .unwrap();
-    let given = step.as_input();
+    let given = step.as_input(42);
     assert_eq!(given.response, Some(&answer));
     assert_eq!(
         (given.key, given.payload, given.publisher),
         (None, &b""[..], None)
     );
-    assert_eq!((given.offset, given.timestamp_micros), (5, 7));
+    assert_eq!(
+        (given.offset, given.step_offset, given.timestamp_micros),
+        (5, 42, 7)
+    );
 
     let mut newer = response::encode(2, &answer);
     newer[0] = 9;

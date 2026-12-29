@@ -187,6 +187,18 @@ fn a_contract_07_module_needs_the_calls_level() {
     assert_eq!(super::needs_for(&spec, "0.6.0", false), None);
 }
 
+/// A module on contract 0.8 reads each step's output offset, which no build
+/// below level 22 passes.
+#[test]
+fn a_contract_08_module_needs_its_level() {
+    use felixd_core::spec::CONTRACT_08_READS;
+    let spec = admission::running("wl", "abc", vec!["in".to_owned()]);
+    assert_eq!(
+        super::needs_for(&spec, "0.8.0", false),
+        Some((CONTRACT_08_READS, "a module on workload contract 0.8"))
+    );
+}
+
 /// `--max-outstanding` alone changes the bound and nothing else, so a workload
 /// that went over to names keeps what its earlier inputs could ask for.
 #[test]

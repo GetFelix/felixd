@@ -259,6 +259,7 @@ fn the_guest_sees_the_metadata_it_is_given() {
         stream: "sensors",
         incarnation: 0,
         offset: 17,
+        step_offset: 17,
         timestamp_micros: 1_700_000_000_000_001,
         key: Some(b"\x01\xff"),
         payload: b"meta",

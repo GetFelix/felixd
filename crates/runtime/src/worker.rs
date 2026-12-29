@@ -363,6 +363,7 @@ impl State {
                     stream: &input.stream,
                     incarnation: input.incarnation,
                     offset: input.offset,
+                    step_offset: input.step_offset,
                     timestamp_micros: input.timestamp_micros,
                     key: input.key.as_deref(),
                     payload: &input.payload,
