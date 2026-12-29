@@ -178,6 +178,9 @@ pub struct Workload {
     pub inputs: Vec<Position>,
     /// For a workload with several inputs, the next step on its merge log.
     pub steps: Option<Position>,
+    /// The workload's pending alarm deadline from its latest snapshot, in
+    /// microseconds since the Unix epoch (#456).
+    pub alarm: Option<u64>,
     /// Why some of the above could not be read.
     pub unread: Option<String>,
 }
@@ -502,6 +505,7 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
             divergence: None,
             inputs: Vec::new(),
             steps: None,
+            alarm: None,
             unread: None,
         };
         match WorkloadSpec::decode(&value) {
@@ -851,6 +855,7 @@ async fn read_streams(felix: &Felix, spec: &WorkloadSpec, workload: &mut Workloa
         .map_err(snapshots::ReadError::into_anyhow)?
         .snapshot
         .map(|s| s.taken().header);
+    workload.alarm = snapshot.and_then(|s| s.alarm).map(|a| a.due);
     let next = status::next_step(written, snapshot);
     if !spec.merged() {
         workload.inputs.push(Position {

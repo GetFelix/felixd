@@ -227,6 +227,9 @@ pub(crate) fn render(report: &Report) -> String {
                 ));
             }
         }
+        if let Some(due) = w.alarm {
+            details.push(format!("{}: alarm due at {}", w.id, crate::rfc3339(due)));
+        }
         if let Some(unread) = &w.unread {
             details.push(format!("{}: could not read: {unread}", w.id));
         }
@@ -536,4 +539,102 @@ fn either(items: &[&str]) -> String {
         [one] => (*one).to_owned(),
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
     }
+}
+
+/// The report as JSON (`felixd ps --json`). Optional fields such as a
+/// pending alarm deadline (#456) are omitted when unset.
+pub(crate) fn json(report: &Report) -> String {
+    use serde_json::{Map, Value, json};
+
+    let workloads: Vec<Value> = report
+        .workloads
+        .iter()
+        .map(|w| {
+            let mut obj = Map::new();
+            obj.insert("id".into(), json!(w.id));
+            obj.insert("state".into(), json!(state_word(w.state.as_ref())));
+            if let Some(lease) = &w.holder {
+                obj.insert("holder".into(), json!(lease.owner));
+                obj.insert("holder_draining".into(), json!(w.holder_draining));
+                if lease.epoch > 0 {
+                    obj.insert("epoch".into(), json!(lease.epoch));
+                }
+            }
+            obj.insert("outputs".into(), json!(w.outputs));
+            if let Some(record) = w.spec_record {
+                obj.insert("spec_record".into(), json!(record));
+            }
+            if let Some(owner) = &w.owner {
+                obj.insert("owner".into(), json!(owner));
+            }
+            if let Some(due) = w.alarm {
+                obj.insert("alarm_due_micros".into(), json!(due));
+                obj.insert("alarm_due".into(), json!(crate::rfc3339(due)));
+            }
+            let inputs: Vec<Value> = w
+                .inputs
+                .iter()
+                .map(|p| {
+                    json!({
+                        "stream": p.stream,
+                        "next": p.next,
+                        "tail": p.tail,
+                        "lag": p.lag(),
+                    })
+                })
+                .collect();
+            obj.insert("inputs".into(), Value::Array(inputs));
+            if let Some(steps) = &w.steps {
+                obj.insert(
+                    "steps".into(),
+                    json!({
+                        "stream": steps.stream,
+                        "next": steps.next,
+                        "tail": steps.tail,
+                        "lag": steps.lag(),
+                    }),
+                );
+            }
+            if let Some(unread) = &w.unread {
+                obj.insert("unread".into(), json!(unread));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let nodes: Vec<Value> = report
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut obj = Map::new();
+            obj.insert("id".into(), json!(n.id));
+            obj.insert("up".into(), json!(n.up));
+            obj.insert("leases".into(), json!(n.leases));
+            obj.insert("draining".into(), json!(n.draining));
+            if let Some(info) = &n.info {
+                obj.insert("max_workloads".into(), json!(info.max_workloads));
+                obj.insert("version".into(), json!(info.version));
+                obj.insert("reads".into(), json!(info.reads));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let mut root = Map::new();
+    root.insert("scheduled".into(), json!(report.scheduled));
+    root.insert("workloads".into(), Value::Array(workloads));
+    root.insert("nodes".into(), Value::Array(nodes));
+    if !report.groups.is_empty() {
+        let groups: Vec<Value> = report
+            .groups
+            .iter()
+            .map(|g| {
+                json!({
+                    "name": g.name,
+                    "status": g.status.name(),
+                    "members": g.members.iter().map(|(m, h)| json!({"id": m, "holder": h})).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        root.insert("groups".into(), Value::Array(groups));
+    }
+    Value::Object(root).to_string()
 }

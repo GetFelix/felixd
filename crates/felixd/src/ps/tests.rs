@@ -38,6 +38,7 @@ fn workload(id: &str, state: State, holder: Option<Lease>) -> Workload {
             tail: 0,
         }],
         steps: None,
+        alarm: None,
         unread: None,
     }
 }
@@ -1004,4 +1005,34 @@ fn a_node_that_claims_what_is_placed_on_its_labels_says_so_and_a_workload_it_lea
         "{printed}"
     );
     assert!(!printed.contains("a1: every node"), "{printed}");
+}
+
+#[test]
+fn a_workload_with_a_pending_alarm_shows_its_deadline_in_text_and_json() {
+    let mut armed = workload("timer", State::Running, Some(Lease::held("n-1", 2)));
+    armed.alarm = Some(1_793_307_720_000_000); // 2026-10-29T21:02:00Z
+    let quiet = workload("plain", State::Running, Some(Lease::held("n-1", 1)));
+    let report = Report {
+        workloads: vec![armed, quiet],
+        nodes: vec![node("n-1", true, false, 2)],
+        scheduled: false,
+        groups: Vec::new(),
+    };
+
+    let printed = render(&report);
+    assert!(
+        printed.contains("timer: alarm due at 2026-10-29T21:02:00Z\n"),
+        "{printed}"
+    );
+    assert!(!printed.contains("plain: alarm"), "{printed}");
+
+    let parsed: serde_json::Value = serde_json::from_str(&super::json(&report)).unwrap();
+    let workloads = parsed["workloads"].as_array().unwrap();
+    assert_eq!(workloads.len(), 2);
+    assert_eq!(workloads[0]["id"], "timer");
+    assert_eq!(workloads[0]["alarm_due_micros"], 1_793_307_720_000_000u64);
+    assert_eq!(workloads[0]["alarm_due"], "2026-10-29T21:02:00Z");
+    assert_eq!(workloads[1]["id"], "plain");
+    assert!(workloads[1].get("alarm_due_micros").is_none());
+    assert!(workloads[1].get("alarm_due").is_none());
 }

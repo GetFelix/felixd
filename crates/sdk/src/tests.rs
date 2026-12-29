@@ -1395,3 +1395,281 @@ fn out_of_order_workload_calls_and_all_call_error_outcomes() {
         assert_eq!(err.code, expected_code, "key {key}: {err:?}");
     }
 }
+
+// --- State version migration & eager restore validation (#498) ---
+
+/// Version 2 of `Counter`, adding a label and migrating version 1's state.
+#[derive(Default, Serialize, Deserialize)]
+struct CounterV2 {
+    count: u64,
+    label: String,
+}
+
+impl Service for CounterV2 {
+    const STATE_VERSION: u8 = 2;
+
+    type Call = Call;
+    type Answer = u64;
+
+    fn migrate(version: u8, bytes: &[u8]) -> Option<Self> {
+        match version {
+            1 => {
+                let old: Counter = postcard::from_bytes(bytes).ok()?;
+                Some(CounterV2 {
+                    count: old.count,
+                    label: "migrated".to_owned(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: Call) -> Result<u64, Refused> {
+        match call {
+            Call::Add(n) => self.count += n,
+            Call::Fail => return Err(Refused::new(7, "asked to fail")),
+            Call::Timed(n) => {
+                self.count += n;
+                ctx.now().await.map_err(|_| Refused::new(8, "no time"))?;
+                // Behavior after the wait point can change safely on upgrade.
+                self.count += 100;
+            }
+            Call::Unsure(n) => {
+                self.count += n;
+                ctx.now()
+                    .await
+                    .map_err(|_| Refused::unknown("the clock's answer was lost"))?;
+            }
+        }
+        Ok(self.count)
+    }
+}
+
+/// Version 2 without a migration hook refuses version 1's snapshot.
+#[derive(Default, Serialize, Deserialize)]
+struct CounterV2NoMigrate {
+    count: u64,
+    label: String,
+}
+
+impl Service for CounterV2NoMigrate {
+    const STATE_VERSION: u8 = 2;
+
+    type Call = Call;
+    type Answer = u64;
+
+    async fn call(&mut self, _ctx: &Ctx, _key: &str, call: Call) -> Result<u64, Refused> {
+        match call {
+            Call::Add(n) => {
+                self.count += n;
+                Ok(self.count)
+            }
+            _ => Err(Refused::new(1, "unsupported")),
+        }
+    }
+}
+
+#[test]
+fn state_version_migration_upgrades_v1_to_v2_and_rejects_unknown_or_future_versions() {
+    let mut v1 = Workload::<Counter>::default();
+    let record = |key: &'static [u8], payload: &'static [u8]| Input::Record {
+        key: Some(key),
+        payload,
+        publisher: None,
+        appended: 0,
+    };
+    assert!(matches!(
+        v1.step(record(b"a", br#"{"Add":7}"#)),
+        Stepped::Outputs(_)
+    ));
+    assert!(matches!(
+        v1.step(record(b"b", br#"{"Add":3}"#)),
+        Stepped::Outputs(_)
+    ));
+    let v1_chunks = v1.snapshot();
+
+    // A version 2 service without a migration refuses version 1 state on restore.
+    assert!(matches!(
+        Workload::<CounterV2NoMigrate>::restore(v1_chunks.iter().map(Vec::as_slice)),
+        Err(RestoreError::Thing(k)) if k == "a" || k == "b"
+    ));
+
+    // A version 2 service with a v1 migration restores cleanly and migrates on inspect/call.
+    let mut v2 = Workload::<CounterV2>::restore(v1_chunks.iter().map(Vec::as_slice)).unwrap();
+    assert_eq!(
+        v2.inspect(),
+        r#"{"a":{"state":{"count":7,"label":"migrated"}},"b":{"state":{"count":3,"label":"migrated"}}}"#
+    );
+    let Stepped::Outputs(outs) = v2.step(record(b"a", br#"{"Add":5}"#)) else {
+        panic!("expected answer")
+    };
+    assert_eq!(
+        outs,
+        [Out::Answer {
+            name: "out".to_owned(),
+            key: b"a".to_vec(),
+            payload: br#"{"ok":12}"#.to_vec()
+        }]
+    );
+
+    // Once written at version 2, an older version 1 service refuses the future state version.
+    let v2_chunks = v2.snapshot();
+    assert_eq!(
+        Workload::<Counter>::restore(v2_chunks.iter().map(Vec::as_slice)).err(),
+        Some(RestoreError::Thing("a".to_owned()))
+    );
+    // Restoring v2 into v2 succeeds, with "a" at v2 and untouched "b" still migrating from v1.
+    let v2_again = Workload::<CounterV2>::restore(v2_chunks.iter().map(Vec::as_slice)).unwrap();
+    assert_eq!(
+        v2_again.inspect(),
+        r#"{"a":{"state":{"count":12,"label":"migrated"}},"b":{"state":{"count":3,"label":"migrated"}}}"#
+    );
+}
+
+/// An upgraded service that asks for a different effect before the wait point.
+#[derive(Default, Serialize, Deserialize)]
+struct CounterChangedRequest {
+    count: u64,
+}
+
+impl Service for CounterChangedRequest {
+    type Call = Call;
+    type Answer = u64;
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: Call) -> Result<u64, Refused> {
+        match call {
+            Call::Timed(n) => {
+                self.count += n;
+                ctx.ask("test:other/op@1", b"changed".to_vec()).await;
+            }
+            Call::Add(n) => self.count += n,
+            _ => return Err(Refused::new(1, "no")),
+        }
+        Ok(self.count)
+    }
+}
+
+/// An upgraded service that no longer awaits the pending request.
+#[derive(Default, Serialize, Deserialize)]
+struct CounterDroppedWait {
+    count: u64,
+}
+
+impl Service for CounterDroppedWait {
+    type Call = Call;
+    type Answer = u64;
+
+    async fn call(&mut self, _ctx: &Ctx, _key: &str, call: Call) -> Result<u64, Refused> {
+        match call {
+            Call::Timed(n) | Call::Add(n) => {
+                self.count += n;
+                Ok(self.count)
+            }
+            _ => Err(Refused::new(1, "no")),
+        }
+    }
+}
+
+/// An upgraded service that sends an extra request before pausing.
+#[derive(Default, Serialize, Deserialize)]
+struct CounterExtraRequest {
+    count: u64,
+}
+
+impl Service for CounterExtraRequest {
+    type Call = Call;
+    type Answer = u64;
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: Call) -> Result<u64, Refused> {
+        match call {
+            Call::Timed(n) => {
+                self.count += n;
+                let first = ctx.ask(NOW, Vec::new());
+                let second = ctx.ask("test:extra/op@1", Vec::new());
+                first.await;
+                second.await;
+                Ok(self.count)
+            }
+            Call::Add(n) => {
+                self.count += n;
+                Ok(self.count)
+            }
+            _ => Err(Refused::new(1, "no")),
+        }
+    }
+}
+
+#[test]
+fn restore_eagerly_validates_in_flight_calls_against_the_new_service() {
+    let mut v1 = Workload::<Counter>::default();
+    let record = |key: &'static [u8], payload: &'static [u8]| Input::Record {
+        key: Some(key),
+        payload,
+        publisher: None,
+        appended: 0,
+    };
+    assert!(matches!(
+        v1.step(record(b"alice", br#"{"Add":5}"#)),
+        Stepped::Outputs(_)
+    ));
+    assert!(matches!(
+        v1.step(record(b"alice", br#"{"Timed":2}"#)),
+        Stepped::Outputs(_)
+    ));
+    let chunks = v1.snapshot();
+
+    // Changing the awaited request fails restore immediately, naming the key.
+    let err = Workload::<CounterChangedRequest>::restore(chunks.iter().map(Vec::as_slice))
+        .err()
+        .expect("incompatible request should fail restore");
+    assert!(
+        matches!(
+            &err,
+            RestoreError::InFlight { key, reason }
+                if key == "alice" && reason.contains("asked for something else")
+        ),
+        "{err:?}"
+    );
+
+    // Dropping the awaited request so the call finishes early fails restore immediately.
+    let err = Workload::<CounterDroppedWait>::restore(chunks.iter().map(Vec::as_slice))
+        .err()
+        .expect("dropped wait should fail restore");
+    assert!(
+        matches!(&err, RestoreError::InFlight { key, .. } if key == "alice"),
+        "{err:?}"
+    );
+
+    // Issuing an extra request before the wait point fails restore immediately.
+    let err = Workload::<CounterExtraRequest>::restore(chunks.iter().map(Vec::as_slice))
+        .err()
+        .expect("extra request should fail restore");
+    assert!(
+        matches!(
+            &err,
+            RestoreError::InFlight { key, reason }
+                if key == "alice" && reason.contains("same wait point")
+        ),
+        "{err:?}"
+    );
+
+    // Changing only code AFTER the pending wait point (plus migrating v1->v2 state)
+    // succeeds on restore and completes cleanly when the answer arrives.
+    let mut v2 = Workload::<CounterV2>::restore(chunks.iter().map(Vec::as_slice)).unwrap();
+    let Stepped::Outputs(outs) = v2.step(Input::Response {
+        input_offset: None,
+        index: 0,
+        outcome: now_is(99),
+    }) else {
+        panic!("expected answer")
+    };
+    assert_eq!(
+        outs,
+        [Out::Answer {
+            name: "out".to_owned(),
+            key: b"alice".to_vec(),
+            // 5 (v1) + 2 (Timed) + 100 (v2 post-wait logic) = 107
+            payload: br#"{"ok":107}"#.to_vec()
+        }]
+    );
+}

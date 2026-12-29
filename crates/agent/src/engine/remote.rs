@@ -30,8 +30,8 @@ use super::{CallLost, Injected, Lost};
 /// The least time a call is given, however little fuel it may spend.
 pub(crate) const MIN_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The time a compile is given: a compile spends no fuel.
-pub(crate) const COMPILE_DEADLINE: Duration = Duration::from_secs(120);
+/// The time a compile is given: a compile spends no fuel (#381).
+pub(crate) const COMPILE_DEADLINE: Duration = felixd_runtime::worker::COMPILE_DEADLINE;
 
 /// The time a new worker is given to say it is ready.
 const READY_DEADLINE: Duration = Duration::from_secs(30);
@@ -54,6 +54,8 @@ pub(crate) struct Worker {
     next_instance: AtomicU64,
     /// The bound on nanoseconds per unit of fuel its deadlines assume.
     ns_per_fuel: u64,
+    /// Wall-clock deadline for compiling a single module in this worker.
+    compile_deadline: Duration,
     /// Its call threads, which calls in flight share.
     threads: u16,
     /// Instances that asked for one call at a time ([`Worker::alone`]).
@@ -200,7 +202,12 @@ impl Worker {
     /// this build. Its channel is its stdin; its environment is empty, so it
     /// learns no broker address or token file; its stdout goes nowhere and
     /// its stderr, its log, is the agent's.
-    pub(crate) async fn start(exe: &Path, threads: u16, ns_per_fuel: u64) -> Result<Arc<Worker>> {
+    pub(crate) async fn start(
+        exe: &Path,
+        threads: u16,
+        ns_per_fuel: u64,
+        compile_deadline: Duration,
+    ) -> Result<Arc<Worker>> {
         let (ours, theirs) = StdUnixStream::pair().context("making the worker's channel")?;
         let mut child = Command::new(exe);
         child
@@ -213,16 +220,43 @@ impl Worker {
         let child = child
             .spawn()
             .with_context(|| format!("starting {} worker", exe.display()))?;
-        Worker::connect(ours, Some(child), threads, ns_per_fuel).await
+        Worker::connect_with_compile_deadline(
+            ours,
+            Some(child),
+            threads,
+            ns_per_fuel,
+            compile_deadline,
+        )
+        .await
     }
 
     /// Says hello on `channel`, checks the worker's ready, and starts
     /// reading its answers.
+    #[cfg(test)]
     pub(crate) async fn connect(
         channel: StdUnixStream,
         child: Option<Child>,
         threads: u16,
         ns_per_fuel: u64,
+    ) -> Result<Arc<Worker>> {
+        Worker::connect_with_compile_deadline(
+            channel,
+            child,
+            threads,
+            ns_per_fuel,
+            COMPILE_DEADLINE,
+        )
+        .await
+    }
+
+    /// As [`Worker::connect`], with an explicit wall-clock deadline for
+    /// `Call::Compile` (#381).
+    pub(crate) async fn connect_with_compile_deadline(
+        channel: StdUnixStream,
+        child: Option<Child>,
+        threads: u16,
+        ns_per_fuel: u64,
+        compile_deadline: Duration,
     ) -> Result<Arc<Worker>> {
         channel.set_nonblocking(true)?;
         let (mut read, mut write) = UnixStream::from_std(channel)?.into_split();
@@ -263,6 +297,7 @@ impl Worker {
             next_call: AtomicU64::new(1),
             next_instance: AtomicU64::new(1),
             ns_per_fuel,
+            compile_deadline,
             threads,
             solo: AtomicUsize::new(0),
             one: tokio::sync::Mutex::new(()),
@@ -315,9 +350,9 @@ impl Worker {
         self.sent(vec![call], self.deadline(fuel), None).await
     }
 
-    /// Sends a compile and waits for its answer.
+    /// Sends a compile and waits for its answer, bounded by `compile_deadline`.
     pub(crate) async fn compile(&self, call: Call) -> Result<Answer> {
-        self.send(vec![call], COMPILE_DEADLINE, None).await
+        self.send(vec![call], self.compile_deadline, None).await
     }
 
     /// Sends `call` as [`Worker::call`] does, and does `fault` to the
