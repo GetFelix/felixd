@@ -256,3 +256,17 @@ fn modules_using_any_other_proposal_are_refused_when_compiled() {
         assert!(matches!(err, LoadError::Invalid(_)), "{proposal}: {err}");
     }
 }
+
+#[test]
+fn a_module_over_max_module_bytes_is_refused_before_compilation() {
+    let runtime = Runtime::new().unwrap();
+    let oversized = vec![0u8; MAX_MODULE_BYTES as usize + 1];
+    let err = runtime
+        .compile(&oversized)
+        .err()
+        .expect("oversized module should be refused");
+    assert!(
+        matches!(&err, LoadError::Invalid(msg) if msg.contains("more than")),
+        "{err}"
+    );
+}

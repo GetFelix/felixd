@@ -422,3 +422,58 @@ fn an_instantiate_dropped_before_its_answer_leaves_no_instance() {
     assert!(driver.channel.read_exact(&mut head).is_err());
     driver.serving.take().unwrap().join().unwrap().unwrap();
 }
+
+/// A compile that exceeds the worker's compile deadline ends the worker
+/// channel promptly instead of hanging (#381).
+#[test]
+fn a_compile_past_its_deadline_ends_the_worker_channel() {
+    fn slow_compile(_runtime: &Runtime, _bytes: &[u8]) -> Result<Compiled, LoadError> {
+        thread::sleep(Duration::from_secs(2));
+        Err(LoadError::Invalid("slow".to_owned()))
+    }
+
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let reader = theirs.try_clone().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let flag = timed_out.clone();
+    let serving = thread::spawn(move || {
+        serve_with(
+            (reader, theirs),
+            runtime,
+            Sandbox::default(),
+            Duration::from_millis(100),
+            flag,
+            slow_compile,
+        )
+    });
+    let mut driver = Driver {
+        channel: ours,
+        next: 0,
+        serving: Some(serving),
+    };
+    let ready = driver.call(Call::Hello {
+        abi: crate::abi(),
+        build: build_id(),
+        threads: 1,
+    });
+    worker::check_ready(&ready, &crate::abi(), &build_id()).unwrap();
+
+    let started = std::time::Instant::now();
+    driver.send(
+        1,
+        &Call::Compile {
+            module: felixd_core::module::hash(b"slow"),
+            bytes: b"slow".to_vec(),
+        },
+    );
+    let mut head = [0; HEADER_BYTES];
+    assert!(driver.channel.read_exact(&mut head).is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "compile timeout took {:?}",
+        started.elapsed()
+    );
+    assert!(timed_out.load(Ordering::SeqCst));
+    driver.serving.take().unwrap().join().unwrap().unwrap();
+}

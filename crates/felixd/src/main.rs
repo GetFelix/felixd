@@ -362,6 +362,9 @@ enum Command {
         /// every one (#101).
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
         labels: Vec<(String, String)>,
+        /// Print the report as JSON instead of tables.
+        #[arg(long)]
+        json: bool,
     },
     /// Mark a node as draining. It stops each workload it holds and releases
     /// the lease, so another node takes it over without waiting for the
@@ -1152,11 +1155,16 @@ async fn felixd(cli: Cli) -> Result<()> {
             connection,
             ids,
             labels,
+            json,
         } => {
             let selector = labels.into_iter().collect();
             let report =
                 felixd_agent::ps::labelled(&connection.settings()?, &ids, &selector).await?;
-            print!("{}", ps::render(&report));
+            if json {
+                println!("{}", ps::json(&report));
+            } else {
+                print!("{}", ps::render(&report));
+            }
             Ok(())
         }
         Command::Drain {

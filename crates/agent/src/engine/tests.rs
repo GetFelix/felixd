@@ -724,3 +724,72 @@ async fn a_stopped_worker_leaves_no_zombie() {
     assert!(reaped(), "worker process {pid} was not reaped");
     assert_eq!(watch.failed_after(), None);
 }
+
+/// A compile that hangs past the pool's compile deadline fails as `Lost::Hung`,
+/// releases its compile permit, and does not block subsequent compiles on the
+/// pool (#381).
+#[tokio::test]
+async fn a_hung_compile_times_out_and_leaves_the_pool_usable() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+
+    let first_hangs = Arc::new(AtomicBool::new(true));
+    let pool = Pool::with_compile_deadline(
+        Start::Custom(Box::new({
+            let first_hangs = first_hangs.clone();
+            move |mut theirs| {
+                if first_hangs.swap(false, Ordering::SeqCst) {
+                    std::thread::spawn(move || {
+                        let hello = read_call(&mut theirs);
+                        let ready = felixd_core::worker::Answer::Ready {
+                            abi: felixd_runtime::abi(),
+                            build: crate::worker::build_id(),
+                            sandbox: felixd_core::worker::Sandbox::default(),
+                        };
+                        theirs
+                            .write_all(&felixd_core::worker::encode_answer(hello, &ready).unwrap())
+                            .unwrap();
+                        let _compile = read_call(&mut theirs);
+                        // Hold the channel open without answering to simulate a hung compile.
+                        std::thread::sleep(Duration::from_secs(2));
+                    });
+                } else {
+                    std::thread::spawn(move || crate::worker::serve(theirs));
+                }
+            }
+        })),
+        1,
+        // Single compile permit proves the hung compile releases the semaphore.
+        1,
+        (DEFAULT_NS_PER_FUEL, false),
+        Duration::from_millis(150),
+    );
+    let engine = Engine {
+        backend: Backend::Pool(pool),
+    };
+    let bytes = felixd_testkit::workload("counter");
+    let started = std::time::Instant::now();
+    let error = match engine
+        .compile_for(&key("hung", &bytes), bytes.clone().into())
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected hung compile to fail"),
+    };
+    assert_eq!(lost(&error).why, Lost::Hung, "{error:#}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "compile timeout took {:?}",
+        started.elapsed()
+    );
+    // The pool's single compile permit was released and another key's compile
+    // reaches a fresh worker cleanly without hanging.
+    let refused = engine
+        .compile_for(
+            &key("healthy", b"not wasm"),
+            Bytes::from_static(b"not wasm"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(refused, Err(LoadError::Invalid(_))));
+}

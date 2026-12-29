@@ -229,3 +229,24 @@ fn a_spread_needs_a_group() {
     assert!(parse(&["--group=g=a,b"]).is_ok());
     assert!(parse(&["--spread-by=zone"]).is_err());
 }
+
+#[test]
+fn ps_takes_json_flag() {
+    let parse = |extra: &[&str]| {
+        let mut args = vec![
+            "felixd",
+            "ps",
+            "--brokers=127.0.0.1:5000",
+            "--tenant=t",
+            "--token-file=t.jwt",
+            "--controlplane-url=http://127.0.0.1",
+        ];
+        args.extend(extra);
+        Cli::try_parse_from(args).map(|cli| match cli.command {
+            Command::Ps { json, .. } => json,
+            _ => unreachable!(),
+        })
+    };
+    assert!(!parse(&[]).unwrap());
+    assert!(parse(&["--json"]).unwrap());
+}

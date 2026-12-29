@@ -28,17 +28,47 @@ pub(crate) enum Start {
     /// On a thread of this process, over a socket pair, for tests.
     #[cfg(test)]
     Thread,
+    /// Custom thread-backed worker starter, for testing hung compiles.
+    #[cfg(test)]
+    Custom(Box<dyn Fn(std::os::unix::net::UnixStream) + Send + Sync>),
 }
 
 impl Start {
-    async fn worker(&self, threads: u16, ns_per_fuel: u64) -> Result<Arc<Worker>> {
+    async fn worker(
+        &self,
+        threads: u16,
+        ns_per_fuel: u64,
+        compile_deadline: Duration,
+    ) -> Result<Arc<Worker>> {
         match self {
-            Start::Exe(exe) => Worker::start(exe, threads, ns_per_fuel).await,
+            Start::Exe(exe) => Worker::start(exe, threads, ns_per_fuel, compile_deadline).await,
             #[cfg(test)]
             Start::Thread => {
                 let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
-                std::thread::spawn(move || crate::worker::serve(theirs));
-                Worker::connect(ours, None, threads, ns_per_fuel).await
+                std::thread::spawn(move || {
+                    crate::worker::serve_with_compile_deadline(theirs, compile_deadline)
+                });
+                Worker::connect_with_compile_deadline(
+                    ours,
+                    None,
+                    threads,
+                    ns_per_fuel,
+                    compile_deadline,
+                )
+                .await
+            }
+            #[cfg(test)]
+            Start::Custom(serve) => {
+                let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+                serve(theirs);
+                Worker::connect_with_compile_deadline(
+                    ours,
+                    None,
+                    threads,
+                    ns_per_fuel,
+                    compile_deadline,
+                )
+                .await
             }
         }
     }
@@ -67,6 +97,7 @@ pub(crate) struct Pool {
     start: Start,
     threads: u16,
     ns_per_fuel: u64,
+    compile_deadline: Duration,
     /// Whether a worker must say it applied its whole sandbox
     /// (`--workers required`).
     required: bool,
@@ -101,10 +132,27 @@ impl Pool {
         cores: usize,
         (ns_per_fuel, required): (u64, bool),
     ) -> Arc<Pool> {
+        Self::with_compile_deadline(
+            start,
+            threads,
+            cores,
+            (ns_per_fuel, required),
+            super::remote::COMPILE_DEADLINE,
+        )
+    }
+
+    pub(crate) fn with_compile_deadline(
+        start: Start,
+        threads: u16,
+        cores: usize,
+        (ns_per_fuel, required): (u64, bool),
+        compile_deadline: Duration,
+    ) -> Arc<Pool> {
         Arc::new(Pool {
             start,
             threads,
             ns_per_fuel,
+            compile_deadline,
             required,
             slots: Mutex::new(HashMap::new()),
             compiles: Semaphore::new(cores),
@@ -121,7 +169,10 @@ impl Pool {
     /// Starts a worker, refused when the pool requires the whole sandbox
     /// and the worker lacks part of it.
     pub(crate) async fn worker(&self) -> Result<Arc<Worker>> {
-        let worker = self.start.worker(self.threads, self.ns_per_fuel).await?;
+        let worker = self
+            .start
+            .worker(self.threads, self.ns_per_fuel, self.compile_deadline)
+            .await?;
         let missing = worker.sandbox().missing();
         if self.required && !missing.is_empty() {
             anyhow::bail!(

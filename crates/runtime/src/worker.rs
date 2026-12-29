@@ -17,9 +17,11 @@ use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use crate::{Compiled, Input, Runtime, Workload};
 use anyhow::{Context, Result, bail};
@@ -27,7 +29,7 @@ use felixd_core::MAX_WRITE_BYTES;
 use felixd_core::worker::{
     self, Answer, Call, FrameError, HEADER_BYTES, Header, MAX_TEXT_BYTES, Sandbox, StepAnswer,
 };
-use felixd_core::workload::{Failure, FailureKind, WorkloadError};
+use felixd_core::workload::{Failure, FailureKind, LoadError, WorkloadError};
 
 #[cfg(target_os = "linux")]
 pub mod sandbox;
@@ -36,6 +38,11 @@ pub mod sandbox;
 /// runs workloads on, so a deep recursion overflows at the same depth in a
 /// worker as in process.
 pub const THREAD_STACK: usize = 8 * 1024 * 1024;
+
+/// Wall-clock ceiling for compiling a single untrusted guest module (#381).
+/// A compile that exceeds this ends the worker so a pathological module
+/// cannot hold a compile slot or worker process indefinitely.
+pub const COMPILE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// What this build calls itself in `hello` and `ready`. The agent starts its
 /// own binary, so the two match unless the binary was replaced in between.
@@ -58,15 +65,47 @@ pub fn serve_stdin() -> Result<()> {
     let applied = sandbox::apply();
     #[cfg(not(target_os = "linux"))]
     let applied = Sandbox::default();
-    serve_with((reader, channel), runtime, applied)
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let result = serve_with(
+        (reader, channel),
+        runtime,
+        applied,
+        COMPILE_DEADLINE,
+        timed_out.clone(),
+        default_compile,
+    );
+    // If a compile thread timed out and is still inside Cranelift, exit the
+    // worker process directly so the OS reclaims its memory and CPU at once.
+    if timed_out.load(Ordering::SeqCst) {
+        std::process::exit(1);
+    }
+    result
 }
 
 /// Serves the agent on `channel` until it closes it, unsandboxed, as a test
 /// does on a thread.
 pub fn serve(channel: UnixStream) -> Result<()> {
+    serve_with_compile_deadline(channel, COMPILE_DEADLINE)
+}
+
+/// As [`serve`], with an explicit wall-clock ceiling for `Call::Compile`.
+pub fn serve_with_compile_deadline(channel: UnixStream, compile_deadline: Duration) -> Result<()> {
     let reader = channel.try_clone().context("cloning the channel")?;
     let runtime = Runtime::new().map_err(|e| anyhow::anyhow!("{e}"))?;
-    serve_with((reader, channel), runtime, Sandbox::default())
+    serve_with(
+        (reader, channel),
+        runtime,
+        Sandbox::default(),
+        compile_deadline,
+        Arc::new(AtomicBool::new(false)),
+        default_compile,
+    )
+}
+
+type CompileFn = fn(&Runtime, &[u8]) -> Result<Compiled, LoadError>;
+
+fn default_compile(runtime: &Runtime, bytes: &[u8]) -> Result<Compiled, LoadError> {
+    runtime.compile(bytes)
 }
 
 /// Serves the agent on a channel, as the ends to read and write, with
@@ -75,6 +114,9 @@ fn serve_with(
     (mut reader, writer): (UnixStream, UnixStream),
     runtime: Runtime,
     applied: Sandbox,
+    compile_deadline: Duration,
+    compile_timed_out: Arc<AtomicBool>,
+    compile_fn: CompileFn,
 ) -> Result<()> {
     let writer = Arc::new(Mutex::new(writer));
     let Some((call, frame)) = read_call(&mut reader)? else {
@@ -94,6 +136,9 @@ fn serve_with(
     )?;
     let state = Arc::new(State {
         runtime,
+        compile_deadline,
+        compile_timed_out,
+        compile_fn,
         compiled: Mutex::new(HashMap::new()),
         instances: Mutex::new(HashMap::new()),
     });
@@ -290,6 +335,9 @@ impl From<Restore> for Work {
 
 struct State {
     runtime: Runtime,
+    compile_deadline: Duration,
+    compile_timed_out: Arc<AtomicBool>,
+    compile_fn: CompileFn,
     compiled: Mutex<HashMap<String, Compiled>>,
     instances: Mutex<HashMap<u64, Arc<Mutex<Slot>>>>,
 }
@@ -318,7 +366,7 @@ impl State {
 
     fn call(&self, call: Call) -> Result<Answer, String> {
         Ok(match call {
-            Call::Compile { module, bytes } => match self.runtime.compile(&bytes) {
+            Call::Compile { module, bytes } => match self.compile_bounded(&module, bytes)? {
                 Ok(compiled) => {
                     let contract = compiled.contract().to_owned();
                     lock(&self.compiled).insert(module, compiled);
@@ -421,6 +469,41 @@ impl State {
                 unreachable!("the reader handles these")
             }
         })
+    }
+
+    /// Compiles `bytes` on a bounded thread, ending the worker channel if
+    /// compilation exceeds [`Self::compile_deadline`] (#381).
+    fn compile_bounded(
+        &self,
+        module: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Result<Compiled, LoadError>, String> {
+        let runtime = self.runtime.clone();
+        let compile_fn = self.compile_fn;
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("worker-compile".to_owned())
+            .stack_size(THREAD_STACK)
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| compile_fn(&runtime, &bytes)));
+                let _ = tx.send(result);
+            })
+            .map_err(|e| format!("starting compile thread: {e}"))?;
+        match rx.recv_timeout(self.compile_deadline) {
+            Ok(Ok(compiled)) => Ok(compiled),
+            Ok(Err(_)) => Err(format!("compile of {module} panicked")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.compile_timed_out.store(true, Ordering::SeqCst);
+                Err(format!(
+                    "compile of {module} exceeded {} ms",
+                    self.compile_deadline.as_millis()
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+                "compile thread for {module} ended without answering"
+            )),
+        }
     }
 
     /// Runs `f` on instance `instance`. An instance the agent never made, or

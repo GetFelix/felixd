@@ -122,7 +122,6 @@ pub const MAX_QUEUED: usize = 64;
 /// itself a new one.
 pub const MAX_ANSWERS: usize = 1_000;
 
-const STATE_VERSION: u8 = 1;
 const META_VERSION: u8 = 3;
 
 /// Where the SDK keeps a call id it took up, beside the things: a key no
@@ -202,10 +201,26 @@ pub trait Service: Default + Serialize + DeserializeOwned {
     /// how far off a call's `by` may be: the SDK keeps a call's id that long.
     const KEEP_S: u32 = 600;
 
+    /// The layout version of this service's persisted state, written as the
+    /// leading byte of each thing's encoded bytes (1 by default). Raise it
+    /// when the state's shape changes and override [`Service::migrate`] to
+    /// read earlier versions (#458).
+    const STATE_VERSION: u8 = 1;
+
     /// What a call asks, read from the input record's payload as JSON.
     type Call: DeserializeOwned;
     /// What a call answers, written to the output record as JSON.
     type Answer: Serialize;
+
+    /// Migrates a thing's persisted state stored under an older `version`
+    /// (`version < Self::STATE_VERSION`) into the current state type. `bytes`
+    /// are the postcard payload following the leading version byte.
+    ///
+    /// By default no older version is accepted (`None`), so restoring a
+    /// snapshot from another layout fails rather than misreading it.
+    fn migrate(_version: u8, _bytes: &[u8]) -> Option<Self> {
+        None
+    }
 
     /// Handles `call` for the thing with `key`. It may ask for effects
     /// through `ctx` and wait for them. An error leaves the thing as it was
@@ -689,8 +704,10 @@ impl<S: Service> Workload<S> {
     }
 
     /// A workload holding what `chunks`, a snapshot, holds. Each thing is
-    /// decoded, so one that no longer reads fails the restore here and not
-    /// at its next call.
+    /// decoded (or migrated from an older [`Service::STATE_VERSION`]), and
+    /// every call in progress is replayed against its recorded request history
+    /// so an upgrade whose state layout or waiting handler changed fails the
+    /// restore here instead of when an answer later arrives (#458).
     pub fn restore<'a>(
         chunks: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Workload<S>, RestoreError> {
@@ -714,12 +731,46 @@ impl<S: Service> Workload<S> {
             service: PhantomData,
         };
         for (key, _) in workload.things.iter().filter(|(key, _)| !reserved(key)) {
-            let readable = workload
-                .entry(key)
-                .ok()
-                .is_some_and(|entry| state_of::<S>(key, &entry.state).is_ok());
-            if !readable {
+            let Ok(entry) = workload.entry(key) else {
                 return Err(RestoreError::Thing(key.to_owned()));
+            };
+            let Ok(mut thing) = state_of::<S>(key, &entry.state) else {
+                return Err(RestoreError::Thing(key.to_owned()));
+            };
+            for queued in &entry.queue {
+                if let Err(error) = serde_json::from_slice::<S::Call>(&queued.payload) {
+                    return Err(RestoreError::InFlight {
+                        key: key.to_owned(),
+                        reason: format!("a queued call no longer reads: {error}"),
+                    });
+                }
+            }
+            if let Some(progress) = &entry.call {
+                let call: S::Call = serde_json::from_slice(&progress.payload).map_err(|error| {
+                    RestoreError::InFlight {
+                        key: key.to_owned(),
+                        reason: format!("the call in progress no longer reads: {error}"),
+                    }
+                })?;
+                let ctx = Ctx::new(progress.answers.clone());
+                let polled = {
+                    let future = pin!(thing.call(&ctx, key, call));
+                    future.poll(&mut Context::from_waker(Waker::noop()))
+                };
+                let made = ctx.made();
+                let sent = progress.sent as usize;
+                if made.len() < sent || ctx::digest(&made[..sent]) != progress.digest {
+                    return Err(RestoreError::InFlight {
+                        key: key.to_owned(),
+                        reason: "asked for something else the second time it ran".to_owned(),
+                    });
+                }
+                if made.len() > sent || polled.is_ready() {
+                    return Err(RestoreError::InFlight {
+                        key: key.to_owned(),
+                        reason: "did not stop at the same wait point when replayed".to_owned(),
+                    });
+                }
             }
         }
         Ok(workload)
@@ -861,23 +912,34 @@ struct To<C> {
 }
 
 fn state_of<S: Service>(name: &str, bytes: &[u8]) -> Result<S, Poisoned> {
-    if bytes.is_empty() {
+    let Some((&version, rest)) = bytes.split_first() else {
         return Ok(S::default());
+    };
+    if version == S::STATE_VERSION {
+        postcard::from_bytes(rest).map_err(|_| {
+            Poisoned(format!(
+                "the state of {name:?} does not read back: keep to types postcard reads, with no \
+                 untagged enums or JSON values"
+            ))
+        })
+    } else if version < S::STATE_VERSION {
+        S::migrate(version, rest).ok_or_else(|| {
+            Poisoned(format!(
+                "the state of {name:?} is at version {version}, which this service (version {}) \
+                 does not migrate",
+                S::STATE_VERSION
+            ))
+        })
+    } else {
+        Err(Poisoned(format!(
+            "the state of {name:?} is at version {version}, newer than this service's version {}",
+            S::STATE_VERSION
+        )))
     }
-    match bytes.split_first() {
-        Some((&STATE_VERSION, rest)) => postcard::from_bytes(rest).ok(),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        Poisoned(format!(
-            "the state of {name:?} does not read back: keep to types postcard reads, with no \
-             untagged enums or JSON values"
-        ))
-    })
 }
 
 fn encode<S: Service>(thing: &S) -> Vec<u8> {
-    let mut bytes = vec![STATE_VERSION];
+    let mut bytes = vec![S::STATE_VERSION];
     postcard::to_io(thing, &mut bytes).expect("a thing encodes");
     bytes
 }
