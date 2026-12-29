@@ -483,6 +483,7 @@ fn state_word(state: Option<&State>) -> &'static str {
     match state {
         None => "unreadable",
         Some(State::Stopped) => "stopped",
+        Some(State::Removed) => "removed",
         Some(State::Failed(_)) => "failed",
         Some(State::NeedsOperator(_)) => "needs-operator",
         Some(State::Degraded(_)) => "degraded",

@@ -1,6 +1,6 @@
 //! `felixd run`: store a module and start a workload.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -75,6 +75,10 @@ pub struct Submission {
     /// the effects it may ask for are to it. `None` keeps the ones in force,
     /// or none for a new workload. They change as settings do.
     pub names: Option<GuestNames>,
+    /// Which named output of another workload an input is read for
+    /// ([`WorkloadSpec::reads_output`]). `None` keeps the spec's, or reads
+    /// `out` for a new workload.
+    pub reads_output: Option<BTreeMap<String, String>>,
 }
 
 /// The settings a run asks for. Like the module they are fixed for the inputs
@@ -135,6 +139,7 @@ impl Submission {
             from_start: false,
             settings: Wanted::default(),
             names: None,
+            reads_output: None,
         }
     }
 }
@@ -580,6 +585,10 @@ async fn write_or_plan(
         output,
         settings: from_start.settings,
         names: from_start.names,
+        reads_output: submission
+            .reads_output
+            .or_else(|| previous.as_ref().map(|p| p.reads_output.clone()))
+            .unwrap_or_default(),
         snapshot_every: resolved.snapshot_every,
         snapshot_every_ms: resolved.snapshot_every_ms,
         snapshot_every_fuel: resolved.snapshot_every_fuel,
@@ -1164,6 +1173,74 @@ pub async fn running_module(settings: &Settings, id: &str) -> Result<(String, Ve
 pub async fn current_record(settings: &Settings, id: &str) -> Result<Option<u64>> {
     let felix = Felix::connect(settings).await?;
     Ok(previous_spec(&felix, id).await?.and_then(|s| s.record))
+}
+
+/// What became of [`remove`].
+#[derive(Debug)]
+pub enum Removed {
+    /// Submitted through admission, which decided and projected the removal.
+    Admitted(crate::admission::Submitted),
+    /// Recorded directly on `sys.specs` and deleted from `workloads`.
+    Direct {
+        record: u64,
+        /// A later spec record that already replaced the `workloads` entry
+        /// before the delete ran, if any.
+        superseded: Option<u64>,
+    },
+}
+
+/// Removes stopped workload `id`: records a [`WorkloadState::Removed`]
+/// tombstone on `sys.specs` and deletes its entry from the `workloads` cache
+/// (directly when admission is not running, or through admission otherwise).
+/// Refuses to remove a running, missing or system workload.
+pub async fn remove(
+    settings: &Settings,
+    id: &str,
+    admission_namespace: Option<&str>,
+    wait: Duration,
+) -> Result<Removed> {
+    names::validate_id(id).with_context(|| format!("invalid workload id {id:?}"))?;
+    if names::is_system(id) {
+        bail!("{id} is a system workload and cannot be removed");
+    }
+    let felix = Felix::connect(settings).await?;
+    let Some(raw) = felix.cache_get(names::WORKLOADS, id).await? else {
+        bail!("workload {id} does not exist");
+    };
+    let current =
+        WorkloadSpec::decode(&raw).with_context(|| format!("decoding workload {id}'s spec"))?;
+    match current.state {
+        WorkloadState::Running => bail!("stop workload {id} before removing it"),
+        WorkloadState::Removed => bail!("workload {id} is already removed"),
+        WorkloadState::Stopped | WorkloadState::Failed => {}
+    }
+    let mut spec = current.clone();
+    spec.state = WorkloadState::Removed;
+    spec.record = None;
+    spec.failure = None;
+    let elsewhere = match admission_namespace {
+        Some(namespace) => Some(felix.beside(namespace)?),
+        None => None,
+    };
+    if crate::admission::runs(elsewhere.as_ref().unwrap_or(&felix)).await? {
+        let module = crate::check::module_bytes(&felix, &spec.module).await?;
+        let submitted =
+            crate::admission::request_of(&felix, elsewhere.as_ref(), id, module, spec, 1, wait)
+                .await?;
+        return Ok(Removed::Admitted(submitted));
+    }
+    let needs = spec.reads_needed();
+    ready_for(&felix, id, needs).await?;
+    spec.say_reads();
+    spec.reads = spec.reads.max(current.reads);
+    let record = SpecRecord::new(id, spec.clone());
+    let offset = specs::append(&felix, &record).await?;
+    spec.record = Some(offset);
+    let superseded = specs::project(&felix, id, &spec).await?;
+    Ok(Removed::Direct {
+        record: offset,
+        superseded,
+    })
 }
 
 async fn previous_spec(felix: &Felix, id: &str) -> Result<Option<WorkloadSpec>> {

@@ -13,6 +13,7 @@ use super::{
     unknown,
 };
 use crate::rules::{self, Index, Rules};
+use crate::spec::WorkloadState;
 use crate::{DecodeError, names, node};
 
 /// A typed request on `sys.intake`: something other than a workload, such as
@@ -490,6 +491,7 @@ enum Before {
         id: String,
         owner: Option<String>,
         inputs: Option<Vec<String>>,
+        state: Option<WorkloadState>,
     },
     Resource {
         resource: String,
@@ -506,6 +508,7 @@ impl Before {
                 id: id.clone(),
                 owner: owners.workloads.get(id).cloned(),
                 inputs: owners.inputs.get(id).cloned(),
+                state: owners.states.get(id).copied(),
             },
             About::Resource(resource, key) => Before::Resource {
                 resource: resource.clone(),
@@ -522,14 +525,23 @@ impl Before {
 
     fn put_back(self, owners: &mut Owners) {
         match self {
-            Before::Workload { id, owner, inputs } => {
+            Before::Workload {
+                id,
+                owner,
+                inputs,
+                state,
+            } => {
                 match owner {
                     Some(owner) => owners.workloads.insert(id.clone(), owner),
                     None => owners.workloads.remove(&id),
                 };
                 match inputs {
-                    Some(inputs) => owners.inputs.insert(id, inputs),
+                    Some(inputs) => owners.inputs.insert(id.clone(), inputs),
                     None => owners.inputs.remove(&id),
+                };
+                match state {
+                    Some(state) => owners.states.insert(id, state),
+                    None => owners.states.remove(&id),
                 };
             }
             Before::Resource {
@@ -666,7 +678,8 @@ impl Intake<'_> {
             let Ok(request) = Request::from_value(request) else {
                 continue;
             };
-            if super::check(self.policy, Some(requester), &request).is_ok()
+            if request.spec.state != WorkloadState::Removed
+                && super::check(self.policy, Some(requester), &request).is_ok()
                 && let Ok(namespace) = self.target(&request)
             {
                 let key = super::owned_key(namespace, &request.id);

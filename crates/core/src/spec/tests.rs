@@ -3,6 +3,7 @@ use crate::class::{ErrorClass, Failure};
 
 fn spec() -> WorkloadSpec {
     WorkloadSpec {
+        reads_output: Default::default(),
         start_from: None,
         names: Default::default(),
         settings: Default::default(),
@@ -1406,4 +1407,81 @@ fn a_start_from_another_state_needs_its_level_and_stays() {
             .is_some_and(|why| why.contains("outstanding"))
     );
     assert_eq!(copy.start_from.as_ref().unwrap().epoch_floor(), 2);
+}
+
+fn reads_alerts() -> WorkloadSpec {
+    let mut spec = spec();
+    spec.inputs = vec!["wl.boiler.out".to_owned(), "sensors".to_owned()];
+    spec.reads_output = [("wl.boiler.out".to_owned(), "alert".to_owned())].into();
+    spec
+}
+
+#[test]
+fn an_input_is_read_for_the_output_the_spec_names() {
+    let spec = reads_alerts();
+    assert_eq!(spec.output_read("wl.boiler.out"), "alert");
+    assert_eq!(spec.output_read("wl.other.out"), "out");
+    assert_eq!(spec.bindings_problem(), None);
+    assert_eq!(WorkloadSpec::decode(&spec.encode()), Ok(spec.clone()));
+    // An older build ignores the field, so it may not run the workload.
+    let (level, field) = spec.reads_needed().unwrap();
+    assert_eq!(
+        (level, field),
+        (OUTPUT_READS, "a named output of another workload")
+    );
+    assert!(level <= crate::node::READS);
+    // Without the field a spec reads and compares as it did before it.
+    let plain = WorkloadSpec {
+        reads_output: BTreeMap::new(),
+        ..spec
+    };
+    let text = String::from_utf8(plain.encode()).unwrap();
+    assert!(!text.contains("reads_output"), "{text}");
+}
+
+#[test]
+fn an_output_no_input_can_hold_is_told() {
+    let problem = |stream: &str, name: &str| {
+        let mut spec = reads_alerts();
+        spec.reads_output = [(stream.to_owned(), name.to_owned())].into();
+        spec.bindings_problem().unwrap_or_default()
+    };
+    assert!(problem("wl.other.out", "alert").contains("not an input"));
+    assert!(problem("sensors", "alert").contains("not a workload's output"));
+    assert!(problem("wl.boiler.out", "Alert").contains("a-z"));
+    assert!(problem("wl.boiler.out", "").contains("a-z"));
+    // The one it is read for anyway has one way to be written.
+    assert!(problem("wl.boiler.out", "out").contains("when none is named"));
+}
+
+#[test]
+fn the_output_an_input_is_read_for_is_history() {
+    let before = reads_alerts();
+    let mut next = before.clone();
+    assert_eq!(before.conflicts_with_history(&next), None);
+    next.reads_output.clear();
+    let why = before.conflicts_with_history(&next).unwrap();
+    assert!(why.contains("alert of wl.boiler.out"), "{why}");
+    assert!(
+        next.conflicts_with_history(&before)
+            .unwrap()
+            .contains("output out")
+    );
+}
+
+#[test]
+fn a_removed_spec_round_trips_and_needs_its_level() {
+    let removed = WorkloadSpec {
+        state: WorkloadState::Removed,
+        ..spec()
+    };
+    let encoded = removed.encode();
+    let json = std::str::from_utf8(&encoded).unwrap();
+    assert!(json.contains(r#""state":"removed""#), "{json}");
+    assert_eq!(WorkloadSpec::decode(&encoded), Ok(removed.clone()));
+    assert_eq!(
+        removed.reads_needed(),
+        Some((REMOVED_READS, "a removed workload"))
+    );
+    const { assert!(REMOVED_READS <= crate::node::READS) };
 }

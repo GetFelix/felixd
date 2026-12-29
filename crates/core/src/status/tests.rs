@@ -3,6 +3,7 @@ use crate::class::ErrorClass;
 
 fn spec(state: WorkloadState, record: Option<u64>) -> WorkloadSpec {
     WorkloadSpec {
+        reads_output: Default::default(),
         start_from: None,
         names: Default::default(),
         settings: Default::default(),
@@ -108,6 +109,13 @@ fn the_spec_state_comes_first() {
         ..found
     };
     assert_eq!(state(found), State::Stopped);
+    let removed = spec(WorkloadState::Removed, Some(3));
+    let found = Found {
+        spec: &removed,
+        ..found
+    };
+    assert_eq!(state(found), State::Removed);
+    assert_eq!(state(found).to_string(), "removed");
 }
 
 #[test]

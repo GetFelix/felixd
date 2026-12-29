@@ -2,7 +2,7 @@
 //! `workloads` cache holds the latest one per workload with the offset of
 //! the record it came from, plus the state an owner writes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use crate::guest_names::{Ask, Given, GuestNames};
 use crate::guest_settings::GuestSettings;
 use crate::labels::Labels;
 use crate::merge::MAX_INPUTS;
-use crate::{DecodeError, codec, names};
+use crate::{DecodeError, codec, names, output};
 
 /// How often a workload is snapshotted unless its spec says otherwise.
 pub const DEFAULT_SNAPSHOT_EVERY: u64 = 1000;
@@ -92,6 +92,12 @@ pub struct WorkloadSpec {
     /// one of them. Empty for a module below workload contract 0.6.
     #[serde(default, skip_serializing_if = "GuestNames::is_empty")]
     pub names: GuestNames,
+    /// Which named output of another workload an input is read for, by the
+    /// input's stream. An input that isn't here is read for
+    /// [`crate::output::DEFAULT_NAME`]. Fixed like `inputs`: a step's place
+    /// says nothing of the outputs passed over before it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reads_output: BTreeMap<String, String>,
     pub state: WorkloadState,
     /// The group this workload starts with: no member is claimed until the
     /// scheduler places the whole group, or the group bound passes
@@ -392,6 +398,11 @@ pub enum WorkloadState {
     /// workload here. Still read so a cluster mid-upgrade agrees; no build
     /// since writes it, and a failure is now read from the output stream.
     Failed,
+    /// The workload was removed after being stopped. Its tombstone stays on
+    /// `sys.specs` and in admission's state so its id and output lineage
+    /// cannot be hijacked, while the projector deletes its entry from the
+    /// `workloads` cache.
+    Removed,
 }
 
 fn default_snapshot_every() -> u64 {
@@ -415,9 +426,21 @@ pub const ANSWERS_READS: u32 = 17;
 /// ([`WorkloadSpec::change`]).
 pub const CHANGE_READS: u32 = 19;
 
+/// The record level a spec that reads another output than `out` of a workload
+/// needs ([`WorkloadSpec::reads_output`]): a build below it would step the
+/// ones named `out`.
+pub const OUTPUT_READS: u32 = 21;
+
+/// The record level a spec with state [`WorkloadState::Removed`] needs:
+/// a build below it cannot decode `"removed"` or delete its `workloads`
+/// entry.
+pub const REMOVED_READS: u32 = 22;
+
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 18] = [
+pub const LEVELLED: [(u32, &str); 20] = [
+    (REMOVED_READS, "a removed workload"),
+    (OUTPUT_READS, "a named output of another workload"),
     (CHANGE_READS, "a change at the next input"),
     (crate::seed::READS, "a start from another workload's state"),
     (ANSWERS_READS, "answers"),
@@ -534,6 +557,8 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.state == WorkloadState::Removed,
+            !self.reads_output.is_empty(),
             self.change.is_some() || self.changed_twice(),
             self.start_from.is_some(),
             self.answers.is_some(),
@@ -622,6 +647,28 @@ impl WorkloadSpec {
     /// whose names add the first effect or drop the last, which changes what
     /// numbers the workload's steps.
     pub fn bindings_problem(&self) -> Option<String> {
+        for (input, name) in &self.reads_output {
+            if !self.inputs.contains(input) {
+                return Some(format!(
+                    "it reads the output {name:?} of {input}, which is not an input"
+                ));
+            }
+            if !names::is_output_stream(input) {
+                return Some(format!(
+                    "it reads the output {name:?} of {input}, which is not a workload's output"
+                ));
+            }
+            if let Err(why) = output::validate_name(name) {
+                return Some(format!("it reads the output {name:?} of {input}: {why}"));
+            }
+            // One spec, one way to write it: a spec is compared with the one
+            // before it field by field.
+            if name == output::DEFAULT_NAME {
+                return Some(format!(
+                    "it names the output {name:?} of {input}, which is read when none is named"
+                ));
+            }
+        }
         if !self.names.is_empty() && !self.effects.is_empty() {
             return Some(
                 "it lists effects beside its names, which say what it may ask for".to_owned(),
@@ -703,6 +750,14 @@ impl WorkloadSpec {
         sources
     }
 
+    /// The name an output on `input`, another workload's output stream, has to
+    /// be addressed to for the workload to step it.
+    pub fn output_read(&self, input: &str) -> &str {
+        self.reads_output
+            .get(input)
+            .map_or(output::DEFAULT_NAME, String::as_str)
+    }
+
     /// Why `next` cannot replace this spec on streams that already hold its
     /// output or snapshots, if it cannot. Another module or inputs would not
     /// reproduce what is written, and the next owner would find the stream
@@ -713,6 +768,15 @@ impl WorkloadSpec {
             Some(format!("it runs module {}", self.module))
         } else if self.inputs != next.inputs {
             Some(format!("it reads {}", self.inputs.join(", ")))
+        } else if let Some(input) = self
+            .inputs
+            .iter()
+            .find(|input| self.output_read(input) != next.output_read(input))
+        {
+            Some(format!(
+                "it reads the output {} of {input}",
+                self.output_read(input)
+            ))
         } else if self.settings != next.settings {
             Some(
                 "it began with other settings, which change at an input as a module does"

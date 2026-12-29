@@ -841,7 +841,9 @@ needs an operator). A spec without `limits` gets the defaults. A spec that binds
   it comes from. An agent runs a spec only when that record says the same, state aside, and leaves
   one without `record` to an operator. A workload with one input has `input`, the stream's name.
   One with several has `inputs`, a list of 2 to 64 distinct names and no `input`, so a build that
-  reads only `input` refuses it.
+  reads only `input` refuses it. A spec that reads another workload's output for a name other than
+  `out` has `reads_output`, an object from that input's stream to the name, fixed like the inputs;
+  absent when every such input is read for `out`.
 - A lease has `owner` and `epoch`. Each claim takes an epoch above every earlier claim's and every epoch on the output stream; it is 0 until the claim has taken it. The last epoch handed out is kept in the `epochs` cache, as a number.
 - A node has `version`, `max_workloads` and `held`, and `draining`, the nonce of the drain mark
   it has read, once it also has no claim under way. `draining` is left out when there is none.
@@ -923,9 +925,11 @@ without one is level 0.
 | 18 | A spec's `start_from`, the seed of another workload's state it starts from, whose chunks are in the `chunks` cache (#480) |
 | 19 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
 | 20 | An admission decision's `namespace`, for a workload of another namespace than admission's own (NineLives' decision 0036) |
+| 21 | A spec's `reads_output`, the named output of another workload it reads |
+| 22 | A spec's `state` of `removed`, which removes a stopped workload from the `workloads` cache while keeping its history on `sys.specs` and its owner in admission |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 20 when admission decided it for another namespace, level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 22 when its state is `removed`, level 21 when it reads another output than `out`, level 20 when admission decided it for another namespace, level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

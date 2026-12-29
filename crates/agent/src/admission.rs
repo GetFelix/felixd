@@ -750,7 +750,7 @@ impl Projector {
         if let Some(why) = refused {
             tracing::error!(workload = %id, decision = at, %why, "skipping an accepted spec");
             record.skipped = true;
-        } else {
+        } else if spec.state != WorkloadState::Removed {
             let kind = StreamKind { replication_factor };
             // The only input stream made here is the workload's own, which
             // its id names, so a request reaches no other owner's.
@@ -952,19 +952,43 @@ async fn owned_inputs_refused(
     Ok(None)
 }
 
-/// Why stop `spec` of workload `id` may not be recorded, if it carries
-/// upgrades, skips, a start or a change that are not the workload's own
-/// (#483). A running spec carries none but a new workload's start, which
+/// Why stop or removal `spec` of workload `id` may not be recorded, if it
+/// carries upgrades, skips, a start or a change that are not the workload's
+/// own (#483), or (for a removal) if the workload does not exist or is still
+/// running. A running spec carries none but a new workload's start, which
 /// admission has taken from a seeder.
 async fn stop_refused(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<String>> {
-    if spec.state != WorkloadState::Stopped {
+    if !matches!(spec.state, WorkloadState::Stopped | WorkloadState::Removed) {
         return Ok(None);
     }
     let current = match felix.cache_get(names::WORKLOADS, id).await? {
         Some(value) => WorkloadSpec::decode(&value).ok(),
         None => None,
     };
-    Ok(felixd_core::admission::stop_keeps_history(current.as_ref(), spec).err())
+    Ok(check_stop_or_remove(id, current.as_ref(), spec))
+}
+
+fn check_stop_or_remove(
+    id: &str,
+    current: Option<&WorkloadSpec>,
+    spec: &WorkloadSpec,
+) -> Option<String> {
+    if !matches!(spec.state, WorkloadState::Stopped | WorkloadState::Removed) {
+        return None;
+    }
+    if spec.state == WorkloadState::Removed {
+        match current {
+            None => return Some(format!("workload {id} does not exist")),
+            Some(c) if c.state == WorkloadState::Running => {
+                return Some(format!("stop workload {id} before removing it"));
+            }
+            Some(c) if c.state == WorkloadState::Removed => {
+                return Some(format!("workload {id} is already removed"));
+            }
+            Some(_) => {}
+        }
+    }
+    felixd_core::admission::stop_keeps_history(current, spec).err()
 }
 
 /// Whether the `modules` cache holds a module hashing to `hash` of exactly
@@ -1089,9 +1113,12 @@ pub async fn request_of(
     }
     // Named always, admission's own too: an admission that decides for
     // another namespace may run a request that names none there (0036).
+    let removes = spec.state == WorkloadState::Removed;
     let request = Request::new(id, spec, module.len() as u64, replication_factor)
         .in_namespace(felix.namespace());
-    module_store::put_with(felix, &module, secret.as_ref()).await?;
+    if !removes {
+        module_store::put_with(felix, &module, secret.as_ref()).await?;
+    }
     let payload = request.encode();
     let mut tail = admission.tail(names::INTAKE).await?;
     let started = Instant::now();
@@ -1251,6 +1278,7 @@ pub(crate) async fn wait_for<T>(
 /// stream derived from the id.
 pub fn running(id: &str, module: &str, inputs: Vec<String>) -> WorkloadSpec {
     WorkloadSpec {
+        reads_output: Default::default(),
         start_from: None,
         owner: None,
         module: module.to_owned(),
