@@ -9,7 +9,7 @@ use felix_client::{CacheCondition, CacheConditionResult, ConditionalWrite, Versi
 use felixd_core::class::OperatorReason;
 use felixd_core::names;
 use felixd_core::output::{self, Record};
-use felixd_core::spec::{SpecRecord, WorkloadSpec, moves_forward};
+use felixd_core::spec::{SpecRecord, WorkloadSpec, WorkloadState, moves_forward};
 use tokio::time::Instant;
 
 use crate::admission::{self, Gate};
@@ -113,16 +113,27 @@ fn unrecorded(detail: impl Into<String>) -> NeedsOperator {
 
 /// Writes `spec`, the cache value of the record at `spec.record`, into
 /// `workloads`, unless the entry already names that record or a later one
-/// ([`moves_forward`]). Returns `None` once the entry names that record,
-/// whether this write or another put it there, or the later record the
-/// entry names.
+/// ([`moves_forward`]). For [`WorkloadState::Removed`], deletes the entry
+/// from `workloads` with `cache_delete_if` instead whenever the cached entry
+/// is older than `spec.record` (and succeeds if it is already absent).
+/// Returns `None` once the entry reflects that record, whether this write or
+/// another applied it, or the later record the entry names.
 ///
-/// A put whose answer was lost, as when the shard's leader moved before a
-/// quorum held it, may or may not have landed. The entry is read again and
-/// the put sent under the new condition, so a put that landed is found
-/// there and one that did not is made, until [`felix::RESEND_WITHIN`].
+/// A put or delete whose answer was lost, as when the shard's leader moved
+/// before a quorum held it, may or may not have landed. The entry is read
+/// again and the write sent under the new condition, so one that landed is
+/// found there and one that did not is made, until [`felix::RESEND_WITHIN`].
 pub(crate) async fn project(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<Option<u64>> {
     let ours = spec.record.context("a projected spec names its record")?;
+    if spec.state == WorkloadState::Removed {
+        return remove_with(
+            ours,
+            || felix.cache_get_versioned(names::WORKLOADS, id),
+            |version| felix.cache_delete_if(names::WORKLOADS, id, version),
+            felix::RESEND_WITHIN,
+        )
+        .await;
+    }
     let value = Bytes::from(spec.encode());
     project_with(
         ours,
@@ -131,6 +142,47 @@ pub(crate) async fn project(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Res
         felix::RESEND_WITHIN,
     )
     .await
+}
+
+/// [`project`] for [`WorkloadState::Removed`] over `get`, which reads the
+/// entry, and `delete`, which conditionally deletes it at its version,
+/// resending for `within`.
+async fn remove_with<G, GF, D, DF>(
+    ours: u64,
+    mut get: G,
+    mut delete: D,
+    within: Duration,
+) -> Result<Option<u64>>
+where
+    G: FnMut() -> GF,
+    GF: Future<Output = Result<Option<VersionedValue>>>,
+    D: FnMut(u64) -> DF,
+    DF: Future<Output = Result<CacheConditionResult>>,
+{
+    let deadline = Instant::now() + within;
+    loop {
+        let Some(found) = get().await? else {
+            return Ok(None);
+        };
+        let current = WorkloadSpec::decode(&found.value)
+            .ok()
+            .and_then(|c| c.record);
+        if current.is_some_and(|c| c > ours) {
+            return Ok(current);
+        }
+        match delete(found.version).await {
+            Ok(deleted) if deleted.applied => return Ok(None),
+            Ok(_) => {}
+            Err(error) if Instant::now() < deadline && felix::resendable(&error) => {
+                tracing::info!(
+                    error = %format!("{error:#}"),
+                    "a workloads entry delete was not answered; reading it again"
+                );
+                tokio::time::sleep(felix::RESEND_PAUSE).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// [`project`] over `get`, which reads the entry, and `put`, which writes it

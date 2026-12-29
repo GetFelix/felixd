@@ -1468,3 +1468,20 @@ fn the_output_an_input_is_read_for_is_history() {
             .contains("output out")
     );
 }
+
+#[test]
+fn a_removed_spec_round_trips_and_needs_its_level() {
+    let removed = WorkloadSpec {
+        state: WorkloadState::Removed,
+        ..spec()
+    };
+    let encoded = removed.encode();
+    let json = std::str::from_utf8(&encoded).unwrap();
+    assert!(json.contains(r#""state":"removed""#), "{json}");
+    assert_eq!(WorkloadSpec::decode(&encoded), Ok(removed.clone()));
+    assert_eq!(
+        removed.reads_needed(),
+        Some((REMOVED_READS, "a removed workload"))
+    );
+    const { assert!(REMOVED_READS <= crate::node::READS) };
+}

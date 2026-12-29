@@ -512,6 +512,11 @@ pub struct Owners {
     /// The parts of a revocation still arriving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoking: Option<Revocation>,
+    /// The last accepted state of each workload (absent in snapshots from
+    /// before `WorkloadState::Removed`, which fall back to `inputs` to tell
+    /// running from stopped).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub states: BTreeMap<String, WorkloadState>,
 }
 
 fn assembler_empty(assembler: &Assembler) -> bool {
@@ -540,6 +545,22 @@ impl Owners {
     /// own.
     pub fn owner_in(&self, namespace: Option<&str>, id: &str) -> Option<&str> {
         self.owner(&owned_key(namespace, id))
+    }
+
+    /// The last accepted state of the workload at `key`, falling back to
+    /// `inputs` for snapshots written before `states` was recorded.
+    pub fn state_of(&self, key: &str) -> Option<WorkloadState> {
+        self.states.get(key).copied().or_else(|| {
+            self.inputs
+                .contains_key(key)
+                .then_some(WorkloadState::Running)
+        })
+    }
+
+    /// The last accepted state of workload `id` in `namespace`, `None` being
+    /// admission's own.
+    pub fn state_in(&self, namespace: Option<&str>, id: &str) -> Option<WorkloadState> {
+        self.state_of(&owned_key(namespace, id))
     }
 }
 
@@ -749,7 +770,31 @@ impl Intake<'_> {
                 .map_err(|refusal| (refusal.reason, refusal.detail))?;
         }
         let key = owned_key(target, &request.id);
+        let removes = request.spec.state == WorkloadState::Removed;
+        if removes && owners.owner_in(target, &request.id).is_none() {
+            return Err((
+                Reason::InvalidSpec,
+                format!("workload {} does not exist", request.id),
+            ));
+        }
         let owner = own(policy, owners, self.rules, target, &request.id, requester)?;
+        if removes {
+            match owners.state_of(&key) {
+                Some(WorkloadState::Running) => {
+                    return Err((
+                        Reason::InvalidSpec,
+                        format!("stop workload {} before removing it", request.id),
+                    ));
+                }
+                Some(WorkloadState::Removed) => {
+                    return Err((
+                        Reason::InvalidSpec,
+                        format!("workload {} is already removed", request.id),
+                    ));
+                }
+                Some(WorkloadState::Stopped | WorkloadState::Failed) | None => {}
+            }
+        }
         // Who owns a workload does not hang on what it reads: a creation
         // refused only for its inputs still makes its requester the owner.
         // Otherwise rebuilding the owners over history (`--from-start`)
@@ -775,10 +820,11 @@ impl Intake<'_> {
             }
         }
         if runs {
-            owners.inputs.insert(key, spec.inputs.clone());
+            owners.inputs.insert(key.clone(), spec.inputs.clone());
         } else {
             owners.inputs.remove(&key);
         }
+        owners.states.insert(key, spec.state);
         spec.owner = Some(owner);
         // The level the request asked for stays when it is higher: it may
         // come from the module, which admission does not read, as for one on
@@ -1015,6 +1061,7 @@ fn recheck(
         .into_iter()
         .map(|(key, detail)| {
             owners.inputs.remove(&key);
+            owners.states.insert(key.clone(), WorkloadState::Stopped);
             let (namespace, id) = split_key(&key);
             Decision {
                 format: DECISION_FORMAT,
@@ -1166,7 +1213,11 @@ fn readable(
     requester: &str,
 ) -> Result<Vec<String>, (Reason, String)> {
     let mut owned = Vec::new();
-    if request.spec.state == WorkloadState::Stopped || policy.operators.contains(&requester) {
+    if matches!(
+        request.spec.state,
+        WorkloadState::Stopped | WorkloadState::Removed
+    ) || policy.operators.contains(&requester)
+    {
         return Ok(owned);
     }
     // The owner this request leaves the workload with: the existing one for a
@@ -1329,11 +1380,11 @@ fn check<'a>(
     // The operator's own labels decide nothing, but stay as well formed as
     // a node's (#101).
     crate::labels::validate_all(&spec.labels).map_err(|e| (Reason::InvalidSpec, e.to_string()))?;
-    // A stop may carry the upgrades and skips an operator gave the workload,
-    // since its spec must keep what its history ran under (#483). The
-    // projector records it only if they are the workload's own
+    // A stop or removal may carry the upgrades and skips an operator gave the
+    // workload, since its spec must keep what its history ran under (#483).
+    // The projector records it only if they are the workload's own
     // ([`stop_keeps_history`]): admission doesn't read `workloads`.
-    let stops = spec.state == WorkloadState::Stopped;
+    let stops = matches!(spec.state, WorkloadState::Stopped | WorkloadState::Removed);
     if !spec.upgrades.is_empty() && !stops {
         return invalid("a request names no module upgrades; an operator upgrades a module");
     }
@@ -1350,7 +1401,7 @@ fn check<'a>(
         return invalid("a request names no owner; admission records who asked first");
     }
     if spec.state == WorkloadState::Failed {
-        return invalid("a request asks for running or stopped");
+        return invalid("a request asks for running, stopped or removed");
     }
     if spec.snapshot_every == 0
         || spec.snapshot_every_ms == Some(0)

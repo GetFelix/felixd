@@ -109,6 +109,13 @@ fn the_spec_state_comes_first() {
         ..found
     };
     assert_eq!(state(found), State::Stopped);
+    let removed = spec(WorkloadState::Removed, Some(3));
+    let found = Found {
+        spec: &removed,
+        ..found
+    };
+    assert_eq!(state(found), State::Removed);
+    assert_eq!(state(found).to_string(), "removed");
 }
 
 #[test]

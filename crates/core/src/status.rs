@@ -29,6 +29,8 @@ pub struct Found<'a> {
 pub enum State {
     /// The spec says `stopped`.
     Stopped,
+    /// The spec says `removed`.
+    Removed,
     /// The last record on the output stream is a failure under the spec's
     /// cache version or a later one. Nothing runs it until the spec changes.
     /// A spec that says `failed`, which builds before #238 wrote, is one too.
@@ -54,6 +56,7 @@ impl fmt::Display for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             State::Stopped => f.write_str("stopped"),
+            State::Removed => f.write_str("removed"),
             State::Failed(failure) => write!(f, "failed ({}): {}", failure.class, failure.detail),
             State::NeedsOperator(parked) => write!(f, "needs operator: {parked}"),
             State::Degraded(degraded) => write!(f, "degraded {degraded}"),
@@ -108,6 +111,7 @@ impl fmt::Display for Degraded {
 pub fn state(found: Found<'_>) -> State {
     match found.spec.state {
         WorkloadState::Stopped => return State::Stopped,
+        WorkloadState::Removed => return State::Removed,
         WorkloadState::Failed => {
             return State::Failed(found.spec.failure.clone().unwrap_or(Failure {
                 class: crate::class::ErrorClass::Poison,

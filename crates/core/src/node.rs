@@ -41,9 +41,10 @@ const DRAIN_FORMAT: u32 = 1;
 /// `start_from`, a seed of another workload's state; level 19 adds a spec's
 /// `change` and change facts on `sys.facts`; level 20 adds an admission
 /// decision's `namespace`; level 21 adds a spec's `reads_output`; level 22
-/// adds modules on workload contract 0.8, which take each step's output
-/// offset (records.md, Record levels).
-pub const READS: u32 = 22;
+/// adds `WorkloadState::Removed`, a tombstone spec record whose entry is
+/// deleted from `workloads`; level 23 adds modules on workload contract 0.8,
+/// which take each step's output offset (records.md, Record levels).
+pub const READS: u32 = 23;
 
 /// Which workloads a node claims (#395): every one it has room for; only
 /// the system workloads, [`names::SYSTEM`], as on a machine that runs the

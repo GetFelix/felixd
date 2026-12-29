@@ -926,10 +926,11 @@ without one is level 0.
 | 19 | A spec's `change`, change facts (format 2) on `sys.facts`, and an upgrade at input 0 or at an input another upgrade has |
 | 20 | An admission decision's `namespace`, for a workload of another namespace than admission's own (NineLives' decision 0036) |
 | 21 | A spec's `reads_output`, the named output of another workload it reads |
-| 22 | Modules on workload contract 0.8, which take each step's output offset (`step-offset`) in `input` (#458) |
+| 22 | A spec's `state` of `removed`, which removes a stopped workload from the `workloads` cache while keeping its history on `sys.specs` and its owner in admission |
+| 23 | Modules on workload contract 0.8, which take each step's output offset (`step-offset`) in `input` (#458) |
 
 `felixd run` refuses a spec that needs a level some node that is up reads below, naming those
-nodes, so a node never meets such a spec until it is upgraded. A spec needs level 22 when its module is on contract 0.8, level 21 when it reads another output than `out`, level 20 when admission decided it for another namespace, level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
+nodes, so a node never meets such a spec until it is upgraded. A spec needs level 23 when its module is on contract 0.8, level 22 when its state is `removed`, level 21 when it reads another output than `out`, level 20 when admission decided it for another namespace, level 19 while it has a `change`, or when an upgrade is at input 0 or at another's input, level 18 when it starts from another workload's state, level 17 when it takes calls, level 16 when it binds the alarm's kind, level 14 when it or an upgrade has names, level 12 when it or an
 upgrade has settings, or its module is on contract 0.5, level 11 when it archives snapshots, level 8 when it has a
 view, level 7 when it has an owner, level 6 when an upgrade is from the start, level 5 when its last upgrade is provisional, level 4 when an upgrade
 switches its ABI, level 3 when it renders its

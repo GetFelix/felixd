@@ -151,3 +151,40 @@ fn only_a_recorded_decision_shows_admission_made_a_workload() {
     skipped.skipped = true;
     assert!(!records_admission(&skipped));
 }
+
+#[test]
+fn remove_requires_an_existing_stopped_or_failed_workload_with_same_history() {
+    let base = running("w", &"ab".repeat(32), vec!["in".to_owned()]);
+    let mut stopped = base.clone();
+    stopped.state = WorkloadState::Stopped;
+    let mut failed = base.clone();
+    failed.state = WorkloadState::Failed;
+    let mut removed = base.clone();
+    removed.state = WorkloadState::Removed;
+
+    // Missing, running, and already-removed workloads are refused.
+    assert!(
+        check_stop_or_remove("w", None, &removed)
+            .unwrap()
+            .contains("does not exist")
+    );
+    assert!(
+        check_stop_or_remove("w", Some(&base), &removed)
+            .unwrap()
+            .contains("stop workload w before removing it")
+    );
+    assert!(
+        check_stop_or_remove("w", Some(&removed), &removed)
+            .unwrap()
+            .contains("already removed")
+    );
+
+    // Stopped and failed workloads with matching history are allowed.
+    assert_eq!(check_stop_or_remove("w", Some(&stopped), &removed), None);
+    assert_eq!(check_stop_or_remove("w", Some(&failed), &removed), None);
+
+    // Smuggling a new skip into a removal is refused by `stop_keeps_history`.
+    let mut smuggled = removed.clone();
+    smuggled.skips.insert(4);
+    assert!(check_stop_or_remove("w", Some(&stopped), &smuggled).is_some());
+}

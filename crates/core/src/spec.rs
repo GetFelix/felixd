@@ -398,6 +398,11 @@ pub enum WorkloadState {
     /// workload here. Still read so a cluster mid-upgrade agrees; no build
     /// since writes it, and a failure is now read from the output stream.
     Failed,
+    /// The workload was removed after being stopped. Its tombstone stays on
+    /// `sys.specs` and in admission's state so its id and output lineage
+    /// cannot be hijacked, while the projector deletes its entry from the
+    /// `workloads` cache.
+    Removed,
 }
 
 fn default_snapshot_every() -> u64 {
@@ -426,13 +431,19 @@ pub const CHANGE_READS: u32 = 19;
 /// ones named `out`.
 pub const OUTPUT_READS: u32 = 21;
 
+/// The record level a spec with state [`WorkloadState::Removed`] needs:
+/// a build below it cannot decode `"removed"` or delete its `workloads`
+/// entry.
+pub const REMOVED_READS: u32 = 22;
+
 /// The record level a spec whose module is on workload contract 0.8 needs,
 /// which takes each step's output offset (#458).
-pub const CONTRACT_08_READS: u32 = 22;
+pub const CONTRACT_08_READS: u32 = 23;
 
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
-pub const LEVELLED: [(u32, &str); 19] = [
+pub const LEVELLED: [(u32, &str); 20] = [
+    (REMOVED_READS, "a removed workload"),
     (OUTPUT_READS, "a named output of another workload"),
     (CHANGE_READS, "a change at the next input"),
     (crate::seed::READS, "a start from another workload's state"),
@@ -550,6 +561,7 @@ impl WorkloadSpec {
     /// build from before levels runs it as well.
     pub fn reads_needed(&self) -> Option<(u32, &'static str)> {
         let present = [
+            self.state == WorkloadState::Removed,
             !self.reads_output.is_empty(),
             self.change.is_some() || self.changed_twice(),
             self.start_from.is_some(),

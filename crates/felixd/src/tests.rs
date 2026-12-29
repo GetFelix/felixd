@@ -229,3 +229,53 @@ fn a_spread_needs_a_group() {
     assert!(parse(&["--group=g=a,b"]).is_ok());
     assert!(parse(&["--spread-by=zone"]).is_err());
 }
+
+#[test]
+fn rm_and_remove_parse_workload_id_and_options() {
+    let parse = |cmd: &[&str]| {
+        let mut args = vec!["felixd"];
+        args.extend(cmd);
+        args.extend([
+            "--brokers=127.0.0.1:5000",
+            "--tenant=t",
+            "--token-file=t.jwt",
+            "--controlplane-url=http://127.0.0.1",
+        ]);
+        Cli::try_parse_from(args)
+    };
+    match parse(&["rm", "counter"]).unwrap().command {
+        Command::Rm {
+            id,
+            admission_namespace,
+            wait_secs,
+            ..
+        } => {
+            assert_eq!(id, "counter");
+            assert_eq!(admission_namespace, None);
+            assert_eq!(wait_secs, 60);
+        }
+        _ => panic!("expected rm"),
+    }
+    match parse(&[
+        "remove",
+        "counter",
+        "--admission-namespace=system",
+        "--wait-secs=10",
+    ])
+    .unwrap()
+    .command
+    {
+        Command::Rm {
+            id,
+            admission_namespace,
+            wait_secs,
+            ..
+        } => {
+            assert_eq!(id, "counter");
+            assert_eq!(admission_namespace.as_deref(), Some("system"));
+            assert_eq!(wait_secs, 10);
+        }
+        _ => panic!("expected rm"),
+    }
+    assert!(parse(&["rm"]).is_err());
+}

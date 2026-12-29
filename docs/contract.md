@@ -666,7 +666,7 @@ source stream's offset while the step's outputs and effect requests are
 written under the merge log's offset. Carrying `step-offset` lets a guest
 match any out-of-order response — such as an alarm firing (#456) or a
 concurrent call to another workload (#457) — by `(input-offset, index)`
-against the exact request it emitted. A module on 0.8 needs record level 22 on
+against the exact request it emitted. A module on 0.8 needs record level 23 on
 every node, which `felixd run` asks for.
 
 ## Upgrading from 0.5

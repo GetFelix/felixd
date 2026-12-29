@@ -188,7 +188,7 @@ fn a_contract_07_module_needs_the_calls_level() {
 }
 
 /// A module on contract 0.8 reads each step's output offset, which no build
-/// below level 22 passes.
+/// below level 23 passes.
 #[test]
 fn a_contract_08_module_needs_its_level() {
     use felixd_core::spec::CONTRACT_08_READS;
