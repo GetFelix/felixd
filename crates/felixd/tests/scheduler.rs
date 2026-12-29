@@ -99,14 +99,10 @@ async fn assigned(t: &TestFelix) -> HashMap<String, Placed> {
     assignments::read(&t.felix).await.unwrap().table
 }
 
-/// Waits for `id` to be assigned, other than at `before`, and returns the
-/// assignment.
-async fn assignment(t: &TestFelix, id: &str, before: Option<u64>) -> Placed {
+/// Waits for `id` to be assigned and returns the assignment.
+async fn assignment(t: &TestFelix, id: &str) -> Placed {
     eventually(&format!("an assignment for {id}"), SOON, || async {
-        assigned(t)
-            .await
-            .remove(id)
-            .filter(|p| Some(p.offset) != before)
+        assigned(t).await.remove(id)
     })
     .await
 }
@@ -186,7 +182,7 @@ async fn held_by_assignee(t: &TestFelix, id: &str) -> String {
     // Read after the claim: a scheduler that has just taken over may assign
     // to a node that died before it finds the node silent, and then assign
     // again to the one that claims.
-    let placed = assignment(t, id, None).await;
+    let placed = assignment(t, id).await;
     assert_eq!(
         owner, placed.node,
         "{id} is assigned to {} but {owner} claimed it",
@@ -289,7 +285,7 @@ async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
 /// test saw that.
 async fn assigned_to(t: &TestFelix, id: &str, to: &str) -> Instant {
     assert!(run_counter(t, id).await.success());
-    let placed = assignment(t, id, None).await;
+    let placed = assignment(t, id).await;
     assert_eq!(placed.node, to);
     Instant::now()
 }
@@ -329,10 +325,11 @@ async fn assignments_carry_on_after_the_scheduler_s_node_dies() {
         assert!(run_counter(&t, id).await.success());
         held_by_assignee(&t, id).await;
     }
-    let on_first: Vec<(String, Placed)> = assigned(&t)
+    let on_first: Vec<String> = assigned(&t)
         .await
         .into_iter()
         .filter(|(_, p)| p.node == first)
+        .map(|(id, _)| id)
         .collect();
 
     eprintln!("killing {first}, which runs the scheduler");
@@ -342,10 +339,15 @@ async fn assignments_carry_on_after_the_scheduler_s_node_dies() {
     })
     .await;
     eprintln!("{second} took the scheduler over");
-    // The new holder finds the dead node silent and moves what it had.
-    for (id, was) in &on_first {
-        let moved = assignment(&t, id, Some(was.offset)).await;
-        assert_ne!(moved.node, first);
+    // The new holder finds the dead node silent and moves what it had. Wait
+    // for the assigned node itself to leave `first` rather than for any new
+    // offset: a periodic `Change::Table` tick at a 10-minute boundary
+    // advances the offset before the dead node goes silent.
+    for id in &on_first {
+        eventually(&format!("{id} to move off {first}"), SOON, || async {
+            assigned(&t).await.remove(id).filter(|p| p.node != first)
+        })
+        .await;
     }
     // Until the scheduler finds the dead node silent it may still assign to
     // it, and other nodes then take that by first claim wins.
@@ -633,7 +635,7 @@ async fn a_replay_of_the_scheduler_gives_the_same_assignments() {
     let first = scheduler_on(&t, &nodes).await;
     for id in ["r-1", "r-2", "r-3", "r-4"] {
         assert!(run_counter(&t, id).await.success());
-        assignment(&t, id, None).await;
+        assignment(&t, id).await;
     }
 
     // A stop, written as a spec record, drops an assignment.
@@ -817,7 +819,7 @@ async fn sys_facts_is_trimmed_below_the_schedulers_floor_and_failover_carries_on
     eprintln!("{second} took the scheduler over");
     for id in ["f-1", "f-2"] {
         assert!(run_counter(&t, id).await.success());
-        assignment(&t, id, None).await;
+        assignment(&t, id).await;
     }
     let held = t.read_readable(names::FACTS).await;
     assert!(!held.is_empty(), "sys.facts holds nothing");
@@ -985,10 +987,25 @@ async fn group_record(t: &TestFelix, group: &str) -> Option<Vec<(String, String)
     Some(placed.members.clone().into_iter().collect())
 }
 
-/// The scheduler output offset of the `group` record in force.
-async fn group_offset(t: &TestFelix, group: &str) -> u64 {
-    let followed = assignments::read(&t.felix).await.unwrap();
-    followed.groups.get(group).expect("a group record").offset
+/// The scheduler output offset of the latest `Change::Group` record for
+/// `group`, if any.
+///
+/// Reads the stream directly rather than [`assignments::read`] so a periodic
+/// `Change::Table` tick at a 10-minute wall-clock boundary does not advance
+/// the offset when the group was not placed again.
+async fn group_offset(t: &TestFelix, group: &str) -> Option<u64> {
+    t.read_all(&names::output_stream(names::SCHEDULER))
+        .await
+        .into_iter()
+        .filter_map(|(offset, record)| {
+            let output::Record::Output(_, addressed) = output::decode(&record).ok()? else {
+                return None;
+            };
+            let decoded = schedule::Record::decode(addressed.payload).ok()?;
+            matches!(decoded.change, Change::Group { group: ref g, .. } if g == group)
+                .then_some(offset)
+        })
+        .next_back()
 }
 
 /// Waits until both members of `group` are held and returns their holders.
