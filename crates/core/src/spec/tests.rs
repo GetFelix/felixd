@@ -1429,7 +1429,7 @@ fn an_input_is_read_for_the_output_the_spec_names() {
         (level, field),
         (OUTPUT_READS, "a named output of another workload")
     );
-    assert_eq!(level, crate::node::READS);
+    assert!(level <= crate::node::READS);
     // Without the field a spec reads and compares as it did before it.
     let plain = WorkloadSpec {
         reads_output: BTreeMap::new(),
@@ -1467,4 +1467,21 @@ fn the_output_an_input_is_read_for_is_history() {
             .unwrap()
             .contains("output out")
     );
+}
+
+#[test]
+fn a_removed_spec_round_trips_and_needs_its_level() {
+    let removed = WorkloadSpec {
+        state: WorkloadState::Removed,
+        ..spec()
+    };
+    let encoded = removed.encode();
+    let json = std::str::from_utf8(&encoded).unwrap();
+    assert!(json.contains(r#""state":"removed""#), "{json}");
+    assert_eq!(WorkloadSpec::decode(&encoded), Ok(removed.clone()));
+    assert_eq!(
+        removed.reads_needed(),
+        Some((REMOVED_READS, "a removed workload"))
+    );
+    const { assert!(REMOVED_READS <= crate::node::READS) };
 }

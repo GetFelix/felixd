@@ -2377,3 +2377,15 @@ fn a_change_fact_is_passed_over() {
     assert_eq!(found, Ok(Vec::new()));
     assert_eq!(scheduler, Scheduler::default());
 }
+
+#[test]
+fn a_removed_workload_is_unassigned_and_frees_its_slot() {
+    let mut f = Feed::hearing(&["a"]);
+    assert_eq!(f.run(1, "w1"), vec![f.assign("w1", Some("a"))]);
+    assert_eq!(f.run(2, "w2"), vec![f.assign("w2", Some("a"))]);
+    // Node `a` is full (max_workloads = 2), so w3 waits.
+    assert_eq!(f.run(3, "w3"), vec![f.progress()]);
+    // Removing w1 unassigns it and frees its slot for w3.
+    let out = f.spec(4, "w1", WorkloadState::Removed);
+    assert_eq!(out, vec![f.assign("w1", None), f.assign("w3", Some("a"))]);
+}

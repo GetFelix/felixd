@@ -431,6 +431,26 @@ enum Command {
         /// The node, by the id it runs with.
         node: String,
     },
+    /// Remove a stopped workload: record a `removed` tombstone on `sys.specs`
+    /// and delete its entry from the `workloads` cache so it no longer appears
+    /// in `felixd ps`. Stop the workload first; its owner and output stream
+    /// history are kept so the id cannot be hijacked.
+    #[command(visible_alias = "remove")]
+    Rm {
+        #[command(flatten)]
+        connection: Connection,
+        /// The workload's name.
+        id: String,
+        /// The namespace whose admission decides this namespace's workloads
+        /// (NineLives' decision 0036): the request goes to its intake,
+        /// naming this namespace.
+        #[arg(long, env = "FELIXD_ADMISSION_NAMESPACE")]
+        admission_namespace: Option<String>,
+        /// How long to wait for admission's decision and the spec record,
+        /// in seconds, where admission runs.
+        #[arg(long, default_value_t = 60)]
+        wait_secs: u64,
+    },
     /// Take a seed of a workload (#480): its state after step STEP, rebuilt
     /// as `replay --to` rebuilds it, with its chunks put in cache `chunks`.
     /// Prints the `start_from` a copy's spec names it by, as JSON. Refused at a
@@ -1337,6 +1357,37 @@ async fn felixd(cli: Cli) -> Result<()> {
                 println!("node {node} is no longer draining");
             } else {
                 println!("node {node} was not draining");
+            }
+            Ok(())
+        }
+        Command::Rm {
+            connection,
+            id,
+            admission_namespace,
+            wait_secs,
+        } => {
+            let settings = connection.settings()?;
+            let removed = felixd_agent::submit::remove(
+                &settings,
+                &id,
+                admission_namespace.as_deref(),
+                Duration::from_secs(wait_secs),
+            )
+            .await?;
+            match removed {
+                felixd_agent::submit::Removed::Admitted(submitted) => {
+                    println!("workload {id}: {submitted}");
+                    if matches!(submitted, admission::Submitted::Rejected { .. }) {
+                        std::process::exit(1);
+                    }
+                }
+                felixd_agent::submit::Removed::Direct { record, superseded } => match superseded {
+                    Some(newer) => println!(
+                        "workload {id}: removed at spec record {record} (superseded by \
+                             spec record {newer})"
+                    ),
+                    None => println!("workload {id}: removed (spec record {record})"),
+                },
             }
             Ok(())
         }
