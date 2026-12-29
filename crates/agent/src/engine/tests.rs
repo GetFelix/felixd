@@ -53,7 +53,7 @@ async fn counter_on(engine: Engine) -> Instance {
 }
 
 fn input(offset: u64) -> StepInput {
-    StepInput::read("in", offset, 0, None, &Bytes::new())
+    StepInput::read("in", "out", offset, 0, None, &Bytes::new())
         .unwrap()
         .unwrap()
 }
@@ -212,6 +212,7 @@ fn under(max_outstanding: Option<u32>) -> RunsUnder {
 fn input_of(offset: u64, payload: &[u8]) -> StepInput {
     StepInput::read(
         "in",
+        "out",
         offset,
         1_000 * offset,
         Some("tenant"),

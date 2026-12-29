@@ -521,6 +521,13 @@ be fenced by someone else. Its exactly-once output and resume rest on one
 property of that stream, which the upstream's fencing gives: a record on it is
 never rewritten or removed, so every reader at an offset sees the same record.
 
+A downstream steps the outputs of one name: `out`, or the one its spec names
+in `reads_output` (`felixd run --read-output wl.temps.out=alert`). The others
+are passed over like claims. So an upstream that writes `errors` and
+`warnings` feeds two workloads from one stream, and no module has to call its
+output `out` for another to read it. The name is part of the input: once the
+workload has output it can't change, as its input can't.
+
 An upstream takeover leaves its marks on the stream, and a downstream reads
 through them:
 

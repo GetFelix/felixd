@@ -297,6 +297,71 @@ async fn a_downstream_cannot_switch_upstreams_once_it_has_output() {
     assert!(report.contains("ok, from wl.up.out"), "{report}");
 }
 
+/// Two workloads read one upstream, one its `out` and one its `side`, and
+/// each steps the outputs of that name alone, across a takeover of its own.
+/// Which name it is can't change once the workload has output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_downstream_reads_the_output_it_names() {
+    let Some(t) = test_felix().await else { return };
+    let faulty = t.submit_as("up", "faulty", &[]).await;
+    let side = ["--read-output", "wl.up.out=side"];
+    assert!(t.run("plain", &faulty, "wl.up.out", &[]).success());
+    assert!(t.run("sides", &faulty, "wl.up.out", &side).success());
+    let mut agents: Vec<Agent> = ["n1", "n2", "n3"]
+        .iter()
+        .map(|n| start(&t, n, ""))
+        .collect();
+    let round = |n: u64| {
+        [
+            format!("named:side:k:s-{n}"),
+            format!("plain-{n}"),
+            format!("named:other::o-{n}"),
+        ]
+        .map(String::into_bytes)
+    };
+    t.publish_all(INPUT, round(0)).await;
+    let wrote = async |id: &str, count: usize| {
+        eventually(
+            &format!("{count} outputs of {id}"),
+            Duration::from_secs(60),
+            || async {
+                let got = addressed(&t, id).await;
+                (got.len() >= count).then_some(got)
+            },
+        )
+        .await
+    };
+    wrote("sides", 1).await;
+    kill_holder(&t, &mut agents, "sides").await;
+    agents.push(start(&t, "n4", ""));
+    t.publish_all(INPUT, round(1)).await;
+    let payloads = |got: Vec<Keyed>| -> Vec<Vec<u8>> { got.into_iter().map(|(_, p)| p).collect() };
+    let want = |text: &str| -> Vec<Vec<u8>> {
+        (0..2).map(|n| format!("{text}-{n}").into_bytes()).collect()
+    };
+    assert_eq!(payloads(wrote("sides", 2).await), want("s"));
+    assert_eq!(payloads(wrote("plain", 2).await), want("plain"));
+    for id in ["plain", "sides"] {
+        let (ok, report) = t.check(&["--id", id, "--upstream", "--complete"]);
+        assert!(ok, "{report}");
+        let (ok, report) = t.replay(&["--id", id, "--diff"]);
+        assert!(ok, "{report}");
+    }
+    assert!(
+        !t.run(
+            "sides",
+            &faulty,
+            "wl.up.out",
+            &["--read-output", "wl.up.out=other"]
+        )
+        .success(),
+        "the other output was accepted"
+    );
+    // A run that names none keeps the spec's.
+    assert!(t.run("sides", &faulty, "wl.up.out", &[]).success());
+    assert_eq!(t.spec_of("sides").await.output_read("wl.up.out"), "side");
+}
+
 /// An upstream that keeps one snapshot writes trim records on its output
 /// stream. A downstream reading it passes over them like claims, steps every
 /// output and is never left to an operator.

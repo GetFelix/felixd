@@ -870,7 +870,6 @@ async fn run(
     }
     tracing::info!(workload = id, from = resume.next_input, "resumed");
     let input = &spec.inputs[0];
-    let skip_claims = names::is_output_stream(input);
     // Chunks the next snapshot need not write again.
     let previous = snapshot.as_ref().and_then(Snapshot::manifest).cloned();
     // The archive records when each archived snapshot's last input was
@@ -878,9 +877,9 @@ async fn run(
     let stamped = spec.snapshot_every_ms.or(spec.archive_every.map(|_| 0));
     let previous_stamp = match (stamped, &merge) {
         (None, _) => None,
-        (Some(_), None) => last_input_stamp(felix, input, resume.next_input, skip_claims).await?,
+        (Some(_), None) => last_input_stamp(felix, spec, input, resume.next_input).await?,
         (Some(_), Some(_)) => {
-            last_merged_stamp(felix, &merge_stream, &spec.sources(), resume.next_input).await?
+            last_merged_stamp(felix, spec, &merge_stream, resume.next_input).await?
         }
     };
 
@@ -1176,6 +1175,7 @@ async fn merge_and_step(
         } else {
             StepInput::read(
                 stream,
+                spec.output_read(stream),
                 entry.offset,
                 entry.timestamp_micros,
                 arrived.publisher.as_deref(),
@@ -1441,7 +1441,8 @@ impl Steps<'_> {
         if self.spec.skips(offset) {
             return Ok(());
         }
-        match StepInput::read(stream, offset, stamp, publisher, &record)? {
+        let name = self.spec.output_read(stream);
+        match StepInput::read(stream, name, offset, stamp, publisher, &record)? {
             Some(input) => self.step(offset, input).await,
             None => Ok(()),
         }
@@ -2354,14 +2355,14 @@ async fn spec_version(felix: &Felix, id: &str, spec: &WorkloadSpec) -> Result<u6
     Ok(found.version)
 }
 
-/// The append time of the last input below `next`, passing over claims when
-/// the input is another workload's output, so a resumed owner decides time
+/// The append time of the last input below `next`, passing over claims and
+/// outputs of other names when the input is another workload's output, so a resumed owner decides time
 /// snapshot points from the same previous input as an uninterrupted one.
 async fn last_input_stamp(
     felix: &Felix,
+    spec: &WorkloadSpec,
     stream: &str,
     next: u64,
-    skip_claims: bool,
 ) -> Result<Option<u64>> {
     let mut end = next;
     let mut window = 16;
@@ -2369,7 +2370,7 @@ async fn last_input_stamp(
         let from = end.saturating_sub(window);
         let (records, ended) = felix.read_back(stream, from, end).await?;
         for record in records.iter().rev() {
-            if !(skip_claims && output::passed_over(&record.payload, output::DEFAULT_NAME)) {
+            if !passed_over(spec, stream, &record.payload) {
                 return Ok(Some(record.timestamp_micros));
             }
         }
@@ -2382,14 +2383,21 @@ async fn last_input_stamp(
     Ok(None)
 }
 
+/// Whether a workload of `spec` steps nothing for `record` on its input
+/// `stream`: another workload's marker, or an output of a name it doesn't read.
+fn passed_over(spec: &WorkloadSpec, stream: &str, record: &[u8]) -> bool {
+    names::is_output_stream(stream) && output::passed_over(record, spec.output_read(stream))
+}
+
 /// As [`last_input_stamp`], for a workload with several inputs: the append
 /// time the last merge entry below step `next` that is stepped records.
 async fn last_merged_stamp(
     felix: &Felix,
+    spec: &WorkloadSpec,
     stream: &str,
-    inputs: &[String],
     next: u64,
 ) -> Result<Option<u64>> {
+    let inputs = spec.sources();
     let mut end = next;
     let mut window = 16;
     while end > 0 {
@@ -2410,7 +2418,7 @@ async fn last_merged_stamp(
                     .await?;
                 if found
                     .first()
-                    .is_none_or(|r| output::passed_over(&r.payload, output::DEFAULT_NAME))
+                    .is_none_or(|r| passed_over(spec, input, &r.payload))
                 {
                     continue;
                 }

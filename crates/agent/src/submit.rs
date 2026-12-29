@@ -1,6 +1,6 @@
 //! `felixd run`: store a module and start a workload.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -75,6 +75,10 @@ pub struct Submission {
     /// the effects it may ask for are to it. `None` keeps the ones in force,
     /// or none for a new workload. They change as settings do.
     pub names: Option<GuestNames>,
+    /// Which named output of another workload an input is read for
+    /// ([`WorkloadSpec::reads_output`]). `None` keeps the spec's, or reads
+    /// `out` for a new workload.
+    pub reads_output: Option<BTreeMap<String, String>>,
 }
 
 /// The settings a run asks for. Like the module they are fixed for the inputs
@@ -135,6 +139,7 @@ impl Submission {
             from_start: false,
             settings: Wanted::default(),
             names: None,
+            reads_output: None,
         }
     }
 }
@@ -580,6 +585,10 @@ async fn write_or_plan(
         output,
         settings: from_start.settings,
         names: from_start.names,
+        reads_output: submission
+            .reads_output
+            .or_else(|| previous.as_ref().map(|p| p.reads_output.clone()))
+            .unwrap_or_default(),
         snapshot_every: resolved.snapshot_every,
         snapshot_every_ms: resolved.snapshot_every_ms,
         snapshot_every_fuel: resolved.snapshot_every_fuel,

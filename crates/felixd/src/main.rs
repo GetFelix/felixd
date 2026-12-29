@@ -6,6 +6,7 @@ mod ps;
 mod stages;
 mod whatif;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -588,6 +589,13 @@ enum Command {
         /// `--names` reads what they say instead.
         #[arg(long = "input", required_unless_present = "names")]
         inputs: Vec<String>,
+        /// Which named output of another workload to read, such as
+        /// `wl.temps.out=alert` for the outputs `temps` writes as `alert`.
+        /// Without it a workload reads the ones named `out`. Repeat it for
+        /// several inputs. Like the inputs it can't be changed once the
+        /// workload has run. Upgrade every node and admission first.
+        #[arg(long = "read-output", value_name = "STREAM=NAME")]
+        read_outputs: Vec<String>,
         /// Write a snapshot after this many inputs. Default 1000. Like every
         /// setting below, an upgrade (`--upgrade-at`) keeps the spec's value
         /// unless the flag is given.
@@ -1505,6 +1513,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             admission_namespace,
             id,
             inputs,
+            read_outputs,
             snapshot_every,
             snapshot_every_ms,
             snapshot_every_fuel,
@@ -1553,6 +1562,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 (_, true) => Some(Settle::Withdraw),
                 _ => None,
             };
+            let read_outputs = outputs_read(read_outputs)?;
             let mut wanted = Wanted::Changed(change(set, unset)?);
             let mut names = names.as_deref().map(read_names).transpose()?;
             // A name says which stream it reads, so nothing else has to.
@@ -1700,6 +1710,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                 };
                 if admission::runs(elsewhere.as_ref().unwrap_or(&felix)).await? {
                     let mut spec = admission::running(&id, &module::hash(&bytes), inputs);
+                    spec.reads_output = read_outputs.clone().unwrap_or_default();
                     // Admission checks the seed against its policy's seeders,
                     // and the projector answers its outstanding requests.
                     if let Some((source, at)) = &start_from {
@@ -1838,6 +1849,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             submission.settle = settle;
             submission.settings = wanted;
             submission.names.clone_from(&names);
+            submission.reads_output = read_outputs;
             if let Some((source, at)) = &start_from {
                 let seed = felixd_agent::replay::seed(&settings, source, *at).await?;
                 eprintln!(
@@ -2217,7 +2229,7 @@ fn parse_target(to: &str) -> Result<Target, String> {
 
 /// The change `--set` and `--unset` ask of a workload's settings.
 fn change(set: Vec<(String, String)>, unset: Vec<String>) -> Result<Change> {
-    let mut named = std::collections::BTreeMap::new();
+    let mut named = BTreeMap::new();
     for (name, value) in set {
         if unset.contains(&name) || named.insert(name.clone(), value).is_some() {
             anyhow::bail!("setting {name} is given twice");
@@ -2225,6 +2237,21 @@ fn change(set: Vec<(String, String)>, unset: Vec<String>) -> Result<Change> {
     }
     let set = GuestSettings::try_from(named)?;
     Ok(Change { set, unset })
+}
+
+/// The outputs `--read-output` names, by the stream they are on. `None` when
+/// it is not given, which keeps the spec's.
+fn outputs_read(given: Vec<String>) -> Result<Option<BTreeMap<String, String>>> {
+    let mut read = BTreeMap::new();
+    for text in &given {
+        let Some((stream, name)) = text.split_once('=') else {
+            anyhow::bail!("--read-output takes <stream>=<name>, such as wl.temps.out=alert");
+        };
+        if read.insert(stream.to_owned(), name.to_owned()).is_some() {
+            anyhow::bail!("--read-output names {stream} twice");
+        }
+    }
+    Ok((!read.is_empty()).then_some(read))
 }
 
 /// The names a `--names` file holds.

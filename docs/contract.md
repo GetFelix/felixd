@@ -829,8 +829,9 @@ design.md fixes the outline. These are the choices this note adds:
 5. 0.1 components are refused, not shimmed, and the refusal does not fail the
    workload.
 6. The default output name is `out`, and a downstream workload reads one
-   named output. Reading several outputs at once waits for the determinism
-   work in #62.
+   named output of an upstream: the one its spec's `reads_output` names, or
+   `out`. Reading several at once would have to tell the guest which one a
+   record came from, and waits until something needs it.
 7. Snapshot compatibility is declared in an optional custom section, not in the
    WIT, so declaring it needs no new contract version and a module without it
    stays valid.
