@@ -1,1 +1,0 @@
-- The worker frame protocol is version 6, carrying each step's `step_offset` in `Call::Step` for workload contract 0.8 (#458).

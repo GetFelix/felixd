@@ -2,21 +2,31 @@
 
 ## Unreleased
 
-## 0.2.0-preview.7 - 2026-12-27
+## 0.2.0-preview.7 - 2026-12-29
 
 A preview on Felix 0.8.1, in which one admission can decide workloads for several namespaces
 (NineLives' decision 0036), with grants to run and to operate a workload; a workload can call
-another and wait for its answer, start from another's state, and change at its next input; a node
-performs kinds whose service says which it has now; and the first slice of the Rust SDK,
-`felixd-sdk`. This build reads records up to level 20, and its agent and workers speak frame
-protocol 5, so a node's agent and workers are upgraded together. To upgrade from preview.6:
-first run `felixd init` of this version again on each namespace, before any node of this version
-starts, so lease tokens can carry a workload's calls stream; then upgrade every node; then
-upgrade admission's module, with `--set copiers=<its copiers> --set namespace=<its namespace>`
-as `felixd init` prints, at its next input with `felixd run admission --upgrade-at next`.
-Nothing else changes for a namespace whose admission lists no other namespaces.
+another and wait for its answer, read any named output of another workload, start from another's
+state, change at its next input, and be removed once stopped (`felixd rm`); a node performs kinds
+whose service says which it has now; and the Rust SDK (`felixd-sdk`) adds durable per-key timers,
+typed workload-to-workload calls, state versioning/migration, eager restore validation, and
+bounded module compilation on workload contract 0.8. This build reads records up to level 23, and
+its agent and workers speak frame protocol 6, so a node's agent and workers are upgraded together.
+To upgrade from preview.6: first run `felixd init` of this version again on each namespace, before
+any node of this version starts, so lease tokens can carry a workload's calls stream; then upgrade
+every node; then upgrade admission's module, with
+`--set copiers=<its copiers> --set namespace=<its namespace>` as `felixd init` prints, at its next
+input with `felixd run admission --upgrade-at next`. Nothing else changes for a namespace whose
+admission lists no other namespaces.
 
 ### Added
+- `felixd-sdk` adds durable per-key timers (`Ctx::sleep_until`, `Ctx::sleep`) multiplexed onto the workload's single `#456` alarm, typed workload-to-workload calls (`Ctx::call_workload`, `Ctx::call_workload_with`, `CallError`) under `#457`, and full `Harness` support for advancing time, firing alarms and delivering out-of-order responses (#458, #496).
+- Workload contract 0.8 (`wit/0.8/workload.wit`, record level 23) adds `step-offset` to `input` so guests can match out-of-order alarm firings and concurrent workload-to-workload call responses by `(input-offset, index)` (#458, #496).
+- Added SDK snapshot state layout versioning (`Service::STATE_VERSION`, `Service::migrate`) and eager validation of in-flight and queued calls during `Workload::restore` so incompatible handler changes fail immediately on restore (#458, #498).
+- Bounded Wasmtime module compilation with a 30-second wall-clock deadline in both the worker and agent pool, and added a `MAX_MODULE_BYTES` pre-check in `Runtime::compile` before parsing or compilation (#381, #498).
+- Exposed pending workload alarm deadlines from the latest snapshot in `felixd ps` text output and added `felixd ps --json` (#456, #498).
+- Added `WorkloadState::Removed` (record level 22) and `felixd rm <id>` (alias `felixd remove`) to remove stopped workloads from the `workloads` cache while recording a tombstone on `sys.specs` and keeping ownership in admission so another user cannot hijack the workload ID (#497).
+- A workload can read any named output of another one: a spec's `reads_output` (`felixd run --read-output <stream>=<name>`) says which, and without it the workload reads `out` as before. So `threshold`'s `alert`, `summary`'s `summary` and each of `route`'s outputs can feed another workload. Fixed like the inputs once the workload has output. Needs record level 21 on every node and in admission's module (#495).
 - An admission whose policy lists other namespaces (`Policy::namespaces`) decides workloads for them too, as NineLives' decision 0036 has one admission decide for a cluster: a workload request may name its `namespace`, one that names none runs in `Policy::unnamed` or admission's own, and the decision names the namespace (record level 20). Owners, inputs and `workload_grant` go by that namespace; the grant's key is `<namespace>_<id>`. A node runs such a spec only in that namespace. felixd's own policy lists none, so nothing changes for it.
 - Nodes and `felixd run` take `--admission-namespace` (`FELIXD_ADMISSION_NAMESPACE`), the namespace whose admission decides theirs: a node there runs a spec only if that decision accepted exactly it for this namespace, and `felixd run` asks that admission. The node that holds admission takes `--admission-for` (`FELIXD_ADMISSION_FOR`), the other namespaces whose specs its projector records, each record naming `admitted_in`. `felixd init --admission-for <namespace>` makes each such namespace's caches, `sys.specs` and `sys.facts`, which the projector needs before it records anything.
 - One admission for several namespaces (NineLives' decision 0036): `felixd init --admission-for <ns>` on admission's namespace gives each listed namespace its caches, streams, chunk secret, driver caches and its roles' rules, admission's role what it needs there, and the listed namespace's nodes the right to read admission's decisions. Every `felixd run` names its namespace, and admission takes its own from the new `namespace` setting, which `felixd init` writes; upgrading admission's module, give it `--set namespace=<its namespace>`. In a listed namespace a stream that is no workload's is read by whoever may read it there by the tenant's rules.
@@ -33,7 +43,7 @@ Nothing else changes for a namespace whose admission lists no other namespaces.
 - An admission policy can set `workload_grant`, a grant a requester needs on a workload's id, asked for as a typed request's grant is (`ask.<grant>=<namespace>_<id>`), before admission accepts the workload, alone or as an item of a typed request. felixd's own policy sets none, so nothing changes for it. It is for a namespace where only some may run code, such as one whose nodes are a cluster's core machines.
 
 ### Changed
-- The worker frame protocol is 5: a step's input carries the workload that asked, for a call copied to the calls stream (#457). Agent and workers of one build always match.
+- The worker frame protocol is version 6, carrying each step's `step_offset` in `Call::Step` for workload contract 0.8 (#458, #496), and the workload that asked for calls copied to the calls stream (#457). Agent and workers of one build always match.
 
 ### Fixed
 - An owner can stop a workload that an operator upgraded or skipped an input of (#483). Admission no longer refuses a stop whose spec carries upgrades or skips, since leaving them out would lose what the workload's history ran under; the projector records the stop only if they are the workload's own, and otherwise skips it, which the requester is told. A request that runs a workload still can't name either.

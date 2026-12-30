@@ -1,3 +1,0 @@
-- Added SDK snapshot state layout versioning (`Service::STATE_VERSION`, `Service::migrate`) and eager validation of in-flight and queued calls during `Workload::restore` so incompatible handler changes fail immediately on restore (#458).
-- Bounded Wasmtime module compilation with a 30-second wall-clock deadline in both the worker and agent pool, and added a `MAX_MODULE_BYTES` pre-check in `Runtime::compile` before parsing or compilation (#381).
-- Exposed pending workload alarm deadlines from the latest snapshot in `felixd ps` text output and added `felixd ps --json` (#456).
