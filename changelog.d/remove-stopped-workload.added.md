@@ -1,1 +1,0 @@
-- Added `WorkloadState::Removed` (record level 22) and `felixd rm <id>` (alias `felixd remove`) to remove stopped workloads from the `workloads` cache while recording a tombstone on `sys.specs` and keeping ownership in admission so another user cannot hijack the workload ID.
