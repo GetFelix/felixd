@@ -103,6 +103,7 @@ async fn expected(t: &TestFelix, module: &[u8]) -> Vec<Vec<u8>> {
             stream: INPUTS[input],
             incarnation: 0,
             offset: entry.offset,
+            step_offset: at,
             timestamp_micros: entry.timestamp_micros,
             key: None,
             payload,

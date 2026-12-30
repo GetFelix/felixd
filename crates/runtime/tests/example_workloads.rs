@@ -236,6 +236,7 @@ fn scheduler_input<'a>((stream, offset, at, payload): &'a (&str, u64, u64, Vec<u
         stream,
         incarnation: 0,
         offset: *offset,
+        step_offset: *offset,
         timestamp_micros: *at,
         key: None,
         payload,

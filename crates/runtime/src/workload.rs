@@ -36,6 +36,11 @@ pub struct Input<'a> {
     /// The incarnation the name resolved to. 0 until specs record it.
     pub incarnation: u64,
     pub offset: u64,
+    /// The offset this step's outputs are written under: `offset` for a
+    /// workload with one input, or the merge log offset for one with several
+    /// (including any workload with effects). Only a contract 0.8 workload
+    /// sees it.
+    pub step_offset: u64,
     /// The broker's append time, in microseconds since the Unix epoch.
     pub timestamp_micros: u64,
     /// The key the record was addressed with, when it is another workload's

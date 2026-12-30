@@ -436,6 +436,10 @@ pub const OUTPUT_READS: u32 = 21;
 /// entry.
 pub const REMOVED_READS: u32 = 22;
 
+/// The record level a spec whose module is on workload contract 0.8 needs,
+/// which takes each step's output offset (#458).
+pub const CONTRACT_08_READS: u32 = 23;
+
 /// The spec fields a node reads only from a record level on, the newest
 /// level first (#65): a build below it ignores or refuses the field.
 pub const LEVELLED: [(u32, &str); 20] = [

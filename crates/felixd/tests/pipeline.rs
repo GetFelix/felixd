@@ -48,6 +48,7 @@ fn stage(module: &[u8], inputs: &[Keyed]) -> Vec<Keyed> {
             stream: INPUT,
             incarnation: 0,
             offset,
+            step_offset: offset,
             timestamp_micros: 0,
             key: key.as_deref(),
             payload,

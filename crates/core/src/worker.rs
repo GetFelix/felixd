@@ -57,7 +57,7 @@ use crate::{DecodeError, MAX_WRITE_BYTES};
 
 /// The version of this encoding. `hello` and `ready` carry it, and an agent
 /// refuses a worker of another.
-pub const PROTOCOL: u16 = 5;
+pub const PROTOCOL: u16 = 6;
 
 /// `len (4) | call (8) | kind (1)`.
 pub const HEADER_BYTES: usize = 13;
@@ -289,6 +289,9 @@ pub struct Input {
     pub stream: String,
     pub incarnation: u64,
     pub offset: u64,
+    /// The offset this step's outputs are written under (merge log offset for
+    /// merged workloads, `offset` otherwise). Passed to contract 0.8 guests.
+    pub step_offset: u64,
     pub timestamp_micros: u64,
     pub key: Option<Vec<u8>>,
     pub payload: Vec<u8>,
@@ -1211,6 +1214,7 @@ fn get_input(r: &mut Reader<'_>) -> Result<Input, FrameError> {
     let stream = get_text(r, len)?;
     let incarnation = r.u64()?;
     let offset = r.u64()?;
+    let step_offset = r.u64()?;
     let timestamp_micros = r.u64()?;
     let key = if flag(r)? {
         let len = r.u32()? as usize;
@@ -1249,6 +1253,7 @@ fn get_input(r: &mut Reader<'_>) -> Result<Input, FrameError> {
         stream,
         incarnation,
         offset,
+        step_offset,
         timestamp_micros,
         key,
         payload,
@@ -1540,6 +1545,7 @@ impl Writer {
         self.sized::<2>(input.stream.as_bytes())?;
         self.u64(input.incarnation);
         self.u64(input.offset);
+        self.u64(input.step_offset);
         self.u64(input.timestamp_micros);
         self.flag(input.key.is_some());
         if let Some(key) = &input.key {

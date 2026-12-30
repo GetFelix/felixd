@@ -70,7 +70,7 @@ async fn a_dropped_call_runs_to_its_end_and_takes_the_workload_with_it() {
     let call = instance.call(move |w| {
         started.send(()).unwrap();
         wait.recv().unwrap();
-        done.send(w.step(input(0).as_input()).is_ok()).unwrap();
+        done.send(w.step(input(0).as_input(0)).is_ok()).unwrap();
     });
     assert!(
         tokio::time::timeout(Duration::from_millis(100), call)

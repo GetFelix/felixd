@@ -27,6 +27,7 @@ fn input() -> Input {
         stream: "orders".to_owned(),
         incarnation: 3,
         offset: 41,
+        step_offset: 99,
         timestamp_micros: 1_700_000_000_000_000,
         key: Some(b"k".to_vec()),
         payload: b"payload".to_vec(),

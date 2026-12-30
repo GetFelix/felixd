@@ -1,5 +1,6 @@
 //! Write a felixd workload as many things kept by key, each with its own
-//! state, that take calls one at a time and may wait for effects (#458,
+//! state, that take calls one at a time and may wait for effects, durable
+//! timers and calls to other workloads (#456, #457, #458,
 //! docs/proposals/458-sdk.md).
 //!
 //! A call is a record with a call's head (#457, [`felixd_core::calls`]): its
@@ -70,6 +71,14 @@
 //! `HashMap`'s order breaks. A call run again that asks for something else
 //! fails the workload with "asked for something else the second time".
 //!
+//! Durable timers ([`Ctx::sleep_until`], [`Ctx::sleep`]) multiplex every
+//! in-flight key's deadlines onto the workload's single `#456` alarm
+//! (`felixd:time/alarm@0.1.0`), arming the earliest pending deadline and
+//! clearing it when no timers remain. Running via [`Workload::step_at`]
+//! (workload contract 0.8) tags every request and alarm with its
+//! `(step_offset, index)` so out-of-order alarm firings and concurrent
+//! workload-to-workload calls ([`Ctx::call_workload`]) match unambiguously.
+//!
 //! A thing is held as bytes while no call uses it, and its state changes
 //! only when a call ends: a call that refuses, or that is still waiting,
 //! changes nothing. A thing takes one call at a time; the next ones wait
@@ -78,7 +87,7 @@
 //! harness ([`test`]) restores every step into a new instance and compares,
 //! so the mistakes above show up in the author's own tests.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::pin;
@@ -93,7 +102,7 @@ mod ctx;
 pub mod keyed;
 pub mod test;
 
-pub use ctx::{Answer, Asked, Ctx, NOW, Outcome};
+pub use ctx::{ALARM, Answer, Asked, CallError, Ctx, NOW, Outcome, Sleep, WORKLOAD_CALL};
 pub use keyed::{GROUPS, Keyed, RestoreError, group_of};
 
 /// The rejection and refusal codes the SDK uses itself, 1000 and up. A
@@ -122,7 +131,7 @@ pub const MAX_QUEUED: usize = 64;
 /// itself a new one.
 pub const MAX_ANSWERS: usize = 1_000;
 
-const META_VERSION: u8 = 3;
+const META_VERSION: u8 = 4;
 
 /// Where the SDK keeps a call id it took up, beside the things: a key no
 /// thing can have, since a thing's key never starts with NUL.
@@ -244,10 +253,20 @@ pub enum Input<'a> {
         /// The broker's append time, in microseconds since the Unix epoch.
         appended: u64,
     },
-    /// The answer to the request written as output `index` of its step.
-    Response { index: u32, outcome: Outcome },
+    /// The answer to the request written at `(input_offset, index)`.
+    ///
+    /// When running via [`Workload::step_at`] (contract 0.8), pass
+    /// `input_offset: Some(response.request.input_offset)` so out-of-order
+    /// alarm firings and workload-to-workload calls match unambiguously.
+    /// Passing `None` falls back to FIFO matching by `index` alone for
+    /// contracts below 0.8.
+    Response {
+        input_offset: Option<u64>,
+        index: u32,
+        outcome: Outcome,
+    },
     /// A call another workload asked (#457), which the platform copied to
-    /// this one's calls: contract 0.7's `call`.
+    /// this one's calls: contract 0.7+'s `call`.
     Call {
         /// The workload that asked, as the platform says.
         asker: &'a str,
@@ -318,23 +337,43 @@ struct Progress {
     /// The call, as JSON.
     payload: Vec<u8>,
     reply: Reply,
-    /// The answers so far, by the number of the request they answer.
+    /// The answers so far, by the number of the operation they answer.
     answers: BTreeMap<u32, Outcome>,
-    /// How many requests have gone out, and a digest of them.
+    /// How many operations have been issued, and a digest of them.
     sent: u32,
     digest: [u8; 32],
 }
 
-/// A request that has gone out and has no answer yet. Answers come in the
-/// order the requests were written, so the oldest is answered next.
+/// A request that has gone out and has no answer yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Waiter {
     key: String,
     /// The call that made it, by [`Entry::begun`].
     call: u64,
     number: u32,
+    /// The step's output offset that emitted it, when stepped via
+    /// [`Workload::step_at`]. `None` for legacy FIFO matching.
+    input_offset: Option<u64>,
     /// Its place among the outputs of its step, which the answer names.
     index: u32,
+}
+
+/// A pending durable timer for one in-flight call. Ordered by deadline first,
+/// then `(key, call, number)` for deterministic tie-breaking.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Timer {
+    due: u64,
+    key: String,
+    call: u64,
+    number: u32,
+}
+
+/// The workload's single `#456` alarm currently armed on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ActiveAlarm {
+    input_offset: u64,
+    index: u32,
+    due: u64,
 }
 
 /// What is kept of a call id taken up.
@@ -357,6 +396,10 @@ pub const KEEP_AFTER_BY: u64 = 60_000_000;
 pub struct Workload<S: Service> {
     things: Keyed,
     waiting: VecDeque<Waiter>,
+    /// All pending durable timers across all keys, ordered by earliest due.
+    timers: BTreeSet<Timer>,
+    /// The single host alarm currently armed, if any.
+    alarm: Option<ActiveAlarm>,
     /// The group whose expired call ids the next record clears.
     sweep: u16,
     /// The latest append time of any record taken, in microseconds. A
@@ -372,6 +415,8 @@ impl<S: Service> Default for Workload<S> {
         Workload {
             things: Keyed::default(),
             waiting: VecDeque::new(),
+            timers: BTreeSet::new(),
+            alarm: None,
             sweep: 0,
             clock: 0,
             service: PhantomData,
@@ -382,9 +427,32 @@ impl<S: Service> Default for Workload<S> {
 /// Why a step cannot go on.
 struct Poisoned(String);
 
+type Meta = (
+    VecDeque<Waiter>,
+    BTreeSet<Timer>,
+    Option<ActiveAlarm>,
+    u16,
+    u64,
+);
+
 impl<S: Service> Workload<S> {
-    /// Handles one input.
+    /// Handles one input without a step offset (for contracts below 0.8 that
+    /// do not report `step-offset`). Responses are matched in FIFO order by
+    /// output index; durable timers require [`Workload::step_at`].
     pub fn step(&mut self, input: Input<'_>) -> Stepped {
+        self.step_with(None, input)
+    }
+
+    /// Handles one input whose outputs are written under `step_offset`
+    /// (`input.step_offset` in workload contract 0.8). Every request and
+    /// alarm emitted in this step is tracked by `(step_offset, index)` so
+    /// out-of-order alarm firings and workload-to-workload call responses
+    /// match unambiguously.
+    pub fn step_at(&mut self, step_offset: u64, input: Input<'_>) -> Stepped {
+        self.step_with(Some(step_offset), input)
+    }
+
+    fn step_with(&mut self, step_offset: Option<u64>, input: Input<'_>) -> Stepped {
         let mut outs = Vec::new();
         let result = match input {
             Input::Record {
@@ -404,14 +472,21 @@ impl<S: Service> Workload<S> {
                         ));
                     };
                     let caller = calls::publisher_caller(publisher);
-                    return self.called(&head, body, payload, caller, now);
-                }
-                match read_call::<S>(key, payload) {
-                    Ok((name, call)) => self.take(&name, call, Reply::Out, &mut outs),
-                    Err(refused) => return Stepped::Rejected(refused),
+                    self.called(&head, body, payload, caller, now, step_offset, &mut outs)
+                } else {
+                    match read_call::<S>(key, payload) {
+                        Ok((name, call)) => {
+                            self.take(&name, call, Reply::Out, step_offset, &mut outs)
+                        }
+                        Err(refused) => return Stepped::Rejected(refused),
+                    }
                 }
             }
-            Input::Response { index, outcome } => self.answered(index, outcome, &mut outs),
+            Input::Response {
+                input_offset,
+                index,
+                outcome,
+            } => self.answered(input_offset, index, outcome, step_offset, &mut outs),
             Input::Call {
                 asker,
                 payload,
@@ -420,20 +495,25 @@ impl<S: Service> Workload<S> {
                 self.clock = self.clock.max(appended);
                 let now = self.clock;
                 self.sweep_ids(now);
-                return match calls::Call::decode(payload) {
+                match calls::Call::decode(payload) {
                     Ok((head, body)) => {
                         let caller = calls::workload_caller(asker);
-                        self.called(&head, body, payload, caller, now)
+                        self.called(&head, body, payload, caller, now, step_offset, &mut outs)
                     }
-                    Err(error) => Stepped::Rejected(Refused::new(
-                        code::NOT_A_CALL,
-                        format!("a call from {asker} is not a head and a body: {error}"),
-                    )),
-                };
+                    Err(error) => {
+                        return Stepped::Rejected(Refused::new(
+                            code::NOT_A_CALL,
+                            format!("a call from {asker} is not a head and a body: {error}"),
+                        ));
+                    }
+                }
             }
         };
         match result {
-            Ok(Ok(())) => Stepped::Outputs(outs),
+            Ok(Ok(())) => match self.sync_alarm(step_offset, &mut outs) {
+                Ok(()) => Stepped::Outputs(outs),
+                Err(Poisoned(reason)) => Stepped::Poison(reason),
+            },
             Ok(Err(refused)) => Stepped::Rejected(refused),
             Err(Poisoned(reason)) => Stepped::Poison(reason),
         }
@@ -441,6 +521,7 @@ impl<S: Service> Workload<S> {
 
     /// A call with a head (#457), from `caller`, judged at `now`, the latest
     /// append time taken.
+    #[allow(clippy::too_many_arguments)]
     fn called(
         &mut self,
         head: &calls::Call,
@@ -448,13 +529,16 @@ impl<S: Service> Workload<S> {
         record: &[u8],
         caller: String,
         now: u64,
-    ) -> Stepped {
+        step_offset: Option<u64>,
+        outs: &mut Vec<Out>,
+    ) -> Result<Result<(), Refused>, Poisoned> {
         let reply = Reply::Answer {
             caller: caller.clone(),
             id: head.id.clone(),
         };
-        let answer = |answer: calls::Answer| {
-            Stepped::Outputs(vec![answer_out(&reply, "", answer.encode(b""))])
+        let push_answer = |outs: &mut Vec<Out>, answer: calls::Answer| {
+            outs.push(answer_out(&reply, "", answer.encode(b"")));
+            Ok(Ok(()))
         };
         // The id first: a call already taken up is answered once, whatever
         // a copy of it that comes late says, and the same id with other
@@ -468,21 +552,27 @@ impl<S: Service> Workload<S> {
             .and_then(|bytes| postcard::from_bytes::<KeptId>(bytes).ok())
         {
             if kept.digest == digest {
-                return Stepped::Outputs(Vec::new());
+                return Ok(Ok(()));
             }
-            return answer(calls::Answer::Refused {
-                code: calls::refused::ID_REUSED,
-                detail: format!("call {} came before with other contents", head.id),
-            });
+            return push_answer(
+                outs,
+                calls::Answer::Refused {
+                    code: calls::refused::ID_REUSED,
+                    detail: format!("call {} came before with other contents", head.id),
+                },
+            );
         }
         if let Err(late) = head.take_up(now, S::KEEP_S) {
-            return answer(late);
+            return push_answer(outs, late);
         }
         let Some(name) = head.key.as_deref().filter(|name| !reserved(name)) else {
-            return answer(calls::Answer::Refused {
-                code: code::NO_KEY,
-                detail: "a call's key names its thing".to_owned(),
-            });
+            return push_answer(
+                outs,
+                calls::Answer::Refused {
+                    code: code::NO_KEY,
+                    detail: "a call's key names its thing".to_owned(),
+                },
+            );
         };
         self.things.put(
             &id_key,
@@ -494,19 +584,21 @@ impl<S: Service> Workload<S> {
             .expect("an id encodes"),
         );
         if let Err(e) = serde_json::from_slice::<S::Call>(body) {
-            return answer(calls::Answer::Refused {
-                code: code::NOT_A_CALL,
-                detail: format!("the body is not a call: {e}"),
-            });
+            return push_answer(
+                outs,
+                calls::Answer::Refused {
+                    code: code::NOT_A_CALL,
+                    detail: format!("the body is not a call: {e}"),
+                },
+            );
         }
-        let mut outs = Vec::new();
-        match self.take(name, body.to_vec(), reply.clone(), &mut outs) {
-            Ok(Ok(())) => Stepped::Outputs(outs),
+        match self.take(name, body.to_vec(), reply.clone(), step_offset, outs) {
+            Ok(Ok(())) => Ok(Ok(())),
             Ok(Err(refused)) => {
                 outs.push(answer_out(&reply, name, refusal(refused)));
-                Stepped::Outputs(outs)
+                Ok(Ok(()))
             }
-            Err(Poisoned(reason)) => Stepped::Poison(reason),
+            Err(poisoned) => Err(poisoned),
         }
     }
 
@@ -555,6 +647,7 @@ impl<S: Service> Workload<S> {
         name: &str,
         call: Vec<u8>,
         reply: Reply,
+        step_offset: Option<u64>,
         outs: &mut Vec<Out>,
     ) -> Result<Result<(), Refused>, Poisoned> {
         let mut entry = self.entry(name)?;
@@ -571,40 +664,143 @@ impl<S: Service> Workload<S> {
             });
         } else {
             begin(&mut entry, call, reply);
-            self.drive(name, &mut entry, outs)?;
+            self.drive(name, &mut entry, step_offset, outs)?;
         }
         self.keep(name, &entry);
         Ok(Ok(()))
     }
 
-    /// The answer to the oldest request without one.
+    /// The answer to an effect request or a firing of the workload's alarm.
     fn answered(
         &mut self,
+        input_offset: Option<u64>,
         index: u32,
         outcome: Outcome,
+        step_offset: Option<u64>,
         outs: &mut Vec<Out>,
     ) -> Result<Result<(), Refused>, Poisoned> {
-        let Some(waiter) = self.waiting.pop_front() else {
-            return Err(Poisoned(
-                "an answer came with no request waiting for it: is an effect bound that this \
-                 SDK does not ask for, such as an alarm?"
-                    .to_owned(),
-            ));
+        let waiter = match input_offset {
+            Some(req_offset) => {
+                if self
+                    .alarm
+                    .is_some_and(|a| a.input_offset == req_offset && a.index == index)
+                {
+                    return self.alarm_fired(outcome, step_offset, outs);
+                }
+                let Some(pos) = self
+                    .waiting
+                    .iter()
+                    .position(|w| w.input_offset == Some(req_offset) && w.index == index)
+                else {
+                    return Err(Poisoned(format!(
+                        "an answer names ({req_offset}, {index}), which no request or alarm is \
+                         waiting for"
+                    )));
+                };
+                self.waiting.remove(pos).expect("position is in bounds")
+            }
+            None => {
+                let Some(waiter) = self.waiting.pop_front() else {
+                    return Err(Poisoned(
+                        "an answer came with no request waiting for it: is an effect bound that \
+                         this SDK does not ask for, such as an alarm?"
+                            .to_owned(),
+                    ));
+                };
+                if waiter.input_offset.is_some() {
+                    return Err(Poisoned(format!(
+                        "an answer without an input offset came for a request tracked at \
+                         step offset {:?}",
+                        waiter.input_offset
+                    )));
+                }
+                if waiter.index != index {
+                    return Err(Poisoned(format!(
+                        "an answer names output {index}, and the oldest request waiting is \
+                         output {}",
+                        waiter.index
+                    )));
+                }
+                waiter
+            }
         };
-        if waiter.index != index {
-            return Err(Poisoned(format!(
-                "an answer names output {index}, and the oldest request waiting is output {}",
-                waiter.index
-            )));
+        self.deliver_answer(
+            &waiter.key,
+            waiter.call,
+            waiter.number,
+            outcome,
+            step_offset,
+            outs,
+        )?;
+        Ok(Ok(()))
+    }
+
+    /// Wakes every timer due at or before the alarm's firing time, in
+    /// deterministic order.
+    fn alarm_fired(
+        &mut self,
+        outcome: Outcome,
+        step_offset: Option<u64>,
+        outs: &mut Vec<Out>,
+    ) -> Result<Result<(), Refused>, Poisoned> {
+        // The host clears the alarm in force when a firing is read
+        // (`felixd_core::alarm::after`).
+        self.alarm = None;
+        let fired_at = match outcome {
+            Outcome::Ok(bytes) => <[u8; 8]>::try_from(bytes.as_slice())
+                .map(u64::from_be_bytes)
+                .map_err(|_| {
+                    Poisoned(format!(
+                        "an alarm firing must carry an 8-byte wake time, got {} bytes",
+                        bytes.len()
+                    ))
+                })?,
+            other => {
+                return Err(Poisoned(format!(
+                    "an alarm firing must be ok with a time, got {other:?}"
+                )));
+            }
+        };
+        let mut due_timers = Vec::new();
+        while let Some(first) = self.timers.first() {
+            if first.due > fired_at {
+                break;
+            }
+            due_timers.push(self.timers.pop_first().expect("first timer exists"));
         }
-        let mut entry = self.entry(&waiter.key)?;
-        let Some(progress) = entry.call.as_mut().filter(|_| entry.begun == waiter.call) else {
+        let wake_bytes = fired_at.to_be_bytes().to_vec();
+        for timer in due_timers {
+            self.deliver_answer(
+                &timer.key,
+                timer.call,
+                timer.number,
+                Outcome::Ok(wake_bytes.clone()),
+                step_offset,
+                outs,
+            )?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Delivers `outcome` for operation `number` of `(key, call)` and drives
+    /// the call forward.
+    fn deliver_answer(
+        &mut self,
+        key: &str,
+        call: u64,
+        number: u32,
+        outcome: Outcome,
+        step_offset: Option<u64>,
+        outs: &mut Vec<Out>,
+    ) -> Result<(), Poisoned> {
+        let mut entry = self.entry(key)?;
+        let Some(progress) = entry.call.as_mut().filter(|_| entry.begun == call) else {
             // The call ended without waiting for this one.
-            return Ok(Ok(()));
+            return Ok(());
         };
         if progress.answers.len() >= MAX_ANSWERS {
             finish::<S>(
-                &waiter.key,
+                key,
                 &mut entry,
                 Err(Refused::new(
                     code::TOO_MANY_ANSWERS,
@@ -612,15 +808,65 @@ impl<S: Service> Workload<S> {
                 )),
                 outs,
             );
+            self.cancel_timers(key, call);
             if start_next(&mut entry) {
-                self.drive(&waiter.key, &mut entry, outs)?;
+                self.drive(key, &mut entry, step_offset, outs)?;
             }
         } else {
-            progress.answers.insert(waiter.number, outcome);
-            self.drive(&waiter.key, &mut entry, outs)?;
+            progress.answers.insert(number, outcome);
+            self.drive(key, &mut entry, step_offset, outs)?;
         }
-        self.keep(&waiter.key, &entry);
-        Ok(Ok(()))
+        self.keep(key, &entry);
+        Ok(())
+    }
+
+    /// Keeps the workload's single `#456` alarm aligned with the earliest
+    /// pending timer across all keys: arms or replaces it when the earliest
+    /// deadline changes, and clears it with an empty body when none remain.
+    fn sync_alarm(
+        &mut self,
+        step_offset: Option<u64>,
+        outs: &mut Vec<Out>,
+    ) -> Result<(), Poisoned> {
+        let want = self.timers.first().map(|t| t.due);
+        if want == self.alarm.map(|a| a.due) {
+            return Ok(());
+        }
+        match want {
+            Some(due) => {
+                let Some(at) = step_offset else {
+                    return Err(Poisoned(
+                        "timers require each step's offset (workload contract 0.8 via \
+                         Workload::step_at)"
+                            .to_owned(),
+                    ));
+                };
+                let index = u32::try_from(outs.len()).expect("fewer than 4 billion outputs");
+                outs.push(Out::Request(Asked {
+                    kind: ALARM.to_owned(),
+                    body: due.to_be_bytes().to_vec(),
+                }));
+                self.alarm = Some(ActiveAlarm {
+                    input_offset: at,
+                    index,
+                    due,
+                });
+            }
+            None => {
+                outs.push(Out::Request(Asked {
+                    kind: ALARM.to_owned(),
+                    body: Vec::new(),
+                }));
+                self.alarm = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops any pending timers belonging to `(name, call)` once that call
+    /// ends.
+    fn cancel_timers(&mut self, name: &str, call: u64) {
+        self.timers.retain(|t| !(t.key == name && t.call == call));
     }
 
     /// Runs the call in progress until it waits or ends, and the next ones
@@ -629,6 +875,7 @@ impl<S: Service> Workload<S> {
         &mut self,
         name: &str,
         entry: &mut Entry,
+        step_offset: Option<u64>,
         outs: &mut Vec<Out>,
     ) -> Result<(), Poisoned> {
         loop {
@@ -637,7 +884,7 @@ impl<S: Service> Workload<S> {
             let mut thing = state_of::<S>(name, &entry.state)?;
             let call: S::Call = serde_json::from_slice(&progress.payload)
                 .map_err(|e| Poisoned(format!("a call kept for {name} no longer reads: {e}")))?;
-            let ctx = Ctx::new(progress.answers.clone());
+            let ctx = Ctx::new(name.to_owned(), begun, progress.answers.clone());
             let polled = {
                 let future = pin!(thing.call(&ctx, name, call));
                 future.poll(&mut Context::from_waker(Waker::noop()))
@@ -651,15 +898,28 @@ impl<S: Service> Workload<S> {
                      order does not"
                 )));
             }
-            for asked in &made[sent..] {
-                self.waiting.push_back(Waiter {
-                    key: name.to_owned(),
-                    call: begun,
-                    number: progress.sent,
-                    index: u32::try_from(outs.len()).expect("fewer than 4 billion outputs"),
-                });
+            for op in &made[sent..] {
+                match op {
+                    ctx::Op::Effect(asked) => {
+                        self.waiting.push_back(Waiter {
+                            key: name.to_owned(),
+                            call: begun,
+                            number: progress.sent,
+                            input_offset: step_offset,
+                            index: u32::try_from(outs.len()).expect("fewer than 4 billion outputs"),
+                        });
+                        outs.push(Out::Request(asked.clone()));
+                    }
+                    ctx::Op::Sleep { until } => {
+                        self.timers.insert(Timer {
+                            due: *until,
+                            key: name.to_owned(),
+                            call: begun,
+                            number: progress.sent,
+                        });
+                    }
+                }
                 progress.sent += 1;
-                outs.push(Out::Request(asked.clone()));
             }
             progress.digest = ctx::digest(&made);
             match polled {
@@ -667,6 +927,7 @@ impl<S: Service> Workload<S> {
                 Poll::Ready(result) => {
                     let result = result.map(|answer| (thing, answer));
                     finish(name, entry, result, outs);
+                    self.cancel_timers(name, begun);
                     if !start_next(entry) {
                         return Ok(());
                     }
@@ -690,13 +951,19 @@ impl<S: Service> Workload<S> {
         );
     }
 
-    /// The snapshot's chunks: one for the requests waiting for answers,
-    /// then the things' ([`keyed`]).
+    /// The snapshot's chunks: one for the requests waiting for answers and
+    /// pending timers, then the things' ([`keyed`]).
     pub fn snapshot(&mut self) -> Vec<Vec<u8>> {
         let mut meta = vec![META_VERSION];
         meta.extend(
-            postcard::to_stdvec(&(&self.waiting, self.sweep, self.clock))
-                .expect("the requests waiting encode"),
+            postcard::to_stdvec(&(
+                &self.waiting,
+                &self.timers,
+                self.alarm,
+                self.sweep,
+                self.clock,
+            ))
+            .expect("the metadata encodes"),
         );
         let mut chunks = vec![meta];
         chunks.extend(self.things.snapshot());
@@ -712,20 +979,20 @@ impl<S: Service> Workload<S> {
         chunks: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Workload<S>, RestoreError> {
         let mut chunks = chunks.into_iter();
-        let (waiting, sweep, clock) = match chunks.next() {
-            None => (VecDeque::new(), 0, 0),
-            Some([META_VERSION, rest @ ..]) => {
-                postcard::from_bytes::<(VecDeque<Waiter>, u16, u64)>(rest)
-                    .ok()
-                    .filter(|(_, sweep, _)| *sweep < GROUPS)
-                    .ok_or(RestoreError::Head(0))?
-            }
+        let (waiting, timers, alarm, sweep, clock) = match chunks.next() {
+            None => (VecDeque::new(), BTreeSet::new(), None, 0, 0),
+            Some([META_VERSION, rest @ ..]) => postcard::from_bytes::<Meta>(rest)
+                .ok()
+                .filter(|(_, _, _, sweep, _)| *sweep < GROUPS)
+                .ok_or(RestoreError::Head(0))?,
             Some(_) => return Err(RestoreError::Head(0)),
         };
         let things = Keyed::restore(chunks)?;
         let workload = Workload {
             things,
             waiting,
+            timers,
+            alarm,
             sweep,
             clock,
             service: PhantomData,
@@ -752,7 +1019,7 @@ impl<S: Service> Workload<S> {
                         reason: format!("the call in progress no longer reads: {error}"),
                     }
                 })?;
-                let ctx = Ctx::new(progress.answers.clone());
+                let ctx = Ctx::new(key.to_owned(), entry.begun, progress.answers.clone());
                 let polled = {
                     let future = pin!(thing.call(&ctx, key, call));
                     future.poll(&mut Context::from_waker(Waker::noop()))
@@ -777,8 +1044,8 @@ impl<S: Service> Workload<S> {
     }
 
     /// Every thing as JSON, by key in key order: its state, and when a call
-    /// is in progress the requests it waits for and how many calls wait
-    /// their turn.
+    /// is in progress the requests it waits for, any timer deadline it sleeps
+    /// until, and how many calls wait their turn.
     pub fn inspect(&self) -> String {
         let mut all: Vec<(String, serde_json::Value)> = Vec::new();
         for (key, _) in self.things.iter().filter(|(key, _)| !reserved(key)) {
@@ -799,6 +1066,14 @@ impl<S: Service> Workload<S> {
                     .map(|w| serde_json::json!(w.number))
                     .collect();
                 value["waits_for"] = serde_json::Value::Array(waits);
+                if let Some(due) = self
+                    .timers
+                    .iter()
+                    .find(|t| t.key == key && t.call == entry.begun)
+                    .map(|t| t.due)
+                {
+                    value["sleeping_until"] = serde_json::json!(due);
+                }
                 value["queued"] = serde_json::json!(entry.queue.len());
             }
             all.push((key.to_owned(), value));
@@ -819,6 +1094,11 @@ impl<S: Service> Workload<S> {
     /// How many call ids are kept until their `by`.
     pub fn ids_kept(&self) -> usize {
         self.things.iter().filter(|(key, _)| reserved(key)).count()
+    }
+
+    /// The deadline of the currently armed host alarm, if any.
+    pub fn alarm_due(&self) -> Option<u64> {
+        self.alarm.map(|a| a.due)
     }
 }
 

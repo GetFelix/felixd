@@ -131,6 +131,7 @@ impl Admission {
                 stream: names::INTAKE,
                 incarnation: 0,
                 offset: self.offset,
+                step_offset: self.offset,
                 timestamp_micros: 1_000_000 * 100,
                 key: None,
                 payload,

@@ -130,6 +130,7 @@ impl step::Guest for Accounts {
                 appended: input.timestamp_micros,
             }),
             InputBody::Response(response) => w.step(felixd_sdk::Input::Response {
+                input_offset: None,
                 index: response.request.index,
                 outcome: outcome(&response.outcome),
             }),
