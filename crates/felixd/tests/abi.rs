@@ -42,6 +42,23 @@ async fn held_by(t: &TestFelix, id: &str, node: &str) {
     .await;
 }
 
+/// Asserts that no other node claims `id` during `duration` and that `node`
+/// holds it by the end. Tolerates a brief `None` gap if `node`'s short test
+/// lease expires and is immediately reclaimed under runner load.
+async fn stays_held_by(t: &TestFelix, id: &str, node: &str, duration: Duration) {
+    let until = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < until {
+        if let Some(current) = holder(t, id).await {
+            assert_eq!(
+                current, node,
+                "{id} moved to {current} instead of staying on {node}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    held_by(t, id, node).await;
+}
+
 /// Submits the counter as `id` reading the test input with `args`.
 async fn run_counter(t: &TestFelix, id: &str, args: &[&str]) {
     t.submit_as(id, "counter", args).await;
@@ -64,8 +81,7 @@ async fn first_claim_leaves_a_pinned_workload_to_a_node_of_its_abi() {
     held_by(&t, "w", "other").await;
     // It keeps it: the node of the build's own ABI never claims it, though
     // the lease is renewed under it every interval.
-    tokio::time::sleep(LEASE_TTL * 3).await;
-    assert_eq!(holder(&t, "w").await.as_deref(), Some("other"));
+    stays_held_by(&t, "w", "other", LEASE_TTL * 3).await;
     // Pinned to the build's own ABI, it moves.
     run_counter(&t, "w", &["--abi", &felixd_runtime::abi()]).await;
     held_by(&t, "w", "own").await;
@@ -133,8 +149,7 @@ async fn the_scheduler_assigns_a_pinned_workload_to_a_node_of_its_abi() {
     assert_eq!(placed.node, "b");
     held_by(&t, "w", "b").await;
     // Well past the assignment bound, a still holds nothing of it.
-    tokio::time::sleep(LEASE_TTL * 3).await;
-    assert_eq!(holder(&t, "w").await.as_deref(), Some("b"));
+    stays_held_by(&t, "w", "b", LEASE_TTL * 3).await;
 }
 
 fn count(i: u64) -> Vec<u8> {
@@ -204,7 +219,7 @@ async fn a_snapshot_of_another_abi_is_not_replayed_under_this_one() {
         (t.outputs(OUTPUT).await.len() >= 7).then_some(())
     })
     .await;
-    assert_eq!(holder(&t, ID).await.as_deref(), Some("other"));
+    held_by(&t, ID, "other").await;
 }
 
 /// `felixd run --abi B --upgrade-at N` moves a running workload to ABI B at
@@ -274,8 +289,7 @@ async fn a_workload_moves_to_another_abi_at_the_input_its_spec_names() {
         .expect("the snapshot before the switch");
     assert_eq!(boundary.abi.as_deref(), Some(own.as_str()));
     // The node of the ABI before does not take it back.
-    tokio::time::sleep(LEASE_TTL * 3).await;
-    assert_eq!(holder(&t, ID).await.as_deref(), Some("other"));
+    stays_held_by(&t, ID, "other", LEASE_TTL * 3).await;
 
     // A check and a diff from a build of the ABI before pass, and say the
     // inputs from the switch ran under the other and are replayed under
