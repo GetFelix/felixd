@@ -56,6 +56,11 @@ use crate::stuck::{self, Progress};
 use crate::views;
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How long an agent retries its initial broker connection on startup before
+/// exiting so its supervisor can restart it (for example, with an updated
+/// broker list). Covers local broker startup on storage nodes without
+/// escalating supervisor crash-loop backoff.
+const STARTUP_CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// How often a node that left a failed workload alone looks whether its
 /// spec was written again. A changed spec restarts the task anyway; this
 /// catches a rewrite of the same value, which only the cache version shows.
@@ -653,6 +658,43 @@ fn check(config: &AgentConfig) -> Result<()> {
     Ok(())
 }
 
+async fn connect_with_retry<T, F, Fut>(
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+    budget: Duration,
+    delay: Duration,
+    mut connect: F,
+) -> Result<Option<T>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let Some(outcome) = unless(shutdown.as_mut(), connect()).await else {
+            return Ok(None);
+        };
+        match outcome {
+            Ok(client) => return Ok(Some(client)),
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                tracing::warn!(attempt, %error, "cannot reach Felix yet, retrying startup connect");
+                let wait = delay.min(remaining);
+                if unless(shutdown.as_mut(), tokio::time::sleep(wait))
+                    .await
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 /// Runs until `shutdown` completes, then releases the leases it holds.
 pub async fn run(
     settings: &Settings,
@@ -671,13 +713,21 @@ pub async fn run(
         .unwrap_or_default()
         .as_nanos() as u64
         ^ (u64::from(std::process::id()) << 32);
+    tokio::pin!(shutdown);
     let projector = match &settings.controlplane_token {
         Some(_) => {
             let mut settings = settings.clone();
             if let Some(token) = config.admission_token {
                 settings.token = token;
             }
-            let felix = Felix::connect(&settings).await?;
+            let Some(felix) =
+                connect_with_retry(shutdown.as_mut(), STARTUP_CONNECT_WAIT, RETRY_DELAY, || {
+                    Felix::connect(&settings)
+                })
+                .await?
+            else {
+                return Ok(());
+            };
             let others = config.admission_for.clone();
             Some(Arc::new(AdmissionCredential {
                 settings,
@@ -687,7 +737,14 @@ pub async fn run(
         }
         None => None,
     };
-    let felix = Felix::connect(settings).await?;
+    let Some(felix) =
+        connect_with_retry(shutdown.as_mut(), STARTUP_CONNECT_WAIT, RETRY_DELAY, || {
+            Felix::connect(settings)
+        })
+        .await?
+    else {
+        return Ok(());
+    };
     // Another namespace's admission decides this one's workloads (0036).
     let elsewhere = match &config.admission_namespace {
         Some(namespace) => Some(Elsewhere {
@@ -765,7 +822,6 @@ pub async fn run(
     });
     let mut tasks: HashMap<String, Task> = HashMap::new();
     let mut seen: HashMap<String, watch::Sender<Seen>> = HashMap::new();
-    tokio::pin!(shutdown);
     // The caches may not exist yet on a new cluster; `felixd run` creates them.
     let opened = async {
         let leases = reopen(&node, names::LEASES, Duration::ZERO).await;
