@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.2.0-preview.8 - 2026-12-31
+
+A maintenance preview on Felix 0.8.1 that improves live progress visibility and startup resilience for node agents. Record formats, workload contracts, and worker frame protocol (version 6) are unchanged from `0.2.0-preview.7`.
+
+### Added
+- Lease renewal heartbeats now carry the live `step` offset processed by the holding agent (`LeaseValue.step`), allowing readers (`felixd ps`, Mission Control) to compute observed input lag directly from active lease heartbeats even when a workload produces no outputs (#503).
+
+### Fixed
+- `felixd agent` now retries its initial broker connection for up to 15 seconds with backoff on startup instead of exiting immediately when the broker is still coming up (#504).
+- Tolerated brief lease-renewal gaps in `abi` hold-window integration tests (#501) and added curl retries when downloading `tla2tools.jar` in `scripts/check_tla.sh`.
+
 ## 0.2.0-preview.7 - 2026-12-29
 
 A preview on Felix 0.8.1, in which one admission can decide workloads for several namespaces
