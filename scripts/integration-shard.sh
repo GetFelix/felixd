@@ -5,6 +5,8 @@
 # with the least to do so far, which keeps the shares within a few minutes of
 # each other.
 # LIST=1 prints the share's test names and runs nothing.
+# LOCKED=0 omits --locked (for felix-nightly.sh, which rewrites Cargo.toml).
+# EXCLUDE="name ..." omits named tests before balancing the shares.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,8 +20,20 @@ slow="scheduler:1317 admission:1184 contract:623 change:404 grants:270 gc:254 me
   leases:127 upgrade:125 workers:123 failures:123 abi:121 retention:113 secrets:107 specs:105 fence:104
   one_admission:87 restart:97 trim:84 pipeline:80 answers:74 labels:74"
 
-all=$(cargo metadata --no-deps --format-version 1 --locked |
+meta_args=(--no-deps --format-version 1)
+cargo_args=(--workspace)
+if [ "${LOCKED:-1}" != "0" ]; then
+  meta_args+=(--locked)
+  cargo_args+=(--locked)
+fi
+
+all=$(cargo metadata "${meta_args[@]}" |
   jq -r '.packages[].targets[] | select(.kind == ["test"]) | .name' | sort -u)
+if [ -n "${EXCLUDE:-}" ]; then
+  all=$(awk -v ex="$EXCLUDE" '
+    BEGIN { k = split(ex, list); for (i = 1; i <= k; i++) skip[list[i]] = 1 }
+    !($0 in skip)' <<<"$all")
+fi
 [ -n "$all" ] || { echo "no integration tests found" >&2; exit 1; }
 
 mine=$(awk -v slow="$slow" '
@@ -34,5 +48,5 @@ mine=$(awk -v slow="$slow" '
 if [ -n "${LIST:-}" ]; then echo "$mine"; exit; fi
 
 args=()
-while read -r name; do args+=(--test "$name"); done <<<"$mine"
-cargo test --workspace --locked "${args[@]}" -- --test-threads=1
+while read -r name; do [ -n "$name" ] && args+=(--test "$name"); done <<<"$mine"
+cargo test "${cargo_args[@]}" "${args[@]}" -- --test-threads=1
