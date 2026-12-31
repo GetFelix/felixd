@@ -2431,6 +2431,8 @@ async fn run_held(
     // The holder's writes to its own streams go with the lease token, when
     // it has one. Reads, and every other write, are the node's.
     let felix = holding.as_ref().unwrap_or(&node.felix);
+    let progress = Progress::default();
+    held.step = Some(progress.step_handle());
     let (deadline, fence) = held.fence();
     let (confirmer, mut asks) = Confirmer::new();
     let (end_renewals, ended) = oneshot::channel::<()>();
@@ -2473,7 +2475,6 @@ async fn run_held(
             Some(answers.ttl_ms()),
         )))
     });
-    let progress = Progress::default();
     // Beside the work, never before it: placement decides no output. Once
     // the claim is on the output stream, the node's facts name it too.
     let placing = async {

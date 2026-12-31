@@ -4,6 +4,15 @@ use super::*;
 fn a_lease_round_trips() {
     let lease = Lease::held("node-a", 3);
     assert_eq!(Lease::decode(&lease.encode()), Ok(lease));
+    let stepped = Lease::held("node-a", 3).with_step(Some(42));
+    assert_eq!(
+        stepped.encode(),
+        br#"{"format":1,"value":{"owner":"node-a","epoch":3,"step":42}}"#
+    );
+    assert_eq!(Lease::decode(&stepped.encode()), Ok(stepped.clone()));
+    assert!(stepped.same_hold("node-a", 3));
+    assert!(!stepped.same_hold("node-a", 4));
+    assert!(!stepped.same_hold("node-b", 3));
 }
 
 #[test]
@@ -11,6 +20,10 @@ fn the_json_form_is_fixed() {
     assert_eq!(
         Lease::claim("n1").encode(),
         br#"{"format":1,"value":{"owner":"n1","epoch":0}}"#
+    );
+    assert_eq!(
+        Lease::held("n1", 3).encode(),
+        br#"{"format":1,"value":{"owner":"n1","epoch":3}}"#
     );
 }
 

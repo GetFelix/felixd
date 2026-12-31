@@ -684,6 +684,7 @@ async fn run(
     claim_from: &mut Option<u64>,
     (hold, progress): (&mut u64, &Progress),
 ) -> Result<Infallible> {
+    progress.set_step(None);
     let spec_version = spec_version(felix, id, spec).await?;
     let spec_record = spec.record.context("the spec names no spec record")?;
     let workload_metrics = metrics::workload(id).map(|(w, _)| w);
@@ -1393,6 +1394,9 @@ struct Steps<'a> {
 impl Steps<'_> {
     /// Notes that the replay is over, once.
     fn resumed(&mut self) {
+        if self.progress.observed_step().is_none() {
+            self.progress.set_step(Some(self.resume.stepped_to()));
+        }
         if let Some((claimed, replayed)) = self.resuming.take() {
             let took = claimed.elapsed();
             metrics::resumed(took, replayed);
@@ -1515,6 +1519,7 @@ impl Steps<'_> {
             *replayed += 1;
         }
         if offset + 1 >= self.resume.stepped_to() {
+            self.progress.set_step(Some(offset + 1));
             self.resumed();
         }
         // After the step's outputs are on `.out`, so a firing never names a

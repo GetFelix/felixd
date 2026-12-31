@@ -768,3 +768,28 @@ async fn renewals_tell_the_node_whether_felix_answered_them() {
         Some(crate::reach::Change::Back { .. })
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn renewals_carry_live_step_and_release_deletes_stepped_lease() {
+    let store = FakeStore::default();
+    let mut held = take(&store, "a").await.unwrap();
+    let progress = crate::stuck::Progress::default();
+    held.step = Some(progress.step_handle());
+    progress.set_step(Some(128));
+    let (tx, _fence) = held.fence();
+    let (_confirmer, mut asks) = Confirmer::new();
+    let strain = Strain::default();
+    let reach = Reach::default();
+    let stale = held.clone();
+    let renewing = hold(&store, &mut held, &tx, &mut asks, &strain, &reach);
+    let _ = tokio::time::timeout(timing().renew_after() + Duration::from_millis(1), renewing).await;
+    let saved = store.get_versioned("wl").await.unwrap().unwrap();
+    assert_eq!(
+        Lease::decode(&saved.value),
+        Ok(Lease::held("a", held.epoch).with_step(Some(128)))
+    );
+    // Releasing from an older Held version still deletes the lease whose
+    // renewal stamped a newer step.
+    release(&store, &stale).await;
+    assert_eq!(store.version(), None);
+}
