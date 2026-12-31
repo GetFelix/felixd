@@ -490,3 +490,77 @@ fn a_trap_held_back_names_the_nodes_that_read_below_its_level() {
         "while nodes a (0.0.8), b (an unreadable entry) read below record level 1: upgrade them"
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn startup_connect_retries_transient_errors_until_connected() {
+    let mut attempts = 0u32;
+    let shutdown = std::future::pending::<()>();
+    tokio::pin!(shutdown);
+    let res = connect_with_retry(
+        shutdown,
+        Duration::from_secs(10),
+        Duration::from_secs(1),
+        || {
+            attempts += 1;
+            let n = attempts;
+            async move {
+                if n < 3 {
+                    Err(anyhow::anyhow!("broker starting"))
+                } else {
+                    Ok("connected")
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, Some("connected"));
+    assert_eq!(attempts, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_connect_returns_error_once_budget_expires() {
+    let mut attempts = 0u32;
+    let shutdown = std::future::pending::<()>();
+    tokio::pin!(shutdown);
+    let err = connect_with_retry::<(), _, _>(
+        shutdown,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        || {
+            attempts += 1;
+            async { Err(anyhow::anyhow!("broker unreachable")) }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("broker unreachable"), "{err}");
+    assert!(
+        attempts >= 3,
+        "expected retries before budget expired, got {attempts}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_connect_exits_cleanly_on_shutdown() {
+    let (tx, rx) = oneshot::channel::<()>();
+    let shutdown = async move {
+        let _ = rx.await;
+    };
+    tokio::pin!(shutdown);
+    let mut tx = Some(tx);
+    let res = connect_with_retry::<(), _, _>(
+        shutdown,
+        Duration::from_secs(15),
+        Duration::from_secs(5),
+        || {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+            async { Err(anyhow::anyhow!("still booting")) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, None);
+}
