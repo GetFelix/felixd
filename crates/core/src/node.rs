@@ -1,7 +1,7 @@
 //! The values in the `nodes` cache, a live agent, and the `drains` cache, a
 //! node an operator is draining.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -200,6 +200,12 @@ pub struct NodeInfo {
     /// before it, which claims all.
     #[serde(default, skip_serializing_if = "Claims::is_all")]
     pub claims: Claims,
+    /// Pending alarm deadlines of workloads this node holds, in microseconds
+    /// since the Unix epoch (#456). Left out when none are set, and by a
+    /// build before it. Only `felixd ps` reads it, so it needs no record
+    /// level.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alarms: BTreeMap<String, u64>,
 }
 
 /// The id a node says for the machine it runs on, from the kernel's boot
@@ -219,7 +225,7 @@ pub fn machine_id(boot_id: &str) -> String {
 pub fn sharing_a_machine<'a>(
     nodes: impl IntoIterator<Item = (&'a str, &'a NodeInfo)>,
 ) -> Vec<Vec<String>> {
-    let mut by_machine: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    let mut by_machine: BTreeMap<&str, Vec<String>> = Default::default();
     for (id, info) in nodes {
         if let Some(machine) = &info.machine {
             by_machine.entry(machine).or_default().push(id.to_owned());

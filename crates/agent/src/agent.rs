@@ -298,6 +298,9 @@ struct Standing {
     /// output stream. Set after the workload is in `holding` and taken out
     /// before it leaves.
     held_at: std::sync::Mutex<BTreeMap<String, HeldClaim>>,
+    /// Pending alarm deadlines for workloads this node holds, once each has
+    /// resumed, in microseconds since the Unix epoch (#456).
+    alarms: std::sync::Mutex<BTreeMap<String, u64>>,
     /// The workloads this node met a record on that its build cannot read,
     /// while a node whose build reads more was up (#65): its facts say it
     /// leaves them, so the scheduler gives them to another node.
@@ -310,6 +313,9 @@ struct Standing {
     blocked: AtomicBool,
     /// Notified when what this node writes to `nodes` should change now.
     announce_now: Notify,
+    /// Notified when a held workload's pending alarm changed; throttled in
+    /// `announce` so rapid alarm resets do not hammer the `nodes` cache.
+    alarm_changed: Notify,
     /// The nonce this node's facts carry until the scheduler answers it, or
     /// 0 once it has. Set at start and on every lift of a drain: until then
     /// the scheduler's last fact of this node may say it is draining, and a
@@ -343,16 +349,44 @@ impl Standing {
             holding: std::sync::Mutex::new(BTreeSet::new()),
             drained: std::sync::Mutex::new(BTreeSet::new()),
             held_at: std::sync::Mutex::new(BTreeMap::new()),
+            alarms: std::sync::Mutex::new(BTreeMap::new()),
             leaves: std::sync::Mutex::new(BTreeSet::new()),
             group_members: watch::channel(0).0,
             blocked: AtomicBool::new(false),
             announce_now: Notify::new(),
+            alarm_changed: Notify::new(),
             relist: AtomicU64::new(seed),
             next_relist: AtomicU64::new(seed.wrapping_add(1).max(1)),
             drain_changes: AtomicU64::new(0),
             fenced: watch::channel(false).0,
             facts_from: std::sync::Mutex::new(tokio::time::Instant::now()),
         }
+    }
+
+    /// Updates the pending alarm deadline reported for held workload `id` and
+    /// wakes `announce` if it changed (#456).
+    fn set_alarm(&self, id: &str, due: Option<u64>) {
+        let mut alarms = self.alarms.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = match due {
+            Some(due) => alarms.insert(id.to_owned(), due) != Some(due),
+            None => alarms.remove(id).is_some(),
+        };
+        drop(alarms);
+        if changed {
+            self.alarm_changed.notify_one();
+        }
+    }
+
+    /// Pending alarm deadlines for workloads this node currently holds (#456).
+    fn alarms(&self) -> BTreeMap<String, u64> {
+        let mut alarms = self
+            .alarms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let holding = self.holding.lock().unwrap_or_else(|e| e.into_inner());
+        alarms.retain(|id, _| holding.contains(id));
+        alarms
     }
 
     /// Notes that a fact of this node landed at `at`.
@@ -1019,6 +1053,7 @@ async fn announce(node: Arc<Node>) {
             claims: node.claimable,
             reads: node::READS,
             resources: node.resources,
+            alarms: node.standing.alarms(),
         };
         let put = node
             .felix
@@ -1041,6 +1076,11 @@ async fn announce(node: Arc<Node>) {
         tokio::select! {
             () = tokio::time::sleep(node.timing.renew_after()) => {}
             () = node.standing.announce_now.notified() => {}
+            // A held workload's alarm changed (#456): written soon, and at
+            // most a few times a second while alarms keep moving.
+            () = node.standing.alarm_changed.notified() => {
+                tokio::time::sleep(ALARM_WRITES).await;
+            }
             // A family's kinds changed (#382): written now, and at most once
             // a second while they keep changing.
             _ = kinds.changed() => {
@@ -1054,6 +1094,9 @@ async fn announce(node: Arc<Node>) {
 /// The least time between two writes of a node's entry for a change of a
 /// family's kinds.
 const FAMILY_WRITES: Duration = Duration::from_secs(1);
+/// The least time between two writes of a node's entry for a change of a held
+/// workload's pending alarm (#456).
+const ALARM_WRITES: Duration = Duration::from_millis(250);
 
 /// Warns, once its own entry is written, of any other node up on this
 /// machine (#82): one machine is one failure domain, however many agents it
@@ -2487,7 +2530,18 @@ async fn run_held(
     // The holder's writes to its own streams go with the lease token, when
     // it has one. Reads, and every other write, are the node's.
     let felix = holding.as_ref().unwrap_or(&node.felix);
-    let progress = Progress::default();
+    struct ClearAlarm<'a>(&'a Standing, String);
+    impl Drop for ClearAlarm<'_> {
+        fn drop(&mut self) {
+            self.0.set_alarm(&self.1, None);
+        }
+    }
+    let _clear_alarm = ClearAlarm(&node.standing, id.to_owned());
+    let progress = Progress::with_alarm_observer({
+        let node = node.clone();
+        let id = id.to_owned();
+        move |due| node.standing.set_alarm(&id, due)
+    });
     held.step = Some(progress.step_handle());
     let (deadline, fence) = held.fence();
     let (confirmer, mut asks) = Confirmer::new();

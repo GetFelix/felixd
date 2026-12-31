@@ -345,3 +345,69 @@ fn the_newest_fact_of_each_wanted_node_is_kept() {
     assert_eq!(claim_spec(Some(&Lease::held("n-1", 4)), "wl", &found), None);
     assert_eq!(claim_spec(None, "wl", &found), None);
 }
+
+#[test]
+fn live_holder_alarm_overrides_snapshot_and_falls_back_when_unheld() {
+    let make_node = |id: &str, up: bool, alarms: BTreeMap<String, u64>| Node {
+        id: id.to_owned(),
+        up,
+        info: Some(NodeInfo {
+            version: "0.2.0".into(),
+            max_workloads: 64,
+            held: 1,
+            draining: None,
+            blocked: false,
+            assignments: None,
+            abi: None,
+            serves: Default::default(),
+            labels: Default::default(),
+            reads: felixd_core::node::READS,
+            resources: Default::default(),
+            machine: None,
+            claims: Default::default(),
+            alarms,
+        }),
+        draining: false,
+        mark: None,
+        leases: 1,
+        newest_assignment: None,
+        reported: None,
+    };
+    let nodes = BTreeMap::from([
+        (
+            "n-1".to_owned(),
+            make_node("n-1", true, BTreeMap::from([("wl".to_owned(), 200)])),
+        ),
+        (
+            "n-down".to_owned(),
+            make_node("n-down", false, BTreeMap::from([("wl".to_owned(), 300)])),
+        ),
+        (
+            "n-old".to_owned(),
+            make_node("n-old", true, BTreeMap::new()),
+        ),
+    ]);
+    // Live alarm set since last snapshot (no snapshot alarm yet).
+    assert_eq!(
+        workload_alarm("wl", Some(&Lease::held("n-1", 2)), &nodes, None),
+        Some(200)
+    );
+    // Live alarm updated since last snapshot overrides the older snapshot deadline.
+    assert_eq!(
+        workload_alarm("wl", Some(&Lease::held("n-1", 2)), &nodes, Some(100)),
+        Some(200)
+    );
+    // Not live-held: falls back to snapshot alarm.
+    assert_eq!(workload_alarm("wl", None, &nodes, Some(100)), Some(100));
+    // Holder not up: falls back to snapshot alarm.
+    assert_eq!(
+        workload_alarm("wl", Some(&Lease::held("n-down", 2)), &nodes, Some(100)),
+        Some(100)
+    );
+    // Holder reports no live alarm for this workload (older build or resuming):
+    // falls back to snapshot alarm.
+    assert_eq!(
+        workload_alarm("wl", Some(&Lease::held("n-old", 2)), &nodes, Some(100)),
+        Some(100)
+    );
+}

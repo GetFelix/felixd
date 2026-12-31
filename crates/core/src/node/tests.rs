@@ -6,6 +6,7 @@ static NO_NAMES: std::sync::LazyLock<GuestNames> = std::sync::LazyLock::new(Gues
 fn node_info_round_trips() {
     let info = NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -58,6 +59,7 @@ fn node_info_round_trips() {
 fn only_an_acknowledgement_of_this_mark_counts() {
     let info = |draining| NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -111,6 +113,7 @@ fn a_drain_mark_round_trips_and_refuses_another_format() {
 fn a_node_takes_work_only_with_room_undrained_and_able_to_claim() {
     let info = NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -155,6 +158,7 @@ fn a_node_takes_a_pinned_workload_only_of_its_abi() {
     let none = BTreeSet::new();
     let info = NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -193,6 +197,7 @@ fn a_node_takes_a_workload_only_if_it_performs_every_kind_it_binds() {
     let fetch = "felixd:http/fetch@0.1.0".to_owned();
     let info = NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -233,6 +238,7 @@ fn a_node_is_behind_a_level_only_if_its_entry_says_it_reads_less() {
     let at = |reads| {
         NodeInfo {
             claims: Default::default(),
+            alarms: Default::default(),
             machine: None,
             resources: Default::default(),
             labels: Default::default(),
@@ -303,6 +309,7 @@ fn a_node_takes_a_workload_only_if_it_has_every_label_its_spec_lists() {
     let zone_a: Labels = [("zone".to_owned(), "a".to_owned())].into();
     let info = NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: crate::labels::of_node(&zone_a),
@@ -354,6 +361,7 @@ fn a_machine_is_named_by_a_hash_of_its_boot_id_and_shared_ones_are_found() {
 
     let info = |machine: Option<&str>| NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: machine.map(str::to_owned),
         version: "0.1.0".into(),
         max_workloads: 4,
@@ -385,6 +393,7 @@ fn an_entry_from_before_machines_reads_as_saying_none() {
     let mut value: serde_json::Value = serde_json::from_slice(
         &NodeInfo {
             claims: Default::default(),
+            alarms: Default::default(),
             machine: Some("m".into()),
             version: "0.1.0".into(),
             max_workloads: 4,
@@ -411,6 +420,7 @@ fn a_node_takes_a_workload_that_switches_to_its_abi() {
     let none = BTreeSet::new();
     let info = |abi: Option<&str>| NodeInfo {
         claims: Default::default(),
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Default::default(),
@@ -452,6 +462,7 @@ fn a_node_that_claims_system_workloads_takes_no_user_workload() {
     let none = BTreeSet::new();
     let info = NodeInfo {
         claims: Claims::System,
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: Labels::new(),
@@ -494,6 +505,7 @@ fn a_node_that_claims_what_is_placed_on_its_labels_takes_nothing_else() {
     .into();
     let info = NodeInfo {
         claims: Claims::Labelled,
+        alarms: Default::default(),
         machine: None,
         resources: Default::default(),
         labels: own,
@@ -534,4 +546,38 @@ fn a_node_that_claims_what_is_placed_on_its_labels_takes_nothing_else() {
     // And by the word the flag takes.
     assert_eq!("labelled".parse::<Claims>(), Ok(Claims::Labelled));
     assert_eq!(Claims::Labelled.name(), "labelled");
+}
+
+#[test]
+fn pending_alarms_round_trip_and_are_omitted_when_empty() {
+    let info = NodeInfo {
+        claims: Default::default(),
+        alarms: BTreeMap::from([("timer".to_owned(), 1_793_307_720_000_000)]),
+        machine: None,
+        resources: Default::default(),
+        labels: Default::default(),
+        version: "0.2.0".into(),
+        max_workloads: 4,
+        held: 1,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        abi: None,
+        serves: BTreeSet::new(),
+        reads: READS,
+    };
+    let bytes = info.encode();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains(r#""alarms":{"timer":1793307720000000}"#),
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(NodeInfo::decode(&bytes), Ok(info.clone()));
+    let cleared = NodeInfo {
+        alarms: BTreeMap::new(),
+        ..info
+    };
+    assert!(!String::from_utf8_lossy(&cleared.encode()).contains("alarms"));
+    let older = br#"{"format":1,"value":{"version":"0.1.0","max_workloads":4,"held":1}}"#;
+    assert!(NodeInfo::decode(older).unwrap().alarms.is_empty());
 }

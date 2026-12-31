@@ -59,6 +59,7 @@ fn node(id: &str, machine: Option<&str>) -> Node {
             draining: None,
             blocked: false,
             assignments: None,
+            alarms: Default::default(),
         }),
         draining: false,
         mark: None,

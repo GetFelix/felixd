@@ -1407,14 +1407,16 @@ impl Steps<'_> {
         self.tell_alarm();
     }
 
-    /// Tells the executor the alarm in force, once this holder has resumed:
-    /// before, a step it has yet to run again may have replaced it.
+    /// Tells the executor and node facts the alarm in force, once this holder
+    /// has resumed: before, a step it has yet to run again may have replaced
+    /// it.
     fn tell_alarm(&self) {
         if self.resuming.is_some() {
             return;
         }
         let alarm = self.workload.alarm();
         let newest = self.previous_stamp.unwrap_or(0);
+        self.progress.set_alarm(alarm.map(|a| a.due));
         self.alarms.send_if_modified(|watched| {
             // The append time matters only while an alarm waits on it.
             let next = executor::Watched {

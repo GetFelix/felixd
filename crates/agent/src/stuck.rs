@@ -18,6 +18,9 @@ use tokio::time::Instant;
 /// Sentinel value in the atomic step cursor indicating no step is reported yet.
 pub(crate) const NO_STEP: u64 = u64::MAX;
 
+/// Callback invoked whenever a resumed workload's pending alarm changes (#456).
+type AlarmObserver = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+
 /// What the attempts of one holder have got done. An attempt made progress
 /// if it stepped an input beyond the furthest any earlier attempt stepped, or
 /// appended a record to the output stream. Replaying inputs the stream
@@ -29,6 +32,8 @@ pub(crate) struct Progress {
     /// Next input step already processed by the current live run, shared with
     /// lease renewals (`NO_STEP` while resuming).
     step: Arc<AtomicU64>,
+    /// Observer notified when the resumed workload's live alarm changes.
+    on_alarm: Option<AlarmObserver>,
     /// Whether the holder's claim record is on the output stream.
     claimed: AtomicBool,
     claimed_notify: Notify,
@@ -41,6 +46,7 @@ impl Default for Progress {
             made: AtomicU64::new(0),
             furthest: AtomicU64::new(0),
             step: Arc::new(AtomicU64::new(NO_STEP)),
+            on_alarm: None,
             claimed: AtomicBool::new(false),
             claimed_notify: Notify::new(),
             workers: Mutex::new(WorkerLosses::default()),
@@ -62,6 +68,24 @@ struct WorkerLosses {
 }
 
 impl Progress {
+    /// A [`Progress`] that notifies `observer` whenever the workload's live
+    /// pending alarm deadline changes after resume (#456).
+    pub(crate) fn with_alarm_observer(
+        observer: impl Fn(Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            on_alarm: Some(Arc::new(observer)),
+            ..Self::default()
+        }
+    }
+
+    /// Reports the workload's live pending alarm deadline once resumed (#456).
+    pub(crate) fn set_alarm(&self, due: Option<u64>) {
+        if let Some(observer) = &self.on_alarm {
+            observer(due);
+        }
+    }
+
     /// Shared handle read by lease renewals to stamp the live step onto each
     /// renewal heartbeat.
     pub(crate) fn step_handle(&self) -> Arc<AtomicU64> {

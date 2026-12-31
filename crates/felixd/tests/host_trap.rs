@@ -164,6 +164,7 @@ async fn a_host_trap_is_not_retried_while_a_node_reads_below_its_level() {
         serves: Default::default(),
         labels: Default::default(),
         reads: 0,
+        alarms: Default::default(),
     };
     t.felix
         .cache_put(names::NODES, "old", Bytes::from(old.encode()))

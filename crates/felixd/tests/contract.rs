@@ -456,6 +456,165 @@ async fn a_spec_that_drops_the_alarm_ends_it() {
     diff_passes(&t, ID);
 }
 
+/// An alarm set for an hour ahead does not keep `.out` from being trimmed:
+/// the executor counts the alarm request as answered once read, and the
+/// snapshot manifest carries the alarm so `.out` deletes strictly past the
+/// request while the alarm stays armed in both live `ps` and the snapshot
+/// fallback (#456).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_hour_ahead_alarm_does_not_keep_out_from_being_trimmed() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "2",
+            "--keep-snapshots",
+            "1",
+            "--effect",
+            felixd_core::alarm::KIND,
+        ],
+    )
+    .await;
+    let mut agent = t.start_agent_with_faults("skip-shared-deletion=0");
+    let due = micros_now() + 3_600_000_000;
+    t.publish_all(INPUT, vec![b"a".to_vec(), alarm_at(Some(due))])
+        .await;
+    let (alarm_offset, _) = eventually(
+        "the alarm request on .out",
+        Duration::from_secs(60),
+        || async { request_offsets(&t).await.into_iter().next() },
+    )
+    .await;
+
+    let rest: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    t.publish_all(INPUT, inputs(&rest)).await;
+    eventually(
+        "`.out` to trim past the hour-ahead alarm request",
+        Duration::from_secs(60),
+        || async {
+            let last = t.read_readable(OUTPUT).await.iter().any(|(_, r)| {
+                matches!(output::decode(r), Ok(Record::Output(_, a)) if a.payload == b"b11")
+            });
+            (last && t.readable_from(OUTPUT).await > alarm_offset).then_some(())
+        },
+    )
+    .await;
+    assert!(
+        t.readable_from(OUTPUT).await > alarm_offset,
+        "`.out` did not trim past the alarm request at {alarm_offset}"
+    );
+    assert!(
+        firings(&t).await.is_empty(),
+        "an hour-ahead alarm must not fire early"
+    );
+    eventually(
+        "live ps to show the pending alarm",
+        Duration::from_secs(30),
+        || async {
+            let report = felixd_agent::ps::ps(&t.settings, &[ID.to_owned()])
+                .await
+                .ok()?;
+            (report.workloads.first()?.alarm == Some(due)).then_some(())
+        },
+    )
+    .await;
+
+    // With the holder gone, `ps` still shows the alarm from the snapshot.
+    agent.kill();
+    eventually("the lease to expire", Duration::from_secs(30), || async {
+        t.lease(ID).await.is_none().then_some(())
+    })
+    .await;
+    let report = felixd_agent::ps::ps(&t.settings, &[ID.to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(report.workloads[0].alarm, Some(due));
+
+    let (ok, check_out) = t.check(&["--id", ID, "--complete", "--from-snapshot"]);
+    assert!(ok, "{check_out}");
+}
+
+/// `felixd ps` and `felixd ps --json` report a live holder's pending alarm
+/// before any snapshot has been taken, follow updates when the alarm is
+/// moved, and drop it once cleared (#456).
+#[tokio::test(flavor = "multi_thread")]
+async fn ps_shows_a_live_alarm_before_the_next_snapshot() {
+    let Some(t) = test_felix().await else { return };
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "1000",
+            "--effect",
+            felixd_core::alarm::KIND,
+        ],
+    )
+    .await;
+    let _agent = t.start_agent();
+    let due = micros_now() + 3_600_000_000;
+    t.publish_all(INPUT, vec![alarm_at(Some(due))]).await;
+    eventually(
+        "ps to report the live alarm before any snapshot",
+        Duration::from_secs(60),
+        || async {
+            let report = felixd_agent::ps::ps(&t.settings, &[ID.to_owned()])
+                .await
+                .ok()?;
+            (report.workloads.first()?.alarm == Some(due)).then_some(())
+        },
+    )
+    .await;
+
+    let text = t.felixd(&["ps"]).stdout(Stdio::piped()).output().unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(&format!("{ID}: alarm due at ")), "{text}");
+
+    let json_out = t
+        .felixd(&["ps", "--json"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["workloads"][0]["alarm_due_micros"], due);
+    assert!(parsed["workloads"][0]["alarm_due"].is_string());
+
+    // Moving the alarm updates the live deadline; clearing it removes it.
+    let later = due + 600_000_000;
+    t.publish_all(INPUT, vec![alarm_at(Some(later))]).await;
+    eventually(
+        "ps to show the moved alarm",
+        Duration::from_secs(30),
+        || async {
+            let report = felixd_agent::ps::ps(&t.settings, &[ID.to_owned()])
+                .await
+                .ok()?;
+            (report.workloads.first()?.alarm == Some(later)).then_some(())
+        },
+    )
+    .await;
+
+    t.publish_all(INPUT, vec![alarm_at(None)]).await;
+    eventually("ps to clear the alarm", Duration::from_secs(30), || async {
+        let report = felixd_agent::ps::ps(&t.settings, &[ID.to_owned()])
+            .await
+            .ok()?;
+        report.workloads.first()?.alarm.is_none().then_some(())
+    })
+    .await;
+
+    let snaps = t
+        .read_all(SNAPSHOTS)
+        .await
+        .into_iter()
+        .filter(|(_, r)| snapshot::decode(r).ok().and_then(|s| s.taken()).is_some())
+        .count();
+    assert_eq!(snaps, 0, "no snapshot was taken");
+}
+
 /// A request asked for at the spec's bound on outstanding requests is
 /// written held, never performed, and answered `held`, which the workload
 /// reads as backpressure; a takeover holds the same requests again (#71).
