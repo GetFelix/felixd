@@ -218,6 +218,7 @@ Steps 1 to 4, in the `felixd-http` crate and the `alert` example, with the forma
   `x-http-method` and `x-method-override`, since a binding for `get` alone
   mustn't write. A refused credential says the same whatever the reason.
 
-- **Step 4** is the `alert` example workload, with a broker test against an
-  in-test service that answers 200, 503 or loses the connection. A test that
-  kills the holder between a `fetch` and its answer is still to come.
+- **Step 4** is the `alert` example workload, with broker tests against an
+  in-test service covering 200, 503, lost connections, replay with no service,
+  and holder failover between a `fetch` and its answer (at-most-once delivery
+  with `unknown`).
