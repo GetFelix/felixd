@@ -7,27 +7,45 @@
 //! detection").
 
 use std::future::Future;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+/// Sentinel value in the atomic step cursor indicating no step is reported yet.
+pub(crate) const NO_STEP: u64 = u64::MAX;
+
 /// What the attempts of one holder have got done. An attempt made progress
 /// if it stepped an input beyond the furthest any earlier attempt stepped, or
 /// appended a record to the output stream. Replaying inputs the stream
 /// already covers, or reconnecting, is not progress.
-#[derive(Default)]
 pub(crate) struct Progress {
     made: AtomicU64,
     /// One past the furthest input offset stepped as new work.
     furthest: AtomicU64,
+    /// Next input step already processed by the current live run, shared with
+    /// lease renewals (`NO_STEP` while resuming).
+    step: Arc<AtomicU64>,
     /// Whether the holder's claim record is on the output stream.
     claimed: AtomicBool,
     claimed_notify: Notify,
     workers: Mutex<WorkerLosses>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            made: AtomicU64::new(0),
+            furthest: AtomicU64::new(0),
+            step: Arc::new(AtomicU64::new(NO_STEP)),
+            claimed: AtomicBool::new(false),
+            claimed_notify: Notify::new(),
+            workers: Mutex::new(WorkerLosses::default()),
+        }
+    }
 }
 
 /// The workers lost under one holder's calls (#379).
@@ -44,6 +62,27 @@ struct WorkerLosses {
 }
 
 impl Progress {
+    /// Shared handle read by lease renewals to stamp the live step onto each
+    /// renewal heartbeat.
+    pub(crate) fn step_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.step)
+    }
+
+    /// Updates the live next-step reported on lease renewals (`None` while
+    /// replaying on startup/retry).
+    pub(crate) fn set_step(&self, step: Option<u64>) {
+        let raw = step.filter(|&s| s < NO_STEP).unwrap_or(NO_STEP);
+        self.step.store(raw, Ordering::Relaxed);
+    }
+
+    /// The live next-step currently reported, if the holder has resumed.
+    pub(crate) fn observed_step(&self) -> Option<u64> {
+        match self.step.load(Ordering::Relaxed) {
+            NO_STEP => None,
+            n => Some(n),
+        }
+    }
+
     /// Notes that the holder's claim record is on the output stream.
     pub(crate) fn claim_landed(&self) {
         self.claimed.store(true, Ordering::SeqCst);

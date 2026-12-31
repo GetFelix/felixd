@@ -856,7 +856,8 @@ async fn read_streams(felix: &Felix, spec: &WorkloadSpec, workload: &mut Workloa
         .snapshot
         .map(|s| s.taken().header);
     workload.alarm = snapshot.and_then(|s| s.alarm).map(|a| a.due);
-    let next = status::next_step(written, snapshot);
+    let next = status::next_step(written, snapshot)
+        .max(workload.holder.as_ref().and_then(|l| l.step).unwrap_or(0));
     if !spec.merged() {
         workload.inputs.push(Position {
             stream: spec.inputs[0].clone(),

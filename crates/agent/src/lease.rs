@@ -28,6 +28,7 @@
 //! `felixd_core::output`.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -42,6 +43,7 @@ use tokio::time::{Duration, Instant};
 
 use crate::felix::Felix;
 use crate::reach::Reach;
+use crate::stuck::NO_STEP;
 
 /// The shortest lease TTL whose claims ask for a lease token. A token
 /// expires with the lease entry, rounded down to the second, so it lives at
@@ -234,11 +236,21 @@ pub(crate) struct Held {
     /// The lease token, when the claim got one. Its renewals then ask for a
     /// fresh one each time.
     pub(crate) minted: Option<Arc<Minted>>,
+    /// Live next-step cursor updated by the runner so each lease renewal
+    /// carries the holder's current input position.
+    pub(crate) step: Option<Arc<AtomicU64>>,
 }
 
 impl Held {
     fn deadline(&self) -> Instant {
         self.sent_at + self.timing.stop_after()
+    }
+
+    fn reported_step(&self) -> Option<u64> {
+        self.step
+            .as_deref()
+            .map(|s| s.load(Ordering::Relaxed))
+            .filter(|&v| v != NO_STEP)
     }
 
     /// The fence a runner checks before each write, and the sender that
@@ -435,6 +447,7 @@ async fn take_epoch<S: LeaseStore>(
             sent_at,
             unconfirmed_since: None,
             minted: put.token.map(Minted::new),
+            step: None,
         }),
         _ => None,
     })
@@ -547,7 +560,7 @@ async fn renew<S: LeaseStore>(store: &S, held: &mut Held) -> Result<bool> {
     let sent_at = Instant::now();
     let earlier_unknown = held.unconfirmed_since.is_some();
     let first_unknown = *held.unconfirmed_since.get_or_insert(sent_at);
-    let value = Lease::held(&held.node, held.epoch);
+    let value = Lease::held(&held.node, held.epoch).with_step(held.reported_step());
     let (encoded, ttl, condition) = (
         Bytes::from(value.encode()),
         held.timing.ttl_millis(),
@@ -597,13 +610,17 @@ async fn renew<S: LeaseStore>(store: &S, held: &mut Held) -> Result<bool> {
         Err(error) => Some(error),
     };
     // A renewal whose answer was lost may have been applied. Only this holder
-    // writes its own epoch, so finding it at a newer version means one landed.
+    // writes its own epoch, so finding it at a newer version means one landed
+    // (its reported `step` may differ from this attempt's).
     match store.get_versioned(&held.workload).await? {
         Some(found) if found.version == held.version => match error {
             Some(error) => Err(error),
             None => Ok(false),
         },
-        Some(found) if Lease::decode(&found.value).as_ref() == Ok(&value) => {
+        Some(found)
+            if Lease::decode(&found.value)
+                .is_ok_and(|lease| lease.same_hold(&held.node, held.epoch)) =>
+        {
             held.version = found.version;
             held.sent_at = first_unknown;
             held.unconfirmed_since = None;
@@ -626,7 +643,6 @@ const RELEASE_TRIES: usize = 3;
 /// so when the lease read back is still its own it deletes again at the
 /// version found, rather than leave the next node to wait out the TTL.
 pub(crate) async fn release<S: LeaseStore>(store: &S, held: &Held) {
-    let ours = Lease::held(&held.node, held.epoch);
     let mut version = held.version;
     for _ in 0..RELEASE_TRIES {
         match store.delete_if(&held.workload, version).await {
@@ -638,7 +654,10 @@ pub(crate) async fn release<S: LeaseStore>(store: &S, held: &Held) {
             }
         }
         match store.get_versioned(&held.workload).await {
-            Ok(Some(found)) if Lease::decode(&found.value).as_ref() == Ok(&ours) => {
+            Ok(Some(found))
+                if Lease::decode(&found.value)
+                    .is_ok_and(|lease| lease.same_hold(&held.node, held.epoch)) =>
+            {
                 version = found.version;
             }
             // Gone, or another node's: nothing of this holder's is left.

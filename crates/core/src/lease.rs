@@ -36,6 +36,12 @@ pub struct Lease {
     /// taken only once the claim has won; the holder then rewrites the lease
     /// with its epoch before it runs anything.
     pub epoch: u64,
+    /// Next input step the holder has already processed, carried on lease
+    /// renewals so readers observe accurate lag even when steps emit no
+    /// outputs and no snapshot is due yet. `None` before the holder has
+    /// resumed, for driver claims, or from an older holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
 }
 
 impl Lease {
@@ -44,6 +50,7 @@ impl Lease {
         Lease {
             owner: owner.to_owned(),
             epoch: 0,
+            step: None,
         }
     }
 
@@ -53,7 +60,20 @@ impl Lease {
         Lease {
             owner: owner.to_owned(),
             epoch,
+            step: None,
         }
+    }
+
+    /// Stamps the next unprocessed input step onto a held lease renewal.
+    pub fn with_step(mut self, step: Option<u64>) -> Lease {
+        self.step = step;
+        self
+    }
+
+    /// Whether this lease belongs to `owner` at `epoch`, ignoring any
+    /// heartbeat metadata (`step`) that may advance between renewals.
+    pub fn same_hold(&self, owner: &str, epoch: u64) -> bool {
+        self.owner == owner && self.epoch == epoch
     }
 
     /// The epoch for a new claim, given the last one handed out and the epoch
