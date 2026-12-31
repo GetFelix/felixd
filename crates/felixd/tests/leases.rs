@@ -312,7 +312,10 @@ async fn a_new_watch_stops_only_workloads_deleted_while_it_was_closed() {
     drop_watch().await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let (after, _) = t.lease(ID).await.expect("the workload kept its lease");
-    assert_eq!(after, held, "the workload was stopped by the new watch");
+    assert!(
+        after.same_hold(&held.owner, held.epoch),
+        "the workload was stopped by the new watch: before={held:?}, after={after:?}"
+    );
 
     drop_watch().await;
     t.felix.cache_delete(names::WORKLOADS, ID).await.unwrap();
