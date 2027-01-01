@@ -178,8 +178,9 @@ pub struct Workload {
     pub inputs: Vec<Position>,
     /// For a workload with several inputs, the next step on its merge log.
     pub steps: Option<Position>,
-    /// The workload's pending alarm deadline from its latest snapshot, in
-    /// microseconds since the Unix epoch (#456).
+    /// The workload's pending alarm deadline, in microseconds since the Unix
+    /// epoch (#456): reported live by its current holder when held, falling
+    /// back to its latest snapshot otherwise.
     pub alarm: Option<u64>,
     /// Why some of the above could not be read.
     pub unread: Option<String>,
@@ -581,6 +582,12 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
     }
     for workload in &mut workloads {
         workload.claim_spec = claim_spec(workload.holder.as_ref(), &workload.id, &facts);
+        workload.alarm = workload_alarm(
+            &workload.id,
+            workload.holder.as_ref(),
+            &nodes,
+            workload.alarm,
+        );
     }
     for node in nodes.values_mut() {
         node.reported = facts.remove(&node.id);
@@ -592,6 +599,23 @@ pub async fn labelled(settings: &Settings, ids: &[String], selector: &Labels) ->
         scheduled,
         groups,
     })
+}
+
+/// The pending alarm deadline for `id`: the live deadline reported by its
+/// current holder's `nodes` entry when held and up, falling back to
+/// `snapshot` otherwise (#456).
+pub(crate) fn workload_alarm(
+    id: &str,
+    holder: Option<&Lease>,
+    nodes: &BTreeMap<String, Node>,
+    snapshot: Option<u64>,
+) -> Option<u64> {
+    let live = holder
+        .and_then(|lease| nodes.get(&lease.owner))
+        .filter(|node| node.up)
+        .and_then(|node| node.info.as_ref())
+        .and_then(|info| info.alarms.get(id).copied());
+    live.or(snapshot)
 }
 
 /// A report for each group name whose members all declare the same group.

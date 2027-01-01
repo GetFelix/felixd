@@ -268,6 +268,7 @@ async fn fake_entry(t: &TestFelix, node: &str, held: usize) -> FakeEntry {
         draining: None,
         blocked: false,
         assignments: None,
+        alarms: Default::default(),
     };
     let felix = Felix::connect(&t.settings).await.unwrap();
     let node = node.to_owned();

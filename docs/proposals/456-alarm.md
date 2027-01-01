@@ -1,9 +1,9 @@
 # Proposal: one alarm per workload (#456)
 
-Status: built, steps 1 and 2 of the order of work and the metric of step 3;
-the alarm in facts and `ps`, and the example, are next. It needs no change of
-the workload contract. Where the build differs from the text below, "As
-built" at the end says how.
+Status: built, steps 1 to 3 (fold, manifest, trim, executor timer, takeover,
+metric, live alarms in node facts, and `felixd ps` / `felixd ps --json`). It
+needs no change of the workload contract. Where the build differs from the text
+below, "As built" at the end says how.
 
 ## The problem
 

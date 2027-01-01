@@ -61,6 +61,7 @@ fn node(id: &str, up: bool, draining: bool, leases: usize) -> Node {
             blocked: false,
             assignments: None,
             claims: Default::default(),
+            alarms: Default::default(),
         }),
         draining,
         mark: draining.then_some(Drain {
