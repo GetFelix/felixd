@@ -866,6 +866,16 @@ enum Command {
         /// How long `--shadow-live` waits for its inputs, in seconds.
         #[arg(long, default_value_t = 600, requires = "shadow_live")]
         shadow_live_secs: u64,
+        /// Allow `--upgrade-at` on a `felixd-sdk` module without a `--shadow`
+        /// or `--shadow-live` check (#458). Without a shadow run, an SDK
+        /// handler change that breaks in-flight calls is only discovered at
+        /// the switch input, poisoning the workload.
+        #[arg(
+            long,
+            requires = "upgrade",
+            conflicts_with_all = ["shadow", "shadow_live"]
+        )]
+        without_shadow: bool,
         /// Pass over this step of the existing workload `--id`, which has
         /// failed at it: the input's offset, or the merge log's for a
         /// workload with several inputs. Repeatable. The input is copied to
@@ -1607,6 +1617,7 @@ async fn felixd(cli: Cli) -> Result<()> {
             shadow,
             shadow_live,
             shadow_live_secs,
+            without_shadow,
             skips,
             lower_limits,
             provisional,
@@ -1834,6 +1845,16 @@ async fn felixd(cli: Cli) -> Result<()> {
                     return Ok(());
                 }
             }
+            check_sdk_upgrade_shadow(
+                &id,
+                &bytes,
+                upgrade_at,
+                rollback_at,
+                from_start,
+                shadow,
+                shadow_live,
+                without_shadow,
+            )?;
             // What a shadow runs is what the upgrade would: the module, and its
             // settings where they change, from the start of the window.
             let shadow_settings = match &wanted {
@@ -2431,6 +2452,44 @@ fn left_alone(later: &[Vec<String>]) -> String {
         [] => "no stage was left".to_owned(),
         _ => format!("not drained: {}", nodes.join(", ")),
     }
+}
+
+/// Refuses `--upgrade-at N` on a `felixd-sdk` module without `--shadow` or
+/// `--shadow-live` unless `--without-shadow` is explicitly passed (#458).
+/// Without a shadow run, an SDK handler change that breaks in-flight calls is
+/// only caught when `restore` traps at the switch input, poisoning the
+/// workload.
+#[allow(clippy::too_many_arguments)]
+fn check_sdk_upgrade_shadow(
+    id: &str,
+    bytes: &[u8],
+    upgrade_at: Option<u64>,
+    rollback_at: Option<u64>,
+    from_start: bool,
+    shadow: Option<u64>,
+    shadow_live: Option<u64>,
+    without_shadow: bool,
+) -> Result<()> {
+    if upgrade_at.is_none()
+        || rollback_at.is_some()
+        || from_start
+        || shadow.is_some()
+        || shadow_live.is_some()
+        || without_shadow
+    {
+        return Ok(());
+    }
+    if let Ok(Some(layouts)) = felixd_core::module::layouts(bytes)
+        && layouts.format.starts_with("felixd-sdk.")
+    {
+        anyhow::bail!(
+            "workload {id}: upgrading a felixd-sdk module (layout `{}`) with --upgrade-at \
+             requires --shadow or --shadow-live so in-flight calls are tested before the switch \
+             (pass --without-shadow to override)",
+            layouts.format
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

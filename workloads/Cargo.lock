@@ -125,6 +125,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "customers"
+version = "0.0.0"
+dependencies = [
+ "felixd-sdk",
+ "serde",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "dedupe"
 version = "0.0.0"
 dependencies = [

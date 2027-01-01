@@ -99,11 +99,14 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
 mod ctx;
+mod export;
 pub mod keyed;
+mod sharding;
 pub mod test;
 
 pub use ctx::{ALARM, Answer, Asked, CallError, Ctx, NOW, Outcome, Sleep, WORKLOAD_CALL};
 pub use keyed::{GROUPS, Keyed, RestoreError, group_of};
+pub use sharding::{DEFAULT_SHARDS, ShardConfig, shard_for_key, shard_workload_id};
 
 /// The rejection and refusal codes the SDK uses itself, 1000 and up. A
 /// service's own refusals use any code.
@@ -122,6 +125,8 @@ pub mod code {
     /// came back `unknown`. A call that refuses with this code is answered
     /// `unknown` (#457), not `refused`. See [`crate::Refused::unknown`].
     pub const UNKNOWN: u32 = 1005;
+    /// The call's key belongs to another shard of this service (#458).
+    pub const WRONG_SHARD: u32 = 1006;
 }
 
 /// The most calls a thing keeps waiting for their turn.
@@ -407,6 +412,9 @@ pub struct Workload<S: Service> {
     /// its own stream's time, so the times can go back; calls are judged by
     /// this, so an id is forgotten only once every later copy is late.
     clock: u64,
+    /// Optional multi-workload shard assignment from spec settings (#458).
+    /// Not serialized in snapshots: configured by the host before `restore`.
+    shard: Option<ShardConfig>,
     service: PhantomData<fn() -> S>,
 }
 
@@ -419,6 +427,7 @@ impl<S: Service> Default for Workload<S> {
             alarm: None,
             sweep: 0,
             clock: 0,
+            shard: None,
             service: PhantomData,
         }
     }
@@ -436,6 +445,31 @@ type Meta = (
 );
 
 impl<S: Service> Workload<S> {
+    /// Builds a workload restricted to keys belonging to `shard` (#458).
+    pub fn with_shard(shard: ShardConfig) -> Workload<S> {
+        Workload {
+            shard: Some(shard),
+            ..Workload::default()
+        }
+    }
+
+    /// Sets or clears this workload's shard assignment (#458).
+    pub fn set_shard(&mut self, shard: Option<ShardConfig>) {
+        self.shard = shard;
+    }
+
+    /// The shard assignment configured for this workload, if any.
+    pub fn shard(&self) -> Option<ShardConfig> {
+        self.shard
+    }
+
+    fn check_shard(&self, key: &str) -> Result<(), Refused> {
+        match self.shard {
+            Some(shard) => shard.check(key),
+            None => Ok(()),
+        }
+    }
+
     /// Handles one input without a step offset (for contracts below 0.8 that
     /// do not report `step-offset`). Responses are matched in FIFO order by
     /// output index; durable timers require [`Workload::step_at`].
@@ -476,6 +510,9 @@ impl<S: Service> Workload<S> {
                 } else {
                     match read_call::<S>(key, payload) {
                         Ok((name, call)) => {
+                            if let Err(refused) = self.check_shard(&name) {
+                                return Stepped::Rejected(refused);
+                            }
                             self.take(&name, call, Reply::Out, step_offset, &mut outs)
                         }
                         Err(refused) => return Stepped::Rejected(refused),
@@ -574,6 +611,15 @@ impl<S: Service> Workload<S> {
                 },
             );
         };
+        if let Err(refused) = self.check_shard(name) {
+            return push_answer(
+                outs,
+                calls::Answer::Refused {
+                    code: refused.code,
+                    detail: refused.detail,
+                },
+            );
+        }
         self.things.put(
             &id_key,
             postcard::to_stdvec(&KeptId {
@@ -995,6 +1041,7 @@ impl<S: Service> Workload<S> {
             alarm,
             sweep,
             clock,
+            shard: None,
             service: PhantomData,
         };
         for (key, _) in workload.things.iter().filter(|(key, _)| !reserved(key)) {

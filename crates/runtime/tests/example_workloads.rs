@@ -415,3 +415,245 @@ fn numeric_carries_on_identically_from_a_restored_snapshot() {
     assert_eq!(wl.snapshot().unwrap(), whole.snapshot);
     assert_eq!(wl.inspect().unwrap(), whole.inspect);
 }
+
+#[test]
+fn sdk_workloads_step_snapshot_restore_and_enforce_shards() {
+    use felixd_core::guest_names::Given;
+    use felixd_core::module;
+    use felixd_core::output::{EffectId, OutputHeader};
+    use felixd_core::response::{Outcome, Response};
+
+    // Both SDK example components declare the felixd-sdk.1 snapshot layout.
+    let accounts_wasm = felixd_testkit::workload("accounts");
+    let customers_wasm = felixd_testkit::workload("customers");
+    assert_eq!(
+        module::layouts(&accounts_wasm).unwrap().unwrap().format,
+        "felixd-sdk.1"
+    );
+    assert_eq!(
+        module::layouts(&customers_wasm).unwrap().unwrap().format,
+        "felixd-sdk.1"
+    );
+
+    // 1. Contract 0.5 (`accounts`) via export_service!: step -> now -> snapshot -> restore -> Balance.
+    let rt = Runtime::new().unwrap();
+    let mut acc = rt.load(&accounts_wasm, Limits::default()).unwrap();
+    acc.set_effects(felixd_core::spec::Effects {
+        kinds: std::collections::BTreeSet::from(["felixd:time/now@0.1.0".to_owned()]),
+        ..Default::default()
+    });
+    let req = match acc
+        .step(input(0, br#"{"to":"alice","call":{"Deposit":5}}"#))
+        .unwrap()
+    {
+        Stepped::Outputs(mut outs) => match outs.remove(0) {
+            Emit::Request(r) => r,
+            other => panic!("expected request, got {other:?}"),
+        },
+        other => panic!("expected outputs, got {other:?}"),
+    };
+    assert_eq!(req.kind, "felixd:time/now@0.1.0");
+    let resp = Response {
+        request: EffectId {
+            header: OutputHeader {
+                input_offset: 0,
+                index: 0,
+            },
+            epoch: 1,
+        },
+        outcome: Outcome::Ok(1_000_000u64.to_be_bytes().to_vec()),
+    };
+    let answered = acc
+        .step(Input {
+            response: Some(&resp),
+            ..input(1, b"")
+        })
+        .unwrap();
+    assert!(matches!(answered, Stepped::Outputs(ref o) if o.len() == 1));
+    let snap = acc.snapshot().unwrap();
+    let mut acc2 = rt.load(&accounts_wasm, Limits::default()).unwrap();
+    let refs: Vec<&[u8]> = snap.iter().map(Vec::as_slice).collect();
+    acc2.restore(&refs).unwrap();
+    let bal = acc2
+        .step(input(2, br#"{"to":"alice","call":"Balance"}"#))
+        .unwrap();
+    match bal {
+        Stepped::Outputs(mut outs) => match outs.remove(0) {
+            Emit::Record(o) => assert_eq!(o.payload, br#"{"ok":5}"#),
+            other => panic!("expected record, got {other:?}"),
+        },
+        other => panic!("expected outputs, got {other:?}"),
+    }
+
+    // 2. Contract 0.8 (`customers`) via export_service!: slow service + durable sleep
+    //    + snapshot/restore mid-sleep + shard enforcement before and after restore.
+    let slow_kind = "test:svc/slow@0.1.0";
+    let given = Given {
+        names: serde_json::from_value(serde_json::json!({
+            "in": {"read": "wl.wl.in"},
+            "now": {"ask": {"kind": "felixd:time/now@0.1.0"}},
+            "alarm": {"ask": {"kind": felixd_core::alarm::KIND}},
+            "slow": {"ask": {"kind": slow_kind}},
+        }))
+        .unwrap(),
+        settings: serde_json::from_value(serde_json::json!({
+            "shard": "0",
+            "shards": "4",
+        }))
+        .unwrap(),
+    };
+    let mut cust = rt
+        .load_with(&customers_wasm, Limits::default(), &given)
+        .unwrap();
+
+    // Find one key owned by shard 0 and one key on another shard.
+    let mut owned = None;
+    let mut foreign = None;
+    for i in 0..32 {
+        let key = format!("cust-{i}");
+        let payload = format!(r#"{{"to":"{key}","call":"Status"}}"#);
+        let probe = cust
+            .step(Input {
+                stream: "wl.wl.in",
+                ..input(0, payload.as_bytes())
+            })
+            .unwrap();
+        match probe {
+            Stepped::Outputs(_) if owned.is_none() => owned = Some(key),
+            Stepped::Rejected { code: 1006, .. } if foreign.is_none() => foreign = Some(key),
+            _ => {}
+        }
+        if owned.is_some() && foreign.is_some() {
+            break;
+        }
+    }
+    let owned = owned.expect("owned key");
+    let foreign = foreign.expect("foreign key");
+
+    // Fresh instance for clean step offsets: Process -> slow -> now -> alarm -> restore -> wake.
+    let mut cust = rt
+        .load_with(&customers_wasm, Limits::default(), &given)
+        .unwrap();
+    let call_payload =
+        format!(r#"{{"to":"{owned}","call":{{"Process":{{"item":"ord-1","delay_ms":5}}}}}}"#);
+    let slow_req = match cust
+        .step(Input {
+            stream: "wl.wl.in",
+            ..input(0, call_payload.as_bytes())
+        })
+        .unwrap()
+    {
+        Stepped::Outputs(mut outs) => match outs.remove(0) {
+            Emit::Request(r) => r,
+            other => panic!("expected slow request, got {other:?}"),
+        },
+        other => panic!("expected outputs, got {other:?}"),
+    };
+    assert_eq!(slow_req.kind, slow_kind);
+    assert_eq!(slow_req.body, format!("{owned}:ord-1").into_bytes());
+
+    let slow_resp = Response {
+        request: EffectId {
+            header: OutputHeader {
+                input_offset: 0,
+                index: 0,
+            },
+            epoch: 1,
+        },
+        outcome: Outcome::Ok(format!("done:{owned}:ord-1").into_bytes()),
+    };
+    let now_req = match cust
+        .step(Input {
+            stream: "wl.wl.resp",
+            response: Some(&slow_resp),
+            ..input(1, b"")
+        })
+        .unwrap()
+    {
+        Stepped::Outputs(mut outs) => match outs.remove(0) {
+            Emit::Request(r) => r,
+            other => panic!("expected now request, got {other:?}"),
+        },
+        other => panic!("expected outputs, got {other:?}"),
+    };
+    assert_eq!(now_req.kind, "felixd:time/now@0.1.0");
+
+    let now_resp = Response {
+        request: EffectId {
+            header: OutputHeader {
+                input_offset: 1,
+                index: 0,
+            },
+            epoch: 1,
+        },
+        outcome: Outcome::Ok(1_000_000u64.to_be_bytes().to_vec()),
+    };
+    let alarm_req = match cust
+        .step(Input {
+            stream: "wl.wl.resp",
+            response: Some(&now_resp),
+            ..input(2, b"")
+        })
+        .unwrap()
+    {
+        Stepped::Outputs(mut outs) => match outs.remove(0) {
+            Emit::Request(r) => r,
+            other => panic!("expected alarm request, got {other:?}"),
+        },
+        other => panic!("expected outputs, got {other:?}"),
+    };
+    assert_eq!(alarm_req.kind, felixd_core::alarm::KIND);
+    assert_eq!(alarm_req.body, 1_005_000u64.to_be_bytes());
+
+    // Snapshot mid-sleep and restore into a brand new instance.
+    let snap = cust.snapshot().unwrap();
+    let mut cust2 = rt
+        .load_with(&customers_wasm, Limits::default(), &given)
+        .unwrap();
+    let refs: Vec<&[u8]> = snap.iter().map(Vec::as_slice).collect();
+    cust2.restore(&refs).unwrap();
+
+    // Alarm fires on the restored instance and produces the Receipt.
+    let alarm_resp = Response {
+        request: EffectId {
+            header: OutputHeader {
+                input_offset: 2,
+                index: 0,
+            },
+            epoch: 1,
+        },
+        outcome: Outcome::Ok(1_005_000u64.to_be_bytes().to_vec()),
+    };
+    let done = cust2
+        .step(Input {
+            stream: "wl.wl.resp",
+            response: Some(&alarm_resp),
+            ..input(3, b"")
+        })
+        .unwrap();
+    match done {
+        Stepped::Outputs(mut outs) => match outs.remove(0) {
+            Emit::Record(o) => {
+                let v: serde_json::Value = serde_json::from_slice(&o.payload).unwrap();
+                assert_eq!(v["ok"]["count"], 1, "{v}");
+                assert_eq!(v["ok"]["result"], format!("done:{owned}:ord-1"), "{v}");
+                assert_eq!(v["ok"]["woke_at"], 1_005_000, "{v}");
+            }
+            other => panic!("expected record, got {other:?}"),
+        },
+        other => panic!("expected outputs, got {other:?}"),
+    }
+
+    // Shard enforcement survives restore.
+    let foreign_payload = format!(r#"{{"to":"{foreign}","call":"Status"}}"#);
+    let rej = cust2
+        .step(Input {
+            stream: "wl.wl.in",
+            ..input(4, foreign_payload.as_bytes())
+        })
+        .unwrap();
+    assert!(
+        matches!(rej, Stepped::Rejected { code: 1006, .. }),
+        "{rej:?}"
+    );
+}

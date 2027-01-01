@@ -7,29 +7,9 @@
 //! A deposit or withdrawal asks the executor for the time
 //! (`felixd:time/now@0.1.0`, which the spec binds) and waits for it, and the
 //! account keeps it as the time of its last change.
-//!
-//! What follows the account's type is the glue every service has until the
-//! SDK exports it itself.
 
-use std::cell::RefCell;
-
-use felixd_sdk::{Ctx, Out, Outcome, Refused, Service, Stepped, Workload};
+use felixd_sdk::{Ctx, Refused, Service};
 use serde::{Deserialize, Serialize};
-
-wit_bindgen::generate!({
-    path: "../../wit/0.5",
-    world: "workload",
-});
-
-use exports::felixd::workload::settings::{self, Setting};
-use exports::felixd::workload::state;
-use exports::felixd::workload::step::{
-    self, Addressed, EffectRequest, ErrorCode, Input, InputBody, Output, StepError,
-};
-
-#[used]
-#[unsafe(link_section = "felixd.snapshot")]
-static SNAPSHOT_LAYOUT: [u8; 25] = *br#"{"format":"felixd-sdk.1"}"#;
 
 /// One account.
 #[derive(Default, Serialize, Deserialize)]
@@ -72,114 +52,4 @@ impl Service for Account {
     }
 }
 
-thread_local! {
-    static WORKLOAD: RefCell<Workload<Account>> = RefCell::new(Workload::default());
-    static SNAPSHOT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    /// The chunks a restore has been given, and how many it has.
-    static RESTORING: RefCell<(Vec<Vec<u8>>, u32)> = const { RefCell::new((Vec::new(), 0)) };
-}
-
-struct Accounts;
-
-impl settings::Guest for Accounts {
-    fn configure(settings: Vec<Setting>) -> Result<(), String> {
-        match settings.first() {
-            None => Ok(()),
-            Some(setting) => Err(format!("accounts takes no settings, not {}", setting.name)),
-        }
-    }
-}
-
-fn outcome(outcome: &step::Outcome) -> Outcome {
-    match outcome {
-        step::Outcome::Ok(bytes) => Outcome::Ok(bytes.clone()),
-        step::Outcome::Error(error) => Outcome::Error {
-            code: error.code,
-            detail: error.detail.clone(),
-        },
-        step::Outcome::Timeout => Outcome::Timeout,
-        step::Outcome::Unknown => Outcome::Unknown,
-        step::Outcome::Backpressure => Outcome::Backpressure,
-    }
-}
-
-fn output(out: Out) -> Output {
-    match out {
-        Out::Answer { name, key, payload } => Output::Record(Addressed {
-            name,
-            key: Some(key),
-            payload,
-        }),
-        Out::Request(asked) => Output::Request(EffectRequest {
-            kind: asked.kind,
-            credential: None,
-            target: None,
-            key: None,
-            body: asked.body,
-        }),
-    }
-}
-
-impl step::Guest for Accounts {
-    fn step(input: Input) -> Result<Vec<Output>, StepError> {
-        let stepped = WORKLOAD.with_borrow_mut(|w| match &input.body {
-            InputBody::Record(record) => w.step(felixd_sdk::Input::Record {
-                key: record.key.as_deref(),
-                payload: &record.payload,
-                publisher: record.publisher.as_deref(),
-                appended: input.timestamp_micros,
-            }),
-            InputBody::Response(response) => w.step(felixd_sdk::Input::Response {
-                input_offset: None,
-                index: response.request.index,
-                outcome: outcome(&response.outcome),
-            }),
-        });
-        match stepped {
-            Stepped::Outputs(outs) => Ok(outs.into_iter().map(output).collect()),
-            Stepped::Rejected(Refused { code, detail }) => {
-                Err(StepError::Reject(ErrorCode { code, detail }))
-            }
-            Stepped::Poison(reason) => Err(StepError::Poison(reason)),
-        }
-    }
-}
-
-impl state::Guest for Accounts {
-    fn snapshot() -> u32 {
-        let chunks = WORKLOAD.with_borrow_mut(Workload::snapshot);
-        let count = chunks.len() as u32;
-        SNAPSHOT.set(chunks);
-        count
-    }
-
-    fn snapshot_chunk(index: u32) -> Vec<u8> {
-        SNAPSHOT.with_borrow_mut(|chunks| std::mem::take(&mut chunks[index as usize]))
-    }
-
-    fn restore(chunks: u32) {
-        RESTORING.set((Vec::new(), chunks));
-        if chunks == 0 {
-            WORKLOAD.set(Workload::default());
-        }
-    }
-
-    fn restore_chunk(index: u32, chunk: Vec<u8>) {
-        let done = RESTORING.with_borrow_mut(|(given, count)| {
-            given.push(chunk);
-            index + 1 == *count
-        });
-        if done {
-            let (chunks, _) = RESTORING.take();
-            let restored = Workload::restore(chunks.iter().map(Vec::as_slice))
-                .unwrap_or_else(|e| panic!("the snapshot does not restore: {e}"));
-            WORKLOAD.set(restored);
-        }
-    }
-
-    fn inspect() -> String {
-        WORKLOAD.with_borrow(Workload::inspect)
-    }
-}
-
-export!(Accounts);
+felixd_sdk::export_service!(Account, contract = "0.5", wit = "../../wit/0.5");
