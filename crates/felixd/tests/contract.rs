@@ -478,14 +478,19 @@ async fn an_hour_ahead_alarm_does_not_keep_out_from_being_trimmed() {
     .await;
     let mut agent = t.start_agent_with_faults("skip-shared-deletion=0");
     let due = micros_now() + 3_600_000_000;
-    t.publish_all(INPUT, vec![b"a".to_vec(), alarm_at(Some(due))])
-        .await;
+    // Publish one input first (below `--snapshot-every 2`) so the alarm
+    // request lands on `.out` before any snapshot or trim can delete it.
+    t.publish_all(INPUT, vec![alarm_at(Some(due))]).await;
     let (alarm_offset, _) = eventually(
         "the alarm request on .out",
         Duration::from_secs(60),
         || async { request_offsets(&t).await.into_iter().next() },
     )
     .await;
+    assert!(
+        t.readable_from(OUTPUT).await <= alarm_offset,
+        "alarm request at {alarm_offset} is still readable before trimming"
+    );
 
     let rest: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
