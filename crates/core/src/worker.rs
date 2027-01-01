@@ -1406,6 +1406,7 @@ fn get_load_error(r: &mut Reader<'_>) -> Result<LoadError, FrameError> {
         8 => LoadError::TakesNoSettings(rest(r)?),
         9 => LoadError::TakesNoNames(rest(r)?),
         10 => LoadError::NeedsNames(rest(r)?),
+        11 => LoadError::CompileTimeout(r.u64()?),
         other => return Err(invalid(format!("unknown load error tag {other}"))),
     })
 }
@@ -1705,6 +1706,10 @@ impl Writer {
             LoadError::NeedsNames(contract) => {
                 self.u8(10);
                 self.raw(contract.as_bytes());
+            }
+            LoadError::CompileTimeout(ms) => {
+                self.u8(11);
+                self.u64(*ms);
             }
         }
     }

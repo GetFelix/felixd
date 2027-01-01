@@ -176,6 +176,10 @@ pub enum LoadError {
          name, and the spec has no names"
     )]
     NeedsNames(String),
+    /// Compiling the module exceeded the runtime's wall-clock ceiling, in
+    /// milliseconds (#381).
+    #[error("the module took longer than {0} ms to compile")]
+    CompileTimeout(u64),
 }
 
 fn found(exports: &[String]) -> String {

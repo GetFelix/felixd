@@ -843,6 +843,7 @@ fn the_nodes_table_shows_what_each_node_found_it_has() {
         info.resources = Resources {
             cores: Some(16),
             memory_bytes: Some(16_314_748 * 1024),
+            ..Resources::default()
         };
     }
     let mut small = node("small", true, false, 0);
@@ -850,6 +851,7 @@ fn the_nodes_table_shows_what_each_node_found_it_has() {
         info.resources = Resources {
             cores: Some(2),
             memory_bytes: Some(512 << 20),
+            ..Resources::default()
         };
     }
     let old = node("old", true, false, 0);

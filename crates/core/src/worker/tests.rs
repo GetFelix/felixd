@@ -174,6 +174,7 @@ fn answers() -> Vec<Answer> {
         Answer::NotLoaded(LoadError::Instantiate("no".to_owned())),
         Answer::NotLoaded(LoadError::Settings("no limit".to_owned())),
         Answer::NotLoaded(LoadError::TakesNoSettings("0.4.0".to_owned())),
+        Answer::NotLoaded(LoadError::CompileTimeout(30_000)),
         Answer::Stepped(StepAnswer {
             stepped: Stepped::Outputs(vec![
                 record("out", None, b"a"),

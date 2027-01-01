@@ -165,11 +165,26 @@ pub fn worst_fact_bytes(
     serves: &BTreeSet<String>,
     labels: &Labels,
 ) -> usize {
+    worst_fact_bytes_with_resources(node, max_workloads, serves, labels, &Resources::default())
+}
+
+/// As [`worst_fact_bytes`], accounting for the node's discovered hardware
+/// topology (`resources.accelerators`, #82) in addition to worst-case cores,
+/// memory, and NUMA node count.
+pub fn worst_fact_bytes_with_resources(
+    node: &str,
+    max_workloads: usize,
+    serves: &BTreeSet<String>,
+    labels: &Labels,
+    resources: &Resources,
+) -> usize {
     let bare = NodeFact {
         // The largest a node can say.
         resources: Resources {
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
+            numa_nodes: Some(u32::MAX),
+            accelerators: resources.accelerators.clone(),
         },
         drained: Default::default(),
         leaves: Default::default(),
@@ -211,7 +226,18 @@ pub fn check_fact_fits(
     serves: &BTreeSet<String>,
     labels: &Labels,
 ) -> Result<(), FactTooLarge> {
-    let worst = worst_fact_bytes(node, max_workloads, serves, labels);
+    check_fact_fits_with_resources(node, max_workloads, serves, labels, &Resources::default())
+}
+
+/// As [`check_fact_fits`], accounting for discovered hardware resources (#82).
+pub fn check_fact_fits_with_resources(
+    node: &str,
+    max_workloads: usize,
+    serves: &BTreeSet<String>,
+    labels: &Labels,
+    resources: &Resources,
+) -> Result<(), FactTooLarge> {
+    let worst = worst_fact_bytes_with_resources(node, max_workloads, serves, labels, resources);
     if worst > crate::MAX_WRITE_BYTES {
         return Err(FactTooLarge { worst });
     }

@@ -206,8 +206,20 @@ worker of its own key, with the same reports as in process. `on` says nothing wh
 gives only part of the sandbox; `required` refuses to run there.
 
 A call has a deadline of 4 × its fuel × `--worker-ns-per-fuel`, and at least 5 s; a compile has
-120 s. A worker that misses one, crashes or breaks the protocol is killed and replaced. Its
-workloads resume in place; a step that takes its worker down twice in a row is handled as a host
+120 s on the agent side and a 30 s per-module compile ceiling inside both worker processes and
+in-process (`--workers off`) compilation (#381). A worker that misses a deadline, crashes or breaks
+the protocol is killed and replaced; in-process compilation refuses a module past the ceiling with
+a `CompileTimeout` load error. Hard per-compile memory caps live at the worker cgroup v2 boundary
+(`--workers on`, #379).
+
+`Runtime::new` disables every Wasmtime proposal first and enables only WebAssembly 2.0 (floats,
+mutable globals, sign extension, saturating float-to-int, multi-value, bulk memory, reference
+types, fixed-width SIMD) and the component model so untrusted modules cannot reach unneeded
+compiler surfaces; toggling proposals changes which modules load, not what a loaded module
+outputs, so `DETERMINISM_REVISION` stays unchanged. Any Wasmtime security advisory affecting those
+enabled features requires a new felixd release within the NineLives S9 patch deadline.
+
+Its workloads resume in place; a step that takes its worker down twice in a row is handled as a host
 trap, three missed deadlines in a row release the workload as `degraded`, and a broken protocol
 stops it for an operator ([When a workload needs you](#when-a-workload-needs-you)).
 

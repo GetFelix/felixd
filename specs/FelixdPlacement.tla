@@ -53,6 +53,12 @@
 (* clock and its facts, as felixd did before #271, while a node with a    *)
 (* stale watch keeps appending: FelixdPlacementForgetStopPause. Without   *)
 (* it, a node holding a member appends through the stop.                  *)
+(* DrainReturn models `felixd drain --return` (#82) for an ungrouped      *)
+(* workload scheduled alongside the group: the scheduler remembers what a *)
+(* returning node held or let go while draining (never group members),    *)
+(* emits a `return` record when the node rejoins, and the current holder  *)
+(* releases the workload only once the returning node is ready            *)
+(* (ReturnCheck); FelixdPlacementDrainReturnNoCheck is its twin.          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -84,6 +90,8 @@ CONSTANTS
     ForgetLive,   \* whether a live node may be forgotten
     SelfFence,    \* whether a node fences itself before it may be forgotten alive
     StopPause,    \* whether a node holds its fence clock and its facts over a scheduler stop
+    DrainReturn,  \* whether an ungrouped workload is also scheduled and Drain may carry return intent (#82)
+    ReturnCheck,  \* whether a holder checks the returning node is ready before releasing for a return
     Barrier, SplitGuard, OneRecord, Fence, FactTakers, RecordHold, TailGate
 
 Nodes == 1..N
@@ -99,6 +107,8 @@ VARIABLES
     lease, early, nup, since, gsince,     \* agents
     view, rd, tgt,                        \* each agent's reader
     marked, drains,                       \* drain marks
+    retMark, sLease, sDrained, sLetGo,    \* drain-with-return intent and ungrouped workload (#82)
+    badReturnDrop,                        \* released for a return whose target was down or draining
     nodeCrashes, expires,
     applied,                              \* history: records agents claimed on
     relistFrom, fenced,                   \* relist nonce (input count when taken), self-fence
@@ -106,10 +116,12 @@ VARIABLES
 
 vars == <<inputs, admitted, st, pos, written, hist, epoch, up, stale, out,
           lease, early, nup, since, gsince, view, rd, tgt, marked, drains,
+          retMark, sLease, sDrained, sLetGo, badReturnDrop,
           nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* What only agents change.
 agentVars == <<lease, early, nup, since, gsince, view, rd, tgt, marked, drains,
+               retMark, sLease, sDrained, sLetGo, badReturnDrop,
                nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
@@ -118,15 +130,19 @@ Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 (* The scheduler, as Scheduler::step and place_groups.                    *)
 (***************************************************************************)
 \* `known` is the scheduler's `nodes`: heard from and not forgotten. `at` is
-\* the broker timestamp of a node's last fact.
+\* the broker timestamp of a node's last fact. `giveBack`, `sHeld`,
+\* `sAssigned` and `sReturning` track the ungrouped workload's drain-with-
+\* return state when DrainReturn is TRUE (#82); they stay constant otherwise.
 SInit == [heard |-> [n \in Nodes |-> {}], at |-> [n \in Nodes |-> 0], known |-> {},
-          live |-> {}, blocked |-> {}, draining |-> {}, declared |-> {}, groups |-> NoMap]
+          live |-> {}, blocked |-> {}, draining |-> {}, declared |-> {}, groups |-> NoMap,
+          sHeld |-> [n \in Nodes |-> FALSE], giveBack |-> [n \in Nodes |-> FALSE],
+          sAssigned |-> None, sReturning |-> FALSE]
 
 \* takers(): heard from, not silent, neither draining nor blocked.
 Live(s) == IF FactTakers THEN s.live \ (s.blocked \cup s.draining) ELSE {n \in Nodes : nup[n]}
 
 \* What a node holds is part of its entry, so a new fact changes it.
-Takers(s) == [n \in Live(s) |-> s.heard[n]]
+Takers(s) == [n \in Live(s) |-> <<s.heard[n], s.sHeld[n]>>]
 
 Complete(s) == s.declared = Members
 
@@ -180,23 +196,75 @@ PlaceGroups(s) ==
                    (m \in DOMAIN run /\ run[m] = cur[m]) \/ cur[m] \in Live(s)
          THEN [st |-> s, ch |-> NoChange]
          ELSE LET free == SeqOf(Members \ DOMAIN run)
-                  trial == [n \in Live(s) |-> Cardinality(s.heard[n])]
+                  trial == [n \in Live(s) |-> Cardinality(s.heard[n]) + (IF s.sHeld[n] THEN 1 ELSE 0)]
                   placed == IF free = <<>> THEN run ELSE Pick(free, trial, run, s)
               IN IF placed = NoMap \/ DOMAIN placed # Members \/ placed = cur
                  THEN [st |-> s, ch |-> NoChange]
                  ELSE [st |-> [s EXCEPT !.groups = placed],
                        ch |-> [kind |-> "group", map |-> placed]]
 
+NoSingleChange == [kind |-> "none", node |-> None]
+
+NodeLoad(s, n) == Cardinality(s.heard[n]) + (IF s.sHeld[n] THEN 1 ELSE 0)
+
+\* note_return (schedule.rs): a draining fact with `returning` remembers the
+\* ungrouped workload for when the node rejoins (never group members); a
+\* plain draining fact clears any pending return.
+NoteReturn(s, x) ==
+    IF ~DrainReturn \/ ~x.draining THEN s
+    ELSE IF ~x.returning THEN [s EXCEPT !.giveBack[x.n] = FALSE]
+    ELSE IF s.sHeld[x.n] \/ x.sHold \/ x.sDrained
+         THEN [s EXCEPT !.giveBack[x.n] = TRUE]
+         ELSE s
+
+\* Places or returns the ungrouped workload when DrainReturn is TRUE (#82).
+PlaceSingle(s) ==
+    IF ~DrainReturn THEN [st |-> s, sch |-> NoSingleChange]
+    ELSE LET live == Live(s)
+             holders == {n \in live : s.sHeld[n]}
+             withRoom == {n \in live : NodeLoad(s, n) < Cap}
+             retCands == {n \in live : s.giveBack[n]}
+         IN IF s.sAssigned # None /\ s.sAssigned \notin live
+            THEN LET to == IF holders # {} THEN Min(holders)
+                           ELSE IF withRoom # {} THEN Min(withRoom)
+                           ELSE None
+                 IN [st |-> [s EXCEPT !.sAssigned = to, !.sReturning = FALSE],
+                     sch |-> [kind |-> "assign", node |-> to]]
+            ELSE IF retCands # {}
+            THEN LET n == Min(retCands)
+                 IN IF s.sHeld[n]
+                    THEN IF s.sReturning
+                         THEN [st |-> [s EXCEPT !.giveBack[n] = FALSE,
+                                                !.sAssigned = n, !.sReturning = FALSE],
+                               sch |-> [kind |-> "assign", node |-> n]]
+                         ELSE [st |-> [s EXCEPT !.giveBack[n] = FALSE],
+                               sch |-> NoSingleChange]
+                    ELSE IF ~s.sReturning /\ NodeLoad(s, n) < Cap
+                         THEN [st |-> [s EXCEPT !.sAssigned = n, !.sReturning = TRUE],
+                               sch |-> [kind |-> "return", node |-> n]]
+                         ELSE [st |-> s, sch |-> NoSingleChange]
+            ELSE IF s.sAssigned = None
+            THEN LET to == IF holders # {} THEN Min(holders)
+                           ELSE IF withRoom # {} THEN Min(withRoom)
+                           ELSE None
+                 IN IF to = None THEN [st |-> s, sch |-> NoSingleChange]
+                    ELSE [st |-> [s EXCEPT !.sAssigned = to, !.sReturning = FALSE],
+                          sch |-> [kind |-> "assign", node |-> to]]
+            ELSE [st |-> s, sch |-> NoSingleChange]
+
 \* forget_silent drops node g in the same fold as the fact that dates it.
+\* A forgotten node also loses any pending drain-with-return set (schedule.rs).
 ForgetIn(s, g) ==
     IF g = None THEN s
     ELSE [s EXCEPT !.heard[g] = {}, !.at[g] = 0, !.known = @ \ {g}, !.live = @ \ {g},
-                   !.blocked = @ \ {g}, !.draining = @ \ {g}]
+                   !.blocked = @ \ {g}, !.draining = @ \ {g},
+                   !.sHeld[g] = FALSE, !.giveBack[g] = FALSE]
 
 \* Folds input p, which is x.
 StepIn(s, x, p) ==
     LET s1 == CASE x.k = "spec"  -> [s EXCEPT !.declared = @ \cup {x.m}]
-                [] x.k = "fact"  -> ForgetIn([s EXCEPT !.heard[x.n] = x.hold,
+                [] x.k = "fact"  -> ForgetIn([NoteReturn(s, x) EXCEPT !.heard[x.n] = x.hold,
+                                       !.sHeld[x.n] = x.sHold,
                                        !.at[x.n] = IF Stamps = {} THEN p ELSE x.ts,
                                        !.known = @ \cup {x.n}, !.live = @ \cup {x.n},
                                        !.blocked = IF x.blocked THEN @ \cup {x.n} ELSE @ \ {x.n},
@@ -206,10 +274,14 @@ StepIn(s, x, p) ==
         trigger == (x.k = "spec" /\ x.m \notin s.declared)
                    \/ Takers(s1) # Takers(s)
                    \/ GroupsRunning(s1) # GroupsRunning(s)
-    IN IF trigger THEN PlaceGroups(s1) ELSE [st |-> s1, ch |-> NoChange]
+        gRes == IF trigger THEN PlaceGroups(s1) ELSE [st |-> s1, ch |-> NoChange]
+        sRes == IF trigger THEN PlaceSingle(gRes.st) ELSE [st |-> gRes.st, sch |-> NoSingleChange]
+    IN [st |-> sRes.st, ch |-> gRes.ch, sch |-> sRes.sch]
 
 \* `p` is the input the record answers; only SplitNeverKept reads it.
 GroupRec(map, e, p) == [k |-> "group", map |-> map, e |-> e, p |-> p]
+AssignRec(node, e, p) == [k |-> "assign", node |-> node, e |-> e, p |-> p]
+ReturnRec(node, e, p) == [k |-> "return", node |-> node, e |-> e, p |-> p]
 ClaimRec(e) == [k |-> "claim", e |-> e]
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 LastClaim(o) == o[Max({j \in 1..Len(o) : o[j].k = "claim"})].e
@@ -221,11 +293,16 @@ Appends(ch, e, p) ==
     ELSE IF OneRecord \/ ch.map = NoMap THEN <<GroupRec(ch.map, e, p)>>
     ELSE <<GroupRec([m \in {Min(DOMAIN ch.map)} |-> ch.map[m]], e, p), GroupRec(ch.map, e, p)>>
 
+AppendsSingle(sch, e, p) ==
+    CASE sch.kind = "assign" -> <<AssignRec(sch.node, e, p)>>
+      [] sch.kind = "return" -> <<ReturnRec(sch.node, e, p)>>
+      [] OTHER               -> <<>>
+
 SchedStep ==
     /\ up /\ pos < Len(inputs)
     /\ LET r == StepIn(st, inputs[pos + 1], pos + 1) IN
        IF pos + 1 > written
-       THEN /\ out' = out \o Appends(r.ch, epoch, pos + 1)
+       THEN /\ out' = out \o Appends(r.ch, epoch, pos + 1) \o AppendsSingle(r.sch, epoch, pos + 1)
             /\ written' = pos + 1
             /\ hist' = Append(hist, r.st)
        ELSE \* Replay: the guard writes nothing.
@@ -269,6 +346,8 @@ StaleWrite ==
 (***************************************************************************)
 Holding(n) == {m \in Members : lease[m] = n}
 
+TotalHolding(n) == Cardinality(Holding(n)) + (IF sLease = n THEN 1 ELSE 0)
+
 InputUnchanged == UNCHANGED <<st, pos, written, hist, epoch, up, stale, out, agentVars>>
 
 Admit(m) ==
@@ -298,11 +377,15 @@ Fact(n) ==
                                           ELSE {}),
           t \in IF Stamps = {} \/ Holding(n) = {} THEN {0} ELSE Stamps :
         inputs' = Append(inputs, [k |-> "fact", n |-> n, hold |-> Holding(n), ts |-> t,
-                                  blocked |-> b, draining |-> marked[n], gone |-> g])
+                                  blocked |-> b, draining |-> marked[n], gone |-> g,
+                                  sHold |-> (DrainReturn /\ sLease = n),
+                                  returning |-> (DrainReturn /\ marked[n] /\ retMark[n]),
+                                  sDrained |-> (DrainReturn /\ marked[n] /\ retMark[n] /\ sDrained[n])])
     /\ fenced' = [fenced EXCEPT ![n] = FALSE]
     /\ paused' = [paused EXCEPT ![n] = FALSE]
     /\ UNCHANGED <<admitted, st, pos, written, hist, epoch, up, stale, out,
                    lease, early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
                    nodeCrashes, expires, applied, relistFrom>>
 
 Lapse(n) ==
@@ -322,9 +405,21 @@ InForce(v) ==
        ELSE LET j == CHOOSE j \in gs : \A l \in gs : l <= j
             IN IF DOMAIN out[j].map = Members THEN j ELSE None
 
+\* The last assign or return record in `out[1..v]` for the ungrouped workload.
+SingleInForce(v) ==
+    LET ss == {j \in 1..v : out[j].k \in {"assign", "return"}}
+    IN IF ss = {} THEN None ELSE Max(ss)
+
 \* The last group record on `out`.
 LastGroup == LET gs == {j \in 1..Len(out) : out[j].k = "group"}
              IN IF gs = {} THEN NoMap ELSE out[CHOOSE j \in gs : \A l \in gs : l <= j].map
+
+\* The last assign or return record on `out`, as `[node, ret]`.
+LastSingle ==
+    LET ss == {j \in 1..Len(out) : out[j].k \in {"assign", "return"}}
+    IN IF ss = {} THEN [node |-> None, ret |-> FALSE]
+       ELSE LET r == out[Max(ss)]
+            IN [node |-> r.node, ret |-> (r.k = "return")]
 
 PlacesHere(v, m, n) == LET j == InForce(v) IN j # None /\ out[j].map[m] = n
 
@@ -344,8 +439,9 @@ Read(n) ==
           /\ view' = IF done THEN [view EXCEPT ![n] = rd[n] + 1] ELSE view
           /\ tgt' = [tgt EXCEPT ![n] = IF done THEN 0 ELSE t]
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, nup, since, gsince, marked, drains, nodeCrashes, expires, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<lease, early, nup, since, gsince, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* One of the node's own steps for an admitted member. A clock starts only
 \* while the member is free, then runs until the node sees it held.
@@ -357,8 +453,9 @@ Tick(n, m) ==
     /\ since' = [since EXCEPT ![n][m] = IF @ < Bound THEN @ + 1 ELSE @]
     /\ gsince' = [gsince EXCEPT ![n][m] = IF admitted = Members /\ @ < Bound THEN @ + 1 ELSE @]
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, nup, view, rd, tgt, marked, drains, nodeCrashes, expires, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<lease, early, nup, view, rd, tgt, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* The node's lease watch shows the member held with time left, and
 \* wait_for_chance starts its clocks over. A watch may skip from one free
@@ -369,15 +466,17 @@ SeeHeld(n, m) ==
     /\ since' = [since EXCEPT ![n][m] = 0]
     /\ gsince' = [gsince EXCEPT ![n][m] = 0]
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, nup, view, rd, tgt, marked, drains, nodeCrashes, expires, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<lease, early, nup, view, rd, tgt, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* A fact of n at l that is not draining has been folded, and without
 \* UndrainRace n's view holds every record the scheduler wrote up to it.
 AnsweredAt(n, l) ==
     /\ l <= pos
     /\ inputs[l].k = "fact" /\ inputs[l].n = n /\ ~inputs[l].draining
-    /\ UndrainRace \/ \A r \in (view[n] + 1)..Len(out) : out[r].k = "group" => out[r].p > l
+    /\ UndrainRace \/ \A r \in (view[n] + 1)..Len(out) :
+           out[r].k \in {"group", "assign", "return"} => out[r].p > l
 
 \* Every draining fact of n is followed by one that is not, and the
 \* scheduler has folded it. Until then the scheduler may still move a group
@@ -400,7 +499,7 @@ Claim(n, m) ==
     /\ nup[n] /\ ~marked[n] /\ lease[m] = None /\ m \in admitted
     /\ SelfFence => ~fenced[n]
     /\ Relisted(n)
-    /\ Cardinality(Holding(n)) < Cap
+    /\ TotalHolding(n) < Cap
     /\ \/ ~Barrier
        \/ PlacesHere(view[n], m, n)
        \/ Held(n, m) >= Bound
@@ -411,7 +510,59 @@ Claim(n, m) ==
     /\ since' = [since EXCEPT ![n][m] = 0]
     /\ gsince' = [gsince EXCEPT ![n][m] = 0]
     /\ AgentUnchanged
-    /\ UNCHANGED <<nup, view, rd, tgt, marked, drains, nodeCrashes, expires, relistFrom, fenced, paused>>
+    /\ UNCHANGED <<nup, view, rd, tgt, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, relistFrom, fenced, paused>>
+
+\* An agent claims the ungrouped workload when DrainReturn is TRUE (#82):
+\* assigned/returned to it in its view, unassigned, or assignee unavailable.
+SingleClaim(n) ==
+    /\ DrainReturn
+    /\ nup[n] /\ ~marked[n] /\ sLease = None
+    /\ SelfFence => ~fenced[n]
+    /\ Relisted(n)
+    /\ TotalHolding(n) < Cap
+    /\ LET r == SingleInForce(view[n]) IN
+       IF r = None THEN TRUE
+       ELSE LET target == out[r].node IN
+            IF target = None THEN TRUE
+            ELSE target = n \/ ~nup[target] \/ marked[target]
+    /\ sLease' = n
+    /\ AgentUnchanged
+    /\ UNCHANGED <<lease, early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
+
+\* A drained node releases the ungrouped workload, noting it in sDrained
+\* when the drain mark carries return intent (Standing::drained, #82).
+SingleReleaseDrain(n) ==
+    /\ DrainReturn
+    /\ sLease = n /\ nup[n] /\ marked[n]
+    /\ sLease' = None
+    /\ sDrained' = [sDrained EXCEPT ![n] = @ \/ retMark[n]]
+    /\ AgentUnchanged
+    /\ UNCHANGED <<lease, early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
+
+\* A holder releases the ungrouped workload for a `return` record naming
+\* another node (agent::sent_back, #82), once for that record offset, and
+\* with ReturnCheck only while the returning node is up, not draining, and
+\* has room (Assignee::Coming).
+SingleReleaseReturn(n) ==
+    /\ DrainReturn
+    /\ sLease = n /\ nup[n] /\ ~marked[n]
+    /\ LET r == SingleInForce(view[n]) IN
+       /\ r # None /\ out[r].k = "return" /\ out[r].node # n /\ sLetGo[n] # r
+       /\ LET target == out[r].node
+              ready == nup[target] /\ ~marked[target] /\ TotalHolding(target) < Cap
+          IN /\ ReturnCheck => ready
+             /\ badReturnDrop' = (badReturnDrop \/ ~nup[target] \/ marked[target])
+       /\ sLease' = None
+       /\ sLetGo' = [sLetGo EXCEPT ![n] = r]
+    /\ AgentUnchanged
+    /\ UNCHANGED <<lease, early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sDrained, nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* A lease lapses: its holder is down, or lost it while alive and stops.
 Expire(m) ==
@@ -420,20 +571,26 @@ Expire(m) ==
     /\ expires' = IF nup[lease[m]] THEN expires + 1 ELSE expires
     /\ lease' = [lease EXCEPT ![m] = None]
     /\ AgentUnchanged
-    /\ UNCHANGED <<early, nup, since, gsince, view, rd, tgt, marked, drains, nodeCrashes, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, applied, relistFrom, fenced, paused>>
 
 \* The operator marks a node in `drains`. DrainNodes and DrainPlaced only split a
-\* run's drain space into configs whose union is the unsplit one.
+\* run's drain space into configs whose union is the unsplit one. With
+\* DrainReturn the mark may carry `return` intent (`felixd drain --return`).
 Drain(n) ==
     /\ ~marked[n] /\ drains < MaxDrain
     /\ n \in DrainNodes
     /\ (\E j \in 1..Len(out) : out[j].k = "group") \in DrainPlaced
     /\ marked' = [marked EXCEPT ![n] = TRUE]
     /\ drains' = drains + 1
+    /\ IF DrainReturn
+       THEN \E rm \in BOOLEAN : retMark' = [retMark EXCEPT ![n] = rm]
+       ELSE UNCHANGED retMark
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, nup, since, gsince, view, rd, tgt, nodeCrashes, expires, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<lease, early, nup, since, gsince, view, rd, tgt,
+                   sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* The operator lifts the mark (drain::lift) and wait_for_chance goes on
 \* with the view it has. Without UndrainRace the node reads `out` afresh
@@ -441,21 +598,25 @@ Drain(n) ==
 Lift(n) ==
     /\ Undrain /\ marked[n]
     /\ marked' = [marked EXCEPT ![n] = FALSE]
+    /\ retMark' = [retMark EXCEPT ![n] = FALSE]
+    /\ sDrained' = [sDrained EXCEPT ![n] = FALSE]
     /\ IF UndrainRace THEN UNCHANGED <<view, rd, tgt>>
        ELSE /\ view' = [view EXCEPT ![n] = 0]
             /\ rd' = [rd EXCEPT ![n] = 0]
             /\ tgt' = [tgt EXCEPT ![n] = 0]
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, nup, since, gsince, drains, nodeCrashes, expires, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<lease, early, nup, since, gsince, drains,
+                   sLease, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* A drained node's task stops and releases its lease.
 Release(m) ==
     /\ lease[m] # None /\ nup[lease[m]] /\ marked[lease[m]]
     /\ lease' = [lease EXCEPT ![m] = None]
     /\ AgentUnchanged
-    /\ UNCHANGED <<early, nup, since, gsince, view, rd, tgt, marked, drains, nodeCrashes, expires, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced, paused>>
 
 \* A live node whose own facts have not landed for a while stops its
 \* workloads, releases every member it holds and takes a new relist nonce.
@@ -463,10 +624,12 @@ FenceSelf(n) ==
     /\ SelfFence /\ ForgetLive /\ nup[n] /\ ~fenced[n] /\ ~paused[n]
     /\ fenced' = [fenced EXCEPT ![n] = TRUE]
     /\ lease' = [m \in Members |-> IF lease[m] = n THEN None ELSE lease[m]]
+    /\ sLease' = IF sLease = n THEN None ELSE sLease
     /\ relistFrom' = [relistFrom EXCEPT ![n] = Len(inputs)]
     /\ AgentUnchanged
-    /\ UNCHANGED <<early, nup, since, gsince, view, rd, tgt, marked, drains, nodeCrashes, expires, applied,
-                   paused>>
+    /\ UNCHANGED <<early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, paused>>
 
 \* With StopPause, a node reads the scheduler stopped and holds its fence
 \* clock and its facts until a fact of its own ends the pause. Another
@@ -476,8 +639,9 @@ Pause(n) ==
     /\ StopPause /\ nup[n] /\ ~fenced[n] /\ ~paused[n]
     /\ paused' = [paused EXCEPT ![n] = TRUE]
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, nup, since, gsince, view, rd, tgt, marked, drains, nodeCrashes, expires,
-                   applied, relistFrom, fenced>>
+    /\ UNCHANGED <<lease, early, nup, since, gsince, view, rd, tgt, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   nodeCrashes, expires, applied, relistFrom, fenced>>
 
 \* CrashNodes, CrashEpochs and CrashPlaced only split a run's crash space
 \* into configs whose union is the unsplit one.
@@ -488,8 +652,9 @@ NodeCrash(n) ==
     /\ nup' = [nup EXCEPT ![n] = FALSE]
     /\ nodeCrashes' = nodeCrashes + 1
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, view, rd, tgt, since, gsince, marked, drains, expires, applied,
-                   relistFrom, fenced, paused>>
+    /\ UNCHANGED <<lease, early, view, rd, tgt, since, gsince, marked, drains,
+                   retMark, sLease, sDrained, sLetGo, badReturnDrop,
+                   expires, applied, relistFrom, fenced, paused>>
 
 Forgets(j, n) == inputs[j].k = "fact" /\ inputs[j].gone = n
 
@@ -517,7 +682,7 @@ MayName(n) ==
 \* (Standing::new), so a record that still names it is not claimed on
 \* before the scheduler answers a fact of it folded after the restart.
 NodeRestart(n) ==
-    /\ ~nup[n] /\ Holding(n) = {}
+    /\ ~nup[n] /\ Holding(n) = {} /\ sLease # n
     /\ \/ ForgetRace
        \/ /\ (\E j \in (written + 1)..Len(inputs) : Forgets(j, n)) => ~MayName(n)
           /\ Forgotten(n) => \A m \in DOMAIN LastGroup : LastGroup[m] # n
@@ -530,8 +695,10 @@ NodeRestart(n) ==
     /\ relistFrom' = [relistFrom EXCEPT ![n] = IF StartRelist THEN Len(inputs) ELSE 0]
     /\ fenced' = [fenced EXCEPT ![n] = FALSE]
     /\ paused' = [paused EXCEPT ![n] = FALSE]
+    /\ sLetGo' = [sLetGo EXCEPT ![n] = 0]
     /\ AgentUnchanged
-    /\ UNCHANGED <<lease, early, marked, drains, nodeCrashes, expires, applied>>
+    /\ UNCHANGED <<lease, early, marked, drains, retMark, sLease, sDrained, badReturnDrop,
+                   nodeCrashes, expires, applied>>
 
 Init ==
     /\ inputs = [i \in 1..Cardinality(InitAdmitted) |-> [k |-> "spec", m |-> SeqOf(InitAdmitted)[i]]]
@@ -546,6 +713,11 @@ Init ==
     /\ tgt = [n \in Nodes |-> 0]
     /\ marked = [n \in Nodes |-> FALSE]
     /\ drains = 0
+    /\ retMark = [n \in Nodes |-> FALSE]
+    /\ sLease = None
+    /\ sDrained = [n \in Nodes |-> FALSE]
+    /\ sLetGo = [n \in Nodes |-> 0]
+    /\ badReturnDrop = FALSE
     /\ since = [n \in Nodes |-> [m \in Members |-> 0]]
     /\ gsince = [n \in Nodes |-> [m \in Members |-> 0]]
     /\ nodeCrashes = 0 /\ expires = 0
@@ -560,6 +732,7 @@ Next ==
     \/ \E n \in Nodes : Fact(n) \/ Lapse(n) \/ Read(n) \/ Drain(n) \/ Lift(n)
                         \/ NodeCrash(n) \/ NodeRestart(n) \/ FenceSelf(n)
                         \/ Pause(n)
+                        \/ SingleClaim(n) \/ SingleReleaseDrain(n) \/ SingleReleaseReturn(n)
     \/ \E n \in Nodes, m \in Members : Tick(n, m) \/ SeeHeld(n, m) \/ Claim(n, m)
 
 Spec == Init /\ [][Next]_vars
@@ -627,11 +800,38 @@ StaleNeverApplied ==
     \A j \in applied : \A i \in 1..(j - 1) :
         out[i].k = "claim" => out[i].e <= out[j].e
 
+\* Every `return` record on `out` targeting node n answers an input prefix in
+\* which n reported a draining fact with `returning` intent and was neither
+\* plain-drained nor forgotten between that intent and the return (#82).
+ReturnOnlyAfterIntent ==
+    \A j \in 1..Len(out) :
+        out[j].k = "return" =>
+            LET n == out[j].node
+                p == out[j].p
+            IN \E i \in 1..p :
+                /\ inputs[i].k = "fact" /\ inputs[i].n = n
+                /\ inputs[i].draining /\ inputs[i].returning
+                /\ \A l \in (i + 1)..p :
+                       /\ ~(inputs[l].k = "fact" /\ inputs[l].n = n
+                            /\ inputs[l].draining /\ ~inputs[l].returning)
+                       /\ ~Forgets(l, n)
+
+\* Replay after a takeover agrees on the ungrouped workload's assignment and
+\* return flag (#82).
+ReturnReplaySame ==
+    (up /\ pos >= written) => LastSingle = [node |-> st.sAssigned, ret |-> st.sReturning]
+
+\* A holder never releases a workload for a `return` record while the target
+\* node is down or still draining (#82).
+ReturnReleaseToReady == ~badReturnDrop
+
 TypeOK ==
     /\ lease \in [Members -> Nodes \cup {None}]
+    /\ sLease \in Nodes \cup {None}
+    /\ \A n \in Nodes : TotalHolding(n) <= Cap
     /\ pos <= Len(inputs) /\ written <= Len(inputs)
     /\ relistFrom \in [Nodes -> 0..MaxIn]
     /\ fenced \in [Nodes -> BOOLEAN]
     /\ paused \in [Nodes -> BOOLEAN]
-    /\ \A n \in Nodes : (SelfFence /\ fenced[n]) => Holding(n) = {}
+    /\ \A n \in Nodes : (SelfFence /\ fenced[n]) => Holding(n) = {} /\ sLease # n
 =============================================================================

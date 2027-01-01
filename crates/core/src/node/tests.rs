@@ -43,8 +43,9 @@ fn node_info_round_trips() {
         resources: Resources {
             cores: Some(8),
             memory_bytes: None,
+            ..Resources::default()
         },
-        ..info
+        ..info.clone()
     };
     let bytes = sized.encode();
     assert!(
@@ -53,6 +54,32 @@ fn node_info_round_trips() {
         String::from_utf8_lossy(&bytes)
     );
     assert_eq!(NodeInfo::decode(&bytes), Ok(sized));
+
+    let topology = NodeInfo {
+        machine: None,
+        resources: Resources {
+            cores: Some(64),
+            memory_bytes: Some(256 << 30),
+            numa_nodes: Some(2),
+            accelerators: vec![Accelerator {
+                kind: "gpu".into(),
+                vendor: Some("10de".into()),
+                device: Some("2330".into()),
+                count: 8,
+            }],
+        },
+        ..info
+    };
+    let bytes = topology.encode();
+    let json = String::from_utf8_lossy(&bytes);
+    assert!(json.contains(r#""numa_nodes":2"#), "{json}");
+    assert!(
+        json.contains(
+            r#""accelerators":[{"kind":"gpu","vendor":"10de","device":"2330","count":8}]"#
+        ),
+        "{json}"
+    );
+    assert_eq!(NodeInfo::decode(&bytes), Ok(topology));
 }
 
 #[test]
