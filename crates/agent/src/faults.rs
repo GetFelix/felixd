@@ -181,6 +181,7 @@ static MERGE_CLAIMS: AtomicU64 = AtomicU64::new(0);
 static TRIMS: AtomicU64 = AtomicU64::new(0);
 static PROJECTIONS: AtomicU64 = AtomicU64::new(0);
 static EFFECTS_STARTED: AtomicU64 = AtomicU64::new(0);
+static CALL_COPIES: AtomicU64 = AtomicU64::new(0);
 static EFFECTS: AtomicU64 = AtomicU64::new(0);
 static EFFECTS_PERFORMED: AtomicU64 = AtomicU64::new(0);
 
@@ -432,6 +433,13 @@ pub(crate) fn after_effect_performed() {
     let n = EFFECTS_PERFORMED.fetch_add(1, Ordering::Relaxed) + 1;
     if fault("crash-after-effect-performed") == Some(n) {
         crash("crash-after-effect-performed");
+    }
+}
+
+pub(crate) fn after_call_copy() {
+    let n = CALL_COPIES.fetch_add(1, Ordering::Relaxed) + 1;
+    if fault("crash-after-call-copy") == Some(n) {
+        crash("crash-after-call-copy");
     }
 }
 

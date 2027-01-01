@@ -268,17 +268,25 @@ serves `felixd:workload/call@0.1.0` as safe to do again: it waits beside the
 other requests, reads the answer from cache `views`, and once `by` and 5 s
 have passed settles `timeout` or `unknown` from the callee's calls stream as
 6 says. A call whose `by` has passed is not copied. Admission checks a callee
-as a read of its calls stream (7), and refuses a prefix target but for an
-operator, since a workload another principal adds there later would be called
-too. The SDK keeps ids (#458) and takes `Input::Call`.
+as a read of its calls stream (7), and allows a non-operator to bind a prefix
+target when the owner already owns a workload under that prefix or the policy
+lists `wl.<prefix>-*.calls` as shared; the callee's holder enforces owner
+matching on prefix bindings so another principal's workload added under the
+same prefix later never copies calls from it. `felixd_core::calls::TrustedGateways`
+(parsed from the `gateways` setting) and `Call::verify_gateway` enforce that
+`as`, `as_groups`, and `web` are accepted only from configured gateway
+publishers (refusing untrusted callers with `refused::UNTRUSTED_GATEWAY`),
+wired into `felixd-sdk` (exposing verified `CallerInfo` on `Ctx`) and
+`echo-calls`. The SDK keeps ids (#458) and takes `Input::Call`.
 
-Tests: one workload calls another and is answered; a new holder of the
-callee copies on without copying a call again; a late call is settled
-`timeout` once a later record is on the calls stream, and a call to a
-workload that takes none is `unknown`; the asker's replay checks against its
-own streams.
+Tests: client-to-workload call with holder killed before answering and
+retried copies deduplicated; trusted vs untrusted gateway settings; one
+workload calls another and is answered; a new holder of the callee copies on
+without copying a call again; callee holder killed between `.calls` copy and
+merge takes the call up once; a late call is settled `timeout` once a later
+record is on the calls stream, and a call to a workload that takes none is
+`unknown`; the asker's replay checks against its own streams even with the
+callee's streams and cache entries deleted.
 
-Not yet: believing a gateway's `as`, `as_groups` and `web`, which a workload
-does only from publishers its settings name; calls to a prefix by anyone but
-an operator; the grant on a caller's own prefix, since Felix grants cache
-keys one by one; and the measurement (step 5).
+Not yet: the grant on a caller's own cache prefix (tracked on Felix upstream,
+since Felix grants cache keys one by one); and the measurement (step 5).

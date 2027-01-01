@@ -154,3 +154,89 @@ fn a_gateways_call_reads_with_its_person_groups_and_web_request() {
         [("content-type".to_owned(), "application/json".to_owned())]
     );
 }
+
+#[test]
+fn trusted_gateways_parse_from_settings_and_enforce_gateway_fields() {
+    let empty = TrustedGateways::from_settings([("other", "x")]).unwrap();
+    assert!(empty.is_empty());
+    assert!(
+        TrustedGateways::from_settings([(GATEWAYS_SETTING, "")])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(TrustedGateways::from_settings([(GATEWAYS_SETTING, "p:gw1,,p:gw2")]).is_err());
+    assert!(TrustedGateways::from_settings([(GATEWAYS_SETTING, "p:gw 1")]).is_err());
+
+    let trusted =
+        TrustedGateways::from_settings([(GATEWAYS_SETTING, "p:gw-web, p:gw-api")]).unwrap();
+    assert!(trusted.is_trusted("p:gw-web"));
+    assert!(trusted.is_trusted("p:gw-api"));
+    assert!(!trusted.is_trusted("p:alice"));
+
+    // Plain call (no gateway fields) succeeds from any publisher or workload.
+    let plain = call();
+    let info = plain
+        .verify_gateway(Some("p:alice"), "p/p:alice", &trusted)
+        .unwrap();
+    assert_eq!(info.effective_caller(), "p/p:alice");
+    assert_eq!(info.on_behalf, None);
+    assert!(info.as_groups.is_empty());
+    assert_eq!(info.web, None);
+
+    // Gateway fields (`as`, `as_groups`, `web`) are accepted from a trusted gateway
+    // and refused from untrusted publishers or workload-to-workload calls.
+    let mut with_as = call();
+    with_as.on_behalf = Some("p:okta|ana".into());
+    with_as.as_groups = Some(vec!["accounting".into()]);
+    with_as.web = Some(Web {
+        method: "POST".into(),
+        path: "/api/items".into(),
+        query: None,
+        headers: Vec::new(),
+    });
+    let verified = with_as
+        .verify_gateway(Some("p:gw-web"), "p/p:gw-web", &trusted)
+        .unwrap();
+    assert_eq!(verified.effective_caller(), "p:okta|ana");
+    assert_eq!(verified.as_groups, ["accounting"]);
+    assert_eq!(verified.web.as_ref().unwrap().method, "POST");
+
+    for (who, caller) in [(Some("p:alice"), "p/p:alice"), (None, "w/asker")] {
+        let err = with_as.verify_gateway(who, caller, &trusted).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Answer::Refused {
+                    code: refused::UNTRUSTED_GATEWAY,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    // Even `web` alone or `as_groups` alone is refused from an untrusted publisher.
+    let mut web_only = call();
+    web_only.web = Some(Web {
+        method: "GET".into(),
+        path: "/".into(),
+        query: None,
+        headers: Vec::new(),
+    });
+    assert!(matches!(
+        web_only.verify_gateway(Some("p:alice"), "p/p:alice", &trusted),
+        Err(Answer::Refused {
+            code: refused::UNTRUSTED_GATEWAY,
+            ..
+        })
+    ));
+    let mut groups_only = call();
+    groups_only.as_groups = Some(vec!["admin".into()]);
+    assert!(matches!(
+        groups_only.verify_gateway(Some("p:alice"), "p/p:alice", &trusted),
+        Err(Answer::Refused {
+            code: refused::UNTRUSTED_GATEWAY,
+            ..
+        })
+    ));
+}

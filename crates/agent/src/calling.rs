@@ -55,7 +55,7 @@ impl Drop for Calling {
 /// with `felix`, the holder's handle. It stops once the lease is lost or a
 /// later holder has claimed the calls stream, and starts again after any
 /// other error.
-pub(crate) fn start(felix: Felix, id: String, fence: Fence) -> Calling {
+pub(crate) fn start(felix: Felix, id: String, owner: Option<String>, fence: Fence) -> Calling {
     Calling(tokio::spawn(async move {
         // Doubles with each failure in a row, so a holder that can't write
         // the calls stream, as when `felixd init` hasn't been run again for
@@ -63,7 +63,7 @@ pub(crate) fn start(felix: Felix, id: String, fence: Fence) -> Calling {
         let mut wait = RETRY;
         loop {
             let began = tokio::time::Instant::now();
-            match copy(&felix, &id, &fence).await {
+            match copy(&felix, &id, owner.as_deref(), &fence).await {
                 Ok(()) => return,
                 Err(error) if error.is::<LostLease>() || error.is::<Superseded>() => {
                     tracing::info!(workload = id, %error, "copying calls stopped");
@@ -88,17 +88,27 @@ pub(crate) fn start(felix: Felix, id: String, fence: Fence) -> Calling {
 }
 
 /// Whether `spec` binds a name to `callee` with [`copies::KIND`], under any
-/// of the names it runs.
-pub(crate) fn asks(spec: &WorkloadSpec, callee: &str) -> bool {
+/// of the names it runs. For a prefix target (`orders/`), when both the asker
+/// and `callee` carry recorded owners, their owners must match so a workload
+/// another principal adds under the same prefix is never called (#457).
+pub(crate) fn asks(spec: &WorkloadSpec, callee: &str, callee_owner: Option<&str>) -> bool {
     std::iter::once(&spec.names)
         .chain(spec.upgrades.iter().filter_map(|u| u.names.as_ref()))
         .flat_map(|names| names.asks())
         .any(|ask| {
             ask.kind == copies::KIND
-                && ask
-                    .target
-                    .as_deref()
-                    .is_some_and(|target| copies::binds(target, callee))
+                && ask.target.as_deref().is_some_and(|target| {
+                    if !copies::binds(target, callee) {
+                        return false;
+                    }
+                    if target.ends_with('/')
+                        && let (Some(asker_owner), Some(callee_owner)) =
+                            (spec.owner.as_deref(), callee_owner)
+                    {
+                        return asker_owner == callee_owner;
+                    }
+                    true
+                })
         })
 }
 
@@ -109,7 +119,7 @@ struct Found {
     copy: copies::Copy,
 }
 
-async fn copy(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
+async fn copy(felix: &Felix, id: &str, owner: Option<&str>, fence: &Fence) -> Result<()> {
     let stream = names::calls_stream(id);
     let mut writer = Writer::claim(felix, &stream, fence).await?;
     let (found_tx, mut found) = mpsc::channel::<Found>(64);
@@ -128,7 +138,7 @@ async fn copy(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
                         .value
                         .as_deref()
                         .and_then(|bytes| WorkloadSpec::decode(bytes).ok())
-                        .is_some_and(|spec| asks(&spec, id));
+                        .is_some_and(|spec| asks(&spec, id, owner));
                     let asker = change.key;
                     if binds && asker != id && askers.insert(asker.clone()) {
                         let from = writer.reached.get(&asker).copied();
@@ -161,6 +171,7 @@ async fn copy(felix: &Felix, id: &str, fence: &Fence) -> Result<()> {
                     continue;
                 }
                 writer.append(found).await?;
+                crate::faults::after_call_copy();
             }
             Some(done) = ended.join_next(), if !ended.is_empty() => {
                 match done {
@@ -446,12 +457,32 @@ mod tests {
 
     #[test]
     fn an_asker_is_a_workload_whose_names_bind_the_callee() {
-        assert!(asks(&spec_binding("desk", copies::KIND), "desk"));
-        assert!(asks(&spec_binding("orders/", copies::KIND), "orders-3"));
-        assert!(!asks(&spec_binding("desk", copies::KIND), "desk-2"));
+        assert!(asks(&spec_binding("desk", copies::KIND), "desk", None));
+        assert!(asks(
+            &spec_binding("orders/", copies::KIND),
+            "orders-3",
+            None
+        ));
+        assert!(!asks(&spec_binding("desk", copies::KIND), "desk-2", None));
         assert!(!asks(
             &spec_binding("desk", "felixd:http/fetch@0.1.0"),
-            "desk"
+            "desk",
+            None
         ));
+
+        // Prefix bindings isolate owners: Alice's prefix asker reaches Alice's
+        // shards (and unowned operator shards) but never Bob's shard added
+        // under the same prefix.
+        let mut alice_prefix = spec_binding("orders/", copies::KIND);
+        alice_prefix.owner = Some("p:alice".to_owned());
+        assert!(asks(&alice_prefix, "orders-0", Some("p:alice")));
+        assert!(asks(&alice_prefix, "orders-0", None));
+        assert!(!asks(&alice_prefix, "orders-2", Some("p:bob")));
+
+        // An exact binding relies on admission's check (e.g. policy-shared
+        // calls stream), so cross-owner exact bindings still copy.
+        let mut alice_exact = spec_binding("desk", copies::KIND);
+        alice_exact.owner = Some("p:alice".to_owned());
+        assert!(asks(&alice_exact, "desk", Some("p:bob")));
     }
 }

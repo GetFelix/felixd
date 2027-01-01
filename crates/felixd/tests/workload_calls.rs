@@ -202,3 +202,98 @@ async fn a_call_to_a_workload_that_takes_none_is_answered_unknown_after_by() {
     let got = answered(&t, 1).await;
     assert_eq!(got[0].0, "unknown", "{got:?}");
 }
+
+/// Issue #457: the callee's holder is killed right after copying a call to
+/// `.calls` (before merging/answering it). A replacement holder takes over,
+/// does not copy the call again, merges and answers it exactly once, and the
+/// asker's replay succeeds even after the callee's streams and cache entries
+/// are deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn callee_holder_killed_between_calls_copy_and_merge_takes_call_up_once_and_asker_replays_without_callee()
+ {
+    let Some(t) = test_felix().await else { return };
+    run(
+        &t,
+        DESK,
+        "spare",
+        &["--answers-keep-s", "600", "--on", "role=desk"],
+    );
+    run(&t, ASKER, DESK, &["--on", "role=asker"]);
+
+    let mut asker_node = t.start_node_with_args(
+        "asker-node",
+        "",
+        common::LEASE_TTL,
+        &["--label", "role=asker"],
+    );
+    let mut desk_first = t.start_node_with_args(
+        "desk-first",
+        "crash-after-call-copy=1",
+        common::LEASE_TTL,
+        &["--label", "role=desk"],
+    );
+
+    ask(&t, "c1", now_micros() + 60_000_000, "hello").await;
+
+    // `desk_first` crashes immediately after copying `c1` onto `wl.desk.calls`,
+    // before answering it.
+    assert!(
+        !desk_first.exited(SOON).await.success(),
+        "desk-first should crash right after copying the call to .calls"
+    );
+    assert_eq!(copied(&t).await.len(), 1, "call was copied to .calls");
+    assert!(
+        outputs(&t, DESK).await.is_empty(),
+        "callee must not have answered before failover"
+    );
+
+    // Replacement holder takes over, sees the copy already on `.calls`, merges
+    // it, and answers once.
+    let mut desk_second = t.start_node_with_args(
+        "desk-second",
+        "",
+        common::LEASE_TTL,
+        &["--label", "role=desk"],
+    );
+    let got = answered(&t, 1).await;
+    assert_eq!(
+        got[0],
+        (
+            "ok".to_owned(),
+            Some((Answer::Answered, "hello".to_owned()))
+        )
+    );
+    assert_eq!(copied(&t).await.len(), 1, "call copied exactly once");
+    let answer_key = calls::answer_key(&calls::workload_caller(ASKER), "c1");
+    let desk_answers = outputs(&t, DESK)
+        .await
+        .into_iter()
+        .filter(|(name, key, _)| name == calls::ANSWER && *key == answer_key)
+        .count();
+    assert_eq!(desk_answers, 1, "call taken up and answered exactly once");
+
+    // Stop both nodes and wipe the callee's state (workloads entry, cached
+    // answer, and every stream's records): the asker's replay still succeeds
+    // using only its own streams.
+    asker_node.kill();
+    desk_second.kill();
+    let view_key = felixd_core::views::entry_key(DESK, calls::ANSWER, &answer_key);
+    let _ = t.felix.cache_delete(names::VIEWS, &view_key).await;
+    let _ = t.felix.cache_delete(names::WORKLOADS, DESK).await;
+    for stream in [
+        names::input_stream(DESK),
+        names::output_stream(DESK),
+        names::calls_stream(DESK),
+        names::merge_stream(DESK),
+        names::snapshot_stream(DESK),
+    ] {
+        if let Ok(tail) = t.felix.tail(&stream).await
+            && tail > 0
+        {
+            let _ = t.felix.trim_before(&stream, tail, tail).await;
+        }
+    }
+
+    let (ok, report) = t.replay(&["--id", ASKER, "--diff"]);
+    assert!(ok, "asker's replay diverged: {report}");
+}

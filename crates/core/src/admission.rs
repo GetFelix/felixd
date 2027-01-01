@@ -1265,12 +1265,36 @@ fn readable(
                 format!("workload {} may not call {target}: {why}", request.id),
             ))
         };
-        if target.ends_with('/') {
-            return refused(
-                "a call to every workload under a prefix needs an operator, since another \
-                 principal's workload added there later would be called too"
-                    .to_owned(),
-            );
+        if let Some(prefix) = target.strip_suffix('/') {
+            let shared_prefix = format!("wl.{prefix}-*.calls");
+            if policy.shared_inputs.contains(&shared_prefix.as_str()) {
+                continue;
+            }
+            // A non-operator may bind a prefix target when it owns at least
+            // one workload under that prefix in this namespace (#457). The
+            // callee's holder enforces owner matching on prefix bindings, so
+            // another principal's workload added under the same prefix later
+            // will never copy this workload's calls.
+            let matched: Vec<String> = owners
+                .workloads
+                .iter()
+                .filter_map(|(key, o)| {
+                    let (ns, id) = split_key(key);
+                    (ns == namespace
+                        && o == owner
+                        && id != request.id
+                        && crate::calls::copies::binds(target, id))
+                    .then(|| crate::names::calls_stream(id))
+                })
+                .collect();
+            if matched.is_empty() {
+                return refused(format!(
+                    "no workload under prefix {target} is owned by {owner} and the policy does not \
+                     list {shared_prefix} as shared"
+                ));
+            }
+            owned.extend(matched);
+            continue;
         }
         let calls = crate::names::calls_stream(target);
         if policy.shared_inputs.contains(&calls.as_str()) {

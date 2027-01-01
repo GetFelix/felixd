@@ -117,19 +117,59 @@ struct Run {
 pub struct Ctx {
     key: String,
     call: u64,
+    caller: calls::CallerInfo,
     run: RefCell<Run>,
 }
 
 impl Ctx {
-    pub(crate) fn new(key: String, call: u64, answers: BTreeMap<u32, Outcome>) -> Ctx {
+    pub(crate) fn new(
+        key: String,
+        call: u64,
+        caller: calls::CallerInfo,
+        answers: BTreeMap<u32, Outcome>,
+    ) -> Ctx {
         Ctx {
             key,
             call,
+            caller,
             run: RefCell::new(Run {
                 answers,
                 made: Vec::new(),
             }),
         }
+    }
+
+    /// The platform-authenticated caller key (`p/<publisher>` or
+    /// `w/<workload>`), or empty for legacy unheaded records (#457).
+    pub fn caller(&self) -> &str {
+        &self.caller.caller
+    }
+
+    /// Full verified caller and gateway metadata for this call (#457).
+    pub fn caller_info(&self) -> &calls::CallerInfo {
+        &self.caller
+    }
+
+    /// The acting principal: `as` when supplied by a trusted gateway, else
+    /// [`Self::caller`] (#457).
+    pub fn effective_caller(&self) -> &str {
+        self.caller.effective_caller()
+    }
+
+    /// The principal verified by a trusted gateway (`as`), if any (#457).
+    pub fn on_behalf(&self) -> Option<&str> {
+        self.caller.on_behalf.as_deref()
+    }
+
+    /// Groups supplied by a trusted gateway (`as_groups`) (#457).
+    pub fn as_groups(&self) -> &[String] {
+        &self.caller.as_groups
+    }
+
+    /// Web request metadata supplied by a trusted gateway (`web`), if any
+    /// (#457).
+    pub fn web(&self) -> Option<&calls::Web> {
+        self.caller.web.as_ref()
     }
 
     /// Asks for an effect of `kind` (or bound name on contracts 0.6+), which
