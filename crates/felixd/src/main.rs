@@ -6,7 +6,7 @@ mod ps;
 mod stages;
 mod whatif;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ use felixd_core::guest_settings::{Change, GuestSettings};
 use felixd_core::lease::LeaseTiming;
 use felixd_core::node::Claims;
 use felixd_core::placement::{self, FirstClaimWins};
+use felixd_core::schedule::placements::{Scenario, SyntheticNode};
 use felixd_core::spec::{
     Effects, Group, RestartIntensity, WorkloadSpec, WorkloadState, validate_group,
 };
@@ -287,9 +288,37 @@ enum Command {
         /// whatever changed.
         #[arg(long, group = "compares", conflicts_with_all = ["from_start", "skipped"])]
         what_if: bool,
-        /// With `--what-if`, print the report as one JSON object.
-        #[arg(long, requires = "what_if")]
+        /// With `--what-if` or `--placements`, print the report as one JSON object.
+        #[arg(long, requires = "compares", conflicts_with = "diff")]
         json: bool,
+        /// With `--placements`, simulate losing this node (rewrites its recorded
+        /// facts to draining in memory and injects a draining fact at the end,
+        /// writing nothing to Felix). Repeatable (#103).
+        #[arg(long = "drop-node", value_name = "NODE", requires = "placements")]
+        drop_nodes: Vec<String>,
+        /// With `--placements`, inject a synthetic node into the replayed
+        /// scheduler input stream: `ID` or `ID:max_workloads=N,cpu=N,mem=MiB|GiB,labels=k=v;k2=v2,abi=...`.
+        /// Repeatable (#103).
+        #[arg(
+            long = "add-node",
+            value_name = "ID[:KEY=VAL,...]",
+            value_parser = SyntheticNode::parse,
+            requires = "placements"
+        )]
+        add_nodes: Vec<SyntheticNode>,
+        /// With `--placements`, append N synthetic running workloads at the end
+        /// of the replay to measure capacity headroom (#103).
+        #[arg(long, default_value_t = 0, value_name = "N", requires = "placements")]
+        extra_workloads: usize,
+        /// With `--extra-workloads`, set each synthetic workload's memory cap
+        /// (`limits.max_memory_bytes`) in MiB (#103).
+        #[arg(
+            long,
+            value_name = "MIB",
+            requires = "extra_workloads",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        extra_memory_mib: Option<u64>,
         /// With `--diff`, report every divergence, not only the first. For a
         /// workload whose outputs depend on their input alone, such as
         /// admission, with `--module` this lists every recorded request a
@@ -1415,6 +1444,11 @@ async fn felixd(cli: Cli) -> Result<()> {
             module,
             from,
             placements: true,
+            json,
+            drop_nodes,
+            add_nodes,
+            extra_workloads,
+            extra_memory_mib,
             ..
         } => {
             if id != names::SCHEDULER {
@@ -1424,10 +1458,25 @@ async fn felixd(cli: Cli) -> Result<()> {
                 );
             }
             let settings = connection.settings()?;
-            let simulated =
-                felixd_agent::replay::placements(&settings, module.as_deref(), from).await?;
-            eprintln!("started from {}", simulated.start);
-            print!("{}", placements::render(&simulated, module.as_deref()));
+            let scenario = Scenario {
+                drop_nodes: drop_nodes.into_iter().collect::<BTreeSet<_>>(),
+                add_nodes,
+                extra_workloads,
+                extra_memory_bytes: extra_memory_mib.map(|mib| mib.saturating_mul(1024 * 1024)),
+            };
+            let simulated = felixd_agent::replay::placements_with_scenario(
+                &settings,
+                module.as_deref(),
+                from,
+                scenario,
+            )
+            .await?;
+            if json {
+                println!("{}", placements::json(&simulated, module.as_deref()));
+            } else {
+                eprintln!("started from {}", simulated.start);
+                print!("{}", placements::render(&simulated, module.as_deref()));
+            }
             Ok(())
         }
         Command::Replay {

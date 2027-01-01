@@ -631,6 +631,27 @@ To see how a cluster with elections on behaves when a broker dies while the cont
 scale test with `cp_down` (`gh workflow run scale.yml -R GetFelix/felixd -f counts=200 -f election=on -f cp_down=true`).
 CONTRIBUTING.md's "Running the scale test" lists the figures.
 
+**Capacity planning with the scheduler simulator (#103).** `felixd replay --id scheduler --placements`
+replays the scheduler's recorded `sys.facts` and `sys.specs` purely in memory (zero writes to Felix)
+and supports synthetic what-if perturbations to test headroom before changing the fleet:
+
+- `--drop-node <NODE>` (repeatable) simulates losing a machine by rewriting its facts to draining and
+  verifying whether every workload still places on the survivors.
+- `--add-node <ID[:max_workloads=N,cpu=N,mem=MiB|GiB,labels=k=v;k2=v2,abi=...]>` (repeatable)
+  injects synthetic capacity to see how many unplaceable workloads a new machine relieves.
+- `--extra-workloads <N>` (optionally with `--extra-memory-mib <MIB>`) appends synthetic running
+  workloads at the end of the replay to measure headroom and saturation.
+- `--json` prints the full placement, moved-workload, unplaceable, and per-node headroom report as
+  one JSON object for automation.
+
+**Tracked CI capacity envelope (#103).** `.github/workflows/scale.yml` runs a weekly broker-free
+`envelope` job (`FELIXD_ENVELOPE_OUT=envelope cargo test --release -p felixd --test scale capacity_envelope --locked -- --nocapture`)
+that measures placement and evacuation across workloads (100–1,000), nodes (3–128), multi-input
+merge streams (2–64 inputs), spec sizes (minimal/typical/large vs `MAX_WRITE_BYTES`), and the
+compiled `scheduler` Wasm component's step fuel and snapshot footprint. It writes the summary tables
+to `$GITHUB_STEP_SUMMARY` and uploads `envelope.json` and `envelope.md` as the `scale-envelope`
+artifact without blocking pull requests.
+
 **Replication.** Use `--replication-factor 3` on `run` and `init` against three brokers. The
 default is 3; 1 is for a single broker.
 

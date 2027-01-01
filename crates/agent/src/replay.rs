@@ -619,6 +619,10 @@ pub struct Simulated {
     /// How many inputs the module rejected, which the recorded scheduler
     /// may have stepped.
     pub rejected: u64,
+    /// Capacity, headroom, and unplaceable workload summary (#103).
+    pub capacity: placements::CapacitySummary,
+    /// Synthetic what-if scenario applied in memory during replay (#103).
+    pub scenario: placements::Scenario,
 }
 
 /// Runs `module`, a scheduler component file or the hash of one in the
@@ -633,6 +637,20 @@ pub async fn placements(
     module: Option<&str>,
     from: Target,
 ) -> Result<Simulated> {
+    placements_with_scenario(settings, module, from, placements::Scenario::default()).await
+}
+
+/// As [`placements`], applying synthetic in-memory what-if perturbations
+/// (`--drop-node`, `--add-node`, `--extra-workloads`, #103) without writing
+/// anything to Felix.
+pub async fn placements_with_scenario(
+    settings: &Settings,
+    module: Option<&str>,
+    from: Target,
+    scenario: placements::Scenario,
+) -> Result<Simulated> {
+    use std::collections::BTreeMap;
+
     let id = names::SCHEDULER;
     let (felix, spec) = open(settings, id).await?;
     let from = first_of(&felix, id, &spec, from).await?;
@@ -692,36 +710,189 @@ pub async fn placements(
         false,
     )
     .await?;
+
+    // Track cluster state for capacity & headroom reporting and synthetic
+    // scenario injection (all purely in memory).
+    let mut wanted: BTreeSet<String> = recorded.placed().into_keys().collect();
+    let mut capacities: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_dropped: BTreeSet<String> = BTreeSet::new();
+    let mut observed_serves: BTreeSet<String> = BTreeSet::new();
+    let mut observed_abi: Option<String> = None;
+    let mut added_injected = false;
+    let mut next_spec_offset = 0u64;
+    let mut next_fact_offset = 0u64;
+    let mut last_ts = 0u64;
+
     let mut candidate = base;
-    let mut rejected = 0;
-    run_inputs(
-        &mut feed,
-        (&mut workload, &mut upgrades),
-        &judged_spec.skips,
-        &limits,
-        replay::first_input(start.snapshot()),
-        end,
-        |offset, outputs| {
-            if offset < from {
-                return None;
-            }
-            for produced in outputs {
-                match produced {
-                    Produced::Output { payload, .. } => {
-                        if let Ok(record) = schedule::Record::decode(payload) {
-                            candidate.fold(&record);
-                        }
+    let mut rejected = 0u64;
+    let mut next = replay::first_input(start.snapshot());
+    let mut limits_iter = limits.iter().peekable();
+    let mut step_offset = end;
+
+    let fold_outputs = |outputs: &[Produced], candidate: &mut Placements, rejected: &mut u64| {
+        for produced in outputs {
+            match produced {
+                Produced::Output { payload, .. } => {
+                    if let Ok(record) = schedule::Record::decode(payload) {
+                        candidate.fold(&record);
                     }
-                    Produced::Rejection { .. } => rejected += 1,
-                    _ => {}
+                }
+                Produced::Rejection { .. } => *rejected += 1,
+                _ => {}
+            }
+        }
+    };
+
+    while next < end {
+        let (page, after) = feed
+            .page(next, end)
+            .await
+            .map_err(|e| older_than_snapshots(e, &start, &kept, from, 1))?;
+        for step in page {
+            if judged_spec.skips.contains(&step.at) {
+                continue;
+            }
+            while let Some((_, applied)) = limits_iter.next_if(|(at, _)| *at <= step.at) {
+                workload.run_under(applied.clone()).await?;
+            }
+            upgrades.reach(&mut workload, step.at).await?;
+            let Some(mut input) = step
+                .input
+                .map_err(|e| older_than_snapshots(e, &start, &kept, from, 1))?
+            else {
+                continue;
+            };
+            last_ts = last_ts.max(input.timestamp_micros());
+            if step.at >= from && !added_injected && !scenario.add_nodes.is_empty() {
+                added_injected = true;
+                let abi = observed_abi.clone().unwrap_or_else(faults::abi);
+                let ts = input.timestamp_micros().saturating_sub(1);
+                for added in &scenario.add_nodes {
+                    let fact = added.to_fact(Some(&abi), &observed_serves);
+                    capacities.insert(fact.node.clone(), fact.max_workloads);
+                    let syn = input::StepInput::synthetic(
+                        names::FACTS,
+                        next_fact_offset,
+                        ts,
+                        fact.encode(),
+                    );
+                    next_fact_offset += 1;
+                    let stepped = workload
+                        .step(step_offset, syn)
+                        .await?
+                        .with_context(|| StepFailed(step_offset))?;
+                    step_offset += 1;
+                    fold_outputs(&input::produced(stepped), &mut candidate, &mut rejected);
                 }
             }
-            None::<()>
-        },
-    )
-    .await
-    .map_err(|e| older_than_snapshots(e, &start, &kept, from, 1))?;
+            match input.stream() {
+                names::SPECS => {
+                    next_spec_offset = next_spec_offset.max(input.offset().saturating_add(1));
+                    if let Ok(rec) = felixd_core::spec::SpecRecord::decode(input.payload())
+                        && rec.id != names::SCHEDULER
+                        && !rec.skipped
+                    {
+                        if rec.spec.state == felixd_core::spec::WorkloadState::Running {
+                            wanted.insert(rec.id);
+                        } else {
+                            wanted.remove(&rec.id);
+                        }
+                    }
+                }
+                names::FACTS => {
+                    next_fact_offset = next_fact_offset.max(input.offset().saturating_add(1));
+                    if let Ok(fact) = schedule::NodeFact::decode(input.payload()) {
+                        if observed_abi.is_none() && fact.abi.is_some() {
+                            observed_abi = fact.abi.clone();
+                        }
+                        observed_serves.extend(fact.serves.iter().cloned());
+                        if step.at >= from
+                            && let Some(rewritten) = scenario.rewrite_fact(&fact)
+                        {
+                            seen_dropped.insert(rewritten.node.clone());
+                            capacities.remove(&rewritten.node);
+                            input = input.with_payload(rewritten.encode());
+                        } else if fact.draining || fact.blocked {
+                            capacities.remove(&fact.node);
+                        } else {
+                            capacities.insert(fact.node.clone(), fact.max_workloads);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let stepped = workload
+                .step(step.at, input)
+                .await?
+                .with_context(|| StepFailed(step.at))?;
+            if step.at >= from {
+                fold_outputs(&input::produced(stepped), &mut candidate, &mut rejected);
+            }
+        }
+        next = after;
+    }
+
+    // Apply end-of-window synthetic scenario events purely in memory:
+    // 1. Refresh/inject added nodes so they are live at the final timestamp.
+    // 2. Drain any dropped node not seen during `from..end`.
+    // 3. Append synthetic extra workloads to measure capacity headroom.
+    if !scenario.is_empty() {
+        let abi = observed_abi.clone().unwrap_or_else(faults::abi);
+        let end_ts = last_ts.saturating_add(1_000_000);
+        for added in &scenario.add_nodes {
+            let fact = added.to_fact(Some(&abi), &observed_serves);
+            capacities.insert(fact.node.clone(), fact.max_workloads);
+            let syn =
+                input::StepInput::synthetic(names::FACTS, next_fact_offset, end_ts, fact.encode());
+            next_fact_offset += 1;
+            let stepped = workload
+                .step(step_offset, syn)
+                .await?
+                .with_context(|| StepFailed(step_offset))?;
+            step_offset += 1;
+            fold_outputs(&input::produced(stepped), &mut candidate, &mut rejected);
+        }
+        for dropped in &scenario.drop_nodes {
+            if !seen_dropped.contains(dropped) {
+                let fact = placements::Scenario::draining_fact(dropped);
+                capacities.remove(dropped);
+                let syn = input::StepInput::synthetic(
+                    names::FACTS,
+                    next_fact_offset,
+                    end_ts,
+                    fact.encode(),
+                );
+                next_fact_offset += 1;
+                let stepped = workload
+                    .step(step_offset, syn)
+                    .await?
+                    .with_context(|| StepFailed(step_offset))?;
+                step_offset += 1;
+                fold_outputs(&input::produced(stepped), &mut candidate, &mut rejected);
+            }
+        }
+        for extra in scenario.extra_spec_records(Some(&abi)) {
+            wanted.insert(extra.id.clone());
+            let syn =
+                input::StepInput::synthetic(names::SPECS, next_spec_offset, end_ts, extra.encode());
+            next_spec_offset += 1;
+            let stepped = workload
+                .step(step_offset, syn)
+                .await?
+                .with_context(|| StepFailed(step_offset))?;
+            step_offset += 1;
+            fold_outputs(&input::produced(stepped), &mut candidate, &mut rejected);
+        }
+    }
+
     let moved = placements::moved(&recorded, &candidate);
+    let capacity = placements::CapacitySummary::compute(
+        &recorded,
+        &candidate,
+        &wanted,
+        &capacities,
+        &scenario,
+    );
     Ok(Simulated {
         from,
         end,
@@ -730,6 +901,8 @@ pub async fn placements(
         candidate,
         moved,
         rejected,
+        capacity,
+        scenario,
     })
 }
 

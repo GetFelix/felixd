@@ -99,6 +99,47 @@ impl StepInput {
         }))
     }
 
+    /// A synthetic input record injected in memory during a what-if replay
+    /// (#103). Never written to Felix.
+    pub(crate) fn synthetic(
+        stream: &str,
+        offset: u64,
+        timestamp_micros: u64,
+        payload: Vec<u8>,
+    ) -> StepInput {
+        StepInput {
+            stream: stream.to_owned(),
+            offset,
+            timestamp_micros,
+            key: None,
+            payload: Bytes::from(payload),
+            publisher: None,
+            response: None,
+            asker: None,
+        }
+    }
+
+    pub(crate) fn stream(&self) -> &str {
+        &self.stream
+    }
+
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub(crate) fn timestamp_micros(&self) -> u64 {
+        self.timestamp_micros
+    }
+
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    pub(crate) fn with_payload(mut self, payload: Vec<u8>) -> Self {
+        self.payload = Bytes::from(payload);
+        self
+    }
+
     /// The response at `offset` on the workload's response stream, `None`
     /// for an executor's claim or start. One of a
     /// version or kind this build does not know is [`NeedsOperator`], as for
@@ -180,10 +221,6 @@ impl StepInput {
     /// response stream.
     pub(crate) fn answer(&self) -> Option<&Response> {
         self.response.as_ref()
-    }
-
-    pub(crate) fn timestamp_micros(&self) -> u64 {
-        self.timestamp_micros
     }
 
     /// Whether the input is a response that answers an outstanding request.

@@ -1117,6 +1117,7 @@ async fn many_workloads() {
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     report.set("workloads", json!(n));
+    report.set("nodes", json!(NODES.len()));
     report.set("date", json!(date));
     report.set("felixd", json!(env!("CARGO_PKG_VERSION")));
     report.set(
@@ -1130,6 +1131,18 @@ async fn many_workloads() {
     if let Err(error) = &result {
         report.note(format!("stopped: {error:#}"));
     }
+    let summary = json!({
+        "kind": "cluster",
+        "workloads": n,
+        "nodes": NODES.len(),
+        "streams": report.body.get("streams").and_then(|s| s.get("total")).cloned().unwrap_or(Value::Null),
+        "lease_ttl_secs": lease_ttl().as_secs(),
+        "running_secs": report.body.get("running").and_then(|r| r.get("secs")).cloned().unwrap_or(Value::Null),
+        "first_output_secs": report.body.get("first_output_secs").cloned().unwrap_or(Value::Null),
+        "agent_failover_secs": report.body.get("agent_failover").and_then(|f| f.get("outputs_secs")).cloned().unwrap_or(Value::Null),
+        "broker_failover_secs": report.body.get("broker_failover").and_then(|f| f.get("outputs_secs")).cloned().unwrap_or(Value::Null),
+    });
+    println!("scale-envelope: {summary}");
     result.unwrap();
 }
 
@@ -1265,4 +1278,544 @@ async fn a_step_never_runs_past_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(2));
     // Past the deadline there is no time left, but ready work still answers.
     assert_eq!(bounded(PROBE, deadline, async { 7 }).await, Some(7));
+}
+
+fn envelope_node_fact(
+    id: &str,
+    max_workloads: usize,
+    held: usize,
+) -> felixd_core::schedule::NodeFact {
+    use std::collections::BTreeSet;
+    let holding: BTreeSet<String> = (0..held).map(|i| format!("{id}-w{i}")).collect();
+    let held_at: BTreeMap<String, felixd_core::schedule::HeldClaim> = holding
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            (
+                w.clone(),
+                felixd_core::schedule::HeldClaim {
+                    spec: i as u64,
+                    epoch: 1,
+                },
+            )
+        })
+        .collect();
+    felixd_core::schedule::NodeFact {
+        node: id.to_owned(),
+        every_ms: 10_000,
+        max_workloads,
+        held,
+        holding,
+        draining: false,
+        returning: false,
+        blocked: false,
+        relist: 0,
+        assignments: None,
+        held_at,
+        abi: Some("env-abi-1".to_owned()),
+        serves: BTreeSet::new(),
+        labels: BTreeMap::from([("zone".to_owned(), format!("az-{}", id.len() % 3))]),
+        reads: Some(felixd_core::node::READS),
+        resources: felixd_core::node::Resources {
+            cores: Some(16),
+            memory_bytes: Some(32 * 1024 * 1024 * 1024),
+        },
+        drained: BTreeSet::new(),
+        leaves: BTreeSet::new(),
+        machine: Some(felixd_core::node::machine_id(id)),
+        claims: felixd_core::node::Claims::All,
+    }
+}
+
+fn envelope_spec(
+    id: &str,
+    inputs: usize,
+    labels: usize,
+    effects: usize,
+    settings: usize,
+    upgrades: usize,
+) -> felixd_core::spec::WorkloadSpec {
+    use felixd_core::guest_settings::GuestSettings;
+    use felixd_core::spec::{
+        DEFAULT_SNAPSHOT_EVERY, Effects, Limits, Upgrade, WorkloadSpec, WorkloadState,
+    };
+    use std::collections::BTreeSet;
+
+    let input_streams: Vec<String> = (0..inputs).map(|i| format!("in.{id}.{i}")).collect();
+    let label_map: BTreeMap<String, String> = (0..labels)
+        .map(|i| (format!("k{i}"), format!("v{i}")))
+        .collect();
+    let effect_kinds: BTreeSet<String> = (0..effects)
+        .map(|i| format!("felixd:env{i}/op@0.1.0"))
+        .collect();
+    let settings_map: BTreeMap<String, String> = (0..settings)
+        .map(|i| (format!("opt-{i}"), format!("value-{i}-payload")))
+        .collect();
+    let guest_settings = GuestSettings::try_from(settings_map).expect("valid guest settings");
+    let upgrade_list: Vec<Upgrade> = (0..upgrades)
+        .map(|i| Upgrade {
+            at: (i as u64 + 1) * 10_000,
+            module: format!("{:064x}", i + 1),
+            abi: Some("env-abi-1".to_owned()),
+            provisional: false,
+            from_start: false,
+            settings: None,
+            names: None,
+        })
+        .collect();
+    let mut spec = WorkloadSpec {
+        module: "a".repeat(64),
+        inputs: input_streams,
+        output: names::output_stream(id),
+        snapshot_every: DEFAULT_SNAPSHOT_EVERY,
+        snapshot_every_ms: Some(60_000),
+        snapshot_every_fuel: None,
+        keep_snapshots: Some(4),
+        archive_every: None,
+        keep_archive: None,
+        restart_intensity: None,
+        upgrades: upgrade_list,
+        change: None,
+        settings: guest_settings,
+        names: Default::default(),
+        reads_output: BTreeMap::new(),
+        state: WorkloadState::Running,
+        group: None,
+        limits: Limits::default(),
+        effects: Effects {
+            kinds: effect_kinds,
+            credentials: BTreeSet::new(),
+            max_outstanding: (effects > 0).then_some(64),
+        },
+        skips: BTreeSet::new(),
+        reads: 0,
+        abi: Some("env-abi-1".to_owned()),
+        on: BTreeMap::new(),
+        labels: label_map,
+        render: false,
+        view: None,
+        answers: None,
+        start_from: None,
+        owner: Some("tenant:env".to_owned()),
+        failure: None,
+        record: None,
+    };
+    spec.say_reads();
+    spec
+}
+
+/// Reproducible, broker-free CI capacity envelope (#103) measuring all four
+/// scaling dimensions — workloads, nodes, streams, and spec sizes — plus the
+/// compiled scheduler Wasm component's step fuel and snapshot footprint.
+///
+/// Emits `scale-envelope: <json>` on stdout, and when `FELIXD_ENVELOPE_OUT` is
+/// set writes `envelope.json` and `envelope.md` (for `$GITHUB_STEP_SUMMARY`).
+#[test]
+fn capacity_envelope() {
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
+
+    use felixd_core::MAX_WRITE_BYTES;
+    use felixd_core::guest_names::Given;
+    use felixd_core::merge;
+    use felixd_core::schedule::placements::{Scenario, SimInput, simulate};
+    use felixd_core::spec::{Limits, SpecRecord};
+    use felixd_runtime::{Input, Runtime};
+
+    // 1. Workloads dimension: 100 / 250 / 500 / 1,000 workloads across 16 nodes.
+    let place_limit_ms = if cfg!(debug_assertions) {
+        20_000.0
+    } else {
+        5_000.0
+    };
+    let mut workload_rows = Vec::new();
+    for &n in &[100usize, 250, 500, 1_000] {
+        let node_count = 16usize;
+        let max_per_node = (n / node_count + 64).max(128);
+        let mut inputs = Vec::with_capacity(node_count + n);
+        let mut offset = 0u64;
+        for i in 0..node_count {
+            let fact = envelope_node_fact(&format!("n{i:02}"), max_per_node, 0);
+            inputs.push(SimInput {
+                stream: names::FACTS.to_owned(),
+                offset,
+                timestamp_micros: 1_000 + offset,
+                payload: fact.encode(),
+            });
+            offset += 1;
+        }
+        for i in 0..n {
+            let id = format!("w{i:04}");
+            let record = SpecRecord::new(&id, envelope_spec(&id, 1, 0, 0, 0, 0));
+            inputs.push(SimInput {
+                stream: names::SPECS.to_owned(),
+                offset,
+                timestamp_micros: 1_000 + offset,
+                payload: record.encode(),
+            });
+            offset += 1;
+        }
+        let started = Instant::now();
+        let sim = simulate(&inputs, &Scenario::default(), Some("env-abi-1"))
+            .expect("workload placement simulation succeeds");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sim.capacity.wanted, n);
+        assert_eq!(sim.capacity.placed, n);
+        assert!(
+            sim.capacity.unplaceable.is_empty(),
+            "all {n} workloads must place"
+        );
+        assert!(
+            elapsed_ms < place_limit_ms,
+            "placing {n} workloads took {elapsed_ms:.1} ms (limit {place_limit_ms} ms)"
+        );
+        // Each workload uses `.out` and `.snap` plus shared system streams.
+        let streams = 2 * n + 4;
+        workload_rows.push(json!({
+            "workloads": n,
+            "nodes": node_count,
+            "streams": streams,
+            "placed": sim.capacity.placed,
+            "unplaceable": sim.capacity.unplaceable.len(),
+            "max_per_node": sim.capacity.max_per_node,
+            "headroom": sim.capacity.total_headroom,
+            "place_ms": (elapsed_ms * 100.0).round() / 100.0,
+        }));
+    }
+
+    // 2. Nodes dimension: 3 / 16 / 64 / 128 nodes with 256 workloads + single-node drop.
+    let mut node_rows = Vec::new();
+    for &nodes in &[3usize, 16, 64, 128] {
+        let workloads = 256usize;
+        let max_per_node = (workloads / (nodes - 1).max(1) + 16).max(32);
+        let mut inputs = Vec::with_capacity(nodes + workloads);
+        let mut offset = 0u64;
+        for i in 0..nodes {
+            let fact = envelope_node_fact(&format!("n{i:03}"), max_per_node, 0);
+            inputs.push(SimInput {
+                stream: names::FACTS.to_owned(),
+                offset,
+                timestamp_micros: 1_000 + offset,
+                payload: fact.encode(),
+            });
+            offset += 1;
+        }
+        for i in 0..workloads {
+            let id = format!("nw{i:03}");
+            let record = SpecRecord::new(&id, envelope_spec(&id, 1, 0, 0, 0, 0));
+            inputs.push(SimInput {
+                stream: names::SPECS.to_owned(),
+                offset,
+                timestamp_micros: 1_000 + offset,
+                payload: record.encode(),
+            });
+            offset += 1;
+        }
+        let drop_scenario = Scenario {
+            drop_nodes: BTreeSet::from(["n000".to_owned()]),
+            ..Scenario::default()
+        };
+        let started = Instant::now();
+        let sim = simulate(&inputs, &drop_scenario, Some("env-abi-1"))
+            .expect("node drop simulation succeeds");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let fact_bytes = envelope_node_fact("n000", max_per_node, workloads)
+            .encode()
+            .len();
+        assert_eq!(sim.capacity.placed, workloads);
+        assert!(
+            sim.capacity.unplaceable.is_empty(),
+            "dropping n000 at {nodes} nodes must evacuate all {workloads} workloads"
+        );
+        assert!(
+            fact_bytes < MAX_WRITE_BYTES,
+            "NodeFact with {workloads} held workloads is {fact_bytes} bytes (>= MAX_WRITE_BYTES {MAX_WRITE_BYTES})"
+        );
+        assert!(
+            elapsed_ms < 10_000.0,
+            "evacuating n000 at {nodes} nodes took {elapsed_ms:.1} ms"
+        );
+        node_rows.push(json!({
+            "nodes": nodes,
+            "workloads": workloads,
+            "moved_on_drop": sim.moved.len(),
+            "unplaceable": sim.capacity.unplaceable.len(),
+            "max_per_node": sim.capacity.max_per_node,
+            "fact_bytes_256_held": fact_bytes,
+            "drop_sim_ms": (elapsed_ms * 100.0).round() / 100.0,
+        }));
+    }
+
+    // 3. Streams / merge log dimension: 2 / 8 / 32 / 64 inputs per workload.
+    let mut stream_rows = Vec::new();
+    for &input_count in &[2usize, 8, 32, merge::MAX_INPUTS] {
+        let mut next = vec![0u64; input_count];
+        let started = Instant::now();
+        let mut last_bytes = 0usize;
+        for step in 0..1_000u64 {
+            let entry = merge::Entry {
+                input: (step as usize % input_count) as u16,
+                offset: step / input_count as u64,
+                timestamp_micros: 1_700_000_000_000_000 + step,
+            };
+            let encoded = merge::encode_entry(1, entry, &mut next);
+            last_bytes = encoded.len();
+            let decoded = merge::decode(&encoded).expect("merge entry decodes");
+            assert_eq!(decoded.entry(), Some(entry));
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let per_write = merge::entries_per_write(input_count);
+        assert!(
+            per_write >= 1,
+            "at least one entry must fit in MAX_WRITE_BYTES"
+        );
+        assert!(last_bytes < MAX_WRITE_BYTES);
+        stream_rows.push(json!({
+            "inputs": input_count,
+            "entry_bytes": last_bytes,
+            "entries_per_write": per_write,
+            "roundtrip_1000_ms": (elapsed_ms * 100.0).round() / 100.0,
+        }));
+    }
+
+    // 4. Spec sizes dimension: minimal, typical, and large specs vs MAX_WRITE_BYTES.
+    let mut spec_rows = Vec::new();
+    let profiles = [
+        ("minimal", 1usize, 0usize, 0usize, 0usize, 0usize),
+        ("typical", 4, 5, 3, 8, 1),
+        ("large", 16, 16, 8, 32, 8),
+    ];
+    for &(profile, inputs, labels, effects, settings, upgrades) in &profiles {
+        let spec = envelope_spec("spec-probe", inputs, labels, effects, settings, upgrades);
+        let record = SpecRecord::new("spec-probe", spec);
+        let started = Instant::now();
+        let bytes = record.encode();
+        let decoded = SpecRecord::decode(&bytes).expect("spec record decodes");
+        let roundtrip_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(decoded, record);
+        assert!(
+            bytes.len() < MAX_WRITE_BYTES,
+            "{profile} spec is {} bytes (>= MAX_WRITE_BYTES {MAX_WRITE_BYTES})",
+            bytes.len()
+        );
+        spec_rows.push(json!({
+            "profile": profile,
+            "inputs": inputs,
+            "labels": labels,
+            "effects": effects,
+            "settings": settings,
+            "upgrades": upgrades,
+            "encoded_bytes": bytes.len(),
+            "pct_of_max_write": ((bytes.len() as f64 / MAX_WRITE_BYTES as f64) * 10_000.0).round() / 100.0,
+            "roundtrip_us": (roundtrip_us * 10.0).round() / 10.0,
+        }));
+    }
+
+    // 5. Real compiled scheduler Wasm component: step fuel & snapshot size.
+    let wasm = felixd_testkit::workload("scheduler");
+    let compile_start = Instant::now();
+    let runtime = Runtime::new().expect("wasmtime runtime");
+    let compiled = runtime.compile(&wasm).expect("scheduler compiles");
+    let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
+    let limits = Limits::default();
+    let mut workload = runtime
+        .instantiate(&compiled, limits, &Given::default())
+        .expect("scheduler instantiates");
+
+    let wasm_nodes = 16usize;
+    let wasm_workloads = 200usize;
+    let mut peak_step_fuel = 0u64;
+    let mut total_step_fuel = 0u64;
+    let mut step_count = 0u64;
+    let step_start = Instant::now();
+
+    let mut feed = |stream: &str, payload: &[u8]| {
+        let input = Input {
+            stream,
+            incarnation: 0,
+            offset: step_count,
+            step_offset: step_count,
+            timestamp_micros: 1_700_000_000_000_000 + step_count * 1_000,
+            key: None,
+            payload,
+            publisher: None,
+            response: None,
+            asker: None,
+        };
+        workload.step(input).expect("scheduler step succeeds");
+        let fuel = workload.step_fuel();
+        peak_step_fuel = peak_step_fuel.max(fuel);
+        total_step_fuel = total_step_fuel.saturating_add(fuel);
+        step_count += 1;
+    };
+
+    for i in 0..wasm_nodes {
+        let fact = envelope_node_fact(&format!("wn{i:02}"), 32, 0).encode();
+        feed(names::FACTS, &fact);
+    }
+    for i in 0..wasm_workloads {
+        let id = format!("ww{i:03}");
+        let rec = SpecRecord::new(&id, envelope_spec(&id, 1, 0, 0, 0, 0)).encode();
+        feed(names::SPECS, &rec);
+    }
+    // Simulate dropping wn00 inside the Wasm scheduler to measure evacuation step fuel.
+    let mut dropped = envelope_node_fact("wn00", 32, 0);
+    dropped.draining = true;
+    let dropped_bytes = dropped.encode();
+    feed(names::FACTS, &dropped_bytes);
+    let wasm_steps_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+
+    let snap_chunks = workload.snapshot().expect("scheduler snapshot succeeds");
+    let snap_bytes: usize = snap_chunks.iter().map(Vec::len).sum();
+    let peak_fuel_pct = (peak_step_fuel as f64 / limits.fuel_per_call as f64) * 100.0;
+    assert!(
+        peak_fuel_pct < 80.0,
+        "scheduler peak step fuel {peak_step_fuel} exceeds 80% of default fuel_per_call {}",
+        limits.fuel_per_call
+    );
+    assert!(
+        snap_bytes < 4 * 1024 * 1024,
+        "scheduler snapshot is {snap_bytes} bytes (>= 4 MiB)"
+    );
+
+    let wasm_summary = json!({
+        "nodes": wasm_nodes,
+        "workloads": wasm_workloads,
+        "steps": step_count,
+        "compile_ms": (compile_ms * 100.0).round() / 100.0,
+        "steps_ms": (wasm_steps_ms * 100.0).round() / 100.0,
+        "peak_step_fuel": peak_step_fuel,
+        "fuel_per_call": limits.fuel_per_call,
+        "peak_fuel_pct": (peak_fuel_pct * 100.0).round() / 100.0,
+        "total_step_fuel": total_step_fuel,
+        "snapshot_chunks": snap_chunks.len(),
+        "snapshot_bytes": snap_bytes,
+    });
+
+    let envelope = json!({
+        "kind": "envelope",
+        "felixd": env!("CARGO_PKG_VERSION"),
+        "max_write_bytes": MAX_WRITE_BYTES,
+        "runner": runner(),
+        "workloads": workload_rows,
+        "nodes": node_rows,
+        "streams": stream_rows,
+        "specs": spec_rows,
+        "scheduler_wasm": wasm_summary,
+    });
+
+    println!("scale-envelope: {envelope}");
+
+    if let Ok(out_dir) = std::env::var("FELIXD_ENVELOPE_OUT") {
+        let dir = PathBuf::from(out_dir);
+        std::fs::create_dir_all(&dir).expect("create FELIXD_ENVELOPE_OUT");
+        let pretty = serde_json::to_string_pretty(&envelope).unwrap() + "\n";
+        std::fs::write(dir.join("envelope.json"), pretty).expect("write envelope.json");
+
+        let mut md = String::new();
+        let _ = writeln!(
+            md,
+            "### Measured capacity envelope (`felixd` v{})",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = writeln!(md);
+        let _ = writeln!(md, "#### Workloads (16 nodes)");
+        let _ = writeln!(
+            md,
+            "| Workloads | Streams | Placed | Unplaceable | Max/node | Headroom | Place time |"
+        );
+        let _ = writeln!(md, "|---:|---:|---:|---:|---:|---:|---:|");
+        for row in &workload_rows {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} | {} | {} ms |",
+                row["workloads"],
+                row["streams"],
+                row["placed"],
+                row["unplaceable"],
+                row["max_per_node"],
+                row["headroom"],
+                row["place_ms"]
+            );
+        }
+        let _ = writeln!(md);
+        let _ = writeln!(md, "#### Nodes (256 workloads + `--drop-node n000`)");
+        let _ = writeln!(
+            md,
+            "| Nodes | Moved on drop | Unplaceable | Max/node | NodeFact (256 held) | Drop sim time |"
+        );
+        let _ = writeln!(md, "|---:|---:|---:|---:|---:|---:|");
+        for row in &node_rows {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} B | {} ms |",
+                row["nodes"],
+                row["moved_on_drop"],
+                row["unplaceable"],
+                row["max_per_node"],
+                row["fact_bytes_256_held"],
+                row["drop_sim_ms"]
+            );
+        }
+        let _ = writeln!(md);
+        let _ = writeln!(md, "#### Multi-input merge streams");
+        let _ = writeln!(
+            md,
+            "| Inputs | Merge entry size | Entries / write | 1,000 encode+decode |"
+        );
+        let _ = writeln!(md, "|---:|---:|---:|---:|");
+        for row in &stream_rows {
+            let _ = writeln!(
+                md,
+                "| {} | {} B | {} | {} ms |",
+                row["inputs"],
+                row["entry_bytes"],
+                row["entries_per_write"],
+                row["roundtrip_1000_ms"]
+            );
+        }
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "#### Spec sizes (`MAX_WRITE_BYTES` = {MAX_WRITE_BYTES} B)"
+        );
+        let _ = writeln!(
+            md,
+            "| Profile | Inputs | Labels | Effects | Settings | Upgrades | Encoded | % of max write | Round-trip |"
+        );
+        let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        for row in &spec_rows {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} | {} | {} B | {}% | {} us |",
+                row["profile"].as_str().unwrap_or(""),
+                row["inputs"],
+                row["labels"],
+                row["effects"],
+                row["settings"],
+                row["upgrades"],
+                row["encoded_bytes"],
+                row["pct_of_max_write"],
+                row["roundtrip_us"]
+            );
+        }
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "#### Scheduler Wasm component (`16 nodes`, `200 workloads` + evacuation)"
+        );
+        let _ = writeln!(
+            md,
+            "- Compile: **{} ms** | {} steps: **{} ms** | Peak step fuel: **{}** ({}% of default `{}`) | Snapshot: **{} B** ({} chunks)",
+            wasm_summary["compile_ms"],
+            wasm_summary["steps"],
+            wasm_summary["steps_ms"],
+            wasm_summary["peak_step_fuel"],
+            wasm_summary["peak_fuel_pct"],
+            wasm_summary["fuel_per_call"],
+            wasm_summary["snapshot_bytes"],
+            wasm_summary["snapshot_chunks"],
+        );
+        std::fs::write(dir.join("envelope.md"), md).expect("write envelope.md");
+    }
 }

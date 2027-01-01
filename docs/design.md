@@ -4197,12 +4197,14 @@ issue and a rough shape.
   taken from log offsets, and reconcile desired state from caches against what
   they observe.
 - **Scheduler replay as a simulator, and a measured envelope** (#103).
-  `felixd replay --module` on the scheduler tests a placement policy over
-  recorded node facts, and CI measures how far workloads, nodes, streams and
-  spec sizes scale. `felixd replay --placements` is the first part: it folds
-  the recorded assignments and the policy's into where each leaves every
-  workload, from the same restored state, and lists what moves and the load
-  on each node. The envelope is still open.
+  Done: `felixd replay --id scheduler --placements` replays recorded `sys.facts`
+  and `sys.specs` in memory with `--module`, synthetic perturbations
+  (`--drop-node`, `--add-node`, `--extra-workloads`, `--extra-memory-mib`),
+  capacity/headroom summaries, and `--json` output. CI tracks the scaling
+  envelope across workloads, nodes, merge streams, spec sizes, and scheduler
+  Wasm step fuel/snapshot size via `capacity_envelope` in
+  `crates/felixd/tests/scale.rs` and the weekly `envelope` job in
+  `.github/workflows/scale.yml`.
 
 Requirements recorded for the native tier and NineLives, whose kernel, init and
 images are undecided:
