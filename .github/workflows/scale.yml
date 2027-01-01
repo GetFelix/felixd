@@ -58,12 +58,44 @@ on:
         description: "Kill the broker leading the most shards while the control plane is paused (needs election on), then restart it, then resume the control plane"
         type: boolean
         default: false
+  schedule:
+    # Weekly broker-free capacity envelope tracking (#103); non-blocking on PRs.
+    - cron: "17 6 * * 0"
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  envelope:
+    name: Capacity envelope
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Measure capacity envelope
+        run: |
+          set -o pipefail
+          mkdir -p envelope
+          FELIXD_ENVELOPE_OUT="$PWD/envelope" \
+            cargo test --release -p felixd --test scale capacity_envelope --locked -- --nocapture \
+            | tee envelope/test.log
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f envelope/envelope.md ]; then
+            cat envelope/envelope.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: scale-envelope
+          path: envelope/
+          retention-days: 30
+
   scale:
+    if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '300') }}
     env:

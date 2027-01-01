@@ -1,9 +1,13 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use felixd_agent::replay::Simulated;
 use felixd_core::replay::{Initial, Start};
-use felixd_core::schedule::placements::{Placements, moved};
+use felixd_core::schedule::placements::{
+    CapacitySummary, Placements, Scenario, SyntheticNode, moved,
+};
 use felixd_core::schedule::{Change, Record};
 
-use super::render;
+use super::{json, render};
 
 fn assign(p: &mut Placements, workload: &str, node: &str) {
     p.fold(&Record {
@@ -24,6 +28,8 @@ fn simulated(recorded: Placements, candidate: Placements, rejected: u64) -> Simu
         recorded,
         candidate,
         rejected,
+        capacity: CapacitySummary::default(),
+        scenario: Scenario::default(),
     }
 }
 
@@ -58,4 +64,69 @@ fn the_same_policy_places_everything_as_recorded() {
         ),
         "{printed}"
     );
+}
+
+#[test]
+fn scenario_and_capacity_summary_render_in_text_and_json() {
+    let mut recorded = Placements::default();
+    assign(&mut recorded, "w0", "n1");
+    assign(&mut recorded, "w1", "n2");
+    let mut candidate = Placements::default();
+    assign(&mut candidate, "w0", "n3");
+    assign(&mut candidate, "w1", "n2");
+
+    let scenario = Scenario {
+        drop_nodes: BTreeSet::from(["n1".to_owned()]),
+        add_nodes: vec![SyntheticNode::parse("n3:max=2,cpu=4,mem=8GiB").unwrap()],
+        extra_workloads: 1,
+        extra_memory_bytes: Some(128 * 1024 * 1024),
+    };
+    let wanted: BTreeSet<String> = ["w0", "w1", "sim-extra-0"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let capacities = BTreeMap::from([("n2".to_owned(), 1), ("n3".to_owned(), 2)]);
+    let capacity = CapacitySummary::compute(&recorded, &candidate, &wanted, &capacities, &scenario);
+    let sim = Simulated {
+        from: 0,
+        end: 12,
+        start: Start::Initial(Initial::NoSnapshot),
+        moved: moved(&recorded, &candidate),
+        recorded,
+        candidate,
+        rejected: 0,
+        capacity,
+        scenario,
+    };
+
+    let printed = render(&sim, None);
+    assert!(
+        printed.contains(
+            "scenario: drop-node=[n1], add-node=[n3(max=2)], extra-workloads=1 (128 MiB each)\n"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "capacity: 2/3 placed, 1 unplaceable, 1 moved, headroom 1/3, max per node 1\n"
+        ),
+        "{printed}"
+    );
+    assert!(printed.contains("unplaceable: sim-extra-0\n"), "{printed}");
+    assert!(printed.contains("[dropped]"), "{printed}");
+    assert!(printed.contains("[added]"), "{printed}");
+
+    let parsed: serde_json::Value = serde_json::from_str(&json(&sim, None)).unwrap();
+    assert_eq!(parsed["capacity"]["wanted"], 3);
+    assert_eq!(parsed["capacity"]["placed"], 2);
+    assert_eq!(
+        parsed["capacity"]["unplaceable"],
+        serde_json::json!(["sim-extra-0"])
+    );
+    assert_eq!(parsed["capacity"]["total_capacity"], 3);
+    assert_eq!(parsed["capacity"]["total_headroom"], 1);
+    assert_eq!(parsed["capacity"]["max_per_node"], 1);
+    assert_eq!(parsed["capacity"]["nodes"]["n1"]["dropped"], true);
+    assert_eq!(parsed["capacity"]["nodes"]["n3"]["added"], true);
+    assert_eq!(parsed["scenario"]["extra_workloads"], 1);
 }
