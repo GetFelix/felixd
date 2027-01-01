@@ -847,7 +847,14 @@ async fn ready_for(felix: &Felix, id: &str, needs: Option<(u32, &str)>) -> Resul
 /// node is registered yet), or `None` while a pre-level-1 node is still up so
 /// rolling upgrades from builds that cannot read `spec.abi` keep working.
 pub async fn default_abi(felix: &Felix) -> Result<Option<String>> {
-    let entries = felix.entries(names::NODES).await?;
+    let entries = match felix.entries(names::NODES).await {
+        Ok(entries) => entries,
+        // A submitter without `cache.read` on `nodes` (for example a
+        // non-operator submitting through admission) cannot inspect cluster
+        // node entries; pin to this build's determinism ABI (#62).
+        Err(error) if crate::felix::forbidden(&error) => return Ok(Some(faults::abi())),
+        Err(error) => return Err(error),
+    };
     Ok(default_abi_for(
         entries
             .iter()
