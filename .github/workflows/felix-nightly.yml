@@ -20,8 +20,9 @@ jobs:
       issues: write
     uses: GetFelix/.github/.github/workflows/felix-nightly.yml@main
     with:
-      # The run takes 100 to 120 minutes and grows with every integration test:
-      # each suite runs in one job, one stack after another, and it ends by
-      # building the felixd image for the deploy stack. On 25 December it was
-      # stopped at 120 with every test passed and that image still building.
-      timeout_minutes: 180
+      # The reusable workflow in GetFelix/.github enforces a 150-minute job
+      # timeout (a job timeout cancels the run before the Report step can file
+      # or update the issue). Keep the step limit below 150 so any timeout
+      # fails cleanly; .github/felix-nightly.sh runs isolated integration shards
+      # in parallel to finish well inside this window.
+      timeout_minutes: 140
