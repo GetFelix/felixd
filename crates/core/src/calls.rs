@@ -93,6 +93,10 @@ pub enum Answer {
     Unknown { detail: String },
 }
 
+/// The workload setting name listing trusted gateway principals as a
+/// comma-separated list (e.g. `--set gateways=p:web-gw,p:api-gw`) (#457).
+pub const GATEWAYS_SETTING: &str = "gateways";
+
 /// The codes a workload refuses a call with that every workload shares.
 pub mod refused {
     /// The same id came with other contents.
@@ -101,6 +105,103 @@ pub mod refused {
     pub const BY_TOO_FAR: u32 = 2;
     /// The call is not a head and a body as [`super`] says.
     pub const MALFORMED: u32 = 3;
+    /// The call set gateway fields (`as`, `as_groups`, or `web`) from a
+    /// publisher the workload's settings do not name as a trusted gateway.
+    pub const UNTRUSTED_GATEWAY: u32 = 4;
+}
+
+/// The principals a workload trusts as gateways to supply `as`, `as_groups`,
+/// and `web` on incoming calls (#457). Empty by default: no gateway is
+/// trusted unless explicitly configured in the workload's settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustedGateways(std::collections::BTreeSet<String>);
+
+impl TrustedGateways {
+    /// An empty trusted gateway set (trusts no gateways).
+    pub const fn empty() -> Self {
+        Self(std::collections::BTreeSet::new())
+    }
+
+    /// Builds a trusted gateway set from principal names.
+    pub fn new(principals: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self(principals.into_iter().map(Into::into).collect())
+    }
+
+    /// Parses the optional [`GATEWAYS_SETTING`] (`gateways`) from a workload's
+    /// settings: a comma-separated list of gateway principal names. An absent
+    /// or empty value trusts no gateways; an empty item (such as `"p:a,,p:b"`)
+    /// is rejected.
+    pub fn from_settings<'a>(
+        settings: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, String> {
+        let mut set = std::collections::BTreeSet::new();
+        for (name, value) in settings {
+            if name != GATEWAYS_SETTING {
+                continue;
+            }
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            for entry in trimmed.split(',') {
+                let principal = entry.trim();
+                if principal.is_empty() {
+                    return Err(format!(
+                        "setting `{GATEWAYS_SETTING}` contains an empty principal"
+                    ));
+                }
+                if !principal.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(format!(
+                        "setting `{GATEWAYS_SETTING}` principal {principal:?} must be printable \
+                         ASCII with no spaces"
+                    ));
+                }
+                set.insert(principal.to_owned());
+            }
+        }
+        Ok(Self(set))
+    }
+
+    /// Whether `publisher` is a configured trusted gateway.
+    pub fn is_trusted(&self, publisher: &str) -> bool {
+        self.0.contains(publisher)
+    }
+
+    /// Whether no gateways are configured.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Iterates over the configured trusted gateway principals in sorted order.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+}
+
+/// Verified caller identity and optional gateway metadata for an incoming call
+/// (#457).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerInfo {
+    /// Platform-authenticated caller key (`p/<publisher>` or `w/<workload>`),
+    /// or empty for legacy unheaded records.
+    pub caller: String,
+    /// Principal verified by a trusted gateway (`as`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf: Option<String>,
+    /// Groups passed by a trusted gateway (`as_groups`), if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub as_groups: Vec<String>,
+    /// Web request metadata passed by a trusted gateway (`web`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<Web>,
+}
+
+impl CallerInfo {
+    /// The acting principal: the gateway-verified `as` principal when present,
+    /// otherwise the platform-authenticated `caller`.
+    pub fn effective_caller(&self) -> &str {
+        self.on_behalf.as_deref().unwrap_or(&self.caller)
+    }
 }
 
 /// What a spec says of the calls its workload takes.
@@ -161,6 +262,43 @@ impl Call {
             return Err(InvalidCall::Key);
         }
         Ok(())
+    }
+
+    /// Whether the call carries any gateway-only fields (`as`, `as_groups`, or
+    /// `web`).
+    pub fn has_gateway_fields(&self) -> bool {
+        self.on_behalf.is_some() || self.as_groups.is_some() || self.web.is_some()
+    }
+
+    /// Validates gateway-only fields (`as`, `as_groups`, `web`) against
+    /// `trusted`, returning the verified [`CallerInfo`] or a refusal answer
+    /// (`refused::UNTRUSTED_GATEWAY`) when an untrusted publisher or another
+    /// workload (`publisher == None`) sets any gateway field (#457).
+    pub fn verify_gateway(
+        &self,
+        publisher: Option<&str>,
+        caller: &str,
+        trusted: &TrustedGateways,
+    ) -> Result<CallerInfo, Answer> {
+        if self.has_gateway_fields() && !publisher.is_some_and(|p| trusted.is_trusted(p)) {
+            return Err(Answer::Refused {
+                code: refused::UNTRUSTED_GATEWAY,
+                detail: match publisher {
+                    Some(p) => {
+                        format!("publisher {p} is not a trusted gateway for as, as_groups, or web")
+                    }
+                    None => {
+                        "only a trusted gateway publisher may set as, as_groups, or web".to_owned()
+                    }
+                },
+            });
+        }
+        Ok(CallerInfo {
+            caller: caller.to_owned(),
+            on_behalf: self.on_behalf.clone(),
+            as_groups: self.as_groups.clone().unwrap_or_default(),
+            web: self.web.clone(),
+        })
     }
 
     /// The call as a record: its head, then `body`.

@@ -2339,6 +2339,50 @@ fn a_workload_calls_its_owners_other_workloads_and_shared_ones_only() {
     assert!(decisions[1].owned_inputs.is_empty());
 }
 
+#[test]
+fn a_non_operator_may_call_a_prefix_it_owns_or_the_policy_shares() {
+    // Alice owns orders-0 and orders-1; Alice may bind prefix "orders/",
+    // and only her shards go in owned_inputs. Bob owns no orders-* shards, so
+    // Bob is refused.
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &Policy::default(),
+        &mut owners,
+        &[
+            (ALICE, &request("orders-0")),
+            (ALICE, &request("orders-1")),
+            (BOB, &request("orders-2")),
+            (ALICE, &calling("router-a", "orders/")),
+            (BOB, &calling("router-b", "orders/")),
+            (BOB, &calling("router-empty", "other/")),
+        ],
+    );
+    assert!(decisions[3].accepted().is_some(), "{:?}", decisions[3]);
+    assert_eq!(
+        decisions[3].owned_inputs,
+        ["wl.orders-0.calls", "wl.orders-1.calls"]
+    );
+    assert!(decisions[4].accepted().is_some(), "{:?}", decisions[4]);
+    assert_eq!(decisions[4].owned_inputs, ["wl.orders-2.calls"]);
+    assert_eq!(rejected(&decisions[5]), Reason::NotReader);
+    assert!(detail(&decisions[5]).contains("prefix"), "{decisions:?}");
+
+    // A policy listing `wl.orders-*.calls` as shared lets any principal bind
+    // the prefix without owning a shard under it.
+    let shared = Policy {
+        shared_inputs: &["wl.orders-*.calls"],
+        ..Policy::default()
+    };
+    let mut owners = Owners::default();
+    let decisions = in_order(
+        &shared,
+        &mut owners,
+        &[(BOB, &calling("caller", "orders/"))],
+    );
+    assert!(decisions[0].accepted().is_some(), "{:?}", decisions[0]);
+    assert!(decisions[0].owned_inputs.is_empty());
+}
+
 /// A copier named by a role: a machine that joins again under a new
 /// principal and is given the role copies once a copy from a copier
 /// admission already takes says so, and not before.

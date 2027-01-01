@@ -1883,3 +1883,152 @@ fn customer_asks_slow_service_sleeps_and_answers_under_harness() {
         })
     );
 }
+
+#[derive(Default, Serialize, Deserialize)]
+struct WhoAmI {
+    seen: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WhoCall {
+    wait: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WhoAnswer {
+    effective: String,
+    caller: String,
+    on_behalf: Option<String>,
+    groups: Vec<String>,
+    method: Option<String>,
+    seen: u64,
+}
+
+impl Service for WhoAmI {
+    type Call = WhoCall;
+    type Answer = WhoAnswer;
+
+    async fn call(&mut self, ctx: &Ctx, _key: &str, call: WhoCall) -> Result<WhoAnswer, Refused> {
+        if call.wait {
+            let _ = ctx.now().await;
+        }
+        self.seen += 1;
+        Ok(WhoAnswer {
+            effective: ctx.effective_caller().to_owned(),
+            caller: ctx.caller().to_owned(),
+            on_behalf: ctx.on_behalf().map(str::to_owned),
+            groups: ctx.as_groups().to_vec(),
+            method: ctx.web().map(|w| w.method.clone()),
+            seen: self.seen,
+        })
+    }
+}
+
+#[test]
+fn trusted_gateway_fields_are_verified_and_survive_inflight_restore() {
+    let gateways = TrustedGateways::from_settings([(GATEWAYS_SETTING, "p:web-gw")]).unwrap();
+    let mut h = Harness::<WhoAmI>::new().with_gateways(gateways);
+    let by = h.now() + 60_000_000;
+    let body = serde_json::to_vec(&WhoCall { wait: true }).unwrap();
+
+    // 1. Trusted gateway supplying `as`, `as_groups`, `web` succeeds and
+    //    CallerInfo survives an in-flight effect + snapshot/restore.
+    let gw_call = calls::Call {
+        call: calls::VERSION,
+        id: "gw-1".into(),
+        what: "test:who/me@1".into(),
+        key: Some("k1".into()),
+        by,
+        on_behalf: Some("p:okta|ana".into()),
+        as_groups: Some(vec!["finance".into(), "ops".into()]),
+        web: Some(Web {
+            method: "POST".into(),
+            path: "/orders".into(),
+            query: None,
+            headers: Vec::new(),
+        }),
+    };
+    h.ask_with("p:web-gw", &gw_call, &body);
+    assert_eq!(h.asked().len(), 1);
+    h.answer(now_is(100));
+    assert_eq!(
+        h.answer_to("p:web-gw", "gw-1"),
+        Some((
+            calls::Answer::Answered,
+            Some(WhoAnswer {
+                effective: "p:okta|ana".into(),
+                caller: calls::publisher_caller("p:web-gw"),
+                on_behalf: Some("p:okta|ana".into()),
+                groups: vec!["finance".into(), "ops".into()],
+                method: Some("POST".into()),
+                seen: 1,
+            })
+        ))
+    );
+
+    // 2. Untrusted publisher spoofing `as` is refused with UNTRUSTED_GATEWAY
+    //    and leaves no kept id or state change.
+    let spoof = calls::Call {
+        id: "spoof-1".into(),
+        ..gw_call.clone()
+    };
+    let ids_before = h.workload().ids_kept();
+    h.ask_with("p:mallory", &spoof, &body);
+    assert!(h.asked().is_empty());
+    assert_eq!(h.workload().ids_kept(), ids_before);
+    assert!(matches!(
+        h.answer_to("p:mallory", "spoof-1"),
+        Some((
+            calls::Answer::Refused {
+                code: calls::refused::UNTRUSTED_GATEWAY,
+                ..
+            },
+            None
+        ))
+    ));
+
+    // 3. Workload-to-workload call setting gateway fields is also refused.
+    let wl_spoof = calls::Call {
+        id: "wl-spoof".into(),
+        ..gw_call.clone()
+    };
+    h.ask_from_workload("asker", &wl_spoof, &body);
+    assert!(matches!(
+        h.answer_to_workload("asker", "wl-spoof"),
+        Some((
+            calls::Answer::Refused {
+                code: calls::refused::UNTRUSTED_GATEWAY,
+                ..
+            },
+            None
+        ))
+    ));
+
+    // 4. Plain call without gateway fields from `p:mallory` still works.
+    let plain = calls::Call {
+        call: calls::VERSION,
+        id: "plain-1".into(),
+        what: "test:who/me@1".into(),
+        key: Some("k1".into()),
+        by,
+        on_behalf: None,
+        as_groups: None,
+        web: None,
+    };
+    let fast_body = serde_json::to_vec(&WhoCall { wait: false }).unwrap();
+    h.ask_with("p:mallory", &plain, &fast_body);
+    assert_eq!(
+        h.answer_to("p:mallory", "plain-1"),
+        Some((
+            calls::Answer::Answered,
+            Some(WhoAnswer {
+                effective: calls::publisher_caller("p:mallory"),
+                caller: calls::publisher_caller("p:mallory"),
+                on_behalf: None,
+                groups: Vec::new(),
+                method: None,
+                seen: 2,
+            })
+        ))
+    );
+}

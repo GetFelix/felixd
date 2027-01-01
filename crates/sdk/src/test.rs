@@ -41,6 +41,8 @@ pub struct Harness<S: Service> {
     answering: Option<Answering>,
     /// The broker's time for the next record, in microseconds.
     now: u64,
+    /// Publishers trusted as gateways for `as`, `as_groups`, and `web`.
+    gateways: calls::TrustedGateways,
 }
 
 /// When a harness's time starts, in microseconds since the Unix epoch.
@@ -58,6 +60,7 @@ impl<S: Service> Default for Harness<S> {
             answers: Vec::new(),
             answering: None,
             now: START,
+            gateways: calls::TrustedGateways::default(),
         }
     }
 }
@@ -80,6 +83,15 @@ where
             shard: Some(shard),
             ..Harness::default()
         }
+    }
+
+    /// Configures trusted gateways on both the live and restored twin
+    /// workloads (#457).
+    pub fn with_gateways(mut self, gateways: calls::TrustedGateways) -> Self {
+        self.live.set_gateways(gateways.clone());
+        self.twin.set_gateways(gateways.clone());
+        self.gateways = gateways;
+        self
     }
 
     /// Answers every request as it goes out, with what `answer` gives it.
@@ -375,6 +387,7 @@ where
         let mut restored = Workload::<S>::restore(snapshot.iter().map(Vec::as_slice))
             .unwrap_or_else(|e| panic!("step {}: the snapshot does not restore: {e}", self.steps));
         restored.set_shard(self.shard);
+        restored.set_gateways(self.gateways.clone());
         assert_eq!(
             restored.inspect(),
             self.live.inspect(),

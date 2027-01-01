@@ -105,6 +105,7 @@ mod sharding;
 pub mod test;
 
 pub use ctx::{ALARM, Answer, Asked, CallError, Ctx, NOW, Outcome, Sleep, WORKLOAD_CALL};
+pub use felixd_core::calls::{CallerInfo, GATEWAYS_SETTING, TrustedGateways, Web};
 pub use keyed::{GROUPS, Keyed, RestoreError, group_of};
 pub use sharding::{DEFAULT_SHARDS, ShardConfig, shard_for_key, shard_workload_id};
 
@@ -319,12 +320,68 @@ struct Entry {
     begun: u64,
 }
 
+/// Postcard-safe serialization for [`calls::CallerInfo`]: `calls::CallerInfo`
+/// and `calls::Web` use `skip_serializing_if` for JSON wire headers, which
+/// non-self-describing binary formats like `postcard` cannot skip.
+mod stored_caller {
+    use felixd_core::calls::{CallerInfo, Web};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct StoredWeb {
+        method: String,
+        path: String,
+        query: Option<String>,
+        headers: Vec<(String, String)>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct StoredCaller {
+        caller: String,
+        on_behalf: Option<String>,
+        as_groups: Vec<String>,
+        web: Option<StoredWeb>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(info: &CallerInfo, s: S) -> Result<S::Ok, S::Error> {
+        let stored = StoredCaller {
+            caller: info.caller.clone(),
+            on_behalf: info.on_behalf.clone(),
+            as_groups: info.as_groups.clone(),
+            web: info.web.as_ref().map(|w| StoredWeb {
+                method: w.method.clone(),
+                path: w.path.clone(),
+                query: w.query.clone(),
+                headers: w.headers.clone(),
+            }),
+        };
+        stored.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CallerInfo, D::Error> {
+        let stored = StoredCaller::deserialize(d)?;
+        Ok(CallerInfo {
+            caller: stored.caller,
+            on_behalf: stored.on_behalf,
+            as_groups: stored.as_groups,
+            web: stored.web.map(|w| Web {
+                method: w.method,
+                path: w.path,
+                query: w.query,
+                headers: w.headers,
+            }),
+        })
+    }
+}
+
 /// A call waiting its turn.
 #[derive(Serialize, Deserialize)]
 struct Queued {
     /// The call, as JSON.
     payload: Vec<u8>,
     reply: Reply,
+    #[serde(with = "stored_caller")]
+    caller: calls::CallerInfo,
 }
 
 /// Where a call's answer goes.
@@ -342,6 +399,8 @@ struct Progress {
     /// The call, as JSON.
     payload: Vec<u8>,
     reply: Reply,
+    #[serde(with = "stored_caller")]
+    caller: calls::CallerInfo,
     /// The answers so far, by the number of the operation they answer.
     answers: BTreeMap<u32, Outcome>,
     /// How many operations have been issued, and a digest of them.
@@ -415,6 +474,10 @@ pub struct Workload<S: Service> {
     /// Optional multi-workload shard assignment from spec settings (#458).
     /// Not serialized in snapshots: configured by the host before `restore`.
     shard: Option<ShardConfig>,
+    /// Publishers trusted to supply gateway fields (`as`, `as_groups`, `web`)
+    /// on incoming `#457` calls. Not persisted in snapshots; configured from
+    /// workload settings on start and restore.
+    gateways: calls::TrustedGateways,
     service: PhantomData<fn() -> S>,
 }
 
@@ -428,6 +491,7 @@ impl<S: Service> Default for Workload<S> {
             sweep: 0,
             clock: 0,
             shard: None,
+            gateways: calls::TrustedGateways::default(),
             service: PhantomData,
         }
     }
@@ -470,6 +534,24 @@ impl<S: Service> Workload<S> {
         }
     }
 
+    /// Configures the publishers trusted as gateways for `as`, `as_groups`,
+    /// and `web` on incoming `#457` calls.
+    pub fn with_gateways(mut self, gateways: calls::TrustedGateways) -> Self {
+        self.gateways = gateways;
+        self
+    }
+
+    /// Updates the publishers trusted as gateways for `as`, `as_groups`, and
+    /// `web` on incoming `#457` calls.
+    pub fn set_gateways(&mut self, gateways: calls::TrustedGateways) {
+        self.gateways = gateways;
+    }
+
+    /// Returns the configured trusted gateways.
+    pub fn gateways(&self) -> &calls::TrustedGateways {
+        &self.gateways
+    }
+
     /// Handles one input without a step offset (for contracts below 0.8 that
     /// do not report `step-offset`). Responses are matched in FIFO order by
     /// output index; durable timers require [`Workload::step_at`].
@@ -506,14 +588,30 @@ impl<S: Service> Workload<S> {
                         ));
                     };
                     let caller = calls::publisher_caller(publisher);
-                    self.called(&head, body, payload, caller, now, step_offset, &mut outs)
+                    self.called(
+                        &head,
+                        body,
+                        payload,
+                        Some(publisher),
+                        caller,
+                        now,
+                        step_offset,
+                        &mut outs,
+                    )
                 } else {
                     match read_call::<S>(key, payload) {
                         Ok((name, call)) => {
                             if let Err(refused) = self.check_shard(&name) {
                                 return Stepped::Rejected(refused);
                             }
-                            self.take(&name, call, Reply::Out, step_offset, &mut outs)
+                            self.take(
+                                &name,
+                                call,
+                                Reply::Out,
+                                calls::CallerInfo::default(),
+                                step_offset,
+                                &mut outs,
+                            )
                         }
                         Err(refused) => return Stepped::Rejected(refused),
                     }
@@ -535,7 +633,16 @@ impl<S: Service> Workload<S> {
                 match calls::Call::decode(payload) {
                     Ok((head, body)) => {
                         let caller = calls::workload_caller(asker);
-                        self.called(&head, body, payload, caller, now, step_offset, &mut outs)
+                        self.called(
+                            &head,
+                            body,
+                            payload,
+                            None,
+                            caller,
+                            now,
+                            step_offset,
+                            &mut outs,
+                        )
                     }
                     Err(error) => {
                         return Stepped::Rejected(Refused::new(
@@ -564,6 +671,7 @@ impl<S: Service> Workload<S> {
         head: &calls::Call,
         body: &[u8],
         record: &[u8],
+        publisher: Option<&str>,
         caller: String,
         now: u64,
         step_offset: Option<u64>,
@@ -576,6 +684,13 @@ impl<S: Service> Workload<S> {
         let push_answer = |outs: &mut Vec<Out>, answer: calls::Answer| {
             outs.push(answer_out(&reply, "", answer.encode(b"")));
             Ok(Ok(()))
+        };
+        // Only publishers configured in trusted gateways may set `as`,
+        // `as_groups`, or `web` (#457). Refuse untrusted spoof attempts
+        // before keeping the call id.
+        let caller_info = match head.verify_gateway(publisher, &caller, &self.gateways) {
+            Ok(info) => info,
+            Err(refused) => return push_answer(outs, refused),
         };
         // The id first: a call already taken up is answered once, whatever
         // a copy of it that comes late says, and the same id with other
@@ -638,7 +753,14 @@ impl<S: Service> Workload<S> {
                 },
             );
         }
-        match self.take(name, body.to_vec(), reply.clone(), step_offset, outs) {
+        match self.take(
+            name,
+            body.to_vec(),
+            reply.clone(),
+            caller_info,
+            step_offset,
+            outs,
+        ) {
             Ok(Ok(())) => Ok(Ok(())),
             Ok(Err(refused)) => {
                 outs.push(answer_out(&reply, name, refusal(refused)));
@@ -693,6 +815,7 @@ impl<S: Service> Workload<S> {
         name: &str,
         call: Vec<u8>,
         reply: Reply,
+        caller: calls::CallerInfo,
         step_offset: Option<u64>,
         outs: &mut Vec<Out>,
     ) -> Result<Result<(), Refused>, Poisoned> {
@@ -707,9 +830,10 @@ impl<S: Service> Workload<S> {
             entry.queue.push_back(Queued {
                 payload: call,
                 reply,
+                caller,
             });
         } else {
-            begin(&mut entry, call, reply);
+            begin(&mut entry, call, reply, caller);
             self.drive(name, &mut entry, step_offset, outs)?;
         }
         self.keep(name, &entry);
@@ -930,7 +1054,12 @@ impl<S: Service> Workload<S> {
             let mut thing = state_of::<S>(name, &entry.state)?;
             let call: S::Call = serde_json::from_slice(&progress.payload)
                 .map_err(|e| Poisoned(format!("a call kept for {name} no longer reads: {e}")))?;
-            let ctx = Ctx::new(name.to_owned(), begun, progress.answers.clone());
+            let ctx = Ctx::new(
+                name.to_owned(),
+                begun,
+                progress.caller.clone(),
+                progress.answers.clone(),
+            );
             let polled = {
                 let future = pin!(thing.call(&ctx, name, call));
                 future.poll(&mut Context::from_waker(Waker::noop()))
@@ -1042,6 +1171,7 @@ impl<S: Service> Workload<S> {
             sweep,
             clock,
             shard: None,
+            gateways: calls::TrustedGateways::default(),
             service: PhantomData,
         };
         for (key, _) in workload.things.iter().filter(|(key, _)| !reserved(key)) {
@@ -1066,7 +1196,12 @@ impl<S: Service> Workload<S> {
                         reason: format!("the call in progress no longer reads: {error}"),
                     }
                 })?;
-                let ctx = Ctx::new(key.to_owned(), entry.begun, progress.answers.clone());
+                let ctx = Ctx::new(
+                    key.to_owned(),
+                    entry.begun,
+                    progress.caller.clone(),
+                    progress.answers.clone(),
+                );
                 let polled = {
                     let future = pin!(thing.call(&ctx, key, call));
                     future.poll(&mut Context::from_waker(Waker::noop()))
@@ -1149,11 +1284,12 @@ impl<S: Service> Workload<S> {
     }
 }
 
-fn begin(entry: &mut Entry, call: Vec<u8>, reply: Reply) {
+fn begin(entry: &mut Entry, call: Vec<u8>, reply: Reply, caller: calls::CallerInfo) {
     entry.begun += 1;
     entry.call = Some(Progress {
         payload: call,
         reply,
+        caller,
         answers: BTreeMap::new(),
         sent: 0,
         digest: ctx::digest(&[]),
@@ -1163,8 +1299,12 @@ fn begin(entry: &mut Entry, call: Vec<u8>, reply: Reply) {
 /// Begins the next call waiting its turn, if there is one.
 fn start_next(entry: &mut Entry) -> bool {
     match entry.queue.pop_front() {
-        Some(Queued { payload, reply }) => {
-            begin(entry, payload, reply);
+        Some(Queued {
+            payload,
+            reply,
+            caller,
+        }) => {
+            begin(entry, payload, reply, caller);
             true
         }
         None => false,
