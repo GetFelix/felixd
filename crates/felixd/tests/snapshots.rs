@@ -177,3 +177,108 @@ async fn fuel_snapshots_land_at_the_same_inputs_on_two_nodes() {
         assert_snapshots_at(&t, id, &want).await;
     }
 }
+
+/// Issue #62: a failover that replays across both time-based and count-based
+/// snapshot points still takes every snapshot point at the exact same input
+/// offsets as an uninterrupted run, with no dropped time snapshots and no
+/// shifted count cadence.
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_points_survive_mid_window_failover_and_replay() {
+    let Some(t) = test_felix().await else { return };
+    let every = EVERY.to_string();
+    let every_ms = EVERY_MS.to_string();
+    let args = ["--snapshot-every", &every, "--snapshot-every-ms", &every_ms];
+    let module = t.submit("counter", &args).await;
+
+    // First owner steps 20 inputs (crossing both time intervals and count
+    // boundaries) while skipping snapshot writes, then dies so the second
+    // owner must replay all 20 inputs.
+    let mut first = t.start_agent_with_faults("skip-snapshots=100");
+    for i in 0..8 {
+        t.publish_all(INPUT, [count(i)]).await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+    t.publish_all(INPUT, (8..20).map(count)).await;
+    eventually(
+        "first owner's 20 outputs",
+        Duration::from_secs(60),
+        || async { (t.outputs(common::OUTPUT).await.len() >= 20).then_some(()) },
+    )
+    .await;
+    first.kill();
+    assert!(t.read_all(common::SNAPSHOTS).await.is_empty());
+
+    // Second owner replays 0..20 and continues through 32.
+    let _second = t.start_agent();
+    t.publish_all(INPUT, (20..28).map(count)).await;
+    for i in 28..32 {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        t.publish_all(INPUT, [count(i)]).await;
+    }
+    assert_uninterrupted_on(&t, &module, 32, common::OUTPUT).await;
+
+    let tail = t.felix.tail(INPUT).await.unwrap();
+    let stamps: Vec<(u64, u64)> = t
+        .felix
+        .read_range(INPUT, 0, tail)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.offset, r.timestamp_micros))
+        .collect();
+    let want = points(&stamps);
+    assert!(
+        want.iter().any(|(_, time)| *time),
+        "no time trigger: {want:?}"
+    );
+    assert!(
+        want.iter().any(|(_, time)| !*time),
+        "no count trigger: {want:?}"
+    );
+    let want: Vec<u64> = want.into_iter().map(|(offset, _)| offset).collect();
+    assert_snapshots_at(&t, common::ID, &want).await;
+}
+
+/// Issue #62: after each snapshot point, execution continues from a fresh
+/// restored instance, so un-snapshotted heap growth cleared on restore does
+/// not accumulate across snapshot windows and trip `max_memory_bytes`.
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_instance_after_each_snapshot_keeps_memory_age_bounded() {
+    let Some(t) = test_felix().await else { return };
+    // 24 MiB cap with 6 MiB leaked per step and a snapshot every 2 steps:
+    // each window leaks 12 MiB (< 24 MiB), whereas 6 steps on an unrefreshed
+    // instance would retain 36 MiB and trap.
+    let cap = (24u64 << 20).to_string();
+    let fuel = (1u64 << 32).to_string();
+    t.submit(
+        "faulty",
+        &[
+            "--snapshot-every",
+            "2",
+            "--max-memory",
+            &cap,
+            "--fuel",
+            &fuel,
+        ],
+    )
+    .await;
+    let _agent = t.start_agent();
+    let i0 = t.first_offset(INPUT).await;
+    t.publish_all(INPUT, (0..6).map(|_| b"leak:6".to_vec()))
+        .await;
+    let outputs = eventually("all 6 leak outputs", Duration::from_secs(60), || async {
+        let out = t.outputs(common::OUTPUT).await;
+        (out.len() >= 6).then_some(out)
+    })
+    .await;
+    let got: Vec<String> = outputs
+        .iter()
+        .map(|(_, r)| {
+            let (_, out) = felixd_core::output::decode(r).unwrap().output().unwrap();
+            String::from_utf8(out.payload.to_vec()).unwrap()
+        })
+        .collect();
+    let want_out: Vec<String> = (0..6).map(|k| (i0 + k).to_string()).collect();
+    assert_eq!(got, want_out);
+    assert_snapshots_at(&t, common::ID, &[i0 + 1, i0 + 3, i0 + 5]).await;
+}

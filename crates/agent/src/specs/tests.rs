@@ -93,6 +93,25 @@ async fn a_host_trap_record_does_not_count_toward_the_floor() {
     assert_eq!(floor_of(vec![trap]).await, None);
 }
 
+/// An older kind-1 claim carries no floor; it must not hide a higher floor
+/// written earlier on the stream (#119, #62). A stream holding only kind-1
+/// claims still has no floor.
+#[tokio::test]
+async fn a_legacy_claim_without_floor_does_not_reset_an_earlier_floor() {
+    let modern = output::encode_claim_under(1, 7, 7, "new-node");
+    let legacy = output::encode_claim(2, "old-node");
+    let out = output_at(0);
+    assert_eq!(
+        floor_of(vec![modern, out.clone(), legacy.clone(), out.clone()]).await,
+        Some(7)
+    );
+    assert_eq!(
+        floor_of(vec![trim_claiming(Some(5)), legacy.clone(), out.clone()]).await,
+        Some(5)
+    );
+    assert_eq!(floor_of(vec![legacy, out]).await, None);
+}
+
 fn output_at(input: u64) -> Vec<u8> {
     output::encode(
         output::OutputHeader {

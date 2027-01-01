@@ -910,6 +910,7 @@ async fn run(
             stream: &spec.output,
             next: resume.output_from,
             end: output_tail,
+            cursor: resume.output_from,
             page: VecDeque::new(),
             snapshot: restored,
         },
@@ -1543,12 +1544,28 @@ impl Steps<'_> {
                 .spec
                 .snapshot_every_fuel
                 .is_some_and(|budget| self.fuel_since_snapshot >= budget);
-        if due && offset >= *self.hold && !self.resume.replaying(offset) {
-            self.snapshot(offset).await?;
+        if due {
+            // Snapshot points are a function of the inputs (count, append
+            // stamps and fuel), never of failover or replay history (#62).
+            // During replay, `Written` holds the exact output tail after this
+            // step, so a snapshot taken here restores cleanly on any takeover.
+            if offset >= *self.hold {
+                let output_tail = self.snapshot_output_tail(offset);
+                self.snapshot(offset, output_tail, true).await?;
+            }
             self.since_snapshot = 0;
             self.fuel_since_snapshot = 0;
         }
         Ok(())
+    }
+
+    /// The output stream offset immediately after step `offset`'s outputs.
+    fn snapshot_output_tail(&self, offset: u64) -> u64 {
+        if self.resume.replaying(offset) {
+            self.written.output_tail()
+        } else {
+            self.log.tail()
+        }
     }
 
     /// Writes the snapshot of the state before the step `other` names,
@@ -1564,7 +1581,8 @@ impl Steps<'_> {
             .as_ref()
             .is_some_and(|m| Some(m.taken.header.input_offset) == before);
         if let Some(before) = before.filter(|_| !written) {
-            match self.snapshot(before).await {
+            let output_tail = self.snapshot_output_tail(before);
+            match self.snapshot(before, output_tail, false).await {
                 Ok(()) => {}
                 Err(error) if error.is::<SnapshotSkipped>() => {}
                 Err(error) => return Err(error),
@@ -1814,7 +1832,7 @@ impl Steps<'_> {
         Ok(())
     }
 
-    async fn snapshot(&mut self, input_offset: u64) -> Result<()> {
+    async fn snapshot(&mut self, input_offset: u64, output_tail: u64, refresh: bool) -> Result<()> {
         if self.held_for_upgrade || faults::skip_snapshot() {
             return Ok(());
         }
@@ -1845,17 +1863,16 @@ impl Steps<'_> {
         let taken = Taken {
             header: SnapshotHeader {
                 input_offset,
-                output_tail: self.log.tail(),
+                output_tail,
                 outstanding: self.workload.outstanding(),
                 alarm: self.workload.alarm(),
             },
             epoch: self.fence.epoch(),
         };
         let archiving = self.archive_due(input_offset).await;
-        // Rendering restores the whole state in a fresh instance, and an
-        // archived copy holds every chunk, so either holds the snapshot
-        // whole.
-        let whole = if self.spec.render || archiving {
+        // Rendering, archiving, and continuing from a fresh restored instance
+        // (#62) all need the snapshot chunks whole in memory.
+        let whole = if refresh || self.spec.render || archiving {
             let all = chunks.all().await?;
             chunks = Chunks::from(all.clone());
             Some(all)
@@ -1888,12 +1905,67 @@ impl Steps<'_> {
             m.snapshot_size(bytes);
         }
         self.previous = Some(manifest);
-        if let Some(all) = whole.filter(|_| archiving) {
-            self.archive(taken, &all, rendering.as_deref()).await?;
+        if let Some(all) = whole.as_deref().filter(|_| archiving) {
+            self.archive(taken, all, rendering.as_deref()).await?;
         }
         faults::after_snapshot();
-        self.trim().await?;
-        self.delete_trimmed().await;
+        if refresh && let Some(all) = whole {
+            self.refresh_from_snapshot(
+                input_offset,
+                all,
+                taken.header.outstanding,
+                taken.header.alarm,
+            )
+            .await?;
+        }
+        if !self.resume.replaying(input_offset) {
+            self.trim().await?;
+            self.delete_trimmed().await;
+        }
+        Ok(())
+    }
+
+    /// Replaces the running instance with a fresh one restored from the
+    /// snapshot just taken, so instance age (allocator fragmentation or
+    /// un-snapshotted heap growth) never shifts where limits trip (#62).
+    async fn refresh_from_snapshot(
+        &mut self,
+        input_offset: u64,
+        chunks: Vec<Bytes>,
+        outstanding: u64,
+        alarm: Option<felixd_core::alarm::Alarm>,
+    ) -> Result<()> {
+        let module = self.spec.module_at(input_offset);
+        let key = Key::of(self.id, self.spec, module);
+        let compiled = self.modules.compiled(self.felix, module, &key).await?;
+        let mut next = self
+            .modules
+            .engine
+            .instantiate(
+                &compiled,
+                self.spec.runs_under(),
+                &self.spec.given_at(input_offset),
+            )
+            .await?
+            .map_err(poison)?;
+        next.set_alone(self.progress.alone_through().is_some());
+        next.restore(chunks, outstanding, alarm)
+            .await?
+            .map_err(|error| match error {
+                WorkloadError::Failed(Failure {
+                    kind: FailureKind::OutOfFuel,
+                    ..
+                }) => NeedsOperator::new(
+                    OperatorReason::RestoreFuel,
+                    format!(
+                        "restoring the snapshot ran out of snapshot_fuel ({}), raise limits.snapshot_fuel",
+                        self.spec.limits.snapshot_fuel
+                    ),
+                )
+                .into(),
+                error => failed(error),
+            })?;
+        self.workload = next;
         Ok(())
     }
 
@@ -2477,12 +2549,21 @@ struct Written<'a> {
     stream: &'a str,
     next: u64,
     end: u64,
+    /// The output stream offset immediately after the last checked output
+    /// record (or `resume.output_from` before any record is checked), used as
+    /// `SnapshotHeader::output_tail` for snapshots taken while replaying (#62).
+    cursor: u64,
     page: VecDeque<StreamRecord>,
     /// The input offset of the snapshot the run restored, for a divergence.
     snapshot: Option<u64>,
 }
 
 impl Written<'_> {
+    /// The output stream offset immediately after the last checked output.
+    fn output_tail(&self) -> u64 {
+        self.cursor
+    }
+
     /// Checks `replayed`, the record for `header` this run produced, against
     /// the next record the stream holds.
     async fn check(&mut self, header: OutputHeader, replayed: &[u8]) -> Result<()> {
@@ -2504,7 +2585,11 @@ impl Written<'_> {
         resume::check_skipped(offset, replayed, held).map_err(|error| {
             let divergence = Divergence::of(header, self.snapshot, (held, Some(replayed)));
             diverged(error, divergence)
-        })
+        })?;
+        if found.is_some() {
+            self.cursor = offset + 1;
+        }
+        Ok(())
     }
 }
 

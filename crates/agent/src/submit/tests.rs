@@ -218,3 +218,69 @@ fn a_bound_named_alone_keeps_the_effects() {
     assert_eq!(resolved.kinds, kept.effects.kinds);
     assert_eq!(resolved.max_outstanding, Some(3));
 }
+
+#[test]
+fn default_abi_pins_unless_a_pre_level_one_node_is_up() {
+    use felixd_core::node::{NodeInfo, READS};
+
+    let own = "felixd-1/wasmtime-50.0.0/x86_64";
+    // Empty cluster (no nodes registered yet): pins by default.
+    assert_eq!(
+        super::default_abi_for(std::iter::empty::<(&str, &[u8])>(), own),
+        Some(own.to_owned())
+    );
+
+    let modern = NodeInfo {
+        version: "0.2.0".to_owned(),
+        max_workloads: 4,
+        held: 0,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        reads: READS,
+        abi: Some(own.to_owned()),
+        serves: Default::default(),
+        labels: Default::default(),
+        resources: Default::default(),
+        machine: None,
+        claims: Default::default(),
+    }
+    .encode();
+    assert_eq!(
+        super::default_abi_for([("n1", modern.as_slice())], own),
+        Some(own.to_owned())
+    );
+
+    let legacy = NodeInfo {
+        version: "0.0.9".to_owned(),
+        max_workloads: 4,
+        held: 0,
+        draining: None,
+        blocked: false,
+        assignments: None,
+        reads: 0,
+        abi: None,
+        serves: Default::default(),
+        labels: Default::default(),
+        resources: Default::default(),
+        machine: None,
+        claims: Default::default(),
+    }
+    .encode();
+    assert_eq!(
+        super::default_abi_for([("n1", modern.as_slice()), ("old", legacy.as_slice())], own),
+        None
+    );
+}
+
+#[test]
+fn unpinned_abi_clears_a_kept_pin() {
+    let mut kept = kept();
+    kept.abi = Some("felixd-1/wasmtime-50.0.0/x86_64".to_owned());
+    assert_eq!(Named::default().over(Some(&kept)).abi, kept.abi);
+    let cleared = Named {
+        unpinned_abi: true,
+        ..Named::default()
+    };
+    assert_eq!(cleared.over(Some(&kept)).abi, None);
+}

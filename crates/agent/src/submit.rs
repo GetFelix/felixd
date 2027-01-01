@@ -144,6 +144,10 @@ impl Submission {
     }
 }
 
+/// Value for `--abi` that leaves a workload unpinned rather than pinning it
+/// to this build's determinism ABI (#62).
+pub const UNPINNED_ABI: &str = "any";
+
 /// The spec settings a submission names. Each `None` was left out: a run
 /// that is not an upgrade takes the default for it, and an upgrade keeps
 /// what the spec it replaces has, so an operator who means to change only
@@ -173,6 +177,9 @@ pub struct Named {
     pub effects: Option<Effects>,
     /// The determinism ABI the workload is pinned to (#62).
     pub abi: Option<String>,
+    /// Explicitly leave the workload unpinned (`--abi any`), overriding the
+    /// default pin to this build's determinism ABI (#62).
+    pub unpinned_abi: bool,
     /// The node labels the workload is placed on (#100). Named means the
     /// whole set, as for `effects`.
     pub on: Option<Labels>,
@@ -254,10 +261,13 @@ impl Named {
                 (Some(named), _) => named.clone(),
                 (None, kept) => kept.map(|k| k.effects.clone()).unwrap_or_default(),
             },
-            abi: self
-                .abi
-                .clone()
-                .or_else(|| kept.and_then(|k| k.abi.clone())),
+            abi: if self.unpinned_abi {
+                None
+            } else {
+                self.abi
+                    .clone()
+                    .or_else(|| kept.and_then(|k| k.abi.clone()))
+            },
             on: self
                 .on
                 .clone()
@@ -436,13 +446,20 @@ async fn write_or_plan(
     if submission.upgrade_at.is_some() && !submission.skips.is_empty() {
         bail!("skip an input and upgrade the module in two runs");
     }
+    if submission.upgrade_at.is_some() && named.unpinned_abi {
+        bail!(
+            "--abi {UNPINNED_ABI} cannot be used with --upgrade-at: name the determinism ABI to \
+             switch to, or omit --abi to keep the current pin"
+        );
+    }
     if submission.at_next
         && (submission.upgrade_at.is_some()
             || submission.provisional
             || submission.from_start
             || submission.settle.is_some()
             || !submission.skips.is_empty()
-            || named.abi.is_some())
+            || named.abi.is_some()
+            || named.unpinned_abi)
     {
         bail!("a change at the next input is a run of its own, and moves no ABI");
     }
@@ -606,9 +623,17 @@ async fn write_or_plan(
         skips,
         reads: 0,
         // An upgrade's `--abi` is the pin from its input on, not from the
-        // start.
-        abi: match kept {
-            Some(kept) if changes_history => kept.abi.clone(),
+        // start. A new workload pins to this build's determinism ABI by
+        // default unless `--abi any` was passed or a pre-level-1 node is up
+        // (#62). Re-running an existing workload without `--abi` keeps its pin.
+        abi: match (&previous, kept) {
+            (_, Some(kept)) if changes_history => kept.abi.clone(),
+            (Some(prev), _) if submission.named.abi.is_none() && !submission.named.unpinned_abi => {
+                prev.abi.clone()
+            }
+            (None, _) if submission.named.abi.is_none() && !submission.named.unpinned_abi => {
+                default_abi(&felix).await?
+            }
             _ => resolved.abi,
         },
         on: resolved.on,
@@ -815,6 +840,31 @@ async fn ready_for(felix: &Felix, id: &str, needs: Option<(u32, &str)>) -> Resul
         },
         if named.len() == 1 { "it" } else { "them" }
     )
+}
+
+/// The default determinism ABI pin for a new workload (#62): this build's ABI
+/// when every node that is up reads at least record level 1 (including when no
+/// node is registered yet), or `None` while a pre-level-1 node is still up so
+/// rolling upgrades from builds that cannot read `spec.abi` keep working.
+pub async fn default_abi(felix: &Felix) -> Result<Option<String>> {
+    let entries = felix.entries(names::NODES).await?;
+    Ok(default_abi_for(
+        entries
+            .iter()
+            .map(|(id, value)| (id.as_str(), value.as_ref())),
+        &faults::abi(),
+    ))
+}
+
+fn default_abi_for<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    own_abi: &str,
+) -> Option<String> {
+    if node::behind(entries, 1).is_empty() {
+        Some(own_abi.to_owned())
+    } else {
+        None
+    }
 }
 
 /// The module a submission starts with and the upgrades after it. An upgrade

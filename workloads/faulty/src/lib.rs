@@ -33,6 +33,11 @@
 //!   snapshot of three or more chunks takes several writes.
 //! - `big-chunk`: outputs nothing, and every later snapshot has one chunk
 //!   larger than the host allows.
+//! - `leak:<mib>`: retains `<mib>` MiB in un-snapshotted heap memory and
+//!   outputs the input offset as decimal text, simulating instance-age memory
+//!   growth cleared only by continuing from a fresh restored instance (#62).
+//! - `burn:<n>`: runs `<n>` deterministic arithmetic iterations and outputs
+//!   the result as decimal text, for testing exact `fuel_per_call` boundaries.
 //!
 //! An effect response is answered with one output under `out`, as text:
 //! `response:<input offset>:<index>:<epoch>:` and then `ok:<result in hex>`,
@@ -63,6 +68,7 @@ thread_local! {
     static BIG_CHUNK: Cell<bool> = const { Cell::new(false) };
     static WIDE: Cell<bool> = const { Cell::new(false) };
     static COUNTERS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static LEAKED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The size of a chunk after `wide`.
@@ -232,6 +238,21 @@ impl step::Guest for Faulty {
                         *counter
                     });
                     vec![out(value.to_string().into_bytes())]
+                } else if let Some(mib) = payload.strip_prefix(b"leak:") {
+                    let bytes = (number(mib) as usize) << 20;
+                    let mut buf = vec![0u8; bytes];
+                    if let Some(first) = buf.first_mut() {
+                        *first = 1;
+                    }
+                    LEAKED.with_borrow_mut(|leaked| leaked.push(std::hint::black_box(buf)));
+                    vec![out(input.offset.to_string().into_bytes())]
+                } else if let Some(iters) = payload.strip_prefix(b"burn:") {
+                    let mut acc = input.offset.wrapping_add(1);
+                    for i in 0..number(iters) {
+                        acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005))
+                            .wrapping_add(u64::from(i));
+                    }
+                    vec![out(acc.to_string().into_bytes())]
                 } else {
                     vec![out(payload.to_vec())]
                 }
