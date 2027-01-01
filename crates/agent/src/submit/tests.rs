@@ -244,6 +244,7 @@ fn default_abi_pins_unless_a_pre_level_one_node_is_up() {
         resources: Default::default(),
         machine: None,
         claims: Default::default(),
+        alarms: Default::default(),
     }
     .encode();
     assert_eq!(
@@ -265,6 +266,7 @@ fn default_abi_pins_unless_a_pre_level_one_node_is_up() {
         resources: Default::default(),
         machine: None,
         claims: Default::default(),
+        alarms: Default::default(),
     }
     .encode();
     assert_eq!(
