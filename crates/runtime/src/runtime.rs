@@ -1,3 +1,8 @@
+use std::panic::AssertUnwindSafe;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
 use felixd_core::guest_names::Given;
 use felixd_core::module::{CodeError, MAX_MODULE_BYTES, check_code};
 use felixd_core::workload::LoadError;
@@ -18,6 +23,16 @@ pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 pub(crate) const MAX_INSTANCES: usize = 16;
 pub(crate) const MAX_TABLES: usize = 16;
 pub(crate) const MAX_MEMORIES: usize = 4;
+
+/// Default wall-clock ceiling for compiling a single untrusted guest module
+/// (#381). Applies both in-process (`--workers off`) via [`Runtime::compile`]
+/// and in worker processes (`--workers on`) via [`crate::worker::COMPILE_DEADLINE`].
+///
+/// Hard per-compile memory caps live at the worker cgroup v2 boundary
+/// (`--workers on`, #379 Step 6); in-process compilation (`--workers off`)
+/// combines this wall-clock bound with pre-compile [`MAX_MODULE_BYTES`] and
+/// [`check_code`] bounds.
+pub const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The Wasm proposals a workload may use, and the only ones the engine
 /// compiles: WebAssembly 2.0 (mutable globals, sign extension, saturating
@@ -49,6 +64,7 @@ pub const WASM_FEATURES: WasmFeatures = WasmFeatures::FLOATS
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) engine: Engine,
+    compile_timeout: Duration,
 }
 
 /// A compiled component, ready to instantiate any number of times. Cloning
@@ -116,7 +132,20 @@ impl Runtime {
         config.max_wasm_stack(MAX_WASM_STACK);
         Ok(Runtime {
             engine: Engine::new(&config)?,
+            compile_timeout: DEFAULT_COMPILE_TIMEOUT,
         })
+    }
+
+    /// Returns a handle sharing the same engine with an explicit wall-clock
+    /// compile timeout for [`Runtime::compile`] and [`Runtime::load`] (#381).
+    pub fn with_compile_timeout(mut self, timeout: Duration) -> Self {
+        self.compile_timeout = timeout;
+        self
+    }
+
+    /// The wall-clock ceiling [`Runtime::compile`] enforces.
+    pub fn compile_timeout(&self) -> Duration {
+        self.compile_timeout
     }
 
     /// Loads `bytes` as a component and instantiates it under `limits`, with
@@ -137,10 +166,41 @@ impl Runtime {
     }
 
     /// Compiles `bytes` as a component and checks it imports nothing and
-    /// exports the interfaces of a contract from 0.2 to 0.7. This is the slow part of [`Runtime::load`].
-    /// A module over [`MAX_MODULE_BYTES`] or the code bounds of [`check_code`]
-    /// is refused before the compiler sees it (#381).
+    /// exports the interfaces of a contract from 0.2 to 0.8. This is the slow
+    /// part of [`Runtime::load`]. A module over [`MAX_MODULE_BYTES`] or the
+    /// code bounds of [`check_code`] is refused before the compiler sees it,
+    /// and compilation is bounded by [`Self::compile_timeout`] (#381).
     pub fn compile(&self, bytes: &[u8]) -> Result<Compiled, LoadError> {
+        self.compile_with_timeout(bytes, self.compile_timeout)
+    }
+
+    /// As [`Runtime::compile`], enforcing `timeout` as the wall-clock ceiling
+    /// for Cranelift compilation (#381).
+    pub fn compile_with_timeout(
+        &self,
+        bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<Compiled, LoadError> {
+        Self::check_precompile(bytes)?;
+        let engine = self.engine.clone();
+        let owned = bytes.to_vec();
+        let component = Self::compile_bounded_with(timeout, move || {
+            Component::new(&engine, &owned).map_err(|e| LoadError::Invalid(e.to_string()))
+        })?;
+        self.validate_component(component)
+    }
+
+    /// Compiles `bytes` directly on the caller's thread without spawning an
+    /// extra watchdog thread. Used by the worker process, whose own
+    /// `compile_bounded` already enforces [`crate::worker::COMPILE_DEADLINE`].
+    pub(crate) fn compile_unbounded(&self, bytes: &[u8]) -> Result<Compiled, LoadError> {
+        Self::check_precompile(bytes)?;
+        let component =
+            Component::new(&self.engine, bytes).map_err(|e| LoadError::Invalid(e.to_string()))?;
+        self.validate_component(component)
+    }
+
+    fn check_precompile(bytes: &[u8]) -> Result<(), LoadError> {
         if bytes.len() as u64 > MAX_MODULE_BYTES {
             return Err(LoadError::Invalid(format!(
                 "the module is {} bytes, more than {MAX_MODULE_BYTES}",
@@ -151,8 +211,35 @@ impl Runtime {
             CodeError::Module(e) => LoadError::Invalid(e),
             e => LoadError::TooMuchCode(e),
         })?;
-        let component =
-            Component::new(&self.engine, bytes).map_err(|e| LoadError::Invalid(e.to_string()))?;
+        Ok(())
+    }
+
+    fn compile_bounded_with<T: Send + 'static>(
+        timeout: Duration,
+        compile: impl FnOnce() -> Result<T, LoadError> + Send + 'static,
+    ) -> Result<T, LoadError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("felixd-compile".to_owned())
+            .stack_size(crate::worker::THREAD_STACK)
+            .spawn(move || {
+                let result = std::panic::catch_unwind(AssertUnwindSafe(compile));
+                let _ = tx.send(result);
+            })
+            .map_err(|e| LoadError::Invalid(format!("starting compile thread: {e}")))?;
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(LoadError::Invalid("module compilation panicked".to_owned())),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(LoadError::CompileTimeout(
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(LoadError::Invalid(
+                "module compilation ended unexpectedly".to_owned(),
+            )),
+        }
+    }
+
+    fn validate_component(&self, component: Component) -> Result<Compiled, LoadError> {
         let imports: Vec<String> = component
             .component_type()
             .imports(&self.engine)

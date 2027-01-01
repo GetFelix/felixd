@@ -670,11 +670,13 @@ fn check(config: &AgentConfig) -> Result<()> {
         config.claims != Claims::Labelled || !config.labels.is_empty(),
         "--claims labelled needs at least one --label: the node claims only workloads placed on its labels"
     );
-    felixd_core::schedule::check_fact_fits(
+    let discovered = resources::discover();
+    felixd_core::schedule::check_fact_fits_with_resources(
         &config.node_id,
         config.placement.max_workloads,
         &faults::serves(),
         &labels::of_node(&config.labels),
+        &discovered,
     )?;
     anyhow::ensure!(
         config.lease.ttl >= MIN_TTL,
@@ -838,6 +840,8 @@ pub async fn run(
         labels = ?node.labels,
         cores = ?node.resources.cores,
         memory_bytes = ?node.resources.memory_bytes,
+        numa_nodes = ?node.resources.numa_nodes,
+        accelerators = ?node.resources.accelerators,
         machine = ?node.machine,
         "agent started"
     );
@@ -1052,7 +1056,7 @@ async fn announce(node: Arc<Node>) {
             labels: node.labels.clone(),
             claims: node.claimable,
             reads: node::READS,
-            resources: node.resources,
+            resources: node.resources.clone(),
             alarms: node.standing.alarms(),
         };
         let put = node
@@ -1179,7 +1183,7 @@ async fn write_facts(node: Arc<Node>) {
         fact.assignments = node.assignments.read_to();
         fact.labels = node.labels.clone();
         fact.claims = node.claimable;
-        fact.resources = node.resources;
+        fact.resources = node.resources.clone();
         fact.machine = node.machine.clone();
         fact
     };

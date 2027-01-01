@@ -270,3 +270,52 @@ fn a_module_over_max_module_bytes_is_refused_before_compilation() {
         "{err}"
     );
 }
+
+#[test]
+fn wasm_features_are_set_explicitly_and_minimally() {
+    let expected = WasmFeatures::FLOATS
+        | WasmFeatures::MUTABLE_GLOBAL
+        | WasmFeatures::SIGN_EXTENSION
+        | WasmFeatures::SATURATING_FLOAT_TO_INT
+        | WasmFeatures::MULTI_VALUE
+        | WasmFeatures::BULK_MEMORY
+        | WasmFeatures::REFERENCE_TYPES
+        | WasmFeatures::SIMD
+        | WasmFeatures::COMPONENT_MODEL;
+    assert_eq!(WASM_FEATURES, expected);
+    assert!(!WASM_FEATURES.contains(WasmFeatures::RELAXED_SIMD));
+    assert!(!WASM_FEATURES.contains(WasmFeatures::THREADS));
+    assert!(!WASM_FEATURES.contains(WasmFeatures::TAIL_CALL));
+    assert!(!WASM_FEATURES.contains(WasmFeatures::MEMORY64));
+    assert!(!WASM_FEATURES.contains(WasmFeatures::MULTI_MEMORY));
+    assert!(!WASM_FEATURES.contains(WasmFeatures::EXCEPTIONS));
+    assert!(!WASM_FEATURES.contains(WasmFeatures::GC));
+}
+
+#[test]
+fn a_compile_past_its_timeout_returns_compile_timeout_without_hanging() {
+    let started = std::time::Instant::now();
+    let err = Runtime::compile_bounded_with::<()>(Duration::from_millis(50), || {
+        thread::sleep(Duration::from_secs(2));
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err, LoadError::CompileTimeout(50));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "compile timeout took {:?}, expected prompt refusal",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn runtime_with_zero_compile_timeout_refuses_real_module_with_compile_timeout() {
+    let runtime = Runtime::new().unwrap().with_compile_timeout(Duration::ZERO);
+    assert_eq!(runtime.compile_timeout(), Duration::ZERO);
+    let wasm = felixd_testkit::workload("counter");
+    let err = runtime
+        .compile(&wasm)
+        .err()
+        .expect("zero compile timeout should refuse compilation");
+    assert_eq!(err, LoadError::CompileTimeout(0));
+}

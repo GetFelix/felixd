@@ -2471,7 +2471,9 @@ not lease machinery (#82).
 - A plain drain, or a node forgotten as silent, cancels the return, and a node
   that drains again before claiming has its returns withdrawn and sent later.
 - A return counts as a takeover for the workload's restart intensity, as a
-  drain does. The TLA model does not cover returns.
+  drain does. `specs/FelixdPlacement.tla` (`FelixdPlacementDrainReturn`)
+  models `drain --return` alongside group placement and verifies return
+  intent, replay agreement, target readiness, and group invariants.
 
 ## Several inputs
 

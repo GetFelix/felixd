@@ -315,7 +315,7 @@ pub(crate) fn render(report: &Report) -> String {
         let resources = n
             .info
             .as_ref()
-            .map(|info| info.resources)
+            .map(|info| info.resources.clone())
             .unwrap_or_default();
         // A node that claims system workloads only, or what is placed on its
         // labels, says so by its id (#395, ninelives#348).

@@ -517,6 +517,8 @@ fn a_fact_never_exceeds_its_worst_case() {
         resources: Resources {
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
+            numa_nodes: Some(u32::MAX),
+            accelerators: Vec::new(),
         },
         leaves: BTreeSet::new(),
         drained: Default::default(),
@@ -562,6 +564,8 @@ fn a_fact_listing_what_it_let_go_for_a_drain_stays_within_its_worst_case() {
         resources: Resources {
             cores: Some(u32::MAX),
             memory_bytes: Some(u64::MAX),
+            numa_nodes: Some(u32::MAX),
+            accelerators: Vec::new(),
         },
         leaves: BTreeSet::new(),
         drained: let_go.iter().cloned().collect(),
@@ -1905,6 +1909,7 @@ fn with_memory(node: &str, memory: u64, ids: &[&str]) -> NodeFact {
         resources: crate::node::Resources {
             cores: None,
             memory_bytes: Some(memory),
+            ..Default::default()
         },
         ..holding(node, ids)
     }
@@ -2008,6 +2013,7 @@ fn a_tick_moves_nothing_to_a_node_whose_memory_it_would_not_fit_in() {
         resources: crate::node::Resources {
             cores: None,
             memory_bytes: Some(64 * MIB),
+            ..Default::default()
         },
         ..sized("b", 4, ids)
     };

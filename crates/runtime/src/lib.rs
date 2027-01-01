@@ -18,5 +18,8 @@ pub use felixd_core::workload::{
     Emit, Failure, FailureKind, LoadError, Output, Request, Stepped, WorkloadError,
 };
 pub use limiter::HostResource;
-pub use runtime::{Compiled, DETERMINISM_REVISION, Runtime, WASM_FEATURES, WASMTIME_VERSION, abi};
+pub use runtime::{
+    Compiled, DEFAULT_COMPILE_TIMEOUT, DETERMINISM_REVISION, Runtime, WASM_FEATURES,
+    WASMTIME_VERSION, abi,
+};
 pub use workload::{Input, Workload};

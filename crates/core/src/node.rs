@@ -243,12 +243,33 @@ pub fn sharing_a_machine<'a>(
     shared
 }
 
-/// The cores and memory a node found it may use: discovered facts, read once
-/// when it starts, limited by its cgroup where it runs in one. Nothing acts
-/// on them yet, so a build that ignores them misreads nothing and they need
-/// no record level; they say what a node has, for `felixd ps` and later for
-/// the scheduler.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Maximum distinct accelerator models reported in [`Resources::accelerators`],
+/// keeping node facts bounded within [`crate::MAX_WRITE_BYTES`].
+pub const MAX_ACCELERATORS: usize = 16;
+
+/// An accelerator detected on a node's host machine (#82), such as a GPU,
+/// processing accelerator (TPU/NPU/DPU), or co-processor, aggregated by
+/// `(kind, vendor, device)` so node facts stay compact and deterministic.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Accelerator {
+    /// Accelerator class: `"gpu"`, `"accelerator"`, or `"coprocessor"`.
+    pub kind: String,
+    /// PCI vendor id in lowercase 4-hex form (for example `"10de"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// PCI device id in lowercase 4-hex form (for example `"2330"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Number of matching devices on this machine.
+    pub count: u32,
+}
+
+/// The cores, memory, NUMA topology, and accelerators a node found it may use:
+/// discovered facts, read once when it starts, limited by its cgroup where it
+/// runs in one (#82). Nothing acts on NUMA nodes or accelerators yet, so a
+/// build that ignores them misreads nothing and they need no record level;
+/// they say what a node has, for `felixd ps` and later for the scheduler.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources {
     /// The threads it may run at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,11 +277,21 @@ pub struct Resources {
     /// The memory it may use, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
+    /// Number of online NUMA nodes reported by the host kernel (#82).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numa_nodes: Option<u32>,
+    /// Detected host accelerators (GPUs, processing accelerators, DPUs/co-processors),
+    /// aggregated by `(kind, vendor, device)` in deterministic sorted order (#82).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accelerators: Vec<Accelerator>,
 }
 
 impl Resources {
     pub fn is_empty(&self) -> bool {
-        self.cores.is_none() && self.memory_bytes.is_none()
+        self.cores.is_none()
+            && self.memory_bytes.is_none()
+            && self.numa_nodes.is_none()
+            && self.accelerators.is_empty()
     }
 }
 

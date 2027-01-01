@@ -60,7 +60,7 @@ async fn ps_shows_the_holder_and_how_far_it_is_along_its_input() {
         "{node:?}"
     );
     // The node says the cores and memory it found.
-    let resources = node.info.as_ref().unwrap().resources;
+    let resources = &node.info.as_ref().unwrap().resources;
     assert!(resources.cores.is_some_and(|c| c >= 1), "{node:?}");
     assert!(resources.memory_bytes.is_some_and(|m| m > 0), "{node:?}");
     let printed = printed(&t);

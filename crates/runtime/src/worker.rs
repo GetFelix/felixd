@@ -42,7 +42,7 @@ pub const THREAD_STACK: usize = 8 * 1024 * 1024;
 /// Wall-clock ceiling for compiling a single untrusted guest module (#381).
 /// A compile that exceeds this ends the worker so a pathological module
 /// cannot hold a compile slot or worker process indefinitely.
-pub const COMPILE_DEADLINE: Duration = Duration::from_secs(30);
+pub const COMPILE_DEADLINE: Duration = crate::runtime::DEFAULT_COMPILE_TIMEOUT;
 
 /// What this build calls itself in `hello` and `ready`. The agent starts its
 /// own binary, so the two match unless the binary was replaced in between.
@@ -105,7 +105,7 @@ pub fn serve_with_compile_deadline(channel: UnixStream, compile_deadline: Durati
 type CompileFn = fn(&Runtime, &[u8]) -> Result<Compiled, LoadError>;
 
 fn default_compile(runtime: &Runtime, bytes: &[u8]) -> Result<Compiled, LoadError> {
-    runtime.compile(bytes)
+    runtime.compile_unbounded(bytes)
 }
 
 /// Serves the agent on a channel, as the ends to read and write, with
