@@ -2146,9 +2146,13 @@ failovers. Three rules hold that:
   happened to start. After a snapshot point, execution always continues from a
   fresh instance restored from that snapshot, so an instance's age can't change
   where a memory or stack limit trips. `restore(snapshot())` must behave as the
-  identity, and `snapshot` must not change state.
-- **A determinism ABI** (not built yet,
-  [#62](https://github.com/GetFelix/felixd/issues/62)) names everything that affects results: the felixd
+  identity, and `snapshot` must not change state. Built (#62): snapshot points
+  (by input count, input append timestamps, and step fuel) are evaluated the
+  same way during replay using the exact checked output stream offset, and
+  after each snapshot point the holder replaces its running instance with a
+  fresh one restored from that snapshot.
+- **A determinism ABI**
+  ([#62](https://github.com/GetFelix/felixd/issues/62)) names everything that affects results: the felixd
   runtime version, the wasmtime version and its settings, limits, and the
   instruction set while stack depth still depends on it. It is recorded in the
   spec, in each snapshot header and in `nodes`. A node never claims a workload
@@ -2171,8 +2175,7 @@ failovers. Three rules hold that:
   its facts and its `nodes` entry; the scheduler counts only the nodes whose
   facts name the pinned ABI, and takes the workload off one that does not.
   Moving a workload to a new ABI is a spec record with the new pin, like a
-  new limit, so the record says from where it ran under which. A pin is the
-  operator's choice and unset runs anywhere, as before. A pinned workload's
+  new limit, so the record says from where it ran under which. A pinned workload's
   snapshots name its ABI. A node does not restore a snapshot of another ABI
   when outputs follow it, since it would replay them under its own ABI and
   could trip a limit at another input; it records that the workload needs an
@@ -2201,9 +2204,16 @@ failovers. Three rules hold that:
   build they are, since runtimes are not kept per ABI yet, and say so: each
   names on stderr the ranges of the inputs it ran that ran under another ABI,
   from the pin and the switches in the spec, so a check that passes there is
-  not taken for an exact replay. Not built: pinning
-  by default, and taking the instruction set out of the identifier. The `cross-isa` CI jobs already replay the same inputs on x86_64
-  and aarch64 and match ([Lessons from
+  not taken for an exact replay.
+
+  Built (#62, third part): default ABI pinning and mixed-version floor safety.
+  New workloads submitted with `felixd run` pin to this build's determinism ABI
+  by default whenever every node that is up reads record level 1 or higher;
+  `--abi any` leaves a workload unpinned. Legacy kind-1 claims without a spec
+  floor (#119) no longer stop the backward floor scan, so a mixed-version
+  cluster cannot reset a higher spec floor to zero. Not built yet: taking the
+  instruction set out of the identifier. The `cross-isa` CI jobs already replay
+  the same inputs on x86_64 and aarch64 and match ([Lessons from
   Barrelfish](#lessons-from-barrelfish)), but they leave out stack depth,
   which still depends on the instruction set, so the identifier keeps naming
   it. A divergence record still names the three versions it did.

@@ -473,7 +473,15 @@ where
         let (records, ended) = read(from, end).await?;
         for record in records.iter().rev() {
             match output::decode(record.as_ref()) {
-                Ok(Record::Claim { floor, .. }) => return Ok(floor.max(recorded)),
+                Ok(Record::Claim {
+                    floor: Some(floor), ..
+                }) => return Ok(Some(floor).max(recorded)),
+                Ok(Record::Claim { floor: None, .. }) => {
+                    // An older kind-1 claim carries no floor (#119): keep
+                    // looking past it so a mixed-version cluster cannot reset
+                    // an earlier claim's floor to zero and let a stale spec
+                    // through.
+                }
                 Ok(found) => {
                     if let Some(claimed) = found.trim().and_then(|t| t.claimed) {
                         return Ok(Some(claimed).max(recorded));

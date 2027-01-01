@@ -156,9 +156,9 @@ async fn an_input_the_subscription_dropped_is_read_back() {
 }
 
 /// An owner that resumes far behind the output stream replays more than
-/// `snapshot_every` inputs. A snapshot taken during that replay would record
-/// the stream's tail as if it matched the replayed state, and the owner after
-/// it would skip or repeat outputs.
+/// `snapshot_every` inputs. A snapshot taken during that replay must record
+/// the exact output stream offset of that input (never the stream's ahead
+/// tail), so the owner after it neither skips nor repeats outputs (#62).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_is_not_taken_while_replaying() {
     let Some(t) = test_felix().await else { return };

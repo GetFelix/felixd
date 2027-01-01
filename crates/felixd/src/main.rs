@@ -749,8 +749,9 @@ enum Command {
         /// With `--upgrade-at N`, inputs from N run under this ABI and every
         /// earlier one under the pin before, so a live workload moves
         /// without replaying history under another build (#62).
-        /// Upgrade every node and admission before pinning: an older build
-        /// drops the pin (#62). Unset runs on any node.
+        /// A new workload pins to this build's determinism ABI by default
+        /// (when every node that is up reads record level 1 or higher); pass
+        /// `--abi any` to leave it unpinned so any node may run it.
         #[arg(long, value_name = "ABI")]
         abi: Option<String>,
         /// Run the workload only on nodes labelled `KEY=VALUE`, as
@@ -1745,6 +1746,10 @@ async fn felixd(cli: Cli) -> Result<()> {
             if let Some(group) = &group {
                 validate_group(&id, group)?;
             }
+            let (abi, unpinned_abi) = match abi {
+                Some(ref value) if value == felixd_agent::submit::UNPINNED_ABI => (None, true),
+                other => (other, false),
+            };
             let named = Named {
                 snapshot_every,
                 snapshot_every_ms,
@@ -1768,6 +1773,7 @@ async fn felixd(cli: Cli) -> Result<()> {
                     max_outstanding,
                 }),
                 abi,
+                unpinned_abi,
                 // Like the effects, any label names the whole set.
                 on: (!on.is_empty()).then(|| on.into_iter().collect()),
                 labels: (!labels.is_empty()).then(|| labels.into_iter().collect()),
@@ -1853,7 +1859,11 @@ async fn felixd(cli: Cli) -> Result<()> {
                     spec.limits = settings.limits;
                     spec.group = settings.group;
                     spec.effects = settings.effects;
-                    spec.abi = settings.abi;
+                    spec.abi = if named.abi.is_none() && !named.unpinned_abi {
+                        felixd_agent::submit::default_abi(&felix).await?
+                    } else {
+                        settings.abi
+                    };
                     spec.on = settings.on;
                     spec.labels = settings.labels;
                     spec.render = settings.render;

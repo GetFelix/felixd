@@ -319,3 +319,48 @@ async fn a_workload_moves_to_another_abi_at_the_input_its_spec_names() {
         );
     }
 }
+
+/// Issue #62: a new workload submitted without `--abi` pins to this build's
+/// determinism ABI by default, so a node of another ABI never claims it and
+/// its snapshots record the ABI. Passing `--abi any` leaves the spec unpinned
+/// so any node may claim it.
+#[tokio::test]
+async fn new_workloads_pin_their_determinism_abi_by_default_and_abi_any_unpins() {
+    let Some(t) = test_felix().await else {
+        return;
+    };
+    let own = felixd_runtime::abi();
+    let revision = felixd_runtime::DETERMINISM_REVISION + 1;
+    let _other = t.start_node("other", &format!("abi-revision={revision}"));
+
+    // Default-pinned workload: `spec.abi` is set to this build's ABI, so
+    // `other` refuses to claim it.
+    t.submit_as(ID, "counter", &["--snapshot-every", "1"]).await;
+    let spec = t.spec().await;
+    assert_eq!(spec.abi.as_deref(), Some(own.as_str()));
+    tokio::time::sleep(LEASE_TTL * 2).await;
+    assert_eq!(
+        holder(&t, ID).await,
+        None,
+        "a node of another ABI must not claim a default-pinned workload"
+    );
+
+    // Once a node of our own ABI joins, it claims the workload and writes a
+    // snapshot naming our ABI.
+    let _own = t.start_node("own", "");
+    held_by(&t, ID, "own").await;
+    t.publish_all(INPUT, [count(0)]).await;
+    let manifest = eventually("snapshot naming default ABI", SOON, || async {
+        latest_manifest(&t).await
+    })
+    .await;
+    assert_eq!(manifest.abi.as_deref(), Some(own.as_str()));
+
+    // Passing `--abi any` leaves the workload unpinned so `other` may claim it.
+    run_counter(&t, "unpinned", &["--abi", "any"]).await;
+    assert_eq!(t.spec_of("unpinned").await.abi, None);
+    eventually("unpinned workload to be claimed", SOON, || async {
+        holder(&t, "unpinned").await
+    })
+    .await;
+}
