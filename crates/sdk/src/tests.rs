@@ -1673,3 +1673,213 @@ fn restore_eagerly_validates_in_flight_calls_against_the_new_service() {
         }]
     );
 }
+
+#[test]
+fn sharding_is_deterministic_and_rejects_misrouted_keys() {
+    let s1 = shard_for_key("alice", DEFAULT_SHARDS);
+    assert_eq!(s1, shard_for_key("alice", DEFAULT_SHARDS));
+    assert!(s1 < DEFAULT_SHARDS);
+    assert_eq!(
+        shard_workload_id("customers", "alice", DEFAULT_SHARDS),
+        format!("customers-{s1}")
+    );
+
+    // Settings parsing: omitted, shard-only (defaults to 16), explicit, and invalid.
+    assert_eq!(ShardConfig::from_settings([]).unwrap(), None);
+    assert_eq!(
+        ShardConfig::from_settings([("shard", "3")]).unwrap(),
+        Some(ShardConfig {
+            shard: 3,
+            total: DEFAULT_SHARDS
+        })
+    );
+    assert_eq!(
+        ShardConfig::from_settings([("shard", "1"), ("shards", "4"), ("extra", "ignored")])
+            .unwrap(),
+        Some(ShardConfig { shard: 1, total: 4 })
+    );
+    assert!(ShardConfig::from_settings([("shards", "4")]).is_err());
+    assert!(ShardConfig::from_settings([("shard", "4"), ("shards", "4")]).is_err());
+    assert!(ShardConfig::from_settings([("shard", "0"), ("shards", "0")]).is_err());
+    assert!(ShardConfig::from_settings([("shard", "abc")]).is_err());
+
+    let cfg = ShardConfig::new(0, 4).unwrap();
+    let mine = (0..100)
+        .map(|i| format!("cust-{i}"))
+        .find(|k| cfg.owns(k))
+        .expect("a key in shard 0");
+    let other = (0..100)
+        .map(|i| format!("cust-{i}"))
+        .find(|k| !cfg.owns(k))
+        .expect("a key in another shard");
+
+    // Plain record calls and headed #457 calls both enforce shard ownership
+    // across snapshot/restore cycles in the harness.
+    let mut h = Harness::<Counter>::with_shard(cfg);
+    assert_eq!(h.call(&mine, &Call::Add(5)), Ok(5));
+    let refused = h
+        .call(&other, &Call::Add(1))
+        .expect_err("misrouted key is rejected");
+    assert_eq!(refused.code, code::WRONG_SHARD);
+    assert!(refused.detail.contains(&other), "{refused:?}");
+
+    h.ask("p:client", "c-ok", &mine, &Call::Add(3));
+    assert_eq!(
+        h.answer_to("p:client", "c-ok"),
+        Some((calls::Answer::Answered, Some(8)))
+    );
+    h.ask("p:client", "c-bad", &other, &Call::Add(1));
+    let (answer, body) = h
+        .answer_to("p:client", "c-bad")
+        .expect("misrouted headed call gets a refusal answer");
+    assert!(body.is_none());
+    assert!(
+        matches!(
+            answer,
+            calls::Answer::Refused {
+                code: code::WRONG_SHARD,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    // Only the owned key was stored; the misrouted call recorded neither state nor call id.
+    assert_eq!(h.workload().len(), 1);
+    assert_eq!(h.workload().ids_kept(), 1);
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CustomerExample {
+    processed: u64,
+    last_receipt: String,
+    last_woke_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum CustomerCall {
+    Process { item: String, delay_ms: u64 },
+    Status,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CustomerReceipt {
+    count: u64,
+    result: String,
+    woke_at: u64,
+}
+
+impl Service for CustomerExample {
+    type Call = CustomerCall;
+    type Answer = CustomerReceipt;
+
+    async fn call(
+        &mut self,
+        ctx: &Ctx,
+        key: &str,
+        call: CustomerCall,
+    ) -> Result<CustomerReceipt, Refused> {
+        match call {
+            CustomerCall::Status => Ok(CustomerReceipt {
+                count: self.processed,
+                result: self.last_receipt.clone(),
+                woke_at: self.last_woke_at,
+            }),
+            CustomerCall::Process { item, delay_ms } => {
+                let result = match ctx.ask("slow", format!("{key}:{item}").into_bytes()).await {
+                    Outcome::Ok(bytes) => String::from_utf8(bytes)
+                        .map_err(|_| Refused::new(1, "non-utf8 response"))?,
+                    Outcome::Unknown => return Err(Refused::unknown("slow service unknown")),
+                    other => {
+                        return Err(Refused::new(1, format!("slow service failed: {other:?}")));
+                    }
+                };
+                let woke_at = ctx
+                    .sleep(delay_ms.saturating_mul(1_000))
+                    .await
+                    .map_err(|_| Refused::new(2, "clock unavailable"))?;
+                self.processed += 1;
+                self.last_receipt = result.clone();
+                self.last_woke_at = woke_at;
+                Ok(CustomerReceipt {
+                    count: self.processed,
+                    result,
+                    woke_at,
+                })
+            }
+        }
+    }
+}
+
+/// Issue #458 "Done when" #1: one instance per customer asks a slow service,
+/// sleeps durably via `#456` alarm, and answers under the harness (verified
+/// across snapshot/restore at every step).
+#[test]
+fn customer_asks_slow_service_sleeps_and_answers_under_harness() {
+    let mut h = Harness::<CustomerExample>::new();
+    let t0 = h.now();
+    assert!(
+        h.start(
+            "alice",
+            &CustomerCall::Process {
+                item: "order-1".to_owned(),
+                delay_ms: 5_000,
+            }
+        )
+        .is_none()
+    );
+    // Step 1: waiting on the slow service.
+    assert_eq!(
+        h.asked(),
+        [Asked {
+            kind: "slow".to_owned(),
+            body: b"alice:order-1".to_vec(),
+        }]
+    );
+    assert_eq!(h.alarm(), None);
+
+    // Step 2: slow service responds; handler now asks for `now` before sleeping.
+    h.answer(Outcome::Ok(b"done:alice:order-1".to_vec()));
+    assert_eq!(
+        h.asked(),
+        [Asked {
+            kind: NOW.to_owned(),
+            body: Vec::new(),
+        }]
+    );
+
+    // Step 3: clock answers; handler arms a 5s durable timer.
+    h.answer(now_is(t0));
+    assert!(h.asked().is_empty());
+    assert_eq!(h.alarm(), Some(t0 + 5_000_000));
+    assert!(h.take_answer("alice").is_none());
+
+    // Another customer's status call succeeds concurrently without disturbing alice.
+    assert_eq!(
+        h.call("bob", &CustomerCall::Status),
+        Ok(CustomerReceipt {
+            count: 0,
+            result: String::new(),
+            woke_at: 0,
+        })
+    );
+
+    // Step 4: alarm fires; alice finishes and persists her receipt.
+    h.fire_alarm(t0 + 5_000_000);
+    assert_eq!(h.alarm(), None);
+    assert_eq!(
+        h.take_answer("alice"),
+        Some(Ok(CustomerReceipt {
+            count: 1,
+            result: "done:alice:order-1".to_owned(),
+            woke_at: t0 + 5_000_000,
+        }))
+    );
+    assert_eq!(
+        h.call("alice", &CustomerCall::Status),
+        Ok(CustomerReceipt {
+            count: 1,
+            result: "done:alice:order-1".to_owned(),
+            woke_at: t0 + 5_000_000,
+        })
+    );
+}

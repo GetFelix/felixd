@@ -17,7 +17,7 @@ use felixd_core::calls;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{ALARM, Asked, Input, Out, Outcome, Refused, Service, Stepped, Workload};
+use crate::{ALARM, Asked, Input, Out, Outcome, Refused, Service, ShardConfig, Stepped, Workload};
 
 type Answering = Box<dyn FnMut(&Asked) -> Outcome>;
 
@@ -27,6 +27,7 @@ pub struct Harness<S: Service> {
     live: Workload<S>,
     /// Restored from the snapshot after the last step.
     twin: Workload<S>,
+    shard: Option<ShardConfig>,
     steps: u64,
     /// The non-alarm requests that went out and have no answer yet, with
     /// their `(step_offset, output_index)`, oldest first.
@@ -50,6 +51,7 @@ impl<S: Service> Default for Harness<S> {
         Harness {
             live: Workload::default(),
             twin: Workload::default(),
+            shard: None,
             steps: 0,
             asked: VecDeque::new(),
             alarm: None,
@@ -67,6 +69,17 @@ where
 {
     pub fn new() -> Harness<S> {
         Harness::default()
+    }
+
+    /// Runs a sharded workload configured with `shard`, preserving the shard
+    /// setting across every snapshot/restore cycle (#458).
+    pub fn with_shard(shard: ShardConfig) -> Harness<S> {
+        Harness {
+            live: Workload::with_shard(shard),
+            twin: Workload::with_shard(shard),
+            shard: Some(shard),
+            ..Harness::default()
+        }
     }
 
     /// Answers every request as it goes out, with what `answer` gives it.
@@ -359,8 +372,9 @@ where
             "step {}: the restored instance's snapshot differs: is the state deterministic?",
             self.steps
         );
-        let restored = Workload::<S>::restore(snapshot.iter().map(Vec::as_slice))
+        let mut restored = Workload::<S>::restore(snapshot.iter().map(Vec::as_slice))
             .unwrap_or_else(|e| panic!("step {}: the snapshot does not restore: {e}", self.steps));
+        restored.set_shard(self.shard);
         assert_eq!(
             restored.inspect(),
             self.live.inspect(),

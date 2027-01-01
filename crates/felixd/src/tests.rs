@@ -300,3 +300,78 @@ fn rm_and_remove_parse_workload_id_and_options() {
     }
     assert!(parse(&["rm"]).is_err());
 }
+
+fn wasm_with_layout(layout_json: &[u8]) -> Vec<u8> {
+    const NAME: &[u8] = b"felixd.snapshot";
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    let payload_len = 1 + NAME.len() + layout_json.len();
+    assert!(payload_len < 128);
+    out.push(0); // custom section id
+    out.push(payload_len as u8);
+    out.push(NAME.len() as u8);
+    out.extend_from_slice(NAME);
+    out.extend_from_slice(layout_json);
+    out
+}
+
+#[test]
+fn sdk_upgrade_at_requires_shadow_unless_overridden() {
+    let sdk = wasm_with_layout(br#"{"format":"felixd-sdk.1"}"#);
+    let plain = wasm_with_layout(br#"{"format":"counter.1"}"#);
+
+    // SDK module with --upgrade-at N and no shadow is refused.
+    let err = super::check_sdk_upgrade_shadow("wl", &sdk, Some(10), None, false, None, None, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("--without-shadow"), "{err}");
+
+    // Allowed with --shadow, --shadow-live, --without-shadow, --from-start, or --rollback-at.
+    assert!(
+        super::check_sdk_upgrade_shadow("wl", &sdk, Some(10), None, false, Some(5), None, false)
+            .is_ok()
+    );
+    assert!(
+        super::check_sdk_upgrade_shadow("wl", &sdk, Some(10), None, false, None, Some(5), false)
+            .is_ok()
+    );
+    assert!(
+        super::check_sdk_upgrade_shadow("wl", &sdk, Some(10), None, false, None, None, true)
+            .is_ok()
+    );
+    assert!(
+        super::check_sdk_upgrade_shadow("wl", &sdk, Some(10), None, true, None, None, false)
+            .is_ok()
+    );
+    assert!(
+        super::check_sdk_upgrade_shadow("wl", &sdk, Some(10), Some(10), false, None, None, false)
+            .is_ok()
+    );
+    // Initial submission (no --upgrade-at) and non-SDK modules are unaffected.
+    assert!(
+        super::check_sdk_upgrade_shadow("wl", &sdk, None, None, false, None, None, false).is_ok()
+    );
+    assert!(
+        super::check_sdk_upgrade_shadow("wl", &plain, Some(10), None, false, None, None, false)
+            .is_ok()
+    );
+
+    // CLI flag validation: --without-shadow requires upgrade and conflicts with shadow flags.
+    let parse = |extra: &[&str]| {
+        let mut args = vec![
+            "felixd",
+            "run",
+            "--brokers=127.0.0.1:5000",
+            "--tenant=t",
+            "--token-file=t.jwt",
+            "--controlplane-url=http://127.0.0.1",
+            "--id=wl",
+            "--input=in",
+        ];
+        args.extend(extra);
+        args.push("mod.wasm");
+        Cli::try_parse_from(args)
+    };
+    assert!(parse(&["--upgrade-at=10", "--without-shadow"]).is_ok());
+    assert!(parse(&["--without-shadow"]).is_err());
+    assert!(parse(&["--upgrade-at=10", "--shadow=5", "--without-shadow"]).is_err());
+    assert!(parse(&["--upgrade-at=10", "--shadow-live=5", "--without-shadow"]).is_err());
+}
