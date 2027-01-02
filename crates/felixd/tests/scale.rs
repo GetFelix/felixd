@@ -1319,6 +1319,8 @@ fn envelope_node_fact(
         resources: felixd_core::node::Resources {
             cores: Some(16),
             memory_bytes: Some(32 * 1024 * 1024 * 1024),
+            numa_nodes: None,
+            accelerators: Vec::new(),
         },
         drained: BTreeSet::new(),
         leaves: BTreeSet::new(),

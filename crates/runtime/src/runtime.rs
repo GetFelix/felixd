@@ -31,8 +31,13 @@ pub(crate) const MAX_MEMORIES: usize = 4;
 /// Hard per-compile memory caps live at the worker cgroup v2 boundary
 /// (`--workers on`, #379 Step 6); in-process compilation (`--workers off`)
 /// combines this wall-clock bound with pre-compile [`MAX_MODULE_BYTES`] and
-/// [`check_code`] bounds.
+/// [`check_code`] bounds. Debug builds use a wider ceiling because unoptimized
+/// Cranelift compiles large components (such as the scheduler) much more slowly
+/// under multi-node test contention.
+#[cfg(not(debug_assertions))]
 pub const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(debug_assertions)]
+pub const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The Wasm proposals a workload may use, and the only ones the engine
 /// compiles: WebAssembly 2.0 (mutable globals, sign extension, saturating

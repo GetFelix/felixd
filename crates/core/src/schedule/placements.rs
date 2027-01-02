@@ -231,6 +231,8 @@ impl SyntheticNode {
             resources: Resources {
                 cores: self.cores,
                 memory_bytes: self.memory_bytes,
+                numa_nodes: None,
+                accelerators: Vec::new(),
             },
             drained: BTreeSet::new(),
             leaves: BTreeSet::new(),
