@@ -1575,22 +1575,6 @@ async fn own(
                 }
             }
         }
-        let precompiled = if pending.is_none() {
-            match check_modules(&node, &id, &spec, &mut stop).await {
-                None => return,
-                Some(Ok(compiled)) => compiled,
-                Some(Err(problem)) => {
-                    if !recordable(&spec, &problem) {
-                        needs_operator(&id, &problem, &mut stop).await;
-                        return;
-                    }
-                    pending = Some(problem);
-                    HashMap::new()
-                }
-            }
-        } else {
-            HashMap::new()
-        };
         // The streams are read before a permit is taken: a read can wait
         // out READY_WITHIN on a stream that is not served yet (a failover),
         // and a few of those must not starve every other claim. The floor
@@ -1681,7 +1665,6 @@ async fn own(
                     claim_from,
                     pending: pending.as_ref(),
                     authority,
-                    precompiled,
                 };
                 let projecting = (id == names::ADMISSION)
                     .then(|| node.projector.clone())
@@ -2553,7 +2536,6 @@ async fn run_held(
         claim_from,
         pending,
         authority,
-        precompiled,
     } = run;
     let holding = match &held.minted {
         Some(minted) => match node.felix.holding(id, minted.clone()).await {
@@ -2643,11 +2625,22 @@ async fn run_held(
         )
         .await
     };
+    let mut stop_modules = stop.clone();
     let work = async {
         if let Some(problem) = pending {
-            drop(precompiled);
             return record_needs_operator(node, felix, id, spec, problem, &fence, &confirmer).await;
         }
+        let precompiled = match check_modules(node, id, spec, &mut stop_modules).await {
+            None => return Ended::Stopped,
+            Some(Ok(compiled)) => compiled,
+            Some(Err(problem)) => {
+                if !recordable(spec, &problem) {
+                    return Ended::NeedsOperator(problem);
+                }
+                return record_needs_operator(node, felix, id, spec, &problem, &fence, &confirmer)
+                    .await;
+            }
+        };
         let retried = {
             // The claim record's tail is read once, so it is handed to each
             // attempt and taken back after, whatever the attempt returns.
@@ -2859,9 +2852,6 @@ struct Run<'a> {
     pending: Option<&'a NeedsOperator>,
     /// Who placed the claim, recorded on `wl.<id>.placed` once it lands.
     authority: Authority,
-    /// Modules compiled before claiming, kept alive until instantiated so
-    /// worker-mode claims do not drop and recompile the worker process.
-    precompiled: HashMap<String, Compiled>,
 }
 
 /// Records that the spec record `spec` comes from needs an operator, as a
