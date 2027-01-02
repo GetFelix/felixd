@@ -112,6 +112,7 @@ impl Memory {
                 payload: Bytes::from(payload),
                 publisher: None,
                 timestamp_micros: 0,
+                headers: None,
             })
             .collect();
         Memory {
@@ -261,6 +262,7 @@ impl Growing {
             payload: Bytes::from(out(offset, &assign(offset, "w", Some("n")))),
             publisher: None,
             timestamp_micros: 0,
+            headers: None,
         }
     }
 
@@ -366,6 +368,7 @@ async fn a_trim_past_the_tail_after_folding_still_shows_the_view() {
             payload: Bytes::from(payload),
             publisher: None,
             timestamp_micros: 0,
+            headers: None,
         })
         .collect();
     let source = Trimming {

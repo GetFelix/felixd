@@ -1,8 +1,14 @@
-use bytes::Bytes;
-use felixd_core::class::{ErrorClass, OperatorReason};
-use felixd_core::output::{self, Addressed, OutputHeader, Rejected};
+use std::collections::HashMap;
 
-use super::StepInput;
+use anyhow::Result;
+use bytes::Bytes;
+use felix_client::{RecordHeaders, StreamRecord};
+use felixd_core::class::{ErrorClass, OperatorReason};
+use felixd_core::merge;
+use felixd_core::output::{self, Addressed, OutputHeader, Rejected};
+use felixd_core::spec::WorkloadSpec;
+
+use super::{Feed, StepInput, StreamPages};
 use crate::runner::{NeedsOperator, Newer, Poison};
 
 fn header(input_offset: u64, index: u32) -> OutputHeader {
@@ -21,7 +27,7 @@ fn named(epoch: u64, at: OutputHeader, name: &str, key: Option<&[u8]>, payload: 
 /// payload, or `None` when the record is passed over.
 fn read(input: &str, offset: u64, record: Vec<u8>) -> Option<(Option<Vec<u8>>, Vec<u8>)> {
     let record = Bytes::from(record);
-    StepInput::read(input, "out", offset, 7, Some("p:alice"), &record)
+    StepInput::read(input, "out", offset, 7, Some("p:alice"), None, &record)
         .unwrap()
         .map(|step| {
             let given = step.as_input(offset);
@@ -37,7 +43,7 @@ fn read(input: &str, offset: u64, record: Vec<u8>) -> Option<(Option<Vec<u8>>, V
 /// The publisher a step is given for `record` read from `input`.
 fn publisher_of(input: &str, record: Vec<u8>) -> Option<String> {
     let record = Bytes::from(record);
-    let step = StepInput::read(input, "out", 0, 7, Some("p:alice"), &record)
+    let step = StepInput::read(input, "out", 0, 7, Some("p:alice"), None, &record)
         .unwrap()
         .expect("a record the step reads");
     step.as_input(0).publisher.map(str::to_owned)
@@ -50,7 +56,7 @@ fn a_step_is_given_its_records_publisher_unless_the_record_is_an_output() {
         Some("p:alice")
     );
     let record = Bytes::from(b"plain".to_vec());
-    let step = StepInput::read("orders", "out", 0, 7, None, &record)
+    let step = StepInput::read("orders", "out", 0, 7, None, None, &record)
         .unwrap()
         .unwrap();
     assert_eq!(step.as_input(0).publisher, None);
@@ -92,7 +98,7 @@ fn a_downstream_steps_only_outputs_addressed_to_out() {
 #[test]
 fn a_downstream_steps_the_output_its_spec_names() {
     let given = |record: Vec<u8>| {
-        StepInput::read("wl.up.out", "alert", 4, 7, None, &Bytes::from(record))
+        StepInput::read("wl.up.out", "alert", 4, 7, None, None, &Bytes::from(record))
             .unwrap()
             .map(|step| {
                 let given = step.as_input(4);
@@ -171,7 +177,7 @@ fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
     let mut kind = output::encode_claim(2, "node-a");
     kind[1] = 15;
     for record in [b"\x09junk".to_vec(), kind] {
-        let error = StepInput::read("wl.up.out", "out", 4, 0, None, &Bytes::from(record))
+        let error = StepInput::read("wl.up.out", "out", 4, 0, None, None, &Bytes::from(record))
             .err()
             .expect("an unknown record stops the reader");
         let problem = error
@@ -187,7 +193,7 @@ fn a_record_of_an_unknown_version_or_kind_needs_an_operator() {
 fn an_output_that_does_not_decode_is_poison() {
     let mut record = output::encode(header(1, 0), 1, b"p");
     record.truncate(15);
-    let error = StepInput::read("wl.up.out", "out", 4, 0, None, &Bytes::from(record))
+    let error = StepInput::read("wl.up.out", "out", 4, 0, None, None, &Bytes::from(record))
         .err()
         .expect("a truncated output fails the reader");
     assert!(error.is::<Poison>(), "{error:#}");
@@ -263,7 +269,7 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
         outcome: Outcome::Timeout,
     };
     let record = Bytes::from(response::encode(2, &answer));
-    let step = StepInput::read("wl.wl.resp", "out", 5, 7, Some("p:alice"), &record)
+    let step = StepInput::read("wl.wl.resp", "out", 5, 7, Some("p:alice"), None, &record)
         .unwrap()
         .unwrap();
     let given = step.as_input(42);
@@ -279,7 +285,7 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
 
     let mut newer = response::encode(2, &answer);
     newer[0] = 9;
-    let error = StepInput::read("wl.wl.resp", "out", 5, 7, None, &Bytes::from(newer))
+    let error = StepInput::read("wl.wl.resp", "out", 5, 7, None, None, &Bytes::from(newer))
         .err()
         .unwrap();
     let otherwise = error.downcast_ref::<Newer>().map(Newer::otherwise);
@@ -295,9 +301,382 @@ fn a_response_is_given_as_a_response_and_nothing_else() {
         5,
         7,
         None,
+        None,
         &Bytes::from_static(b"\x01\x00"),
     )
     .err()
     .unwrap();
     assert!(error.downcast_ref::<Poison>().is_some(), "{error}");
+}
+
+#[test]
+fn an_external_stream_record_forwards_record_headers_key_into_step_input_and_worker_frame() {
+    let encoded = RecordHeaders {
+        key: Some(Bytes::from_static(b"plant/7/line/3/temp")),
+        headers: vec![
+            ("felix.mqtt.qos".to_owned(), Bytes::from_static(b"1")),
+            ("unit".to_owned(), Bytes::from_static(b"C")),
+        ],
+    }
+    .encode()
+    .unwrap();
+    let record = StreamRecord {
+        offset: 12,
+        payload: Bytes::from_static(b"21.5"),
+        publisher: Some("p:sensor-7".to_owned()),
+        timestamp_micros: 1_700_000_000_000_000,
+        headers: Some(encoded),
+    };
+    let step = StepInput::read_record("telemetry", "out", &record)
+        .unwrap()
+        .expect("external record produces a step");
+    let given = step.as_input(12);
+    assert_eq!(given.stream, "telemetry");
+    assert_eq!(given.offset, 12);
+    assert_eq!(given.key, Some(&b"plant/7/line/3/temp"[..]));
+    assert_eq!(given.payload, b"21.5");
+    assert_eq!(given.publisher, Some("p:sensor-7"));
+
+    let frame = step.to_frame(12);
+    assert_eq!(frame.key.as_deref(), Some(&b"plant/7/line/3/temp"[..]));
+    assert_eq!(frame.payload, b"21.5");
+    assert_eq!(frame.publisher.as_deref(), Some("p:sensor-7"));
+}
+
+#[test]
+fn an_external_stream_record_without_headers_or_key_has_no_key() {
+    let plain = StreamRecord {
+        offset: 3,
+        payload: Bytes::from_static(b"plain"),
+        publisher: Some("p:alice".to_owned()),
+        timestamp_micros: 9,
+        headers: None,
+    };
+    let step = StepInput::read_record("telemetry", "out", &plain)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.as_input(3).key, None);
+    assert_eq!(step.as_input(3).payload, b"plain");
+    assert_eq!(step.as_input(3).publisher, Some("p:alice"));
+
+    let headers_only = RecordHeaders {
+        key: None,
+        headers: vec![("trace-id".to_owned(), Bytes::from_static(b"abc"))],
+    }
+    .encode()
+    .unwrap();
+    let no_key = StreamRecord {
+        offset: 4,
+        payload: Bytes::from_static(b"traced"),
+        publisher: None,
+        timestamp_micros: 10,
+        headers: Some(headers_only),
+    };
+    let step = StepInput::read_record("telemetry", "out", &no_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.as_input(4).key, None);
+    assert_eq!(step.as_input(4).payload, b"traced");
+}
+
+#[test]
+fn an_external_stream_record_with_unreadable_headers_is_poison() {
+    let corrupt = StreamRecord {
+        offset: 8,
+        payload: Bytes::from_static(b"21.5"),
+        publisher: None,
+        timestamp_micros: 10,
+        headers: Some(Bytes::from_static(b"\xff\x01")),
+    };
+    let error = StepInput::read_record("telemetry", "out", &corrupt)
+        .err()
+        .expect("corrupt headers fail the reader");
+    assert!(error.is::<Poison>(), "{error:#}");
+}
+
+#[test]
+fn an_output_stream_uses_addressed_key_and_ignores_external_record_headers() {
+    let external = RecordHeaders {
+        key: Some(Bytes::from_static(b"mqtt/ignored/topic")),
+        headers: Vec::new(),
+    }
+    .encode()
+    .unwrap();
+    let record = StreamRecord {
+        offset: 4,
+        payload: Bytes::from(named(1, header(0, 0), "out", Some(b"addressed-key"), b"v")),
+        publisher: Some("p:node-a".to_owned()),
+        timestamp_micros: 7,
+        headers: Some(external),
+    };
+    let step = StepInput::read_record("wl.up.out", "out", &record)
+        .unwrap()
+        .unwrap();
+    let given = step.as_input(4);
+    assert_eq!(given.key, Some(&b"addressed-key"[..]));
+    assert_eq!(given.payload, b"v");
+    assert_eq!(given.publisher, None);
+
+    // Even malformed external headers on a workload output stream are ignored.
+    let unkeyed = StreamRecord {
+        offset: 5,
+        payload: Bytes::from(output::encode(header(1, 0), 1, b"plain")),
+        publisher: None,
+        timestamp_micros: 8,
+        headers: Some(Bytes::from_static(b"\xff")),
+    };
+    let step = StepInput::read_record("wl.up.out", "out", &unkeyed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.as_input(5).key, None);
+    assert_eq!(step.as_input(5).payload, b"plain");
+}
+
+struct MemoryStreams {
+    streams: HashMap<String, Vec<StreamRecord>>,
+}
+
+impl StreamPages for MemoryStreams {
+    async fn read_page(
+        &self,
+        stream: &str,
+        from: u64,
+        end: u64,
+    ) -> Result<(Vec<StreamRecord>, u64)> {
+        let records = self
+            .streams
+            .get(stream)
+            .map(|all| {
+                all.iter()
+                    .filter(|r| r.offset >= from && r.offset < end)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((records, end))
+    }
+
+    async fn read_tail(&self, stream: &str) -> Result<u64> {
+        Ok(self
+            .streams
+            .get(stream)
+            .and_then(|all| all.last().map(|r| r.offset + 1))
+            .unwrap_or(0))
+    }
+}
+
+fn test_spec(inputs: &[&str]) -> WorkloadSpec {
+    let mut spec = serde_json::json!({
+        "module": "0000000000000000000000000000000000000000000000000000000000000000",
+        "output": "wl.wl.out",
+        "state": "running",
+    });
+    if inputs.len() == 1 {
+        spec["input"] = serde_json::json!(inputs[0]);
+    } else {
+        spec["inputs"] = serde_json::json!(inputs);
+    }
+    serde_json::from_value(spec).unwrap()
+}
+
+#[tokio::test]
+async fn single_input_feed_preserves_external_stream_record_key() {
+    let topic = RecordHeaders {
+        key: Some(Bytes::from_static(b"plant/7/line/3/temp")),
+        headers: vec![("felix.mqtt.qos".to_owned(), Bytes::from_static(b"1"))],
+    }
+    .encode()
+    .unwrap();
+    let streams = MemoryStreams {
+        streams: HashMap::from([(
+            "telemetry".to_owned(),
+            vec![
+                StreamRecord {
+                    offset: 0,
+                    payload: Bytes::from_static(b"21.5"),
+                    publisher: Some("p:sensor-7".to_owned()),
+                    timestamp_micros: 100,
+                    headers: Some(topic),
+                },
+                StreamRecord {
+                    offset: 1,
+                    payload: Bytes::from_static(b"plain"),
+                    publisher: None,
+                    timestamp_micros: 200,
+                    headers: None,
+                },
+            ],
+        )]),
+    };
+    let spec = test_spec(&["telemetry"]);
+    let mut feed = Feed::new(&streams, "wl", &spec);
+    let (steps, after) = feed.page(0, 2).await.unwrap();
+    assert_eq!(after, 2);
+    assert_eq!(steps.len(), 2);
+
+    let first = steps[0].input.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(first.as_input(0).key, Some(&b"plant/7/line/3/temp"[..]));
+    assert_eq!(first.as_input(0).payload, b"21.5");
+    assert_eq!(first.as_input(0).publisher, Some("p:sensor-7"));
+
+    let second = steps[1].input.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(second.as_input(1).key, None);
+    assert_eq!(second.as_input(1).payload, b"plain");
+}
+
+#[tokio::test]
+async fn merged_feed_preserves_external_stream_record_keys_and_output_keys() {
+    let topic = RecordHeaders {
+        key: Some(Bytes::from_static(b"plant/7/line/3/temp")),
+        headers: vec![("felix.mqtt.qos".to_owned(), Bytes::from_static(b"0"))],
+    }
+    .encode()
+    .unwrap();
+    let mut next = [0u64, 0u64];
+    let merge_records = vec![
+        StreamRecord {
+            offset: 0,
+            payload: Bytes::from(merge::encode_claim(1, &next, "node-a")),
+            publisher: None,
+            timestamp_micros: 1,
+            headers: None,
+        },
+        StreamRecord {
+            offset: 1,
+            payload: Bytes::from(merge::encode_entry(
+                1,
+                merge::Entry {
+                    input: 0,
+                    offset: 0,
+                    timestamp_micros: 100,
+                },
+                &mut next,
+            )),
+            publisher: None,
+            timestamp_micros: 100,
+            headers: None,
+        },
+        StreamRecord {
+            offset: 2,
+            payload: Bytes::from(merge::encode_entry(
+                1,
+                merge::Entry {
+                    input: 1,
+                    offset: 0,
+                    timestamp_micros: 150,
+                },
+                &mut next,
+            )),
+            publisher: None,
+            timestamp_micros: 150,
+            headers: None,
+        },
+        StreamRecord {
+            offset: 3,
+            payload: Bytes::from(merge::encode_entry(
+                1,
+                merge::Entry {
+                    input: 0,
+                    offset: 1,
+                    timestamp_micros: 200,
+                },
+                &mut next,
+            )),
+            publisher: None,
+            timestamp_micros: 200,
+            headers: None,
+        },
+        StreamRecord {
+            offset: 4,
+            payload: Bytes::from(merge::encode_entry(
+                1,
+                merge::Entry {
+                    input: 0,
+                    offset: 2,
+                    timestamp_micros: 250,
+                },
+                &mut next,
+            )),
+            publisher: None,
+            timestamp_micros: 250,
+            headers: None,
+        },
+    ];
+    let streams = MemoryStreams {
+        streams: HashMap::from([
+            ("wl.wl.merge".to_owned(), merge_records),
+            (
+                "telemetry".to_owned(),
+                vec![
+                    StreamRecord {
+                        offset: 0,
+                        payload: Bytes::from_static(b"21.5"),
+                        publisher: Some("p:sensor-7".to_owned()),
+                        timestamp_micros: 100,
+                        headers: Some(topic),
+                    },
+                    StreamRecord {
+                        offset: 1,
+                        payload: Bytes::from_static(b"no-hdr"),
+                        publisher: None,
+                        timestamp_micros: 200,
+                        headers: None,
+                    },
+                    StreamRecord {
+                        offset: 2,
+                        payload: Bytes::from_static(b"bad-hdr"),
+                        publisher: None,
+                        timestamp_micros: 250,
+                        headers: Some(Bytes::from_static(b"\xff")),
+                    },
+                ],
+            ),
+            (
+                "wl.up.out".to_owned(),
+                vec![StreamRecord {
+                    offset: 0,
+                    payload: Bytes::from(named(1, header(0, 0), "out", Some(b"up-key"), b"up-val")),
+                    publisher: Some("p:node-a".to_owned()),
+                    timestamp_micros: 150,
+                    headers: None,
+                }],
+            ),
+        ]),
+    };
+    let spec = test_spec(&["telemetry", "wl.up.out"]);
+    let mut feed = Feed::new(&streams, "wl", &spec);
+    let (steps, after) = feed.page(0, 5).await.unwrap();
+    assert_eq!(after, 5);
+    assert_eq!(steps.len(), 4);
+
+    assert_eq!(steps[0].at, 1);
+    let s0 = steps[0].input.as_ref().unwrap().as_ref().unwrap();
+    let g0 = s0.as_input(1);
+    assert_eq!(g0.stream, "telemetry");
+    assert_eq!(g0.key, Some(&b"plant/7/line/3/temp"[..]));
+    assert_eq!(g0.payload, b"21.5");
+    assert_eq!(g0.publisher, Some("p:sensor-7"));
+
+    assert_eq!(steps[1].at, 2);
+    let s1 = steps[1].input.as_ref().unwrap().as_ref().unwrap();
+    let g1 = s1.as_input(2);
+    assert_eq!(g1.stream, "wl.up.out");
+    assert_eq!(g1.key, Some(&b"up-key"[..]));
+    assert_eq!(g1.payload, b"up-val");
+    assert_eq!(g1.publisher, None);
+
+    assert_eq!(steps[2].at, 3);
+    let s2 = steps[2].input.as_ref().unwrap().as_ref().unwrap();
+    let g2 = s2.as_input(3);
+    assert_eq!(g2.stream, "telemetry");
+    assert_eq!(g2.key, None);
+    assert_eq!(g2.payload, b"no-hdr");
+
+    assert_eq!(steps[3].at, 4);
+    let err = steps[3]
+        .input
+        .as_ref()
+        .err()
+        .expect("corrupt headers error");
+    assert!(err.is::<Poison>(), "{err:#}");
 }

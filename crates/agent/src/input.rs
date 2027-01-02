@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use anyhow::Result;
 use bytes::Bytes;
-use felix_client::StreamRecord;
+use felix_client::{RecordHeaders, StreamRecord};
 use felixd_core::DecodeError;
 use felixd_core::calls::copies;
 use felixd_core::check::Produced;
@@ -20,6 +20,57 @@ use felixd_runtime::{Emit, Input, Stepped};
 
 use crate::felix::Felix;
 use crate::runner::{NeedsOperator, newer, poison};
+
+/// Extracts the record's own key from an encoded [`RecordHeaders`] block, when
+/// `stream` is an external stream (not a workload output, response, or calls
+/// stream).
+///
+/// Returns `Ok(None)` when `headers` is `None` (for example from a broker
+/// without `EXT_RECORD_HEADERS` or a record stored without headers). A block
+/// that fails to decode is [`poison`]: silently dropping a key would cause
+/// this node to step a different input from one that decoded it.
+pub(crate) fn decode_record_key(
+    stream: &str,
+    offset: u64,
+    headers: Option<&Bytes>,
+) -> anyhow::Result<Option<Bytes>> {
+    if names::is_output_stream(stream)
+        || names::is_response_stream(stream)
+        || names::is_calls_stream(stream)
+    {
+        return Ok(None);
+    }
+    let Some(block) = headers else {
+        return Ok(None);
+    };
+    match RecordHeaders::decode(block.clone()) {
+        Ok(decoded) => Ok(decoded.key),
+        Err(error) => Err(poison(format!(
+            "input {offset} on {stream} has unreadable record headers: {error}"
+        ))),
+    }
+}
+
+/// Extracts the external record key from a [`StreamRecord`]'s
+/// [`RecordHeaders`], when present.
+pub(crate) fn stream_record_key(
+    stream: &str,
+    offset: u64,
+    record: &StreamRecord,
+) -> anyhow::Result<Option<Bytes>> {
+    if names::is_output_stream(stream)
+        || names::is_response_stream(stream)
+        || names::is_calls_stream(stream)
+    {
+        return Ok(None);
+    }
+    match record.record_headers() {
+        Ok(decoded) => Ok(decoded.and_then(|h| h.key)),
+        Err(error) => Err(poison(format!(
+            "input {offset} on {stream} has unreadable record headers: {error}"
+        ))),
+    }
+}
 
 /// One input record, owned, so a step can run on a blocking thread.
 pub(crate) struct StepInput {
@@ -44,7 +95,9 @@ impl StepInput {
     /// output stream, only outputs addressed to `name` are inputs
     /// ([`WorkloadSpec::output_read`]), and the
     /// step gets their key and payload but no publisher: whichever node held
-    /// the lease wrote them, which says nothing about the data. `None` means
+    /// the lease wrote them, which says nothing about the data. For any other
+    /// (external) stream, `key` is forwarded from the record's
+    /// [`RecordHeaders`] (such as an MQTT topic), when present. `None` means
     /// the record is passed over.
     ///
     /// A record there of a version or kind this build does not know is
@@ -56,6 +109,7 @@ impl StepInput {
         offset: u64,
         timestamp_micros: u64,
         publisher: Option<&str>,
+        key: Option<Bytes>,
         record: &Bytes,
     ) -> anyhow::Result<Option<StepInput>> {
         if names::is_response_stream(stream) {
@@ -85,7 +139,7 @@ impl StepInput {
                 }
             }
         } else {
-            (None, record.clone(), publisher.map(str::to_owned))
+            (key, record.clone(), publisher.map(str::to_owned))
         };
         Ok(Some(StepInput {
             stream: stream.to_owned(),
@@ -97,6 +151,26 @@ impl StepInput {
             response: None,
             asker: None,
         }))
+    }
+
+    /// Reads a [`StreamRecord`] from `stream` at `record.offset` and
+    /// `record.timestamp_micros`, forwarding any external [`RecordHeaders`]
+    /// key.
+    pub(crate) fn read_record(
+        stream: &str,
+        name: &str,
+        record: &StreamRecord,
+    ) -> anyhow::Result<Option<StepInput>> {
+        let key = stream_record_key(stream, record.offset, record)?;
+        StepInput::read(
+            stream,
+            name,
+            record.offset,
+            record.timestamp_micros,
+            record.publisher.as_deref(),
+            key,
+            &record.payload,
+        )
     }
 
     /// A synthetic input record injected in memory during a what-if replay
@@ -265,10 +339,36 @@ impl StepInput {
     }
 }
 
+/// What a [`Feed`] reads from Felix.
+pub(crate) trait StreamPages {
+    async fn read_page(
+        &self,
+        stream: &str,
+        from: u64,
+        end: u64,
+    ) -> Result<(Vec<StreamRecord>, u64)>;
+    async fn read_tail(&self, stream: &str) -> Result<u64>;
+}
+
+impl StreamPages for Felix {
+    async fn read_page(
+        &self,
+        stream: &str,
+        from: u64,
+        end: u64,
+    ) -> Result<(Vec<StreamRecord>, u64)> {
+        Felix::read_page(self, stream, from, end).await
+    }
+
+    async fn read_tail(&self, stream: &str) -> Result<u64> {
+        Felix::read_tail(self, stream).await
+    }
+}
+
 /// A workload's steps in order, each at its offset on [`Feed::stream`]: the
 /// records of its one input, or of its inputs in merge log order.
-pub(crate) struct Feed<'a> {
-    felix: &'a Felix,
+pub(crate) struct Feed<'a, R = Felix> {
+    felix: &'a R,
     spec: &'a WorkloadSpec,
     stream: String,
     /// Each input, for a workload with a merge log.
@@ -285,8 +385,8 @@ pub(crate) struct Step {
     pub(crate) input: Result<Option<StepInput>>,
 }
 
-impl<'a> Feed<'a> {
-    pub(crate) fn new(felix: &'a Felix, id: &str, spec: &'a WorkloadSpec) -> Feed<'a> {
+impl<'a, R: StreamPages> Feed<'a, R> {
+    pub(crate) fn new(felix: &'a R, id: &str, spec: &'a WorkloadSpec) -> Feed<'a, R> {
         if !spec.merged() {
             return Feed {
                 felix,
@@ -319,13 +419,10 @@ impl<'a> Feed<'a> {
         for record in records {
             let at = record.offset;
             let input = match &mut self.sources {
-                None => StepInput::read(
+                None => StepInput::read_record(
                     &self.stream,
                     self.spec.output_read(&self.stream),
-                    at,
-                    record.timestamp_micros,
-                    record.publisher.as_deref(),
-                    &record.payload,
+                    &record,
                 ),
                 Some(sources) => match merge::decode(&record.payload) {
                     Ok(merge::Record::Claim { .. }) => continue,
@@ -343,8 +440,8 @@ impl<'a> Feed<'a> {
 
 /// The input merge entry `entry`, at `at` on `stream`, names. The outer
 /// error is a problem reading Felix.
-async fn merged(
-    felix: &Felix,
+async fn merged<R: StreamPages>(
+    felix: &R,
     spec: &WorkloadSpec,
     sources: &mut [Source],
     stream: &str,
@@ -363,12 +460,17 @@ async fn merged(
             source.stream, entry.offset
         ))));
     };
+    let key = match stream_record_key(&source.stream, entry.offset, &record) {
+        Ok(key) => key,
+        Err(error) => return Ok(Err(error)),
+    };
     Ok(StepInput::read(
         &source.stream,
         spec.output_read(&source.stream),
         entry.offset,
         entry.timestamp_micros,
         record.publisher.as_deref(),
+        key,
         &record.payload,
     ))
 }
@@ -409,7 +511,11 @@ impl Source {
     }
 
     /// The record at `offset`, or `None` when the input holds none there.
-    async fn record(&mut self, felix: &Felix, offset: u64) -> Result<Option<StreamRecord>> {
+    async fn record<R: StreamPages>(
+        &mut self,
+        felix: &R,
+        offset: u64,
+    ) -> Result<Option<StreamRecord>> {
         loop {
             while self.page.front().is_some_and(|r| r.offset < offset) {
                 self.page.pop_front();

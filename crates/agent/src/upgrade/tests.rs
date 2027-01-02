@@ -20,7 +20,7 @@ async fn load(engine: &Engine, bytes: Vec<u8>) -> Instance {
 }
 
 async fn step(workload: &mut Instance, offset: u64) {
-    let input = StepInput::read("in", "out", offset, 0, None, &Bytes::new());
+    let input = StepInput::read("in", "out", offset, 0, None, None, &Bytes::new());
     let input = input.unwrap().unwrap();
     workload.step(offset, input).await.unwrap().unwrap();
 }
@@ -134,7 +134,7 @@ async fn settings_change_at_their_input_and_the_state_crosses() {
         upgrades.reach(&mut workload, offset).await.unwrap();
         let payload = Bytes::from_static(br#"{"value":85}"#);
         let at = offset * 1_000_000;
-        let input = StepInput::read("in", "out", offset, at, None, &payload);
+        let input = StepInput::read("in", "out", offset, at, None, None, &payload);
         let stepped = workload.step(offset, input.unwrap().unwrap()).await;
         let Stepped::Outputs(outputs) = stepped.unwrap().unwrap() else {
             panic!("input {offset} was rejected");

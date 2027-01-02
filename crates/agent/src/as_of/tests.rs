@@ -18,6 +18,7 @@ impl Stream {
             payload: Bytes::new(),
             publisher: None,
             timestamp_micros: self.appended[offset as usize],
+            headers: None,
         }
     }
 }

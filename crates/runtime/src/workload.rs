@@ -43,8 +43,9 @@ pub struct Input<'a> {
     pub step_offset: u64,
     /// The broker's append time, in microseconds since the Unix epoch.
     pub timestamp_micros: u64,
-    /// The key the record was addressed with, when it is another workload's
-    /// output.
+    /// The key the record was addressed with when it is another workload's
+    /// output, or the key from the record's `RecordHeaders` (such as an MQTT
+    /// topic) when it comes from an external stream.
     pub key: Option<&'a [u8]>,
     pub payload: &'a [u8],
     /// The principal the broker authenticated the record's publisher as, when

@@ -23,7 +23,9 @@ interface step {
 
   variant input-body {
     /// A record from the input stream. `key` is the key it was addressed
-    /// with, when it is another workload's output.
+    /// with when it is another workload's output, or the key from the
+    /// record's `RecordHeaders` (such as an MQTT topic) when it comes from
+    /// an external stream.
     %record(record-in),
     /// The answer to an effect request, read from the workload's response
     /// stream (#71).

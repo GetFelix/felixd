@@ -990,17 +990,10 @@ async fn run(
             // too, so read the gap back to see which it was.
             for record in felix.read_range(input, next_input, offset).await? {
                 if record.offset >= next_input {
+                    let at = record.offset;
                     steps.wait_on_change(next_input).await?;
-                    steps
-                        .read(
-                            input,
-                            record.offset,
-                            record.timestamp_micros,
-                            record.publisher.as_deref(),
-                            record.payload,
-                        )
-                        .await?;
-                    next_input = record.offset + 1;
+                    steps.read_record(input, record).await?;
+                    next_input = at + 1;
                 }
             }
         }
@@ -1013,6 +1006,7 @@ async fn run(
                 offset,
                 stamp,
                 event.publisher.as_deref(),
+                event.headers.and_then(|h| h.key),
                 event.payload,
             )
             .await?;
@@ -1126,6 +1120,7 @@ async fn merged(
                         offset: record.offset,
                         timestamp_micros: record.timestamp_micros,
                         publisher: record.publisher,
+                        key: ArrivedKey::Raw(record.headers),
                         payload: record.payload,
                     };
                     take(&mut pending, &mut cursor, input, found);
@@ -1140,6 +1135,7 @@ async fn merged(
                 offset,
                 timestamp_micros: stamp,
                 publisher: event.publisher.as_deref().map(str::to_owned),
+                key: ArrivedKey::Decoded(event.headers.and_then(|h| h.key)),
                 payload: event.payload,
             };
             take(&mut pending, &mut cursor, input, arrived);
@@ -1151,13 +1147,22 @@ async fn merged(
     }
 }
 
+/// The external record key carried on an [`Arrived`] record: already decoded
+/// for a live subscription event, or raw encoded `RecordHeaders` for a
+/// gap-backfill `StreamRecord` (decoded after `spec.skips` is checked).
+enum ArrivedKey {
+    Decoded(Option<Bytes>),
+    Raw(Option<Bytes>),
+}
+
 /// A record of one merged input on its way to the merge log and a step. The
-/// merge entry holds only where the record is, so the publisher travels here
-/// and is read again from the stream on replay.
+/// merge entry holds only where the record is, so the publisher and record key
+/// travel here and are read again from the stream on replay.
 struct Arrived {
     offset: u64,
     timestamp_micros: u64,
     publisher: Option<String>,
+    key: ArrivedKey,
     payload: Bytes,
 }
 
@@ -1192,12 +1197,19 @@ async fn merge_and_step(
         let input = if spec.skips(at) {
             None
         } else {
+            let key = match arrived.key {
+                ArrivedKey::Decoded(key) => key,
+                ArrivedKey::Raw(headers) => {
+                    input::decode_record_key(stream, entry.offset, headers.as_ref())?
+                }
+            };
             StepInput::read(
                 stream,
                 spec.output_read(stream),
                 entry.offset,
                 entry.timestamp_micros,
                 arrived.publisher.as_deref(),
+                key,
                 &arrived.payload,
             )?
         };
@@ -1460,14 +1472,28 @@ impl Steps<'_> {
         offset: u64,
         stamp: u64,
         publisher: Option<&str>,
+        key: Option<Bytes>,
         record: Bytes,
     ) -> Result<()> {
         if self.spec.skips(offset) {
             return Ok(());
         }
         let name = self.spec.output_read(stream);
-        match StepInput::read(stream, name, offset, stamp, publisher, &record)? {
+        match StepInput::read(stream, name, offset, stamp, publisher, key, &record)? {
             Some(input) => self.step(offset, input).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Steps a [`StreamRecord`] on input `stream`, unless it is skipped or
+    /// passed over.
+    async fn read_record(&mut self, stream: &str, record: StreamRecord) -> Result<()> {
+        if self.spec.skips(record.offset) {
+            return Ok(());
+        }
+        let name = self.spec.output_read(stream);
+        match StepInput::read_record(stream, name, &record)? {
+            Some(input) => self.step(record.offset, input).await,
             None => Ok(()),
         }
     }

@@ -652,7 +652,9 @@ pub(crate) fn expected(module: &[u8], inputs: &[felix_client::StreamRecord]) -> 
     let mut records = Vec::new();
     for record in inputs {
         let offset = record.offset;
+        let key = record.record_headers().unwrap().and_then(|h| h.key);
         let given = Input {
+            key: key.as_deref(),
             publisher: record.publisher.as_deref(),
             ..input(offset, record.timestamp_micros, &record.payload)
         };
