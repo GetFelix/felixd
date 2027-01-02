@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 use crate::admission::{self, Elsewhere, Gate};
 use crate::assignments::{self, Assignments};
 use crate::drain;
-use crate::engine::Engine;
+use crate::engine::{Compiled, Engine};
 use crate::faults;
 use crate::felix::Felix;
 use crate::lease::{self, Confirmer, Fence, Held, Losses, Strain};
@@ -1575,6 +1575,22 @@ async fn own(
                 }
             }
         }
+        let precompiled = if pending.is_none() {
+            match check_modules(&node, &id, &spec, &mut stop).await {
+                None => return,
+                Some(Ok(compiled)) => compiled,
+                Some(Err(problem)) => {
+                    if !recordable(&spec, &problem) {
+                        needs_operator(&id, &problem, &mut stop).await;
+                        return;
+                    }
+                    pending = Some(problem);
+                    HashMap::new()
+                }
+            }
+        } else {
+            HashMap::new()
+        };
         // The streams are read before a permit is taken: a read can wait
         // out READY_WITHIN on a stream that is not served yet (a failover),
         // and a few of those must not starve every other claim. The floor
@@ -1665,6 +1681,7 @@ async fn own(
                     claim_from,
                     pending: pending.as_ref(),
                     authority,
+                    precompiled,
                 };
                 let projecting = (id == names::ADMISSION)
                     .then(|| node.projector.clone())
@@ -1800,8 +1817,8 @@ async fn own(
     }
 }
 
-/// The checks before any claim: the module and the spec record. `None` means
-/// stop; `Some(problem)` is a problem to record under a claim, if any.
+/// The check before any claim: the spec record. `None` means stop;
+/// `Some(problem)` is a problem to record under a claim, if any.
 async fn before_claim(
     node: &Node,
     id: &str,
@@ -1815,7 +1832,7 @@ async fn before_claim(
         let past_tail_until = tokio::time::Instant::now() + RECORD_WAIT;
         loop {
             let Err(error) = specs::check_record(&node.felix, &node.gate, id, spec).await else {
-                break;
+                return Some(None);
             };
             if let Some(problem) = error.downcast_ref::<NeedsOperator>() {
                 return Some(Some(problem.clone()));
@@ -1831,37 +1848,6 @@ async fn before_claim(
                 return None;
             }
         }
-        // A module missing for this long is not a stale read.
-        let missing_until = tokio::time::Instant::now() + RECORD_WAIT;
-        loop {
-            let mut missing = None;
-            // A module it should change to is the change's problem, not its own.
-            for module in spec.modules_run() {
-                let key = felixd_core::worker::Key::of(id, spec, module);
-                if let Err(error) = node.modules.compiled(&node.felix, module, &key).await {
-                    missing = Some(error);
-                    break;
-                }
-            }
-            let Some(error) = missing else {
-                return Some(None);
-            };
-            if let Some(problem) = error.downcast_ref::<NeedsOperator>() {
-                return Some(Some(problem.clone()));
-            }
-            // The runner fails the workload for a module it cannot load.
-            if !error.is::<ModuleMissing>() {
-                return Some(None);
-            }
-            if tokio::time::Instant::now() >= missing_until {
-                let problem = NeedsOperator::new(OperatorReason::ModuleMissing, error.to_string());
-                return Some(Some(problem));
-            }
-            tracing::warn!(workload = %id, %error, "waiting for the module");
-            if !pause(stop).await {
-                return None;
-            }
-        }
     };
     match found.await? {
         Some(problem) if !recordable(spec, &problem) => {
@@ -1869,6 +1855,57 @@ async fn before_claim(
             None
         }
         found => Some(found),
+    }
+}
+
+/// Checks and compiles every module `spec` will run right before claiming it,
+/// returning the live handles so the claim that wins reuses the worker process
+/// instead of dropping and recompiling it. `None` means stop.
+async fn check_modules(
+    node: &Node,
+    id: &str,
+    spec: &WorkloadSpec,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<Result<HashMap<String, Compiled>, NeedsOperator>> {
+    // A module missing for this long is not a stale read.
+    let missing_until = tokio::time::Instant::now() + RECORD_WAIT;
+    loop {
+        let mut compiled = HashMap::new();
+        let mut missing = None;
+        // A module it should change to is the change's problem, not its own.
+        for module in spec.modules_run() {
+            if compiled.contains_key(module) {
+                continue;
+            }
+            let key = felixd_core::worker::Key::of(id, spec, module);
+            match node.modules.compiled(&node.felix, module, &key).await {
+                Ok(found) => {
+                    compiled.insert(module.to_owned(), found);
+                }
+                Err(error) => {
+                    missing = Some(error);
+                    break;
+                }
+            }
+        }
+        let Some(error) = missing else {
+            return Some(Ok(compiled));
+        };
+        if let Some(problem) = error.downcast_ref::<NeedsOperator>() {
+            return Some(Err(problem.clone()));
+        }
+        // The runner fails the workload for a module it cannot load.
+        if !error.is::<ModuleMissing>() {
+            return Some(Ok(HashMap::new()));
+        }
+        if tokio::time::Instant::now() >= missing_until {
+            let problem = NeedsOperator::new(OperatorReason::ModuleMissing, error.to_string());
+            return Some(Err(problem));
+        }
+        tracing::warn!(workload = %id, %error, "waiting for the module");
+        if !pause(stop).await {
+            return None;
+        }
     }
 }
 
@@ -2516,6 +2553,7 @@ async fn run_held(
         claim_from,
         pending,
         authority,
+        precompiled,
     } = run;
     let holding = match &held.minted {
         Some(minted) => match node.felix.holding(id, minted.clone()).await {
@@ -2607,13 +2645,16 @@ async fn run_held(
     };
     let work = async {
         if let Some(problem) = pending {
+            drop(precompiled);
             return record_needs_operator(node, felix, id, spec, problem, &fence, &confirmer).await;
         }
         let retried = {
             // The claim record's tail is read once, so it is handed to each
             // attempt and taken back after, whatever the attempt returns.
             let claim_cell = std::sync::Mutex::new(claim_from);
-            let (claim_from, fence, progress) = (&claim_cell, &fence, &progress);
+            let precompiled_cell = std::sync::Mutex::new(precompiled);
+            let (claim_from, precompiled_cell, fence, progress) =
+                (&claim_cell, &precompiled_cell, &fence, &progress);
             let attempt = || async move {
                 if faults::fail_workload() {
                     return Ok(Outcome::Failed("injected failure".to_owned()));
@@ -2622,8 +2663,19 @@ async fn run_held(
                     anyhow::bail!("injected: a transient failure");
                 }
                 let mut from = *claim_from.lock().unwrap_or_else(|e| e.into_inner());
-                let ran =
-                    run_workload(felix, &node.modules, id, spec, fence, &mut from, progress).await;
+                let precompiled = std::mem::take(
+                    &mut *precompiled_cell.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                let ran = run_workload(
+                    felix,
+                    (&node.modules, precompiled),
+                    id,
+                    spec,
+                    fence,
+                    &mut from,
+                    progress,
+                )
+                .await;
                 *claim_from.lock().unwrap_or_else(|e| e.into_inner()) = from;
                 ran
             };
@@ -2807,6 +2859,9 @@ struct Run<'a> {
     pending: Option<&'a NeedsOperator>,
     /// Who placed the claim, recorded on `wl.<id>.placed` once it lands.
     authority: Authority,
+    /// Modules compiled before claiming, kept alive until instantiated so
+    /// worker-mode claims do not drop and recompile the worker process.
+    precompiled: HashMap<String, Compiled>,
 }
 
 /// Records that the spec record `spec` comes from needs an operator, as a

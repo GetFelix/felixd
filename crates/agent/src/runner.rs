@@ -557,7 +557,7 @@ fn read_error(error: ReadError) -> anyhow::Error {
 /// the streams. `progress` notes each step it takes.
 pub(crate) async fn run_workload(
     felix: &Felix,
-    runtime: &Modules,
+    (runtime, mut precompiled): (&Modules, HashMap<String, Compiled>),
     id: &str,
     spec: &WorkloadSpec,
     fence: &Fence,
@@ -571,7 +571,7 @@ pub(crate) async fn run_workload(
     let error = loop {
         let running = run(
             felix,
-            runtime,
+            (runtime, std::mem::take(&mut precompiled)),
             id,
             spec,
             fence,
@@ -677,7 +677,7 @@ fn outcome(error: anyhow::Error) -> Result<Outcome> {
 
 async fn run(
     felix: &Felix,
-    runtime: &Modules,
+    (runtime, mut precompiled): (&Modules, HashMap<String, Compiled>),
     id: &str,
     spec: &WorkloadSpec,
     fence: &Fence,
@@ -760,11 +760,16 @@ async fn run(
     });
     let output_tail = log.tail();
     // Every module the workload will run, so a missing one stops it now
-    // and not at the input it takes over.
+    // and not at the input it takes over. Retain the compiled handles until
+    // the active module is instantiated below so a worker-mode key is not
+    // dropped and recompiled in between.
     for module in spec.modules_run() {
-        runtime
-            .compiled(felix, module, &Key::of(id, spec, module))
-            .await?;
+        if !precompiled.contains_key(module) {
+            let compiled = runtime
+                .compiled(felix, module, &Key::of(id, spec, module))
+                .await?;
+            precompiled.insert(module.to_owned(), compiled);
+        }
     }
 
     let snap_stream = names::snapshot_stream(id);
@@ -817,9 +822,17 @@ async fn run(
         .filter(|_| resume.restore)
         .map(|s| s.taken().header.input_offset);
     let module = spec.module_at(taken.unwrap_or(0));
-    let compiled = runtime
-        .compiled(felix, module, &Key::of(id, spec, module))
-        .await?;
+    let compiled = match precompiled.remove(module) {
+        Some(compiled) => compiled,
+        None => {
+            runtime
+                .compiled(felix, module, &Key::of(id, spec, module))
+                .await?
+        }
+    };
+    // Drop any other modules' handles so unused upgrade modules keep no idle
+    // worker processes while this workload runs.
+    drop(precompiled);
     let mut workload = runtime
         .engine
         .instantiate(
