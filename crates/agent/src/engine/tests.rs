@@ -53,7 +53,7 @@ async fn counter_on(engine: Engine) -> Instance {
 }
 
 fn input(offset: u64) -> StepInput {
-    StepInput::read("in", "out", offset, 0, None, &Bytes::new())
+    StepInput::read("in", "out", offset, 0, None, None, &Bytes::new())
         .unwrap()
         .unwrap()
 }
@@ -216,6 +216,7 @@ fn input_of(offset: u64, payload: &[u8]) -> StepInput {
         offset,
         1_000 * offset,
         Some("tenant"),
+        None,
         &Bytes::copy_from_slice(payload),
     )
     .unwrap()
@@ -793,4 +794,79 @@ async fn a_hung_compile_times_out_and_leaves_the_pool_usable() {
         .await
         .unwrap();
     assert!(matches!(refused, Err(LoadError::Invalid(_))));
+}
+
+/// An external stream `StreamRecord` carrying a `RecordHeaders` key (such as
+/// an MQTT topic) reaches the guest as `record-in.key`, both in-process and
+/// across a worker process frame.
+#[tokio::test]
+async fn external_stream_record_key_reaches_guest_in_process_and_in_worker() {
+    let encoded = felix_client::RecordHeaders {
+        key: Some(Bytes::from_static(b"plant/7/line/3/temp")),
+        headers: vec![("felix.mqtt.qos".to_owned(), Bytes::from_static(b"1"))],
+    }
+    .encode()
+    .unwrap();
+    let keyed = felix_client::StreamRecord {
+        offset: 0,
+        payload: Bytes::from_static(b"ask reading 21.5"),
+        publisher: Some("p:sensor-7".to_owned()),
+        timestamp_micros: 1_000,
+        headers: Some(encoded),
+    };
+    let unkeyed = felix_client::StreamRecord {
+        offset: 1,
+        payload: Bytes::from_static(b"ask reading 22.0"),
+        publisher: None,
+        timestamp_micros: 2_000,
+        headers: None,
+    };
+
+    let given = Given {
+        names: serde_json::from_value(serde_json::json!({
+            "sensors": {"read": "telemetry"},
+            "service": {"ask": {"kind": "felixd:http/fetch@0.1.0", "target": "https://sink.example/"}},
+        }))
+        .unwrap(),
+        ..Given::default()
+    };
+    let bytes = felixd_testkit::workload("relay");
+    let engines = [Engine::new().unwrap(), worker_engine().await];
+    for engine in engines {
+        let mut instance = engine
+            .load(
+                &key("tenant", &bytes),
+                bytes.clone().into(),
+                under(Some(4)),
+                &given,
+            )
+            .await
+            .unwrap();
+
+        let step0 = StepInput::read_record("telemetry", "out", &keyed)
+            .unwrap()
+            .unwrap();
+        let Stepped::Outputs(out0) = instance.step(0, step0).await.unwrap().unwrap() else {
+            panic!("expected outputs for keyed record");
+        };
+        assert_eq!(out0.len(), 1);
+        let felixd_runtime::Emit::Request(req0) = &out0[0] else {
+            panic!("expected request output");
+        };
+        assert_eq!(req0.key.as_deref(), Some("plant/7/line/3/temp"));
+        assert_eq!(req0.body, b"21.5");
+
+        let step1 = StepInput::read_record("telemetry", "out", &unkeyed)
+            .unwrap()
+            .unwrap();
+        let Stepped::Outputs(out1) = instance.step(1, step1).await.unwrap().unwrap() else {
+            panic!("expected outputs for unkeyed record");
+        };
+        assert_eq!(out1.len(), 1);
+        let felixd_runtime::Emit::Request(req1) = &out1[0] else {
+            panic!("expected request output");
+        };
+        assert_eq!(req1.key, None);
+        assert_eq!(req1.body, b"22.0");
+    }
 }

@@ -155,6 +155,10 @@ impl Felix {
             // broker has stored one; the flag also asks for it on live events,
             // so a live step and a replay see the same value.
             publishers: true,
+            // A step on an external stream is given its record's key (such as
+            // an MQTT topic) from RecordHeaders on both live events and reads,
+            // so a live step and a replay see the same key.
+            record_headers: true,
             ..ClientConfig::optimized_defaults(quinn)
         };
         let frame_bytes = config.max_frame_bytes;

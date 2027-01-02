@@ -680,9 +680,8 @@ dependencies = [
 
 [[package]]
 name = "felix-client"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107778f1699ce1a85e6bb2c0b6cbf96a560080aec2ffb6052d397f3949673ea3"
+version = "0.9.0-preview.0"
+source = "git+https://github.com/GetFelix/felix?rev=dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8#dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8"
 dependencies = [
  "ahash",
  "anyhow",
@@ -706,9 +705,8 @@ dependencies = [
 
 [[package]]
 name = "felix-transport"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b69942b2b90cdab8aadd8194e4fc93d095656ae2c262e81a8217ca8b16d1f26"
+version = "0.9.0-preview.0"
+source = "git+https://github.com/GetFelix/felix?rev=dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8#dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8"
 dependencies = [
  "anyhow",
  "libc",
@@ -722,9 +720,8 @@ dependencies = [
 
 [[package]]
 name = "felix-wire"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a016f5b0da926c8816ad5b4ab0a2c9b92c4539292408aa7b93b758aa4f1d1fdb"
+version = "0.9.0-preview.0"
+source = "git+https://github.com/GetFelix/felix?rev=dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8#dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8"
 dependencies = [
  "base64",
  "bytes",
@@ -1947,9 +1944,9 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc57e92db721674b093ae5f4381b58270e51703cb03c967c9b9cbb3a3195fe58"
+checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
  "encoding_rs_io",
