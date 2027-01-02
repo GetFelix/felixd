@@ -287,6 +287,12 @@ async fn a_drained_node_claims_nothing_while_the_broker_does_not_know_the_drains
     t.publish_all(INPUT, (0..5).map(count)).await;
     let _only = t.start_node("only", "drains-gone-after-mark=1");
     held_by(&t, "only").await;
+    eventually(
+        "the initial claim record",
+        Duration::from_secs(30),
+        || async { (!claims(&t).await.is_empty()).then_some(()) },
+    )
+    .await;
     drain(&t, "only", false).await;
     eventually("the release", Duration::from_secs(30), || async {
         t.lease(ID).await.is_none().then_some(())
